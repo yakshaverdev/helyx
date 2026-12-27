@@ -1141,10 +1141,10 @@ defmodule HelyxCLI.Scaffold do
     - `lib/#{spec.app}.ex` — root product module (`plugins/0` and `children/0`)
     - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
 
-    ## Versioned Helyx guides (read before modifying this app)
+    ## Versioned Helyx guides & live control (read before modifying this app)
 
-    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"`) and `product` (`action: "status"`).
-    - **From an external coding agent:** read the version-matched guides in `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`).
+    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"`) and `product` (`action: "status"` / `"reload"`).
+    - **From an external coding agent (CLI or MCP):** read the version-matched guides in `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`), and inspect or hot-reload the running server with `helyx status` / `helyx reload` (or connect `helyx mcp --product #{spec.app}`).
 
     ## Guardrails
 

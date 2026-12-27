@@ -1204,5 +1204,121 @@ defmodule Helyx.ProductSupervisorTest do
       Process.demonitor(ref, [:flush])
       :ok = Sessions.stop(session)
     end
+
+    test "ProductControl exposes WebSocket product.* ops and authenticated loopback POST /control",
+         %{tmp_dir: dir} do
+      uid = System.unique_integer([:positive])
+      core = :"ctrl_core_#{uid}"
+      sup = :"ctrl_sup_#{uid}"
+      hub = :"ctrl_hub_#{uid}"
+      token = "ctrl-secret-#{uid}"
+      data = Path.join(dir, "data")
+      File.mkdir_p!(data)
+      File.chmod!(data, 0o700)
+
+      start_supervised!(
+        {Core,
+         name: core,
+         plugins: [Fake, ProductTool, ProductContext],
+         sessions_dir: data,
+         plugin_config: %{
+           product_tool: [supervisor: sup, app: :fieldnotes, name: "Fieldnotes", source_dir: dir]
+         }},
+        id: :ctrl_core
+      )
+
+      start_supervised!({Helyx.Hub, name: hub, core: core, server_token: fn -> token end},
+        id: :ctrl_hub
+      )
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: sup,
+         core: core,
+         product_plugins: [DemoTool],
+         project_dir: dir,
+         app: :fieldnotes,
+         compiler: nil},
+        id: :ctrl_sup
+      )
+
+      transport =
+        start_supervised!(
+          {Helyx.Transport.WebSocket, core: core, port: 0, authority: Helyx.Hub.authority(hub)},
+          id: :ctrl_ws
+        )
+
+      port = Helyx.Transport.WebSocket.port(transport)
+
+      # 1. WebSocket auto-registers "product_control" extension and serves product.* wire ops.
+      client = Helyx.Test.WireClient.open(port, token)
+
+      assert %{"ok" => true, "result" => %{"app" => "fieldnotes", "mode" => "full"}} =
+               Helyx.Test.WireClient.request(client, "c1", "product.status", %{})
+
+      assert %{"ok" => true, "result" => %{"topic" => "extend", "content" => guide}} =
+               Helyx.Test.WireClient.request(client, "c2", "product.guide", %{"topic" => "extend"})
+
+      assert guide =~ "Helyx.Tool"
+
+      assert %{"ok" => true, "result" => %{"mode" => "safe"}} =
+               Helyx.Test.WireClient.request(client, "c3", "product.enter_safe_mode", %{})
+
+      assert %{"ok" => true, "result" => %{"mode" => "full"}} =
+               Helyx.Test.WireClient.request(client, "c4", "product.restart_full", %{})
+
+      :ok = :gen_tcp.close(client)
+
+      # 2. Loopback POST /control requires HMAC proof, rejects browser Origin, and dispatches actions.
+      url = "http://127.0.0.1:#{port}/control"
+      body = JSON.encode!(%{"action" => "status"})
+
+      # Missing auth -> 401
+      assert {:ok, %{status: 401}} = Req.post(url, body: body, retry: false)
+
+      # Bad proof -> 401
+      assert {:ok, %{status: 401}} =
+               Req.post(url,
+                 body: body,
+                 headers: [
+                   {"x-helyx-nonce", "1234567890123456"},
+                   {"x-helyx-proof", "wrong-proof"}
+                 ],
+                 retry: false
+               )
+
+      # Valid HMAC proof -> 200
+      nonce = Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
+      key = :crypto.hash(:sha256, token)
+      proof = Base.encode64(:crypto.mac(:hmac, :sha256, key, nonce))
+      auth_headers = [{"x-helyx-nonce", nonce}, {"x-helyx-proof", proof}]
+
+      assert {:ok, %{status: 200, body: %{"ok" => true, "result" => %{"app" => "fieldnotes"}}}} =
+               Req.post(url, body: body, headers: auth_headers, retry: false)
+
+      # Browser Origin header -> 403 even with valid proof
+      assert {:ok, %{status: 403}} =
+               Req.post(url,
+                 body: body,
+                 headers: [{"origin", "https://evil.example"} | auth_headers],
+                 retry: false
+               )
+
+      # Unknown action -> 400
+      assert {:ok, %{status: 400, body: %{"ok" => false}}} =
+               Req.post(url,
+                 body: JSON.encode!(%{"action" => "drop_db"}),
+                 headers: auth_headers,
+                 retry: false
+               )
+
+      # Non-loopback remote_ip -> 403 directly in Plug (guards 0.0.0.0 primary bindings).
+      conn =
+        Plug.Test.conn(:post, "/control", body)
+        |> Map.put(:remote_ip, {203, 0, 113, 5})
+        |> Helyx.ProductControl.Plug.call(%{core: core, authority: nil, key: nil})
+
+      assert conn.status == 403
+    end
   end
 end
