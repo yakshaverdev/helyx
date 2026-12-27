@@ -159,6 +159,35 @@ defmodule Helyx.Session.ApprovalsTest do
 
     assert Session.answer(session, id, %{"ok" => true}) == :ok
     assert {:approval, ^turn_id, "2", :allow} = next_request(pid, [:approval])
+
+    # :pass observers cannot approve a provider-owned tool call on their own, and write no entries;
+    # pairing :pass with an explicit :allow in either order approves and records the deciding hook.
+    Hook.script(core, Hook.A, :before_tool, fn _ -> :pass end)
+    Hook.script(core, Hook.B, :before_tool, fn _ -> :pass end)
+    events(pid, turn_id, [{:tool_call, %{@call | id: "i4"}}])
+    assert {:deny, pass_reason} = send_approval(pid, turn_id, "3", "i4")
+    assert pass_reason =~ "no before_tool hook decided"
+
+    {:ok, {:ok, rows_after_pass}} = Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1)
+    assert [] == for(%{type: "hook", payload: %{"call_id" => "i4"}} <- rows_after_pass, do: :hit)
+
+    Hook.script(core, Hook.B, :before_tool, fn _ -> {:allow, "approved"} end)
+    assert send_approval(pid, turn_id, "4", "i4") == :allow
+
+    {:ok, {:ok, rows_after_allow}} = Helyx.Store.with_db(dir, &Helyx.Store.list_entries/1)
+
+    assert [
+             %{
+               "hook" => "Helyx.Test.Hook.B",
+               "answer" => "allow",
+               "reason" => "approved",
+               "tool" => "fileChange"
+             }
+           ] = for(%{type: "hook", payload: %{"call_id" => "i4"} = e} <- rows_after_allow, do: e)
+
+    Hook.script(core, Hook.A, :before_tool, fn _ -> :allow end)
+    Hook.script(core, Hook.B, :before_tool, fn _ -> :pass end)
+    assert send_approval(pid, turn_id, "5", "i4") == :allow
   end
 
   test "denies missing calls, hook denials, crashes, over-limit reasons, and non-current turns" do

@@ -43,9 +43,11 @@ end
 Hooks observe or gate lifecycle points (`before_tool/1`, `after_tool/1`, `before_settle/1`) and must export `limit/1` (or `limit/2`) returning a timeout in ms (`1..600_000`). A `before_tool/1` hook is fail-closed: raising or returning an invalid value denies the tool call.
 
 Return contracts:
-- `before_tool/1` → `:allow | {:allow, text} | {:deny, text}`
+- `before_tool/1` → `:allow | {:allow, text} | :pass | {:deny, text}`
 - `after_tool/1` → `:keep | {:replace, {:ok | :error, text}}`
 - `before_settle/1` → `:settle | {:continue, text}`
+
+Observer-only `before_tool/1` hooks should return `:pass` (not `:allow`) so they do not approve provider-owned tool calls or write audit entries.
 
 ```elixir
 defmodule MyProduct.Hooks.AuditTool do
@@ -58,10 +60,10 @@ defmodule MyProduct.Hooks.AuditTool do
 
   @impl true
   def before_tool(%{tool: "follow_ups_list"}) do
-    :allow
+    :pass
   end
 
-  def before_tool(_call), do: :allow
+  def before_tool(_call), do: :pass
 end
 ```
 

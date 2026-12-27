@@ -937,10 +937,11 @@ defmodule Helyx.Session.Runs do
           pid: Map.get(run, :pid)
         }
 
-        state |> Records.hook(run.turn_id, record) |> Asks.ended(record.pid)
+        Records.hook(state, run.turn_id, record)
       else
         state
       end
+      |> Asks.ended(Map.get(run, :pid))
 
     GenServer.reply(run.from, outcome)
     state
@@ -949,6 +950,7 @@ defmodule Helyx.Session.Runs do
   defp hook_call_id({:settle, _ref}), do: nil
   defp hook_call_id(call_id), do: call_id
 
+  defp hook_recorded?(:before_tool, {:answer, :pass}), do: false
   defp hook_recorded?(:after_tool, {:answer, :keep}), do: false
   defp hook_recorded?(:before_settle, {:answer, :settle}), do: false
   defp hook_recorded?(_point, _outcome), do: true

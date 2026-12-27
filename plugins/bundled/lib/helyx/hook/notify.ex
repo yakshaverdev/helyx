@@ -6,12 +6,14 @@ defmodule Helyx.Hook.Notify do
   @push_events [:ask, :turn_end]
 
   @moduledoc """
-  A webhook of the events that a user waits for: a hook plugin that posts a
-  small JSON object to a URL of the user's (an ntfy topic, a Pushover or
-  Slack relay) when a turn ends (`before_settle`), a tool call fails
-  (`after_tool` with an error), or the `question` tool asks the user
-  (`before_tool`). It never changes a call or a turn: it allows, keeps, and
-  settles.
+  A webhook and push notifier of the events that a user waits for: a hook
+  plugin that posts a small JSON object to a URL of the user's (an ntfy topic,
+  a Pushover or Slack relay) when a turn ends (`before_settle` for normal turns
+  and a `Helyx.Sessions.watch/2` child watcher for failed turns), a tool call
+  fails (`after_tool` with an error), or the `question` tool asks the user
+  (`before_tool`). It never decides or alters a call or a turn: it returns
+  `:pass`, `:keep`, and `:settle`. Because it exports `child_spec/1`, register
+  it in Core's static `plugins:` list (not dynamic `ProductSupervisor` plugins).
 
   The config is `:notify_hook` (from Core's `plugin_config:`, falling back to
   the `:helyx_plugins` application env): `:url`, an `http` or `https` URL;
@@ -42,16 +44,27 @@ defmodule Helyx.Hook.Notify do
 
   require Logger
 
+  @doc "Starts the failed-turn watcher under Core. Core calls this with `core: name`."
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  def child_spec(opts) do
+    core = Keyword.fetch!(opts, :core)
+
+    %{
+      id: {__MODULE__, core},
+      start: {__MODULE__.Watcher, :start_link, [core]}
+    }
+  end
+
   @impl true
   def limit(_point), do: 1_000
 
   @impl true
   def before_tool(%{tool: "question"} = call) do
     notify(:ask, call, question(call.arguments), env())
-    :allow
+    :pass
   end
 
-  def before_tool(_call), do: :allow
+  def before_tool(_call), do: :pass
 
   @impl true
   def after_tool(%{result: {:error, text}} = input) do
@@ -67,9 +80,10 @@ defmodule Helyx.Hook.Notify do
     :settle
   end
 
-  defp env do
-    core = Helyx.PluginConfig.current_core()
+  defp env, do: env_for(Helyx.PluginConfig.current_core())
 
+  @doc false
+  def env_for(core) do
     case Helyx.PluginConfig.fetch(core, :notify_hook) do
       :error -> if default_push = default_push(core), do: [push: default_push], else: nil
       {:ok, [_ | _] = opts} -> put_default_push(opts, core)
@@ -134,6 +148,13 @@ defmodule Helyx.Hook.Notify do
   defp push(server, event, input) when server != nil and event in @push_events do
     Helyx.Push.notify(server, alert(event, input))
     true
+  rescue
+    error in ArgumentError ->
+      Logger.warning(
+        "the push server #{inspect(server)} is not available: #{Exception.message(error)}"
+      )
+
+      true
   catch
     :exit, reason ->
       Logger.warning(
@@ -257,4 +278,188 @@ defmodule Helyx.Hook.Notify do
 
   defp header?({name, value}), do: is_binary(name) and is_binary(value)
   defp header?(_header), do: false
+
+  defmodule Watcher do
+    @moduledoc false
+    use GenServer
+
+    alias Helyx.Hook.Notify
+
+    @rewatch_ms 50
+    @feed_keys [:live, :turn_end]
+
+    def start_link(core), do: GenServer.start_link(__MODULE__, core)
+
+    @impl true
+    def init(core) do
+      Process.flag(:trap_exit, true)
+
+      state = %{
+        core: core,
+        dropped: nil,
+        last_dropped: 0,
+        feed_ref: nil,
+        feed_timer: nil,
+        sessions: %{},
+        monitors: %{}
+      }
+
+      {:ok, watch_feed(state)}
+    end
+
+    @impl true
+    def handle_info({:helyx_feed, pid, %Helyx.Sessions.Live{} = live}, state) do
+      {:noreply, state |> maybe_resync() |> track_session(pid, live)}
+    end
+
+    def handle_info(
+          {:helyx_feed, pid, %Helyx.Sessions.Sync{live: %Helyx.Sessions.Live{} = live}},
+          state
+        ) do
+      {:noreply, track_session(state, pid, live)}
+    end
+
+    def handle_info(
+          {:helyx_feed, _pid,
+           %Helyx.Event{
+             type: :turn_end,
+             session_id: sid,
+             turn_id: tid,
+             data: %{outcome: :error} = data
+           }},
+          state
+        ) do
+      state = maybe_resync(state)
+      cwd = get_in(state.sessions, [sid, :cwd])
+      input = %{session_id: sid, turn_id: tid, cwd: cwd, stop_reason: :error}
+
+      text =
+        case Map.get(data, :error) do
+          err when is_binary(err) and err != "" -> "the turn failed: #{err}"
+          _ -> "the turn ended: error"
+        end
+
+      Notify.notify(:turn_end, input, text, Notify.env_for(state.core))
+      {:noreply, state}
+    end
+
+    def handle_info(:rewatch_feed, %{feed_ref: nil} = state) do
+      {:noreply, watch_feed(%{state | feed_timer: nil})}
+    end
+
+    def handle_info(:rewatch_feed, state), do: {:noreply, state}
+
+    def handle_info({:DOWN, ref, :process, _pid, _reason}, %{feed_ref: ref} = state) do
+      {:noreply, watch_feed(%{state | feed_ref: nil, dropped: nil})}
+    end
+
+    def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+      {sid, monitors} = Map.pop(state.monitors, ref)
+
+      sessions =
+        case Map.get(state.sessions, sid) do
+          %{pid: ^pid} -> Map.delete(state.sessions, sid)
+          _ -> state.sessions
+        end
+
+      {:noreply, %{state | sessions: sessions, monitors: monitors}}
+    end
+
+    # Registry.register links this process to the partition worker; re-watch if that partition died.
+    def handle_info({:EXIT, _pid, _reason}, state) do
+      if state.feed_ref != nil and not watching_feed?(state.core) do
+        {:noreply, watch_feed(state)}
+      else
+        {:noreply, state}
+      end
+    end
+
+    def handle_info(_other, state), do: {:noreply, state}
+
+    defp watch_feed(state) do
+      if state.feed_timer, do: Process.cancel_timer(state.feed_timer)
+      if state.feed_ref, do: Process.demonitor(state.feed_ref, [:flush])
+
+      case Process.whereis(Helyx.Core.feed_registry(state.core)) do
+        pid when is_pid(pid) ->
+          ref = Process.monitor(pid)
+
+          case register_feed(state.core) do
+            {:ok, dropped} ->
+              %{state | dropped: dropped, last_dropped: 0, feed_ref: ref, feed_timer: nil}
+
+            :error ->
+              Process.demonitor(ref, [:flush])
+              schedule_rewatch(state)
+          end
+
+        nil ->
+          schedule_rewatch(state)
+      end
+    end
+
+    defp register_feed(core) do
+      with {:ok, dropped} <- Helyx.Sessions.watch(core, [:turn_end]),
+           :ok <- Helyx.Sessions.sync(core),
+           true <- watching_feed?(core) do
+        {:ok, dropped}
+      else
+        _ -> :error
+      end
+    rescue
+      ArgumentError -> :error
+    end
+
+    defp watching_feed?(core) do
+      keys = Registry.keys(Helyx.Core.feed_registry(core), self())
+      Enum.all?(@feed_keys, &(&1 in keys))
+    rescue
+      ArgumentError -> false
+    end
+
+    defp schedule_rewatch(state) do
+      timer = Process.send_after(self(), :rewatch_feed, @rewatch_ms)
+      %{state | dropped: nil, last_dropped: 0, feed_ref: nil, feed_timer: timer}
+    end
+
+    defp track_session(state, pid, %Helyx.Sessions.Live{id: sid, cwd: cwd}) do
+      case Map.get(state.sessions, sid) do
+        %{pid: ^pid} = existing ->
+          %{state | sessions: Map.put(state.sessions, sid, %{existing | cwd: cwd})}
+
+        %{ref: old_ref} ->
+          Process.demonitor(old_ref, [:flush])
+          ref = Process.monitor(pid)
+          monitors = state.monitors |> Map.delete(old_ref) |> Map.put(ref, sid)
+          sessions = Map.put(state.sessions, sid, %{cwd: cwd, pid: pid, ref: ref})
+          %{state | sessions: sessions, monitors: monitors}
+
+        nil ->
+          ref = Process.monitor(pid)
+          monitors = Map.put(state.monitors, ref, sid)
+          sessions = Map.put(state.sessions, sid, %{cwd: cwd, pid: pid, ref: ref})
+          %{state | sessions: sessions, monitors: monitors}
+      end
+    end
+
+    defp maybe_resync(%{dropped: nil} = state), do: state
+
+    defp maybe_resync(state) do
+      count = Helyx.Sessions.dropped(state.dropped)
+
+      if count > state.last_dropped do
+        state = %{state | last_dropped: count}
+
+        if sync_feed(state.core) == :ok, do: state, else: watch_feed(state)
+      else
+        state
+      end
+    end
+
+    defp sync_feed(core) do
+      if watching_feed?(core) and Helyx.Sessions.sync(core) == :ok, do: :ok, else: :error
+    rescue
+      ArgumentError -> :error
+    end
+  end
 end
