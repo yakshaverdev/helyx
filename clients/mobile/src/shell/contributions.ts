@@ -16,7 +16,7 @@ import type { MenuItem } from "./ui";
 /** Layout workspace of the mobile shell: `"canvas"` (default blank/screens) or `"threads"` (opt-in thread inbox). */
 export type WorkspaceMode = "canvas" | "threads";
 
-/** A top-level screen contributed by a mobile product (#1175). */
+/** A top-level screen contributed by a mobile product. */
 export interface ScreenContribution {
   id: string;
   title: string;

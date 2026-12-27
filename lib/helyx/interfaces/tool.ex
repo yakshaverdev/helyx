@@ -1,17 +1,16 @@
 defmodule Helyx.Tool do
   @moduledoc """
-  A tool the model can call. The hands run it in the session's working
-  directory.
+  A tool the model can call, run in the session's working directory.
 
   A tool plugin implements `name/0`, `description/0`, `parameters/0`, and
-  `run/2`; a tool source implements `source/1` in place of the first three.
-  Core refuses any other plugin at its start with `{:invalid_tool_plugin,
-  module}`.
+  `run/2`; a dynamic tool source implements `source/1` instead of the first
+  three. Core refuses any other plugin at start with
+  `{:invalid_tool_plugin, module}`.
 
-  `context/0`, `ask/1`, `transcript/0`, and the background runs of
-  `background/0` and `started/1` are for a call; a background run outlives
-  the normal end of its turn, an abort or a failure of the turn revokes it,
-  and the stop of the session ends it (`background-bash.md`, ADR 0014).
+  `context/0`, `ask/1`, `transcript/0`, and background runs (`background/0`,
+  `started/1`) are scoped to a running call. A background run outlives a normal
+  turn end, is revoked on turn abort or failure, and stops when the session
+  stops.
   """
 
   alias Helyx.Session.ToolSpecs
@@ -26,16 +25,14 @@ defmodule Helyx.Tool do
   @callback parameters() :: map()
 
   @doc """
-  Runs a call with the decoded argument map and the working directory, and
-  returns the text the model sees. `{:error, text}` marks the result as an
-  error; a tool that raises is reported the same way. `{:ok, text,
-  ui_blocks}` and `{:error, text, ui_blocks}` add at most
-  #{Helyx.UIBlock.max_result_blocks()} UI blocks for the clients
-  (`Helyx.UIBlock`); the model never gets them. A list that fails
-  `Helyx.UIBlock.check_list/1` is a return outside the contract
-  (`docs/features/ui-blocks.md`). The hands make every result text valid
-  UTF-8 and cut a text over `Helyx.Message.max_result_bytes/0` to a notice
-  line, its head, a marker line, and its tail (`Helyx.Message.cut_result/1`).
+  Runs a call with the decoded argument map and working directory, returning
+  the text the model sees. `{:error, text}` marks an error result; raises are
+  reported the same way. `{:ok, text, ui_blocks}` and
+  `{:error, text, ui_blocks}` attach up to #{Helyx.UIBlock.max_result_blocks()}
+  client-only UI blocks (`Helyx.UIBlock`) that must pass
+  `Helyx.UIBlock.check_list/1`. The session normalizes result text to valid
+  UTF-8 and truncates over `Helyx.Message.max_result_bytes/0`
+  (`Helyx.Message.cut_result/1`).
   """
   @callback run(arguments :: map(), cwd :: String.t() | nil) ::
               {:ok | :error, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
@@ -49,20 +46,18 @@ defmodule Helyx.Tool do
   @callback check() :: :ok | {:error, String.t()}
 
   @doc """
-  Optional. `true` for a tool whose calls can run with other calls of
-  concurrent tools; any other call runs alone, and at most 8 calls of a
-  turn run at once (`concurrent-tool-calls.md`).
+  Optional. Returns `true` when calls of this tool may overlap with other
+  concurrent tool calls (up to 8 concurrent calls per turn); non-concurrent
+  calls run alone.
   """
   @callback concurrent?() :: boolean()
 
   @doc """
-  Optional, for a tool that holds an OS resource with `hold/1` before the
-  external work starts. The hands call it when a call delivers
-  (`:deliver`) and when its turn is aborted (`:cancel`), with an absolute
-  `deadline` in `System.monotonic_time(:millisecond)` on the node of the
-  hands that it must not pass, and keep only the handles it returns. The
-  plugin also frees the resource when its Task dies with no release
-  (ADR 0004).
+  Optional, for a tool that holds an OS resource with `hold/1` before starting
+  external work. Called on call delivery (`:deliver`) and turn abort
+  (`:cancel`) with a monotonic ms `deadline` the callback must not exceed;
+  unconfirmed handles returned by `release/3` remain tracked. Plugins must also
+  free resources if their Task dies without a release.
   """
   @callback release(handles :: [term()], mode :: :deliver | :cancel, deadline :: integer()) ::
               [term()]
@@ -74,7 +69,7 @@ defmodule Helyx.Tool do
   any other exit signal but a kill is a message, and the source must end
   at an `{:EXIT, pid, reason}` of a pid that is no server Task of its own.
   A tool call finds and activates the deferred tools of the sources with
-  `deferred/2` and `activate/1` (`docs/features/mcp-client.md`).
+  `deferred/2` and `activate/1`.
   """
   @callback source(%{core: Helyx.Core.name(), session_id: String.t(), cwd: String.t() | nil}) ::
               term()
@@ -89,14 +84,12 @@ defmodule Helyx.Tool do
   value.
 
   A name is 1 to 52 bytes of ASCII letters, digits, `_`, and `-`; a
-  description is valid UTF-8; `parameters` is a map with string keys that
-  `Helyx.Message.encoded_size/1` accepts. A spec outside the bounds gives
-  `{:error, {:bad_tool_spec, label}}`, the label being the name when it is
-  accepted, else the module; two tools with one name give
-  `{:error, {:duplicate_tool_name, name}}`
-  (`docs/features/coding-agent.md`, "Bounds"). Plugin code that raises,
-  throws, or exits while a spec is built is not contained. With `only`, the
-  result keeps only the tools that it names, after the checks.
+  description is valid UTF-8; `parameters` is a string-keyed map accepted by
+  `Helyx.Message.encoded_size/1`. Violations return
+  `{:error, {:bad_tool_spec, label}}` (using the name if valid, else the
+  module) or `{:error, {:duplicate_tool_name, name}}`. Exceptions while
+  building specs propagate to the caller. With `only`, keeps only the named
+  tools after validation.
   """
   @spec specs(Helyx.Core.name(), [String.t()] | nil) ::
           {:ok, [{module(), spec()}]}
@@ -109,16 +102,15 @@ defmodule Helyx.Tool do
   @doc """
   Runs the optional `check/0` of each tool in order and stops at the first
   failure: `{:error, {:tool_unavailable, name, reason}}`. Any other value
-  but `:ok` raises in the caller (`docs/features/coding-agent.md`).
+  but `:ok` raises in the caller.
   """
   @spec check_available([{module(), spec()}]) ::
           :ok | {:error, {:tool_unavailable, String.t(), String.t()}}
   def check_available(tools), do: ToolSpecs.check_available(tools)
 
   @doc """
-  The names of the tools whose optional `concurrent?/0` returns `true`; a
-  tool without it is not concurrent. A return other than a boolean raises
-  (`docs/features/concurrent-tool-calls.md`).
+  Returns the names of tools whose optional `concurrent?/0` returns `true`
+  (defaults to `false`). Raises on non-boolean returns.
   """
   @spec concurrent([{module(), spec()}]) :: MapSet.t(String.t())
   def concurrent(tools), do: ToolSpecs.concurrent(tools)
@@ -132,9 +124,9 @@ defmodule Helyx.Tool do
   Task and give it to the plugin's `release/3` at the end of the call or of
   its turn, at the end of a provider process, and at the stop of the
   session. Once a release leaves a handle unconfirmed, the hands refuse
-  every later tool call (`docs/features/tool-resource-release.md`). A
+  every later tool call. A
   resource whose holder dies with no release is freed by the plugin at its
-  own death (ADR 0004). Returns only when the hands hold the handle; exits
+  own death. Returns only when the hands hold the handle; exits
   outside the hands, and raises for a plugin with no `release/3`.
   """
   @spec hold(term()) :: :ok
@@ -157,14 +149,11 @@ defmodule Helyx.Tool do
   end
 
   @doc """
-  The context of the calling tool call: its Core, the session id, the tool
-  names of the session, the called tool, its call id, the model ref of its
-  turn as `provider/model`, the session's `:provider_opts`, its ModelContext
-  plugin or nil, and `source`, the pid of the source process of a source
-  tool, else nil. A hook Task has the context of its call; a `before_settle`
-  hook has no call, and its `tool` and `call_id` are nil
-  (`docs/features/before-settle.md`). Raises in any other process
-  (`docs/features/agent-tool.md`).
+  Returns the context of the calling tool or hook Task: its Core, session id,
+  modes, `max_output_tokens`, tool names, active `tool` and `call_id` (`nil`
+  for `before_settle` hooks), turn `model` ref, `:provider_opts`,
+  `model_context` plugin, and `source` pid (or `nil`). Raises outside a tool or
+  hook Task.
   """
   @spec context() :: %{
           core: Helyx.Core.name(),
@@ -189,17 +178,14 @@ defmodule Helyx.Tool do
   end
 
   @doc """
-  Asks the clients and waits for the first answer of
-  `Helyx.Session.answer/3`, a JSON object. The session emits `request`, a
-  JSON object of at most #{Helyx.Session.Ask.max_request_bytes()} bytes, in an `:ask` event
-  with a new ask id, the call id, and the tool name. `{:error, :no_client}`
-  at once when no subscriber can answer, and `{:error, :not_running}` for a
-  caller that is not its own Task of a running call of the turn, or a call
-  whose result is in the transcript (`docs/features/hooks.md`). No timeout:
-  the end of the turn ends it. A request with the key `"kind"` is an input
-  UI block and must also pass `Helyx.UIBlock.envelope?/1`. Raises on another
-  request and outside a call (`docs/features/question-tool.md`,
-  `docs/features/ui-blocks.md`).
+  Asks session clients and waits for the first `Helyx.Session.answer/3` JSON
+  object. Emits `request` (a JSON object of at most
+  #{Helyx.Session.Ask.max_request_bytes()} bytes) in an `:ask` event with a new
+  `ask_id`, `call_id`, and tool name. Returns `{:error, :no_client}` when no
+  subscriber can answer and `{:error, :not_running}` outside a running call
+  Task. No timeout; turn end cancels the ask. Requests with a `"kind"` key are
+  input UI blocks and must pass `Helyx.UIBlock.envelope?/1`. Raises on invalid
+  requests or outside a call.
   """
   @spec ask(map()) :: {:ok, map()} | {:error, :no_client | :not_running}
   def ask(request), do: Helyx.Session.Ask.ask(:tool, request)
@@ -209,7 +195,7 @@ defmodule Helyx.Tool do
   the session holds them: from the first message that its stored summary
   keeps (`Helyx.Summary.kept/2`), or all of them. The result of an earlier
   call of the same assistant message can be missing. The call exits when the
-  session ends or outside the hands (`docs/features/skills.md`).
+  session ends or outside the hands.
   """
   @spec transcript() :: [Helyx.Message.t()]
   def transcript, do: GenServer.call(Process.get(:helyx_session), :transcript, :infinity)
@@ -240,14 +226,11 @@ defmodule Helyx.Tool do
   def background_dir, do: Process.get(:helyx_background_dir)
 
   @doc """
-  Gives the start answer of a background run: `text`, after the
-  `after_tool` hooks, which can replace its text and its status
-  (`docs/features/hooks.md`), becomes the result of the call, and the Task
-  leaves the calls of its turn; an abort or a failure of the turn still
-  revokes it. It returns once the session took it, so a later ask of the run
-  gets `{:error, :not_running}`; the Task runs on, and its return or crash
-  ends the run. Raises in a Task that is no tool call of a turn and in a
-  call with no place of `background/0`; exits outside the hands.
+  Delivers the start answer of a background run: runs `after_tool` hooks on
+  `text`, records the result for the call, and detaches the Task from the turn
+  (turn abort or failure still revokes it). Subsequent `ask/1` calls return
+  `{:error, :not_running}`, while the Task continues until it returns or
+  crashes. Raises outside a tool call with a `background/0` place.
   """
   @spec started(String.t()) :: :ok
   def started(text) when is_binary(text) do
@@ -287,23 +270,21 @@ defmodule Helyx.Tool do
   def announce(groups), do: source_call({:announce, groups})
 
   @doc """
-  Puts a group that the source kept: `:starting`, `{:ok, entries}`, or
-  `{:error, text}`, which replaces its entries (`:starting` and an error
-  leave none). An entry is `%{name:, description:, parameters:, exposure:
-  :direct | :deferred}`; one that breaks a bound is left out with a notice,
-  and a group whole when the session would hold more than 1,024 source
-  entries (`mcp-client.md`, "Bounds"). Another value, a group not kept, and
-  a call outside a source process exit the caller.
+  Updates a kept tool group with `:starting`, `{:ok, entries}`, or
+  `{:error, text}` (`:starting` and errors clear its entries). Each entry is
+  `%{name:, description:, parameters:, exposure: :direct | :deferred}`. Entries
+  violating bounds are skipped with a notice, as is an entire group that would
+  push the session past 1,024 source entries. Invalid arguments, unkept groups,
+  or calls outside a source process exit the caller.
   """
   @spec put_tools(String.t(), :starting | {:ok, [map()]} | {:error, String.t()}) :: :ok
   def put_tools(group, value), do: source_call({:put_tools, group, value})
 
   @doc """
-  From a source process: the session emits `text`, valid UTF-8, as a
-  `:notice` event with no turn id, cut to 2,000 bytes, for what the source
-  learns outside its groups, such as a config that it refused
-  (`mcp-client.md`). Another value, and a call outside a source process,
-  exit the caller.
+  From a source process: emits valid UTF-8 `text` (truncated to 2,000 bytes) as
+  a `:notice` event with `turn_id: nil` for group-independent diagnostics such
+  as rejected config. Invalid arguments or calls outside a source process exit
+  the caller.
   """
   @spec notice(String.t()) :: :ok
   def notice(text), do: source_call({:notice, text})
@@ -324,11 +305,11 @@ defmodule Helyx.Tool do
   end
 
   @doc """
-  From a tool call or a hook: activates the registered deferred tools among
-  `names`, best first, and returns the activated list; a change gives a
-  `tools_change` entry and event. Past 32 names or 65,536 bytes of specs the
-  oldest leave, and in one call the lowest ranked. Raises on anything but a
-  list of at most 1,024 strings (`mcp-client.md`).
+  From a tool call or hook: activates registered deferred tools among `names`
+  (best first) and returns the activated list, emitting a `tools_change` entry
+  and event on change. Past 32 names or 65,536 bytes of specs, the oldest (or
+  lowest-ranked within a call) drop. Raises unless `names` is a list of at most
+  1,024 strings.
   """
   @spec activate([String.t()]) :: [String.t()]
   def activate(names) do

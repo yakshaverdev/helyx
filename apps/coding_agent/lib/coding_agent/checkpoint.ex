@@ -7,7 +7,7 @@ defmodule CodingAgent.Checkpoint do
   index of the user and `HEAD` never change.
 
   Each git command runs on `Helyx.Git.git/4`; every function takes `:hold`
-  (with `hold: false` each process group is released at its end, ADR 0004).
+  (with `hold: false` each process group is released at its end).
   """
 
   alias Helyx.Git

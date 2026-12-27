@@ -1,37 +1,34 @@
 defmodule Helyx.Event do
   @moduledoc """
   A fact emitted by a session. Clients render from events and hold no other
-  session state. Every event carries the ids of its session, its session
-  instance, and its turn, and a `seq` that increases by one per event within
-  an instance; a client that reconnects drops an event of another instance
-  and one at or below its snapshot's `seq` (ADR 0006,
-  `docs/features/wire-protocol.md`).
+  session state. Every event carries `session_id`, `instance_id`, `turn_id`,
+  and a `seq` that increments by one within an instance; reconnecting clients
+  drop events from another instance or at or below their snapshot's `seq`
+  (`docs/wire-protocol.md`).
 
   Types and their `data`:
 
     * `:turn_start` – `%{origin: :provider | :compaction}`, absent for a user turn
-    * `:message_start` – `%{message: Helyx.Message.t()}`, may be partial
-    * `:message_update` – `%{text_delta: binary}`, `%{thinking_delta: binary}`, or `%{tool_call: Helyx.Message.ToolCall.t()}`
-    * `:message_end` – `%{message: Helyx.Message.t()}`, with `error: String.t() | :aborted` on a failed or aborted turn
-    * `:tool_execution_end` – `%{message: Helyx.Message.t()}`, the tool result message
-    * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t()}`; once per turn
-    * `:queue_update` – `%{steers: _, follow_ups: _, running: _, held: _, waiting: _}` counts.
-      Between turns it follows the drain, so the counts are the next turn's queue
-    * `:queue_dropped` – `%{messages: [Helyx.Message.t()]}`
-    * `:model_change` – `%{model: String.t()}`; the turn id is nil, because the
-      change is outside a turn
-    * `:tools_change` – `%{activated: [String.t()]}`, the activated deferred tool
-      names in drop order (`docs/features/mcp-client.md`)
-    * `:resume_id` – `%{provider: String.t(), resume_id: String.t(), lost: boolean, cut: non_neg_integer}`;
-      `lost` is true when the provider lost its own session
-    * `:steer_unconfirmed` – `%{message: Helyx.Message.t()}`
+    * `:message_start` – `%{message: Helyx.Message.t}`, may be partial
+    * `:message_update` – `%{text_delta: binary}`, `%{thinking_delta: binary}`, or `%{tool_call: Helyx.Message.ToolCall.t}`
+    * `:message_end` – `%{message: Helyx.Message.t}`, with `error: String.t | :aborted` on a failed or aborted turn
+    * `:tool_execution_end` – `%{message: Helyx.Message.t}`, the tool result message
+    * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t}`; once per turn
+    * `:queue_update` – `%{steers: _, follow_ups: _, running: _, held: _, waiting: _}` counts;
+      between turns it follows the drain, reflecting the next turn's queue
+    * `:queue_dropped` – `%{messages: [Helyx.Message.t]}`
+    * `:model_change` – `%{model: String.t}`; `turn_id` is `nil`
+    * `:tools_change` – `%{activated: [String.t]}`, activated deferred tool names in drop order
+    * `:resume_id` – `%{provider: String.t, resume_id: String.t, lost: boolean, cut: non_neg_integer}`;
+      `lost` is `true` when the provider lost its own session
+    * `:steer_unconfirmed` – `%{message: Helyx.Message.t}`
     * `:compaction` – `%{trigger: :manual | :auto, tokens_before: non_neg_integer | nil, tokens_after: non_neg_integer | nil}`
-    * `:notice` – `%{text: String.t()}`, not in the transcript
-    * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}`
-    * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`
+    * `:notice` – `%{text: String.t}`, not stored in the transcript
+    * `:ask` – `%{ask_id: String.t, call_id: String.t, tool: String.t, request: map}`
+    * `:ask_end` – `%{ask_id: String.t, outcome: :answered | :ended}`
 
-  The `error` of a failed turn is text for a person: Core writes it from the
-  reason, valid UTF-8 of at most 4000 bytes, and logs the reason (ADR 0006 §2).
+  On a failed turn, `error` is human-readable valid UTF-8 of at most 4,000
+  bytes; Core logs the underlying reason.
   """
 
   @enforce_keys [:type, :session_id, :instance_id, :turn_id, :seq, :data]
@@ -76,7 +73,7 @@ defmodule Helyx.Event do
 
   @doc """
   Every event type. A name outside this list is refused by
-  `Helyx.Sessions.watch/2` (`docs/features/session-feed.md`).
+  `Helyx.Sessions.watch/2`.
   """
   @spec types() :: [type()]
   def types, do: @types

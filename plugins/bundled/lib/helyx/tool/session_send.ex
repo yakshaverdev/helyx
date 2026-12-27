@@ -1,13 +1,9 @@
 defmodule Helyx.Tool.SessionSend do
   @moduledoc """
-  The coordinator tool `session_send`: sends a text to a session that the
-  user of the calling session owns, as a prompt, a steer, or a follow-up
-  (`Helyx.Session.prompt/3`, `steer/3`, `follow_up/3`), after the check of
-  Sends a prompt, steer, or follow-up to a session. A session that its idle stop unloaded
-  loads first through `Helyx.Hub.resume/2` before sending the text.
-  user and binds the starter (`docs/features/idle-unload.md`). The text has
-  the bound of any prompt, `Helyx.Session.max_text_bytes/0`. See
-  `docs/features/coordinator.md`.
+  Coordinator tool `session_send`: sends a prompt, steer, or follow-up to a
+  session owned by the calling user (`Helyx.Session.send_text/4`). Resumes
+  idle-unloaded sessions via `Helyx.Hub.resume/3` before sending. Text size
+  is bounded by `Helyx.Session.max_text_bytes/0`.
   """
 
   @behaviour Helyx.Tool

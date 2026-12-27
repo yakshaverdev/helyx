@@ -1,5 +1,5 @@
 defmodule Helyx.SessionsCapTest do
-  # The cap of 64 live sessions per Core (#657, docs/features/server-management.md).
+  # The cap of 64 live sessions per Core.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

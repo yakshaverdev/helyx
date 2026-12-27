@@ -1,5 +1,5 @@
 // The Workspace of Helyx Code: what the coding product adds to a project on
-// one server (`CONTEXT.md`). Owns worktree discovery over `worktrees.list` and
+// one server. Owns worktree discovery over `worktrees.list` and
 // derives workspace facts, diffs, runs, plans, and file text for a thread.
 
 import { useEffect, useRef } from "react";

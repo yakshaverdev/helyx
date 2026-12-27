@@ -28,7 +28,7 @@ defmodule Helyx.Session.PersistenceTest do
 
     assert [
              %{"type" => "message", "role" => "user"},
-             # No ModelContext: the record of a nil prompt (turn-record.md).
+             # No ModelContext: records a nil system prompt.
              %{"type" => "system_prompt", "system" => nil, "bytes" => 0},
              %{"type" => "message", "role" => "assistant", "stop_reason" => "end_turn"},
              %{"type" => "message", "role" => "tool_result", "tool_call_id" => "call_1"},
@@ -39,7 +39,7 @@ defmodule Helyx.Session.PersistenceTest do
              Enum.at(entries, 2)["content"]
   end
 
-  # The sessions folder holds prompts and tool output (#683).
+  # The sessions folder holds prompts and tool output.
   @tag :tmp_dir
   test "start sets mode 0700 on new sessions dirs and keeps existing modes", %{tmp_dir: tmp} do
     for {suffix, i} <- Enum.with_index(["", "/", "/.", "/new/.."]) do
@@ -57,7 +57,6 @@ defmodule Helyx.Session.PersistenceTest do
     end
   end
 
-  # `docs/features/usage-and-limits.md`, "Core checks".
   @tag :tmp_dir
   test "resume restores usages, transcript, and partial turns", %{core: core, tmp_dir: dir} do
     {s1, ref1} = start_subscribed(core, model: "test/usage", sessions_dir: dir)
@@ -86,8 +85,8 @@ defmodule Helyx.Session.PersistenceTest do
     end
   end
 
-  # The session process loads the transcript (#589), so no copy passes through
-  # the supervisor. Short texts stay on the heap (~7 MB here); margin is 1 MB (#103).
+  # The session process loads the transcript, so no copy passes through
+  # the supervisor. Short texts stay on the heap (~7 MB here); margin is 1 MB.
   @tag :tmp_dir
   @tag :slow
   test "supervisor drops transcript on resume, attach, or death", %{core: core, tmp_dir: dir} do
@@ -99,7 +98,7 @@ defmodule Helyx.Session.PersistenceTest do
 
     {:ok, session, _} = Session.resume(core, sessions_dir: dir)
     await(under, "supervisor memory under #{limit}")
-    # Registry rejects the second start before init, and resume attaches (server-management.md).
+    # Registry rejects the duplicate start before init, so resume attaches.
     assert {:ok, ^session, _} = Session.resume(core, sessions_dir: dir)
     await(under, "supervisor memory under #{limit}")
     stop_session(session, &GenServer.stop/1)

@@ -1,14 +1,12 @@
 defmodule Helyx.ProductSupervisor.Reloader do
   @moduledoc false
-  # Project-level `mix compile` reloader for `Helyx.ProductSupervisor` (#1169).
-  #
+  # Project-level `mix compile` reloader for `Helyx.ProductSupervisor`.
   # Runs Mix inside a bounded OS subprocess under `Helyx.Watchdog` targeting a
   # mutable staging build path (`<build_dir>/stage`, NEVER added to the VM code
   # path). Once compilation, namespace checks, and non-destructive
   # `:code.soft_purge/1` succeed, validated `.beam` files (plus `<app>.app` and
   # a `priv` symlink when present) are published to an isolated active ebin
   # (`<build_dir>/active/lib/<app>/ebin`) and loaded via `:code.atomic_load/1`.
-  #
   # Keeping mutable staging separate from active ebin preserves
   # `Application.app_dir/2`, `:code.priv_dir/1`, and post-restart module
   # inventory while guaranteeing that removed modules and rejected builds can
@@ -506,7 +504,7 @@ defmodule Helyx.ProductSupervisor.Reloader do
   end
 
   # Remove the product app's staging build dir (keeping compiled deps intact) so
-  # renamed or deleted modules never leave orphaned .beam files behind.
+  # renamed or deleted modules never leave orphaned.beam files behind.
   defp clear_stage_app_output(stage_dir, app) do
     _ = File.rm_rf(Path.join([stage_dir, "lib", Atom.to_string(app)]))
     :ok

@@ -627,7 +627,7 @@ end
 
 defmodule Helyx.Test.Tool.Together do
   @moduledoc false
-  # A concurrent tool (`docs/features/concurrent-tool-calls.md`). With
+  # A concurrent tool. With
   # "gate" it holds `{:report, pid}` for the process registered as
   # "report", if given, waits for the gate (`Helyx.Test.Gate`), and echoes
   # "text". With "fail" it gives that text as an error result. Its release
@@ -657,7 +657,6 @@ defmodule Helyx.Test.Tool.Hold do
   # "unhold", then sleeps "ms", so tests can drive the release without an
   # OS resource. Its release acts on the
   # handles it gets:
-  #
   #   {:report, pid}  records the release, see `Helyx.Test.Released`
   #   {:slow, ms}     sleeps ms before the release returns
   #   %{"gate" => g}  waits for :go from the gate `g` (`Helyx.Test.Gate`)
@@ -665,7 +664,6 @@ defmodule Helyx.Test.Tool.Hold do
   #   :raise, :exit   the release raises or exits
   #   :bad            the release returns a handle it was not given
   #   :improper       the release returns an improper list
-  #
   # "keep" and %{"gate" => g} are the forms a transcript can hold. Every
   # other handle is released.
   use Helyx.Test.Tool, name: "hold", description: "Holds handles."
@@ -768,7 +766,7 @@ end
 
 defmodule Helyx.Test.Connected do
   @moduledoc false
-  # Connected test provider (`"conn/<model>"`, ADR 0007). Reports callbacks to
+  # Connected test provider (`"conn/<model>"`). Reports callbacks to
   # `controller(core)`, holds `{:report, controller}` + a linked process at init,
   # and dispatches responses/holds/events by model name (see `@held`, `@events`,
   # `init/3`, `answer/3`, `info/2`, and `turn_events/1` below). Held requests send
@@ -1180,13 +1178,10 @@ end
 
 defmodule Helyx.Test.PromptContext do
   @moduledoc false
-  # Sets the system prompt from the last user message
-  # (docs/features/turn-record.md): "prompt:<text>" gives <text>,
-  # "bytes:<n>" gives <n> bytes that end in "é" (two bytes), "nil" gives
-  # nil, "raw" gives bytes that are not UTF-8, "break" moves the session
-  # file to "<path>.old" and puts a folder in its place, so its next write
-  # fails, and gives
-  # "same", as any other text does.
+  # Sets the system prompt from the last user message: "prompt:<text>" gives
+  # <text>, "bytes:<n>" gives <n> bytes ending in "é" (two bytes), "nil" gives
+  # nil, "raw" gives invalid UTF-8, "break" replaces the session file with a
+  # directory so the next write fails, and any other text returns "same".
   @behaviour Helyx.ModelContext
 
   @impl true

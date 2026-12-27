@@ -1,6 +1,6 @@
 defmodule Helyx.UIBlock do
   @moduledoc """
-  The check and the cut of a UI block (ADR 0011, `docs/features/ui-blocks.md`).
+  The check and the cut of a UI block.
 
   A UI block is a JSON object with string keys: `"kind"`, a name of 1 to 64
   bytes of `a`-`z`, `0`-`9`, and `_`; `"text"`, its fallback text; `"cut"`,
@@ -47,12 +47,10 @@ defmodule Helyx.UIBlock do
   end
 
   @doc """
-  Checks one UI block. `{:ok, block}` for a block within the bound,
-  `{:ok, cut}` for one over it, and `:error` for a value that is not a UI
-  block: not a map with string keys, an envelope that fails `envelope?/1`,
-  a string that is not valid UTF-8, an integer of more than
-  `Helyx.JSON.max_integer_digits/0` digits, or a term that is not JSON
-  (`docs/features/ui-blocks.md`).
+  Validates one UI block. Returns `{:ok, block}` within the byte limit,
+  `{:ok, cut}` when over it, or `:error` for non-string-keyed maps, invalid
+  envelopes (`envelope?/1`), invalid UTF-8, integers exceeding
+  `Helyx.JSON.max_integer_digits/0` digits, or non-JSON terms.
   """
   @spec check(term()) :: {:ok, t()} | :error
   def check(value) when is_map(value) and not is_struct(value) do

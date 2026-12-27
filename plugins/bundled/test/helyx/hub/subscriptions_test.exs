@@ -1,5 +1,5 @@
 defmodule Helyx.Hub.SubscriptionsTest do
-  # Event subscriptions of a Hub (`docs/features/hub.md`, decision 17):
+  # Event subscriptions of a Hub:
   # API and wire, secret once, and caps. Webhook endpoint is in `webhook_test.exs`.
   use ExUnit.Case, async: true
 

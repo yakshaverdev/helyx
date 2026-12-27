@@ -1,7 +1,6 @@
 defmodule Helyx.Provider.ClaudeCode.MeterTest do
-  # The usage of a Claude Code `done` (`docs/features/usage-and-limits.md`,
-  # "Per provider"): the sum of the `result` lines since the last `done`,
-  # and the cost as the difference of the process totals.
+  # Claude Code `done` usage sums `result` lines since the previous `done`,
+  # computing turn cost as the delta of cumulative process totals.
   use ExUnit.Case, async: true
 
   import Helyx.Test.ClaudeCodeFake, except: [result: 1, result: 2]
@@ -326,9 +325,8 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
       costs
     end
 
-    # `docs/features/usage-and-limits.md`, "Per provider": a resumed
-    # program reports the totals of its harness session, so the mark is the
-    # sum of the stored costs.
+    # A resumed program reports cumulative harness-session totals, so the mark
+    # starts at the sum of stored costs.
     test "resumed sessions track stored cost mark, cut-call over-mark, and lost-resume reset",
          ctx do
       for {label, totals, resumed, expected} <- [
@@ -346,7 +344,7 @@ defmodule Helyx.Provider.ClaudeCode.MeterTest do
       assert resumed_after_abort(sandbox(ctx, "abort_recover"), [0.3]) == [0.2, 0.1]
 
       # A lost resume starts a new harness session, so its mark is 0. The new
-      # meter keeps the window of config (#622): this result gives none.
+      # meter keeps the window of config: this result gives none.
       sub = sandbox(ctx, "lost_resume")
       no_window = ok_json(result(u1(), 0.05, %{}))
       turn(sub.bin, 1, 1, begin() ++ [total_line(0.4)])

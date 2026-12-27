@@ -1,6 +1,6 @@
 defmodule Helyx.Session.ToolSourceTest do
   # Tool sources in Core: the source process, the registry, `launch/1`,
-  # and the ends (docs/features/mcp-client.md, slice 2).
+  # and the ends.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

@@ -166,7 +166,7 @@ defmodule Helyx.Tool.BashTest do
   end
 
   # Watchdog release drops its hold when confirmed gone; if a slow caller misses
-  # `gone_ms`, the remaining handle stays held for hands release (#802).
+  # `gone_ms`, the remaining handle stays held for hands release.
   test "a start that did not start the command leaves no held handle (#802)", %{tmp_dir: dir} do
     test = self()
     tracer = spawn_link(fn -> forward(test) end)
@@ -242,7 +242,7 @@ defmodule Helyx.Tool.BashTest do
     refute os_alive?(child)
   end
 
-  # ADR 0004: normal Core stop and killed hands both sever the port so watchdog reaps.
+  # Normal Core stop and killed hands both sever the port so the watchdog reaps.
   test "stopping Core or killing the hands terminates running commands",
        %{core: core, tmp_dir: dir} do
     stop_dir = subdir(dir, "stop")
@@ -265,7 +265,7 @@ defmodule Helyx.Tool.BashTest do
   end
 
   describe "time limit (#482)" do
-    # Holds perl/bash startup plus first output under load (#562).
+    # Holds perl/bash startup plus first output under load.
     @load_start_s 3
     @timed_out "Timed out after #{@load_start_s} s: the command group was released."
 
@@ -587,7 +587,7 @@ defmodule Helyx.Tool.BashTest do
       assert group_gone_within?(group)
     end
 
-    # ADR 0014 invariant 4: session stop and turn revoke both end live OS processes.
+    # Session stop and turn revoke both terminate live background OS processes.
     test "session stop and turn revoke end live background processes",
          %{core: core, tmp_dir: dir} do
       stop_dir = subdir(dir, "stop")

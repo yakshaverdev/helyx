@@ -2,7 +2,7 @@ defmodule Helyx.Tool.MCP do
   @moduledoc """
   A tool source of the MCP servers that the user names in
   `~/.helyx/mcp.json`, or the file of the app env `:mcp_config` of
-  `helyx_plugins` (`docs/features/mcp-client.md`).
+  `helyx_plugins`.
 
   Its source process reads the config at each session start and resume,
   starts each server that passes the checks over stdio under `Helyx.Watchdog`,

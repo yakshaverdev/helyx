@@ -1,13 +1,9 @@
 defmodule Helyx.Test.SummaryProvider do
   @moduledoc false
-  # A model provider for the summary tests (summary-compaction.md). A call
-  # whose system prompt is "SUMMARIZE" is a summary call: the text of its
-  # one message selects the answer. "ok" the text "the summary", "max" a
-  # text of exactly 65,536 bytes, "big" one byte more, "fail" an error,
-  # "tool" a tool call, "empty" no text, "cut" a text cut at max_tokens,
-  # "hang" a stream that blocks. Any
-  # other call streams every message of the context as "role:text" lines.
-  # A provider option `report: pid` sends each `init/3` options to `pid`.
+  # Test model provider for summary compaction. A call with system prompt
+  # "SUMMARIZE" dispatches on its single message text ("ok", "max", "big",
+  # "fail", "tool", "empty", "cut", "hang"); other calls stream each message as
+  # "role:text" lines. Passing `report: pid` reports each `init/3` opts list.
   @behaviour Helyx.Provider
   @behaviour Helyx.Provider.Loop
 

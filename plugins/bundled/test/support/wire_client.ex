@@ -152,7 +152,7 @@ defmodule Helyx.Test.WireClient do
   defp payload(socket, size), do: read(socket, size)
 
   # Each read of the bytes of the peer is a wait that must happen, with the
-  # one cap of `Events.wait_ms/0`, so load does not fail it (#805).
+  # one cap of `Events.wait_ms/0`, so load does not fail it.
   defp read(socket, size), do: :gen_tcp.recv(socket, size, Events.wait_ms())
 
   defp close_code(<<code::16, _reason::binary>>), do: code

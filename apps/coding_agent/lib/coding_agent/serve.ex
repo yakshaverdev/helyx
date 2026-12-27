@@ -1,26 +1,15 @@
 defmodule CodingAgent.Serve do
   @moduledoc """
-  `helyx serve`: Core with the plugins of the agent, `Helyx.Hub`,
-  `Helyx.Push` (the push alerts of paired phones, in `push/` of the data
-  folder), and `Helyx.Transport.WebSocket` with the authority of
-  the Hub and the push server, up until the
-  stop of the VM, which the OTP
-  answer to SIGTERM starts; the launcher of the release sends SIGTERM for
-  each signal that it catches. One server runs for each data
-  folder, the sessions folder: it holds the lock `server.lock` there and
-  writes `server.json` with mode 0600 when it is ready. The design is in
-  `docs/features/serve.md`.
+  Runs `helyx serve`: boots `Helyx.Core` with coding-agent plugins, `Helyx.Hub`,
+  `Helyx.Push`, and `Helyx.Transport.WebSocket` until VM shutdown (triggered by
+  SIGTERM). One server owns each data directory via `server.lock` and writes
+  `server.json` (mode `0600`) once ready.
 
-  The Hub and push server run under the registered names
-  `CodingAgent.Hub` and `CodingAgent.Push`.
-  `CodingAgent.Serve` passes `CodingAgent.Hub` (for `Helyx.Coordinator`) and
-  `CodingAgent.Push` (for `Helyx.Hook.Notify`) through `Helyx.Core`'s per-Core
-  `plugin_config:` without mutating global application env, leaving explicit
-  `:notify_hook` overrides untouched.
-
-  Auxiliary services (`Helyx.Push`, `Helyx.MobileBundle`) run under a
-  `:one_for_one` supervisor so a crash restarts only that child without
-  disturbing `Core`, `Hub`, `WebSocket`, or live sessions.
+  Registers the Hub as `CodingAgent.Hub` and the push server as
+  `CodingAgent.Push`, wiring both through `Helyx.Core`'s per-Core
+  `plugin_config:` without mutating global application env. Auxiliary services
+  (`Helyx.Push`, `Helyx.MobileBundle`) run under a `:one_for_one` supervisor so
+  restarts do not disturb `Core`, `Hub`, `WebSocket`, or live sessions.
   """
 
   import Bitwise
@@ -51,9 +40,8 @@ defmodule CodingAgent.Serve do
   def mobile_bundle_name, do: @mobile_bundle_name
 
   @doc """
-  The time with no work after which a session of `helyx serve` stops, in
-  milliseconds: the value of the provider idle timer of a session. The
-  reason and the rule are in `docs/features/idle-unload.md`.
+  Idle timeout in milliseconds after which a `helyx serve` session stops,
+  matching the session's provider idle timer.
   """
   @spec idle_stop_ms() :: pos_integer()
   def idle_stop_ms, do: @idle_stop_ms
@@ -70,17 +58,14 @@ defmodule CodingAgent.Serve do
   def max_file_bytes, do: @max_file_bytes
 
   @doc """
-  Runs the server until the stop of the VM, then returns `:ok`. Returns
-  `{:error, text}` when a server runs in this VM already, when another
-  server holds the data folder, when the start fails, or when Core, the
-  Hub, the auxiliary services supervisor, the transport, or the lock ends
-  while the server runs. The options are
-  `:sessions_dir` (the data folder, an absolute path), `:model` (the
-  default model ref), `:ip`, `:port`, and `:public` (`{ip, port, address}`
-  for a second listener of the wire with TLS, the design in
-  `docs/features/pairing.md`). The server runs under the supervisor
-  `CodingAgent.Servers` of the application, so the stop of the VM
-  (`init:stop/0`, the OTP answer to SIGTERM) stops it in order.
+  Runs the server under `CodingAgent.Servers` until VM shutdown (`init:stop/0`),
+  then returns `:ok`. Returns `{:error, text}` if a server is already running
+  in this VM or holding the data directory, if startup fails, or if `Core`,
+  `Hub`, auxiliary services, the transport, or the lock exits unexpectedly.
+
+  Options: `:sessions_dir` (absolute path), `:model` (default model ref),
+  `:ip`, `:port`, and `:public` (`{ip, port, address}` for a TLS listener; see
+  `docs/pairing.md`).
   """
   @spec run(keyword()) :: :ok | {:error, String.t()}
   def run(opts) do
@@ -95,7 +80,7 @@ defmodule CodingAgent.Serve do
   `output`, and returns its Task, which the caller owns, with no wait:
   its result is the result of `run/1`. `stop/1` stops it.
   `CodingAgent.Attach.serve/3` runs it in the caller's VM when no
-  launcher is set (`docs/features/serve.md`, "Client discovery and auto-start").
+  launcher is set.
   """
   @spec start(keyword(), IO.device()) :: Task.t()
   def start(opts, output) do

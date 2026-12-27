@@ -1,5 +1,5 @@
 // Calm inline failure card and error boundary for mobile product screens and
-// contributions so broken views never vanish silently (#1175).
+// contributions so broken views never vanish silently.
 
 import { Component, type ReactNode } from "react";
 import { View } from "react-native";

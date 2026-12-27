@@ -1,6 +1,6 @@
 defmodule Helyx.Session.ReplayTest do
   # The replay ring, the resubscribe with `after`, and the credits of a
-  # subscriber (docs/features/replay-ring.md, #659).
+  # subscriber.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -120,7 +120,7 @@ defmodule Helyx.Session.ReplayTest do
     assert replay == Enum.drop(events, 2)
     assert {:ok, {:replay, []}, _} = Session.subscribe(session, after: {id, last})
 
-    # Each subscription starts with fresh credits (replay-ring.md, "The credits").
+    # Each subscription starts with fresh credit tracking from its base seq.
     assert {:ok, {:replay, _}, _} = Session.subscribe(session, after: {id, 2})
     assert acked(session) == 2
     assert {:ok, %Snapshot{seq: ^last}, _} = Session.subscribe(session)
@@ -137,7 +137,7 @@ defmodule Helyx.Session.ReplayTest do
   end
 
   # The credit window is a heuristic above the 10,000 provider messages that
-  # can wait for the session (ADR 0008 §5): an unacked subscriber ends with
+  # can wait for the session: an unacked subscriber ends with
   # :slow at 16,384 events, while one acking by the cadence keeps up with 20,000.
   test "unacked subscriber gets :slow at credits while acking subscriber gets 20,000 deltas",
        %{core: core} do

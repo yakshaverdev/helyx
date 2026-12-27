@@ -1,6 +1,6 @@
 defmodule Helyx.Session.LateCallTest do
   # A call that the session takes past the deadline of its caller does not
-  # act (#679, docs/features/session-lifecycle.md, "Late calls").
+  # act.
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog, only: [with_log: 2]
@@ -53,9 +53,8 @@ defmodule Helyx.Session.LateCallTest do
     product = %{kind: :product, id: "p1"}
 
     calls = [
-      # A product text is one call. A user text first asks the session for
-      # its ModelContext plugin, and that read is the call that is late
-      # (docs/features/skills.md).
+      # A product text is one call; a user text first reads the session's
+      # ModelContext plugin, and that read is the call that times out.
       prompt: &Session.prompt(&1, "late text", origin: product),
       steer: &Session.steer(&1, "late text", origin: product),
       follow_up: &Session.follow_up(&1, "late text", origin: product),

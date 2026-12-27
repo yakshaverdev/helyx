@@ -1,15 +1,13 @@
 defmodule Helyx.Tool.Grep do
   @moduledoc """
-  Searches the files of a folder for a regular expression
-  (`docs/features/search-tools.md`).
+  Searches files under a directory for a regular expression.
 
-  The result holds one line for each match, `path:line:text`, grouped by file
-  in sorted path order and cut at #{Helyx.Search.max_line_bytes()} bytes for
-  each line. `glob` names the files, `context` adds lines around a match, and
-  `ignore_case` folds case. A file that is not valid UTF-8, or is over
-  #{Helyx.Search.max_file_bytes()} bytes, is skipped and counted. A search
-  ends at #{Helyx.Search.max_entries(:grep)} entries or #{Helyx.Search.deadline_ms(:grep)}
-  ms, and the result says so.
+  Returns `path:line:text` matches grouped by sorted file path, each line
+  capped at #{Helyx.Search.max_line_bytes()} bytes. Supports `glob`,
+  `context`, and `ignore_case`. Non-UTF-8 files and files over
+  #{Helyx.Search.max_file_bytes()} bytes are skipped and counted. Stops at
+  #{Helyx.Search.max_entries(:grep)} entries or #{Helyx.Search.deadline_ms(:grep)} ms
+  and notes truncation in the result.
   """
 
   @behaviour Helyx.Tool

@@ -1,6 +1,5 @@
 defmodule Helyx.Session.ModesTest do
-  # The permission and interaction modes of a session
-  # (docs/features/harness-modes.md), through the fake connected provider.
+  # Session permission and interaction modes via the fake connected provider.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

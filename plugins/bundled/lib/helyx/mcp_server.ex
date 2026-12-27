@@ -1,6 +1,6 @@
 defmodule Helyx.MCPServer do
   @moduledoc false
-  # The `/mcp` endpoint of the loopback listener (ADR 0016 §3, `docs/features/harness-modes.md`):
+  # The `/mcp` endpoint of the loopback listener:
   # Streamable HTTP with JSON answers only (no SSE), serving `initialize`, `ping`,
   # `tools/list`, and `tools/call` to the harness of one provider process. A grant ties
   # a random bearer token, of which only its SHA-256 is kept, to the provider process
@@ -93,7 +93,7 @@ defmodule Helyx.MCPServer do
     |> MapSet.new(& &1.name())
   end
 
-  # Call from the provider process: the underlying grant binds to `self()`.
+  # Call from the provider process: the underlying grant binds to `self`.
   @doc false
   @spec http_servers(Helyx.Core.name() | nil, [Helyx.Tool.spec()]) :: [map()]
   def http_servers(core, tools) do
@@ -256,7 +256,7 @@ defmodule Helyx.MCPServer do
     do: respond(conn, %{jsonrpc: "2.0", id: id, error: %{code: code, message: text}})
 
   @doc """
-  Takes an `{:mcp_call, ...}` message in a provider process: with a running turn the
+  Takes an `{:mcp_call,...}` message in a provider process: with a running turn the
   action asks the session to run the tool, and `calls` keeps the caller by the call id.
   """
   @spec request(map(), String.t() | nil, tuple()) :: {[Helyx.Provider.action()], map()}

@@ -1,9 +1,7 @@
 defmodule Helyx.Test.Idle do
   @moduledoc false
-  # The setup and the helpers of the tests of the idle stop
-  # (docs/features/idle-unload.md): the short idle time, the margin of a wait
-  # that must not happen, a subscriber in its own process, the monitor of a
-  # session, and the test seam that arms the timer when the test is ready.
+  # Setup and helpers for idle-stop tests: short idle timeout, load-margin wait,
+  # background subscriber, session monitor, and timer-arming seam.
 
   import ExUnit.Assertions
 
@@ -25,7 +23,7 @@ defmodule Helyx.Test.Idle do
   # its Core with no idle option, so the open arms nothing, and no step of
   # the test races the wait. `quiet/2` arms the timer now: the session's
   # `{:unsubscribe, pid}` is a fact change that arms it, and no test depends
-  # on the 100 ms (AGENTS.md, #193).
+  # on the 100 ms (AGENTS.md).
   def set_idle(session, ms \\ idle_ms()) do
     :sys.replace_state(Session.pid(session), fn state ->
       put_in(state.deadline_ms.idle_stop, ms)

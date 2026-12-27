@@ -1,7 +1,7 @@
-// Desktop bridge over `clients/shared/wire/` (`WireClient` + thin `Tunnel`,
-// ADR 0019). Both the Tauri v2 desktop app (over Tauri `Channel<TunnelEvent>`)
-// and Browser Preview Mode / tests (`mock.ts` over `FakeTunnel`) run the exact
-// same `createWireBridge` protocol implementation.
+// Desktop bridge over `clients/shared/wire/` (`WireClient` + thin `Tunnel`).
+// Both the Tauri v2 desktop app (over Tauri `Channel<TunnelEvent>`) and
+// browser preview / tests (`mock.ts` over `FakeTunnel`) run the same
+// `createWireBridge` protocol implementation.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -656,8 +656,8 @@ export function createWireBridge(
       clearServerCaches();
       clearFollowedSession();
     } else if (snap.status.kind === "connected" && snap.epoch !== lastConnectedEpoch) {
-      // On reconnect to the same server, preserve threads/providers until
-      // the new epoch's replies replace them (`docs/features/client-kit.md:66`).
+      // On reconnect to the same server, preserve threads and providers until
+      // the new epoch's replies replace them.
       lastConnectedEpoch = snap.epoch;
       void bootstrapEpoch(snap.epoch);
     }

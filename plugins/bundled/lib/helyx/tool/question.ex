@@ -1,13 +1,10 @@
 defmodule Helyx.Tool.Question do
   @moduledoc """
-  Asks the user one to four multiple-choice questions and waits for the
-  answers (`Helyx.Tool.ask/1`). The request is a `form` UI block,
-  `%{"kind" => "form", "text" => "<n> question(s)", "questions" => questions}`,
-  with the checked arguments, `multi_select` filled in; its `text` is the
-  count of the questions (`docs/features/ui-blocks.md`). With no client that
-  can answer, the tool returns at once and tells the model to decide. The
-  answer shape, the design, and the bounds are in
-  `docs/features/question-tool.md`.
+  Asks the user one to four multiple-choice questions and waits for answers
+  via `Helyx.Tool.ask/1`. Emits a `form` UI block
+  (`%{"kind" => "form", "text" => "<n> question(s)", "questions" => questions}`)
+  with validated arguments and `multi_select` filled in. When no interactive
+  client is attached, returns immediately and instructs the model to decide.
   """
 
   @behaviour Helyx.Tool

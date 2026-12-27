@@ -1,6 +1,6 @@
 # `:real_claude` tests run the real program; include them by hand.
 # `:slow` tests wait real seconds or scan large spaces: `HELYX_SLOW=1`
-# includes them, as the merge gate of `/orchestrate` does (#295).
+# includes them, as the merge gate of `/orchestrate` does.
 # One cap for every wait that must happen, `assert_receive` and the support
 # helpers alike (`Helyx.Test.Events.wait_ms/0`). Only a failing test waits
 # this long, so it is far above any transient load delay. A wait that must
@@ -31,13 +31,13 @@ Application.put_env(:helyx_plugins, :model_catalog,
 )
 
 # No Hub polls its wake-ups by its own timer: a test sends each poll, so a
-# poll does not come between the steps of a wake test (#911).
+# poll does not come between the steps of a wake test.
 Application.put_env(:helyx_plugins, :hub_poll_timer, false)
 
 ExUnit.start(
   exclude: [:real_claude | exclude],
   assert_receive_timeout: 30_000,
-  # A failed turn logs its reason (ADR 0006 §2); a test that passes shows no log.
+  # A failed turn logs its reason; a test that passes shows no log.
   capture_log: true
 )
 
@@ -100,7 +100,7 @@ defmodule Helyx.Test.OSHelpers do
 
   # The cap of a wait for a kill. It is far above the delay of a signal
   # under load, and far below the 30 s that the test programs sleep, so a
-  # program that ends by itself does not pass as killed (#295).
+  # program that ends by itself does not pass as killed.
   @gone_ms 10_000
 
   # Polls until the target is gone, for signal delivery that is not

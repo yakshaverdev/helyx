@@ -72,7 +72,7 @@ defmodule Helyx.Session.SweepTest do
 
     # The abort waits for the sweep, and no turn starts during it: the
     # hands cannot take a tool call. The turn had a call open, so its
-    # `turn_end` waits for the sweep too (#595).
+    # `turn_end` waits for the sweep too.
     assert Task.yield(abort, 0) == nil
     refute_received {:helyx_event, %Event{type: :turn_end}}
     send(release, :go)
@@ -133,7 +133,7 @@ defmodule Helyx.Session.SweepTest do
     Process.exit(pid, :kill)
 
     assert_receive {:DOWN, ^ref, :process, _pid, :killed}
-    # The `:DOWN` comes after every event of the session: no turn_end (#595).
+    # The `:DOWN` comes after every event of the session: no turn_end.
     refute_received {:helyx_event, %Event{type: :turn_end}}
     assert {:error, :session_not_found} = Task.await(abort, wait_ms())
   end

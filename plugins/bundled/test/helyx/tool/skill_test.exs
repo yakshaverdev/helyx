@@ -62,7 +62,7 @@ defmodule Helyx.Tool.SkillTest do
     {_id, [expanded]} = run_turn(core, dir, prompt, [load_call()])
     assert Message.text(expanded) == Skills.note(skill)
 
-    # docs/features/skills.md, decision 9: a child of agent has its own transcript.
+    # An `agent` child has its own transcript, so it loads the full skill text.
     agent_args = %{"description" => "a task", "prompt" => "load it"}
     agent = %ToolCall{id: "a1", name: "agent", arguments: agent_args}
 

@@ -1,7 +1,7 @@
 defmodule Helyx.Test.SessionCase do
   @moduledoc false
   # The setup and the helpers of the session test modules. The tests are in
-  # several async modules, so that ExUnit runs them in parallel (#295).
+  # several async modules, so that ExUnit runs them in parallel.
   import ExUnit.Assertions
   import ExUnit.Callbacks
 
@@ -77,7 +77,7 @@ defmodule Helyx.Test.SessionCase do
 
   # Waits until the mailbox of `pid` holds its `:DOWN` of `ended`. One exit
   # gives each monitor its own `:DOWN`, with no order between them, so the
-  # `:DOWN` of the test says nothing of the one of `pid` (#605, #670).
+  # `:DOWN` of the test says nothing of the one of `pid`.
   def await_down(pid, ended, what) do
     await(
       fn ->

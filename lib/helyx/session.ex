@@ -9,11 +9,9 @@ defmodule Helyx.Session do
       :ok = Helyx.Session.prompt(session, "hello")
       # then {:helyx_event, %Helyx.Event{}}, and a :DOWN at the end
 
-  The turn and the late calls are in `docs/features/session-lifecycle.md`;
-  every message has an id and every user message an origin
-  (`docs/features/message-identity.md`). A session that no client watches and
-  that has no work stops for idleness after the Core option `:idle_stop_ms`,
-  and `Helyx.Store` resumes it (`docs/features/idle-unload.md`).
+  Every message carries an `id` and every user message carries an `origin`. An
+  unwatched, idle session stops after Core's `:idle_stop_ms` and can be resumed
+  from `Helyx.Store`.
   """
 
   require Logger
@@ -45,7 +43,7 @@ defmodule Helyx.Session do
   defdelegate max_text_bytes, to: Input
 
   @typedoc """
-  How a harness provider asks before it acts (`docs/features/harness-modes.md`):
+  How a harness provider asks before it acts:
   `:supervised` asks before each tool that changes anything, `:auto_accept_edits`
   takes file edits without asking, `:auto` lets the harness decide, and
   `:full_access` asks nothing (the default).
@@ -63,26 +61,23 @@ defmodule Helyx.Session do
           | {:tools_limit_unsupported, String.t()}
 
   @doc """
-  Starts a session under Core. `:model` is required, and the ref resolves as in
-  `set_model/2`. `:cwd` is an optional working directory path (default `nil`). `:tools` names the
-  tools, all if nil (a non-nil list also disables dynamic tool sources and
-  refuses providers with native tools); `:parent` links a child to a tool call
-  (docs/features/agent-tool.md); `:model_context` names a ModelContext plugin,
-  the first if nil; `:provider_opts` goes to each `init/3`; `:max_output_tokens`
-  limits each assistant message. `:permission_mode` and `:interaction_mode`
-  (`t:permission_mode/0`, `t:interaction_mode/0`) go to each `init/3` too, and
-  `set_mode/2` changes them for later turns. `:effort`, as at `set_model/3`,
-  goes to each `init/3` too. With `:sessions_dir` the session and any `:tools`
-  restriction are persisted to `Helyx.Store` (docs/features/server-management.md).
+  Starts a session under Core. `:model` is required and resolves as in
+  `set_model/2`. `:cwd` is an optional working directory path (default `nil`).
+  `:tools` restricts the tool set (a non-nil list disables dynamic tool sources
+  and refuses native-tool providers); `:parent` links a child session to a tool
+  call; `:model_context` selects a ModelContext plugin (defaulting to the
+  first); `:provider_opts`, `:max_output_tokens`, `:permission_mode`,
+  `:interaction_mode`, and `:effort` are forwarded to each provider `init/3`.
+  With `:sessions_dir`, the session and any `:tools` restriction are persisted
+  to `Helyx.Store`.
 
-  `:sessions_dir` is absent (in-memory only) or the folder of the Core. Errors:
+  `:sessions_dir` is absent (in-memory) or Core's sessions folder. Errors:
   `{:error, :invalid_cwd}`, `{:error, :invalid_parent}`,
   `{:error, :invalid_tools}`, `{:error, :invalid_model_context}`,
   `{:error, :invalid_provider_opts}`, `{:error, :invalid_max_output_tokens}`,
-  `{:error, :invalid_mode}`, the model errors of `t:model_error/0`,
-  `{:error, {:invalid_option, :sessions_dir}}`,
-  `{:error, :open_timeout}`, `{:error, {:create_failed, reason}}`, and
-  `{:error, :too_many_sessions}`.
+  `{:error, :invalid_mode}`, `t:model_error/0`,
+  `{:error, {:invalid_option, :sessions_dir}}`, `{:error, :open_timeout}`,
+  `{:error, {:create_failed, reason}}`, and `{:error, :too_many_sessions}`.
   """
   @spec start(Helyx.Core.name(), keyword()) :: {:ok, t()} | {:error, model_error() | term()}
   def start(core \\ Helyx.Core, opts) do
@@ -152,7 +147,7 @@ defmodule Helyx.Session do
   (`{:error, :tools_exceeded}`). `:sessions_dir` is the folder of the Core.
   The result tells whether a process ran already (`:attached`) or this call
   started it (`:started`); other `:provider_opts` to a running session give
-  `{:error, :provider_opts_differ}` (docs/features/server-management.md).
+  `{:error, :provider_opts_differ}`.
   """
   @spec resume(Helyx.Core.name(), keyword()) ::
           {:ok, t(), :started | :attached} | {:error, model_error() | term()}
@@ -231,7 +226,7 @@ defmodule Helyx.Session do
   messages only, and with `after: {instance_id, seq}` the result is
   `{:ok, {:replay, events}, ref}` when the ring serves the interval, else the
   snapshot. Errors: `{:error, :session_not_found}`, `{:error, :invalid_after}`,
-  and `{:error, :invalid_limit}` (docs/features/replay-ring.md).
+  and `{:error, :invalid_limit}`.
   """
   @spec subscribe(t(), keyword()) ::
           {:ok, Snapshot.t() | {:replay, [Helyx.Event.t()]}, reference()}
@@ -245,10 +240,9 @@ defmodule Helyx.Session do
   end
 
   @doc """
-  Acks every event of the caller's subscription up to `seq`; with an event in
-  place of `seq` it acks only each 1,024th `seq`. Past 16,384 unacked events the
-  session ends the subscription with `{:helyx_end, ref, :slow}`
-  (docs/features/replay-ring.md).
+  Acks every event of the caller's subscription up to `seq`; passing an event
+  acks every 1,024th `seq`. Past 16,384 unacked events, the session ends the
+  subscription with `{:helyx_end, ref, :slow}`.
   """
   @spec ack(t(), non_neg_integer() | Helyx.Event.t()) :: :ok
   def ack(session, %Helyx.Event{seq: seq}),
@@ -262,7 +256,7 @@ defmodule Helyx.Session do
   @doc """
   A page of the live transcript before the message with id `before`, oldest
   first, `limit: n` (1 to 1,000, default 200). `next` is the id to pass for the
-  page before it, nil when `older` is 0 (docs/features/session-snapshot.md).
+  page before it, nil when `older` is 0.
   """
   @spec history(t(), String.t(), String.t(), keyword()) ::
           {:ok, History.history_page()}
@@ -280,10 +274,9 @@ defmodule Helyx.Session do
   def max_answer_bytes, do: @max_answer_bytes
 
   @doc """
-  Gives an answer that passes `check_answer/1` to the open ask `ask_id`; the
-  session emits `:ask_end`. Any other id, as of an answered ask or one whose
-  call or turn ended, gets `{:error, :not_waiting}`
-  (docs/features/question-tool.md).
+  Delivers an answer passing `check_answer/1` to open ask `ask_id` and emits
+  `:ask_end`. Unknown, already-answered, or closed asks return
+  `{:error, :not_waiting}`.
   """
   @spec answer(t(), String.t(), map()) ::
           :ok | {:error, :invalid_answer | :not_waiting | :session_not_found}
@@ -336,9 +329,9 @@ defmodule Helyx.Session do
   `{:error, :invalid_origin}`, `{:error, :invalid_mode}`,
   `{:error, :mode_exceeded}`, and `{:error, :queue_full}`. Its message has the
   origin `:user`; product code passes `origin: %{kind: :product, id: id}`.
-  `at_most: %{permission_mode: ..., interaction_mode: ...}` refuses the send
+  `at_most: %{permission_mode:..., interaction_mode:...}` refuses the send
   with `{:error, :mode_exceeded}` if the session runs with broader modes.
-  `steer/3` and `follow_up/3` take both too (docs/features/message-identity.md).
+  `steer/3` and `follow_up/3` take both too.
   The ModelContext plugin of the session can replace a text of the user
   origin (`Helyx.ModelContext.user_text/2`).
   """
@@ -352,27 +345,25 @@ defmodule Helyx.Session do
   the open sent steers to 32 (`{:error, :queue_full}`). The text takes the
   checks of `prompt/3`. An abort or a failure gives a queued steer back in a
   `:queue_dropped` event, and an unconfirmed one gets a `:steer_unconfirmed`
-  event (docs/features/session-lifecycle.md).
+  event.
   """
   @spec steer(t(), String.t(), keyword()) :: :ok | {:error, send_error()}
   def steer(%__MODULE__{} = session, text, opts \\ []) when is_binary(text) and is_list(opts),
     do: send_user(session, :steer, text, opts)
 
   @doc """
-  Queues a follow-up prompt, which opens its own turn after the current one ends
-  normally. With no turn running it starts a turn at once. The text takes the
-  checks of `prompt/3`, and a full queue gives `{:error, :queue_full}`
-  (docs/features/session-lifecycle.md).
+  Queues a follow-up prompt to open its own turn after the current turn ends
+  normally, or starts a turn immediately when idle. Applies `prompt/3` checks
+  and returns `{:error, :queue_full}` when full.
   """
   @spec follow_up(t(), String.t(), keyword()) :: :ok | {:error, send_error()}
   def follow_up(%__MODULE__{} = session, text, opts \\ []) when is_binary(text) and is_list(opts),
     do: send_user(session, :follow_up, text, opts)
 
   @doc """
-  Compacts the context as a turn with no user message, by the provider or the
-  Compaction plugin. A running turn aborts first, and a second compaction before
-  the end gives `{:error, :turn_running}`
-  (docs/features/summary-compaction.md).
+  Compacts the context as a turn with no user message via the provider or
+  Compaction plugin. Aborts a running turn first; a concurrent compaction
+  returns `{:error, :turn_running}`.
   """
   @spec compact(t(), String.t()) ::
           :ok | {:error, :turn_running | :text_too_large | :invalid_utf8 | :session_not_found}
@@ -496,7 +487,7 @@ defmodule Helyx.Session do
   apply immediately to subsequent Helyx tool calls and approvals in a running
   turn (a running native harness keeps its launch modes until idle — call
   `abort/1` to stop it immediately). When idle, a provider whose launch modes
-  differ closes so the next turn starts anew (`docs/features/harness-modes.md`).
+  differ closes so the next turn starts anew.
   Errors: `{:error, :invalid_mode}` and `{:error, :session_not_found}`.
   """
   @spec set_mode(t(), keyword()) :: :ok | {:error, :invalid_mode | :session_not_found}
@@ -521,7 +512,7 @@ defmodule Helyx.Session do
   `:aborted`, each open tool call gets an `aborted` error result, and queued
   texts go back in a `:queue_dropped` event before `turn_end`; the call waits
   until the end of the wait. An unconfirmed resource release returns `:ok` and
-  gives a `:notice` (docs/features/session-lifecycle.md).
+  gives a `:notice`.
   """
   @spec abort(t()) :: :ok | {:error, :session_not_found}
   def abort(%__MODULE__{} = session), do: call(session, :abort, :infinity)

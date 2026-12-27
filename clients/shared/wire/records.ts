@@ -1,4 +1,4 @@
-// Live records feed fold (`docs/features/live-records.md`, `test/fixtures/wire/records.json`).
+// Live records feed fold (fixture: `test/fixtures/wire/records.json`).
 
 import { MAX_RECORD_ROWS } from "./bounds";
 import type { RecordChange, RecordsFeedState, SessionRecord } from "./types";

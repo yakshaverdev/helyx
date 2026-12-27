@@ -1,8 +1,6 @@
 defmodule Helyx.Session.ProviderProcessToolsTest do
-  # Helyx tool calls of a connected turn (`docs/features/one-provider-path.md`,
-  # "Helyx tools inside the program"), driven through the session with the fake connected
-  # provider: the session's queue and its rules, and the turn cleanup at an
-  # abort, a crash, and a normal end.
+  # Helyx tool calls during a connected turn: tool queueing, concurrency, and
+  # turn cleanup on abort, crash, and normal end.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -139,7 +137,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     assert running(ctx) == 0
   end
 
-  describe "concurrent calls (docs/features/concurrent-tool-calls.md)" do
+  describe "concurrent calls" do
     # Each run waits at the gate, so all of them wait at once only when
     # they overlap: the proof is the order of the messages, not a clock.
     test "concurrent calls overlap while a serial call blocks calls behind it", ctx do

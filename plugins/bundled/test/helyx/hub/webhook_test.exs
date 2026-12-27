@@ -1,5 +1,5 @@
 defmodule Helyx.Hub.WebhookTest do
-  # Event subscription webhook endpoint (`docs/features/hub.md`, decisions 12 & 17).
+  # Event subscription webhook endpoint.
   use ExUnit.Case, async: true
 
   import Helyx.Test.HubWake, only: [serve: 1, poll: 1, idle?: 1, woken: 2]

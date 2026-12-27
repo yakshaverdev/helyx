@@ -1,38 +1,26 @@
 defmodule Helyx.Provider.Loop do
   @moduledoc """
-  The provider callbacks of a model provider, over one model call at a time
-  (`docs/features/one-provider-path.md`, "`Helyx.Provider.Loop`").
+  Implements `Helyx.Provider` callbacks for stateless model providers running
+  one model call at a time.
 
   A model provider implements `stream/3` and adds `use Helyx.Provider.Loop`,
-  which declares `Helyx.Provider` and defines its `init/3`, `request/3`,
-  and `info/2`.
-  The helper runs each model call in a model Task, so the provider process
-  stays free for a steer or an interrupt. It holds no handles and sends no
-  `resume` or `turn_start` event.
+  which defines `init/3`, `request/3`, `info/2`, and `native_tools?/0`
+  (`false`). Each model call runs in a linked Task so the provider process stays
+  responsive to steers and interrupts. Holds no handles, answers `:compact`
+  with `:unsupported`, and enforces no model-call timeout (the user aborts it).
 
   `stream/3` returns an enumerable of stream events for one model call:
 
-    * `{:text_delta, binary}`, `{:thinking_delta, binary}`: a delta of text
-      or of thinking text
-    * `{:tool_call, Helyx.Message.ToolCall.t()}`: one complete tool call,
-      with the arguments of `Helyx.Provider`
-    * `{:done, %{stop_reason: stop_reason, usage: Helyx.Usage.t() | nil}}`:
-      the call finished
-    * `{:error, term}`: the call failed
+    * `{:text_delta, binary}`, `{:thinking_delta, binary}` – text or thinking delta
+    * `{:tool_call, Helyx.Message.ToolCall.t}` – one complete tool call
+    * `{:done, %{stop_reason: stop_reason, usage: Helyx.Usage.t | nil}}` – call finished
+    * `{:error, term}` – call failed
 
-  `opts` carry `:core`, `:session_id`, `:turn_id`, `:cwd`, `:provider_id`
-  (the prefix of the ref), and `:max_output_tokens`, the session's limit
-  or nil: a provider that applies
-  it defines `max_output_tokens?/0` (`docs/features/output-limit.md`). Any
-  event other than these, or a call whose id repeats in the message, ends
-  the provider process with `{:bad_stream_event, event}`. A stream faster
-  than the provider process ends at over 10,000 waiting messages with
-  `{:error, {:provider_behind, length, 10_000}}`.
-
-  What the helper does for each request and message of a turn is the table
-  of the feature doc; its usage rules are in
-  `docs/features/usage-and-limits.md`, "Per provider". A compact request
-  gets `:unsupported`. A model call has no deadline: the user aborts it.
+  `opts` carries `:core`, `:session_id`, `:turn_id`, `:cwd`, `:provider_id`,
+  and `:max_output_tokens` (providers supporting it define
+  `max_output_tokens?/0`). Any other event or duplicate call id stops the
+  provider process with `{:bad_stream_event, event}`. Streams exceeding 10,000
+  queued messages fail with `{:error, {:provider_behind, length, 10_000}}`.
   """
 
   alias Helyx.Message

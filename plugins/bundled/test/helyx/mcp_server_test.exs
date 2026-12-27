@@ -1,5 +1,5 @@
 defmodule Helyx.MCPServerTest do
-  # The `/mcp` endpoint of the loopback listener (docs/features/harness-modes.md).
+  # The `/mcp` endpoint of the loopback listener.
   # The test process holds the grant, so it stands in for the provider process.
   use ExUnit.Case, async: true
 

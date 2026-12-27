@@ -617,7 +617,7 @@ defmodule Helyx.Provider.OpenAITest do
 
   defp ok, do: &reply(&1, [delta(%{content: "ok"}, "stop"), "[DONE]"])
 
-  # `docs/features/usage-and-limits.md`, "Config": gateways report no price or window.
+  # Gateways report no price or context window, so config and catalog supply them.
   test "config gives window and prices of the ref; a bad entry fails with its key" do
     on_exit(fn -> Application.delete_env(:helyx_plugins, :models) end)
     usage = %{prompt_tokens: 1_000_000, completion_tokens: 1_000_000}
@@ -643,7 +643,7 @@ defmodule Helyx.Provider.OpenAITest do
              {:error, {:bad_config, [:models, "opencode-go/no-catalog-model", :context_window]}}
   end
 
-  # The seam is for tests only (`docs/features/coding-agent.md`); it comes after
+  # The seam is for tests only; it comes after
   # provider and engine options, so later options can replace key and user agent too.
   test ":openai_req_options rejects non-keywords and lets later options win" do
     for value <- [:plug, %{plug: nil}, [1], [{"plug", nil}], [{:plug, nil} | :tail]] do

@@ -1,22 +1,17 @@
 defmodule Helyx.Sessions do
   @moduledoc """
-  The server-management API: the live and the saved sessions of a Core, and
-  their start, resume, and stop (`docs/features/server-management.md`).
+  Server-management API for a Core's live and saved sessions: listing, watching,
+  starting, resuming, and stopping.
 
-  The server configuration is the start options of `Helyx.Core`:
-  `:sessions_dir` and the default `:model`. A Core runs at most 64
-  sessions; a start or a resume over the cap gives
-  `{:error, :too_many_sessions}`. A session that no client watches and that
-  has no work stops for idleness and frees its place
-  (`docs/features/idle-unload.md`). A resume of a session that runs in the
-  Core attaches to it, also at the cap, and concurrent resumes of one id
-  get one result; an attach with other `:provider_opts` than the running
-  session's gives `{:error, :provider_opts_differ}`.
+  Uses Core's `:sessions_dir` and default `:model`. A Core runs at most 64
+  sessions (`{:error, :too_many_sessions}` past the cap). Unwatched idle
+  sessions stop to free slots. Resuming a running session attaches to it even at
+  the cap (coalescing concurrent resumes for one id); mismatched
+  `:provider_opts` returns `{:error, :provider_opts_differ}`.
 
-  `watch/2` follows every session of the Core without a subscription to
-  each: the feed sends the `Live` of a session at its open and at each
-  change of status or model, and the events of the types that the watcher
-  names (`docs/features/session-feed.md`).
+  `watch/2` observes all sessions in a Core without per-session subscriptions,
+  delivering `Live` updates on open/status/model changes plus requested event
+  types.
   """
 
   alias Helyx.Session
@@ -34,7 +29,7 @@ defmodule Helyx.Sessions do
     `Helyx.Sessions.watch/2` sends. `model` is the current model ref.
     `status` is `:idle` when the session has no turn and no wait after a
     turn, else `:running`. `parent` is the link of a child to the tool call
-    that started it (`docs/features/agent-tool.md`), or nil.
+    that started it, or nil.
     """
     @enforce_keys [:id, :instance_id, :cwd, :model, :status, :parent]
     defstruct @enforce_keys
@@ -74,7 +69,7 @@ defmodule Helyx.Sessions do
     The full state of a session that `Helyx.Sessions.sync/1` asks for, sent
     from the session process to one watcher: the `Live` of the session and the
     ids of its open asks, at the send. Every notice of that session that the
-    watcher gets after it is newer (`docs/features/session-feed.md`).
+    watcher gets after it is newer.
     """
     @enforce_keys [:live, :asks]
     defstruct @enforce_keys
@@ -115,14 +110,9 @@ defmodule Helyx.Sessions do
   end
 
   @doc """
-  Sends one message to every session process of `core`, with no call and no
-  wait: each session that is open answers the calling watcher with a
-  `Helyx.Sessions.Sync` notice of its full state, through the same deliver
-  rule as every notice of the feed. A session before its open sends nothing;
-  a session that does not handle messages now answers when it does. The
-  caller must be a watcher of the feed of `core`, or it gets
-  `{:error, :not_watching}`. It returns at once
-  (`docs/features/session-feed.md`).
+  Asynchronously requests a `Helyx.Sessions.Sync` snapshot from every open
+  session of `core` to the calling watcher over the feed. Returns
+  `{:error, :not_watching}` if the caller is not registered via `watch/2`.
   """
   @spec sync(Helyx.Core.name()) :: :ok | {:error, :not_watching}
   def sync(core) do
@@ -246,7 +236,7 @@ defmodule Helyx.Sessions do
   @doc """
   The id of the session that `start/2` gives with `parent: %{session_id:
   session_id, call_id: call_id}`: derived from the link, so a client shows
-  the child of a call before the call ends (`docs/features/agent-tool.md`).
+  the child of a call before the call ends.
   """
   @spec child_id(String.t(), String.t()) :: String.t()
   def child_id(session_id, call_id) when is_binary(session_id) and is_binary(call_id),
@@ -287,23 +277,17 @@ defmodule Helyx.Sessions do
   end
 
   @doc """
-  Stops a session: a running turn aborts first, as at
-  `Helyx.Session.abort/1`, then the session process stops, so each
-  subscriber gets its end signal, whose `Helyx.Session.end_reason/1` is
-  `:stopped`. Returns after the session ended: `:ok` when every handle of
-  the session was released, and
-  `{:error, {:not_released, handles}}` when a release failed or timed
-  out, with the handles still held, or `:unknown` when the stop got no
-  answer of the hands or another end of the session, such as a second stop
-  or a Core stop, came first (`docs/features/session-lifecycle.md`,
-  "Session stop"). A child process that left its process group can
-  survive any stop. A session that is not running at the call gives
-  `{:error, :session_not_found}`. The supervisor frees the place of the
-  session in the cap when it handles the exit.
+  Stops a session: aborts any running turn as in `Helyx.Session.abort/1`, then
+  stops the session process so subscribers receive `:stopped`
+  (`Helyx.Session.end_reason/1`). Returns after the process exits: `:ok` when
+  all held handles are released, `{:error, {:not_released, handles}}` when a
+  release fails or times out, or `{:error, {:not_released, :unknown}}` when the
+  session exits concurrently before replying. Child processes that left their
+  process group can outlive a stop. Returns `{:error, :session_not_found}` when
+  the session handle is not running.
 
-  With the pid of a session process, the stop acts on that process only,
-  never on a later instance of its id, and a process that is gone gives
-  `{:error, {:not_released, :unknown}}` (`docs/features/agent-tool.md`).
+  Passing a session pid targets only that process instance, returning
+  `{:error, {:not_released, :unknown}}` if it is already gone.
   """
   @spec stop(Session.t() | pid()) ::
           :ok | {:error, :session_not_found | {:not_released, [term()] | :unknown}}

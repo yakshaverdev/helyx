@@ -1,5 +1,5 @@
 defmodule Helyx.Tool.SubscriptionTest do
-  # Subscription tools over a Hub (`docs/features/coordinator.md`).
+  # Subscription tools over a Hub.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

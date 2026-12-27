@@ -1,4 +1,4 @@
-// Thin Expo native module face for `HelyxFfi` (ADR 0018, ADR 0019):
+// Thin Expo native module face for `HelyxFfi`:
 // exposes raw transport lifecycle and ordered `TunnelEvent` delivery over
 // UniFFI `Tunnel`, then wraps it in `createWireMobileBridge` (`clients/shared/wire/`).
 

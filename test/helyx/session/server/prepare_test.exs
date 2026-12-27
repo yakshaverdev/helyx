@@ -1,7 +1,6 @@
 defmodule Helyx.Session.Server.PrepareTest do
-  # The `:deadline` option of the prepare Task (#835): the ModelContext and
-  # the Compaction plugin read the monotonic time in ms of its kill
-  # (docs/features/session-lifecycle.md).
+  # The `:deadline` option passed to ModelContext and Compaction plugins in the
+  # prepare Task.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

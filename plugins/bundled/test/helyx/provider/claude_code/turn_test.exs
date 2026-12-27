@@ -255,7 +255,7 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     :ok = Session.abort(session)
     assert [%{outcome: :aborted}] = turn_end(collect_until(:turn_end))
 
-    # The message with the call and its `aborted` result joined (#385).
+    # The message with the call and its `aborted` result joined.
     transcript = :sys.get_state(Session.pid(session)).transcript
     assert [:user, :assistant, :tool_result] = Enum.map(transcript, & &1.role)
     assert Message.text(List.last(transcript)) == "aborted"
@@ -270,7 +270,7 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
                "request" => %{"subtype" => "interrupt", "cancel_queued" => true}
              },
              # The abort kept the message with the call and its `aborted`
-             # result (#385), so the program gets only the new prompt.
+             # result, so the program gets only the new prompt.
              %{"type" => "user", "message" => %{"content" => [%{"text" => "next"}]}}
            ] = stdin(bin, 1)
   end
@@ -309,7 +309,7 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     collect_until(:turn_end)
 
     assert [%{outcome: :done}] = turn_end(prompt(session, "next"))
-    # The abort cut the text-only partial, so the next turn replays (#432).
+    # The abort cut the text-only partial, so the next turn replays.
     refute resume_flag?(bin, 2)
   end
 
@@ -327,7 +327,6 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     assert [%{outcome: :done}] = turn_end(prompt(session, "next"))
   end
 
-  # The wire values: docs/research/stop-reasons.md.
   test "direct turn results handle zero model turns and wire stop reasons",
        %{bin: bin, work: work} do
     turn(bin, 1, 1, begin() ++ [result("", 0)])
@@ -343,9 +342,9 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     end
   end
 
-  # The run of 2026-10-17 at the usage limit (#746): the user text is the
+  # The run of 2026-10-17 at the usage limit: the user text is the
   # provider id and the program's text. The log holds the kind of the
-  # reason only, not the reply text (#756).
+  # reason only, not the reply text.
   test "error results format text, abort dangling tool calls, redact logs, and keep the program",
        %{bin: bin} = ctx do
     limit = "You've hit your session limit · resets 1am (Asia/Makassar)"

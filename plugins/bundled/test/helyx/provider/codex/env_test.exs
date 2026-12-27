@@ -1,7 +1,5 @@
 defmodule Helyx.Provider.Codex.EnvTest do
-  # The `env` option (docs/features/harness-no-state.md, "The environment
-  # of the program"). No test prints a value: the fake compares them and
-  # writes words.
+  # Verifies the `:env` option; the fake compares values and writes status words rather than secrets.
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake

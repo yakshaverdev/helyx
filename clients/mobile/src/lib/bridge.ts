@@ -1,5 +1,5 @@
 // Mobile bridge over `clients/shared/wire/` (`WireClient` + thin native
-// `MobileTunnelTransport`, ADR 0018, ADR 0019). Decodes raw wire UI blocks
+// `MobileTunnelTransport`). Decodes raw wire UI blocks
 // directly in TypeScript (with a 200-line display cap and WeakMap cache for
 // diff blocks) and projects `WireClientSnapshot` into Mobile's `Snapshot`.
 

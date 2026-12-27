@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.RenderHTMLTest do
-  # The render_html tool: inline HTML or an .html file becomes one `html` UI block
-  # within the size and JSON-encoded block bounds (docs/features/ui-blocks.md).
+  # The render_html tool: inline HTML or an.html file becomes one `html` UI block
+  # within the size and JSON-encoded block bounds.
   use ExUnit.Case, async: true
 
   alias Helyx.Tool.RenderHTML
@@ -43,7 +43,7 @@ defmodule Helyx.Tool.RenderHTMLTest do
     assert {:error, "give one of html or path, not both"} =
              RenderHTML.run(html(%{"path" => "a.html"}), dir)
 
-    # JSON-escaped quotes push raw max_html_bytes() past the UI block bound; never cut.
+    # JSON-escaped quotes push raw max_html_bytes past the UI block bound; never cut.
     for {args, expected} <- [
           {%{"title" => "T", "path" => "notes.txt"}, "must be an .html file"},
           {%{"title" => "T", "path" => "gone.html"}, "cannot read gone.html"},

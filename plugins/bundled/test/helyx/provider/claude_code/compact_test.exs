@@ -1,7 +1,5 @@
 defmodule Helyx.Provider.ClaudeCode.CompactTest do
-  # The compaction of the program's own history
-  # (docs/features/harness-compaction.md), in the line shapes of
-  # `docs/research/claude-code-stream-json.md`, "Compaction".
+  # History compaction over `claude` stream-json events.
   use ExUnit.Case, async: true
 
   import Helyx.Test.ClaudeCodeFake
@@ -244,7 +242,7 @@ defmodule Helyx.Provider.ClaudeCode.CompactTest do
 
     # The lost program exits by itself. The test waits for that exit before
     # the relaunch, so the release finds the groups gone and does not wait
-    # for their end (#718).
+    # for their end.
     port = state.stream.port
     assert_receive {^port, {:exit_status, _}}
     started = System.monotonic_time(:millisecond)

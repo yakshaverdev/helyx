@@ -25,11 +25,10 @@ defmodule Helyx.Transport.WebSocket do
   the authority decides, after reading the body within 1,048,576 bytes; with
   no authority, or one without the callback, every path under `/hooks` answers
   404.
-  The loopback listener also serves `/mcp` (`Helyx.MCPServer`,
-  `docs/features/harness-modes.md`): the Helyx tools of each harness provider
-  process, for the per-process bearer token that the provider gives its
-  program, capped at `max_mcp_requests/0` (64) concurrent requests (HTTP 503
-  when full); the public listener answers 404 there.
+  The loopback listener also serves `/mcp` (`Helyx.MCPServer`), exposing
+  Helyx tools to harness provider processes authenticated by a per-process
+  bearer token, capped at `max_mcp_requests/0` (64) concurrent requests
+  (HTTP 503 when full); the public listener returns 404 there.
   `:push`, a `Helyx.Push` server, serves `push.register` and
   `push.unregister`; without it they answer `unavailable`.
   `:mobile_bundle`, a `Helyx.MobileBundle` server, mounts

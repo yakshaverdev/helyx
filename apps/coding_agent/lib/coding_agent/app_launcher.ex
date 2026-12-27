@@ -1,17 +1,15 @@
 defmodule CodingAgent.AppLauncher do
   @moduledoc """
-  `helyx --app code` and `helyx code`: opens Helyx Code, the Tauri desktop app
-  of `clients/desktop` (ADR 0017), on the server of the data folder
-  (`docs/features/helyx-code-design.md`, section 5). The binary is the first
-  executable `helyx-code` or `helyx-desktop` of `$HELYX_DESKTOP_BIN`,
+  Launches Helyx Code (`clients/desktop`) for `helyx --app code` and
+  `helyx code` against the data directory's server. Picks the first executable
+  `helyx-code` or `helyx-desktop` from `$HELYX_DESKTOP_BIN`,
   `/Applications/Helyx Code.app/Contents/MacOS/helyx-code`,
-  `/Applications/Helyx.app/Contents/MacOS/helyx-desktop`,
-  `~/.helyx/bin/`, `clients/desktop/src-tauri/target/release` and
-  `target/debug` of the source tree, and the `PATH`.
+  `/Applications/Helyx.app/Contents/MacOS/helyx-desktop`, `~/.helyx/bin/`,
+  `clients/desktop/src-tauri/target/{release,debug}`, or `PATH`.
 
-  The app gets the data folder as its one argument and as `HELYX_DATA_DIR`,
-  the directory as `HELYX_INITIAL_CWD`, and runs in that directory, so its New
-  Thread stage opens on the folder of `helyx code [dir]`.
+  Passes the data directory as the sole argument and `HELYX_DATA_DIR`, and sets
+  `HELYX_INITIAL_CWD` and the working directory to the target folder so New
+  Thread opens there.
   """
 
   import Bitwise

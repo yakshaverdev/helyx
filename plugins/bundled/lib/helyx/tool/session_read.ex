@@ -1,10 +1,9 @@
 defmodule Helyx.Tool.SessionRead do
   @moduledoc """
-  The coordinator tool `session_read`: the transcript of a running session
-  that the user of the calling session may read, newest messages first to
-  fit, or with a `question` the answer of a child session that reads it,
-  as the agent tool runs a child (`Helyx.Subagent`). See
-  `docs/features/coordinator.md` for the bounds.
+  Coordinator tool `session_read`: reads the transcript of a session the
+  calling user may access, keeping the newest messages that fit. With a
+  `question`, a helper subagent (`Helyx.Subagent`) reads the transcript and
+  returns only the answer.
   """
 
   @behaviour Helyx.Tool

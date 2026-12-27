@@ -1,5 +1,5 @@
 defmodule Helyx.Session.UIBlocksTest do
-  # UI blocks in a session (docs/features/ui-blocks.md, ADR 0011): in tool
+  # UI blocks in a session: in tool
   # results, held-result and call-id caps, Task lifecycle windows, hooks,
   # harness approvals, ask envelopes, background runs, and session file persistence.
   use ExUnit.Case, async: true
@@ -310,7 +310,7 @@ defmodule Helyx.Session.UIBlocksTest do
       assert m256.ui_blocks == [Result.block(1)]
       finish(t1)
 
-      # 257th runs without result blocks; existing id reruns (#369).
+      # 257th runs without result blocks; existing id reruns.
       t2 = started(core)
       assert map_size(request_ids(t2, for(i <- 1..256, do: "r#{i}"))) == 256
       assert {{:ok, "r"}, m257} = result_call(t2, "r257")

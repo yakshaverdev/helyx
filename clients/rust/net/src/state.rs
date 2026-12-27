@@ -1,8 +1,7 @@
-//! The state of a paired client (`docs/features/client-kit.md`, "A remote
-//! server"): the address, the pin, the name, and the key, saved in
-//! `<home>/.helyx/clients/<name>.json` with mode 0600 in a folder of mode
-//! 0700. The storage is one trait, `Store`, so a keychain store is a later
-//! change of one place; this build implements the file store only.
+//! Persisted state for a paired client (host, port, certificate pin, peer name,
+//! and Ed25519 key), stored behind the `Store` trait. The built-in file store
+//! writes `<home>/.helyx/clients/<name>.json` with mode `0600` inside a `0700`
+//! directory.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

@@ -1,9 +1,8 @@
 defmodule CodingAgent do
   @moduledoc """
-  The coding agent product: `CodingAgent.Serve` runs the headless server
-  (`docs/features/serve.md`), `print/2` runs one prompt over the wire
-  (`docs/features/print-mode.md`), and `CodingAgent.CLI` dispatches the
-  `helyx` release and `mix helyx` commands.
+  The coding agent product: `CodingAgent.Serve` runs the headless server,
+  `print/2` runs one prompt over the wire, and `CodingAgent.CLI` dispatches
+  the `helyx` release and `mix helyx` commands.
   """
 
   alias CodingAgent.{SessionList, Wire}
@@ -56,7 +55,7 @@ defmodule CodingAgent do
   def plugins, do: @plugins
 
   @doc """
-  Runs print mode over the wire (`docs/features/print-mode.md`). `client` is
+  Runs print mode over the wire. `client` is
   from `CodingAgent.Attach.connect/1`, which `print/2` owns and closes at the
   end. The options are `:prompt`, which is required; `:cwd`; `:model`,
   optional, so that a new session takes the default model of the server; and

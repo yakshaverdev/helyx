@@ -25,7 +25,7 @@ defmodule Helyx.Tool.WebFetch do
   @empty %{chunks: [], size: 0, cut?: false}
 
   @moduledoc """
-  Fetches a URL and returns the page as text (`docs/features/web-fetch.md`).
+  Fetches a URL and returns the page as text.
   The arguments are `url`, an http or https URL, and `max_bytes`, the most
   bytes of text to return.
 
@@ -50,7 +50,7 @@ defmodule Helyx.Tool.WebFetch do
   the host and `:inet` or `:inet6` that replaces the host lookup. On the
   default Mint transport, `:headers` (a list or map of extra request headers;
   `Host` is always pinned to the URL host) and
-  `connect_options: [transport_opts: ...]` are applied; when `:adapter` or
+  `connect_options: [transport_opts:...]` are applied; when `:adapter` or
   `:plug` is set for testing, the remaining options are passed through to
   `Req`.
   """

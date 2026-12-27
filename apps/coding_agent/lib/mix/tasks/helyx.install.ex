@@ -1,21 +1,17 @@
 defmodule Mix.Tasks.Helyx.Install do
   @shortdoc "Builds the helyx release and installs it"
   @moduledoc """
-  Builds the `helyx` release of the current checkout and installs it under
-  `helyx-code-cli` (leaving `helyx` available for the standalone `helyx_cli`
-  framework tool, #933).
+  Builds the `helyx` release in `prod` and installs it as `helyx-code-cli`
+  (leaving `helyx` for the standalone `helyx_cli` tool).
 
       mix helyx.install [--prefix DIR] [--bin-dir DIR]
 
-  The build goes to `<prefix>/releases/<commit>` (default prefix
-  `~/.helyx`), `<prefix>/current` points at it, and `<bin-dir>/helyx-code-cli`
-  (default `~/.local/bin`) starts it. When `<bin-dir>/helyx` is absent or is a
-  legacy Code launcher, a thin compatibility wrapper is also kept there so
-  existing Helyx Code invocations continue to work; when another tool such as
-  `helyx_cli` already owns `<bin-dir>/helyx`, it is left untouched. An existing
-  build folder is never replaced, and the install keeps the build that `current`
-  pointed at before and every build that a running VM holds. The task runs in
-  `prod`. The design is in `docs/features/local-release.md`.
+  Installs the release to `<prefix>/releases/<commit>` (default `~/.helyx`),
+  updates `<prefix>/current`, and writes the `<bin-dir>/helyx-code-cli`
+  launcher (default `~/.local/bin`). Keeps a compatibility wrapper at
+  `<bin-dir>/helyx` only when absent or already a legacy Code launcher. Never
+  overwrites an existing build directory, and preserves both the previous
+  `current` build and any build leased by a running VM.
   """
 
   use Mix.Task

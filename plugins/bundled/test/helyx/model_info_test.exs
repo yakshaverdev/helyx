@@ -1,5 +1,4 @@
 defmodule Helyx.ModelInfoTest do
-  # `docs/features/usage-and-limits.md`, "`Helyx.ModelInfo`" and "Config".
   use ExUnit.Case, async: true
 
   alias Helyx.ModelInfo

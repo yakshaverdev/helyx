@@ -110,7 +110,7 @@ export interface Hunk {
   lines: DiffLine[];
 }
 
-/** A UI block (`docs/features/ui-blocks.md`): `text` is always its fallback. */
+/** A UI block: `text` is always its fallback. */
 export type UiBlock =
   | { kind: "approval"; text: string; tool: string; provider: string | null; arguments: string }
   | { kind: "form"; text: string; questions: FormQuestion[] }

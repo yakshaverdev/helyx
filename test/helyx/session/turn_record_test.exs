@@ -1,5 +1,5 @@
 defmodule Helyx.Session.TurnRecordTest do
-  # The system prompt entry of the session file (docs/features/turn-record.md).
+  # The system prompt entry of the session file.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

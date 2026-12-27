@@ -1,5 +1,5 @@
 defmodule Helyx.Session.ApprovalChainsTest do
-  # The set of approval chains of a turn (ADR 0013 §3 and §4).
+  # Approval chain concurrency, queueing, and deduplication for a turn.
   use ExUnit.Case, async: true
 
   alias Helyx.Message.ToolCall

@@ -1,10 +1,7 @@
-//! The server that a connection reaches (`docs/features/client-kit.md`, "A
-//! remote server"): the local server of today, with the token of its
-//! handshake, or a remote server over TLS with the pin of its certificate.
-//! `Debug` holds no token and no key byte. A server may hold fallback routes
-//! (another host and port of the same server, such as its Tailscale address
-//! after its LAN one): a connection that fails to open tries the next route
-//! before the pause of the reconnect.
+//! Connection targets: a local loopback server authenticated with a token, or a
+//! remote TLS server verified by its SPKI certificate pin. `Debug` redacts
+//! tokens and key bytes. Each target may include fallback routes (for example,
+//! a Tailscale address after a LAN address) tried before the reconnect pause.
 
 use crate::state::{State, Store};
 use helyx_client_core::handshake::{Credential, Token};

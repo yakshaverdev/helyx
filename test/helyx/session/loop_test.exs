@@ -141,7 +141,7 @@ defmodule Helyx.Session.LoopTest do
   end
 
   # Each abort kills a model Task in the provider process. The session
-  # keeps no record of it, and no signal stays in its mailbox (#261).
+  # keeps no record of it, and no signal stays in its mailbox.
   test "abort is a no-op when idle, closes a partial stream, and stays bounded", %{core: core} do
     {session, _ref} = start_subscribed(core, model: "test/hang")
     pid = Session.pid(session)
@@ -189,8 +189,8 @@ defmodule Helyx.Session.LoopTest do
   end
 
   # A crash of a linked process other than the provider (e.g. the sessions
-  # Registry) must stop the session, and the ADR 0004 ownership chain ensures
-  # an untrappable `:kill` takes down the provider, hands, and tool Tasks
+  # Registry) stops the session, and the process link chain ensures an
+  # untrappable `:kill` takes down the provider, hands, and tool Tasks
   # (`Helyx.Provider.Loop` links the model Task to the provider).
   test "ownership chain stops session on exit and kills workers", %{core: core} do
     {:ok, linked} = Session.start(core, model: "test/ok")

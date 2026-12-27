@@ -1,7 +1,5 @@
 defmodule Helyx.Provider.ClaudeCode.EnvTest do
-  # The `env` option (docs/features/harness-no-state.md, "The environment
-  # of the program"). No test prints a value: the fake compares them and
-  # writes words.
+  # Verifies the `:env` option; the fake compares values and writes status words rather than secrets.
   use ExUnit.Case, async: true
 
   import Helyx.Test.ClaudeCodeFake
@@ -16,8 +14,7 @@ defmodule Helyx.Provider.ClaudeCode.EnvTest do
 
   @value "a b=c é"
 
-  # The list of docs/features/harness-no-state.md, "The check": the shell
-  # of the launch or the OS sets these names itself.
+  # Env vars set automatically by the launch shell or OS.
   @shell_names ~w(BASH BASHOPTS BASHPID BASH_ARGV0 BASH_COMMAND BASH_EXECUTION_STRING
                   BASH_MONOSECONDS BASH_SUBSHELL BASH_VERSINFO BASH_VERSION CDPATH COMP_WORDBREAKS
                   ENV EPOCHREALTIME EPOCHSECONDS HISTCMD IFS LINENO OLDPWD OPTERR OPTIND

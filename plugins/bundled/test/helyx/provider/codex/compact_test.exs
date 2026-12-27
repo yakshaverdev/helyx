@@ -1,7 +1,5 @@
 defmodule Helyx.Provider.Codex.CompactTest do
-  # The compaction of the thread's history
-  # (docs/features/harness-compaction.md), in the line shapes of
-  # `docs/research/codex-app-server.md`, "Compaction".
+  # Thread history compaction over `codex app-server` JSON-RPC notifications.
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake

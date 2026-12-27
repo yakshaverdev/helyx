@@ -1,11 +1,9 @@
 defmodule Helyx.Tool.Skill do
   @moduledoc """
-  Loads a skill by its name: a `SKILL.md` of the `.agents/skills` folders
-  of the working directory and of the home folder, the folders of the
-  skills section of the system prompt. The result is the text of the file and
-  its absolute folder. A skill that the session's transcript already holds,
-  from this tool or from a user command, gives a short note instead
-  (`Helyx.Tool.transcript/0`). See `docs/features/skills.md`.
+  Loads a skill by name from `.agents/skills` in the working directory or
+  home folder, returning its `SKILL.md` contents and absolute directory. If
+  the session transcript already contains the skill (via this tool or a
+  slash command), returns a short reminder instead (`Helyx.Tool.transcript/0`).
   """
 
   @behaviour Helyx.Tool

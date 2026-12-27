@@ -17,7 +17,7 @@ defmodule Helyx.Session.Stream do
   Compaction plugin; nil means none. Each plugin's return is checked here
   (`{:error, {:bad_context, :model_context | :compaction}}`). The Compaction
   plugin can also return `{:error, text}`, or a `Helyx.Summary.Plan` when
-  `opts[:trigger]` is not nil (`docs/features/summary-compaction.md`).
+  `opts[:trigger]` is not nil.
   """
   @spec prepare(module() | nil, module() | nil, Helyx.Context.t(), keyword()) ::
           {:ok, Helyx.Context.t()}

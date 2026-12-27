@@ -119,7 +119,7 @@ defmodule Helyx.Session.BoundaryTest do
   end
 
   describe "tool checks and concurrent?/0 at the session boundary (#150, #734)" do
-    # Tools exercising invalid `check/0` (#150) and `concurrent?/0` (#734) callbacks.
+    # Tools exercising invalid `check/0` and `concurrent?/0` callbacks.
     @fce FunctionClauseError
     @check_tools [
       {Helyx.SessionTest.CheckBadValue, "checked", :check, :yes, @fce},
@@ -151,7 +151,7 @@ defmodule Helyx.Session.BoundaryTest do
     defp checked(exc, start, _label) when is_atom(exc), do: assert_raise(exc, start)
     defp checked(error, start, label), do: assert_eq(start.(), error, label)
 
-    # With no `:cwd`, the folder comes from the header of the id (#758); a
+    # With no `:cwd`, the folder comes from the header of the id; a
     # lookup would give `:not_found`, and `"nope/x"` would give `:unknown_provider`.
     defp assert_check_rejected(core, d, mod, expected) do
       calls = [

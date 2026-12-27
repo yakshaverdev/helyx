@@ -1,5 +1,5 @@
 defmodule Helyx.Transport.WebSocket.PairingTest do
-  # The links, the pairing operations, and the two handshakes (`docs/features/pairing.md`).
+  # The links, the pairing operations, and the two handshakes.
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog

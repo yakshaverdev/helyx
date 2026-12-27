@@ -1,5 +1,5 @@
 defmodule Helyx.Hook.ApprovalTest do
-  # The approval gate (docs/features/approval-gate.md): rules, request bounds,
+  # The approval gate: rules, request bounds,
   # and session ask lifecycle. Not async: `:approval_hook` is global.
   use ExUnit.Case, async: false
 

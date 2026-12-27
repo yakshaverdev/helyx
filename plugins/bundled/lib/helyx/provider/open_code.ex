@@ -1,6 +1,6 @@
 defmodule Helyx.Provider.OpenCode do
   @moduledoc """
-  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
+  A connected harness control-plane adapter that drives
   the unmodified OpenCode program over the Agent Client Protocol: JSON-RPC
   lines of `opencode acp` on stdio (`Helyx.HarnessIO.ACP`). The model ref is
   `opencode/<model>`, where `<model>` is an OpenCode model id such as

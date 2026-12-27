@@ -1,11 +1,9 @@
 defmodule CodingAgent.Print do
   @moduledoc """
-  Print mode, a client of one session over the wire: one prompt in, the
-  final answer out on stdout, and an exit status. The session id, the
-  notices, and the errors go to stderr. Piped stdin (stdin is not a
-  terminal) is added to the prompt as a block, up to 1 MiB of UTF-8. Every
-  print run ends with a halt of the VM, and the first SIGTERM or SIGHUP
-  ends the session first. The design is in `docs/features/print-mode.md`.
+  Non-interactive print mode over the wire: sends one prompt, prints the final
+  answer to stdout, and halts the VM with an exit status. Session id, notices,
+  and errors go to stderr. Piped stdin (up to 1 MiB of UTF-8) is appended to
+  the prompt. The first SIGTERM or SIGHUP ends the active session before halting.
   """
 
   alias CodingAgent.Wire
@@ -128,8 +126,8 @@ defmodule CodingAgent.Print do
   end
 
   @doc """
-  Writes each notice of the skills scan of `cwd` and `home` on stderr
-  (`docs/features/skills.md`). The server expands a skill command.
+  Writes each notice from the skills scan of `cwd` and `home` to stderr. The
+  server expands skill commands.
   """
   @spec skill_notices(String.t(), String.t()) :: :ok
   def skill_notices(cwd, home \\ System.user_home!()) do
@@ -137,14 +135,13 @@ defmodule CodingAgent.Print do
   end
 
   @doc """
-  Sends `prompt` to the session `id` over `client`, waits until the session
-  settles, prints the answer of the last turn, and returns the exit status: 0
-  for a normal end, 1 for a failed or aborted turn, an answer cut at the output
-  limit, a session or a connection that ends, or background runs whose ends hold
-  (`docs/features/print-background-wait.md`). Subscribes without `answers: true`
-  so non-interactive runs fail asks instead of blocking. It must run inside
-  `main/2`. `stop` is what the signal handler calls; the caller ends the session
-  and closes `client` after it. The design is in `docs/features/print-mode.md`.
+  Sends `prompt` to session `id` over `client`, waits for the session to settle,
+  prints the last turn's answer, and returns an exit status: `0` on normal
+  completion, or `1` on failure, abort, output-limit truncation, disconnect, or
+  stalled background runs. Subscribes without `answers: true` so
+  non-interactive runs fail asks instead of blocking. Must run inside `main/2`;
+  `stop` is invoked by the signal handler, and the caller ends the session and
+  closes `client` afterward.
   """
   @spec run(Wire.t(), String.t(), String.t(), (-> term())) :: status()
   def run(%Wire{} = client, id, prompt, stop) do

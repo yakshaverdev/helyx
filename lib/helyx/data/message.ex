@@ -1,22 +1,19 @@
 defmodule Helyx.Message do
   @moduledoc """
-  One message in a conversation: from the user, from the assistant, or a tool
-  result. Content is a list of blocks. The shape is provider neutral and
-  follows ADR 0001 and ADR 0016; the field names are those stored in
-  `Helyx.Store` (`docs/features/coding-agent.md`).
+  One provider-neutral conversation message: user, assistant, or tool result,
+  holding a list of content blocks. Field names match those stored in
+  `Helyx.Store`.
 
-  A tool result links to its call with `tool_call_id` and `tool_name`, flags
-  a failed call with `is_error`, and holds the UI blocks for the clients in
-  `ui_blocks`, never for the model (`docs/features/ui-blocks.md`).
+  A tool result links to its call via `tool_call_id` and `tool_name`, marks
+  failures with `is_error`, and carries client-only `ui_blocks` that are never
+  sent to the model.
 
-  Core sets `id` on every message that joins a session, and `origin` on
-  every user message: `%{kind: :user | :background | :product | :hook, id:
-  id}` (`docs/features/message-identity.md`). A message that a provider builds
-  for its own wire has neither.
+  Core sets `id` on every message added to a session and `origin` on every user
+  message (`%{kind: :user | :background | :product | :hook, id: id}`). Messages
+  built by a provider for its own wire carry neither.
 
-  The module also defines the rules of the values in a message and in a
-  turn: the stop reason set, the resume id, and the JSON round trip.
-  It does not check input; its callers are the boundaries.
+  Also defines message value rules: stop reasons, resume/origin/approval id
+  validation, tool result truncation, and JSON round-trip sizing.
   """
 
   defmodule Text do
@@ -149,13 +146,13 @@ defmodule Helyx.Message do
 
   @doc """
   The origin of the continue message of the hook plugin `module`: the kind
-  `:hook` with the name of the module (`docs/features/before-settle.md`).
+  `:hook` with the name of the module.
   """
   @spec hook_origin(module()) :: origin()
   def hook_origin(module), do: %{kind: :hook, id: inspect(module)}
 
   @doc """
-  Whether `id` is a valid approval id of a provider (ADR 0013 §4): valid
+  Whether `id` is a valid approval id of a provider: valid
   UTF-8 of 1 to #{@origin_id_max_bytes} bytes, the bound of an origin id.
   """
   @spec approval_id?(term()) :: boolean()

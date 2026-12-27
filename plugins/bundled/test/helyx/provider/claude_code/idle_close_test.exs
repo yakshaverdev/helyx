@@ -29,7 +29,7 @@ defmodule Helyx.Provider.ClaudeCode.IdleCloseTest do
     assert {[{:reply, ^from, :ok}], _state} = pump(ClaudeCode, state, [], replied?(from))
     assert programs(bin) == "1"
 
-    # Program 2 (#240): a program turn starts 100 to 150 ms after the notification.
+    # Program 2: a program turn starts 100 to 150 ms after the notification.
     note = j(%{type: "system", subtype: "task_notification", task_id: "b1", status: "completed"})
     state = idle(bin, work, 2, [tasks_line(%{tasks: []}), note], "", & &1.notified?)
     assert {_from, [{:reply, _, :busy}], state} = request(state, :idle_close)
@@ -42,7 +42,7 @@ defmodule Helyx.Provider.ClaudeCode.IdleCloseTest do
       assert match?({_, [{:reply, _, :busy}], _}, request(state, :idle_close)), inspect(fields)
     end
 
-    # Program 7 (#224): a sub-agent's lines carry `parent_tool_use_id`, and a
+    # Program 7: a sub-agent's lines carry `parent_tool_use_id`, and a
     # background sub-agent is in the set of background tasks (research
     # note, "Sub-agents at the end of a turn").
     sub = &String.replace(&1, ~s("parent_tool_use_id":null), ~s("parent_tool_use_id":"toolu_a"))

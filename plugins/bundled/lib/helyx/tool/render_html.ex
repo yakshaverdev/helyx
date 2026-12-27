@@ -1,7 +1,7 @@
 defmodule Helyx.Tool.RenderHTML do
   @moduledoc """
   Shows a chart, a diagram, or an interactive mockup inline in the chat as
-  an `html` UI block (`Helyx.UIBlocks.html/3`, `docs/features/ui-blocks.md`).
+  an `html` UI block (`Helyx.UIBlocks.html/3`).
 
   The HTML comes inline in `html` or from an `.html` file at `path`; exactly
   one of the two. The content is at most `max_html_bytes/0` bytes, and the
@@ -78,7 +78,7 @@ defmodule Helyx.Tool.RenderHTML do
     end
   end
 
-  # Escapes in the JSON encode can push a block of max_html_bytes() raw bytes
+  # Escapes in the JSON encode can push a block of max_html_bytes raw bytes
   # over the bound; refuse it rather than show only the title.
   defp block(title, html, height) do
     case Helyx.UIBlock.check(Helyx.UIBlocks.html(title, html, height: height)) do

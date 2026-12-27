@@ -1,5 +1,5 @@
 defmodule Helyx.MobileBundleTest do
-  # Signed JS bundles of the mobile app (ADR 0015 §8, ADR 0018).
+  # Signed JS bundles of the mobile app.
   use ExUnit.Case, async: true
 
   alias Helyx.MobileBundle

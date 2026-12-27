@@ -1,6 +1,6 @@
 defmodule Helyx.UIBlocksTest do
   # Constructors build blocks that pass `Helyx.UIBlock.check/1` unchanged
-  # with their fallback text (`docs/features/ui-blocks.md`).
+  # with their fallback text.
   use ExUnit.Case, async: true
 
   alias Helyx.UIBlocks

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Generates the Swift bindings of this crate into generated/ (never committed):
-# the library, then the generator of the crate itself, in library mode
-# (docs/features/client-kit.md, "Bindings for Swift").
+# Generates Swift bindings for this crate into generated/ (untracked) by
+# building the library and running the crate's uniffi-bindgen binary in library mode.
 set -euo pipefail
 cd "$(dirname "$0")"
 

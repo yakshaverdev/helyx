@@ -1,9 +1,8 @@
 defmodule Helyx.Tool.ScheduleDelete do
   @moduledoc """
-  The coordinator tool `schedule_delete`: deletes a schedule of the user of
-  the calling session (`Helyx.Hub.delete_schedule/2`,
-  `docs/features/hub.md`, decisions 11 and 12). A missing schedule gives
-  gives the text of a missing one. See `docs/features/coordinator.md`.
+  Coordinator tool `schedule_delete`: deletes a schedule owned by the calling
+  user via `Helyx.Hub.delete_schedule/2`. Unknown or unowned schedules return
+  the same missing-schedule error.
   """
 
   @behaviour Helyx.Tool

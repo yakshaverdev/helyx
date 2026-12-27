@@ -20,7 +20,7 @@ defmodule Helyx.Test.Hands do
   # state. `started` is the monotonic ms before the step that launched the
   # last program. When that step took less than the release deadline, it
   # also asserts the command and watchdog of one program only. A slower
-  # step can skip a probe of the release, and the handle stays held (#739).
+  # step can skip a probe of the release, and the handle stays held.
   def assert_one_program(handles, started) do
     in_time? = System.monotonic_time(:millisecond) - started < Helyx.HarnessIO.let_go_ms()
     held = Enum.sort(held())

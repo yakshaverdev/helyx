@@ -1,5 +1,5 @@
 defmodule Helyx.Provider.Codex.ChildThreadsTest do
-  # Child threads of sub-agents (#224).
+  # Child threads of sub-agents.
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake
@@ -11,7 +11,7 @@ defmodule Helyx.Provider.Codex.ChildThreadsTest do
   @moduletag :tmp_dir
   setup {Helyx.Test.CodexFake, :setup_fake}
 
-  # Sub-agents (#224). A `subAgentActivity` item of the parent thread, as
+  # Sub-agents. A `subAgentActivity` item of the parent thread, as
   # the research note records it.
   @child "019a0000-0000-7000-8000-00000000000c"
 
@@ -26,7 +26,7 @@ defmodule Helyx.Provider.Codex.ChildThreadsTest do
     pump(Codex, state, [], &turn_ended?/1)
   end
 
-  # Child-thread calls are absent from parent usage (`docs/features/usage-and-limits.md`), so
+  # Child-thread calls are absent from parent usage, so
   # spawning one drops turn cost while keeping the program busy across later aborts until done.
   test "child drops turn cost and keeps program busy across a later abort until completed",
        %{bin: bin, work: work} do
@@ -102,7 +102,7 @@ defmodule Helyx.Provider.Codex.ChildThreadsTest do
     refute Enum.any?(actions, &match?({:reply, ^from, _}, &1))
   end
 
-  # Only a `completed` item can come with the id of an ended turn (#226).
+  # Only a `completed` item can come with the id of an ended turn.
   test "invalid or out-of-turn subAgentActivity items stop the provider process",
        %{bin: bin, work: work} do
     bad = [%{kind: "paused"}, %{kind: nil}, %{agentThreadId: nil}, %{agentThreadId: 7}]

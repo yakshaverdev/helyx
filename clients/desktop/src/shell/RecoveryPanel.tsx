@@ -1,5 +1,5 @@
 // Revisions & Recovery settings panel: offline-capable Safe Mode toggle,
-// rollback trigger, and recent app revisions (#1175).
+// rollback trigger, and recent app revisions.
 
 import type { RevisionEntry } from "../../../shared/pluginConfig";
 

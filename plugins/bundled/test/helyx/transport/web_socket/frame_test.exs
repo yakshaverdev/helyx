@@ -1,5 +1,5 @@
 defmodule Helyx.Transport.WebSocket.FrameTest do
-  # Decode bounds of one inbound frame (docs/features/wire-protocol.md).
+  # Decode bounds of one inbound frame.
   use ExUnit.Case, async: true
 
   alias Helyx.Transport.WebSocket.Frame

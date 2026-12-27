@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.RequestSecretTest do
   # The request_secret tool: argument checks, secret ask block, file and inline
-  # delivery, cancel, malformed answers, and no-client error (docs/features/ui-blocks.md).
+  # delivery, cancel, malformed answers, and no-client error.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]

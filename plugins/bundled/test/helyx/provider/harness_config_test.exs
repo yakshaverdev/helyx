@@ -1,6 +1,5 @@
 defmodule Helyx.Provider.HarnessConfigTest do
-  # The config of `docs/features/usage-and-limits.md`, "Config", in the
-  # harness providers. Not async: the tests set the `:models` app env.
+  # Mutates `:models` app env and `ANTHROPIC_API_KEY` for harness providers.
   use ExUnit.Case, async: false
 
   import Helyx.Test.CodexFake

@@ -1,4 +1,4 @@
-// Progressive canvas shell for Mobile (#1175):
+// Progressive canvas shell for Mobile:
 // - 0 screens: calm blank canvas + top header with Settings gear (no tab bar).
 // - 1 screen: full-screen product view wrapped in ErrorGuard + minimal header (no tab bar).
 // - 2–4 screens: bottom tab bar, one tab per screen.

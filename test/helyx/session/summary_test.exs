@@ -1,5 +1,5 @@
 defmodule Helyx.Session.SummaryTest do
-  # The Helyx summary of a model provider (docs/features/summary-compaction.md),
+  # The Helyx summary of a model provider,
   # through the session with `Helyx.Test.SummaryProvider` and `Helyx.Test.SummaryPlugin`.
   use ExUnit.Case, async: true
 
@@ -19,7 +19,7 @@ defmodule Helyx.Session.SummaryTest do
     %{core: core}
   end
 
-  # #750: summary call gets provider_opts; output-limit.md decision 9: no max_output_tokens.
+  # Summary calls inherit provider_opts but omit max_output_tokens.
   test "auto summary persists, forwards opts, and resumes", %{core: core, tmp_dir: dir} do
     p_opts = [report: self()]
     opts = [model: "sum/m", sessions_dir: dir, max_output_tokens: 5, provider_opts: p_opts]
@@ -39,7 +39,7 @@ defmodule Helyx.Session.SummaryTest do
     assert Message.text(answer) == "user:S:the summary\nuser:summarize:ok"
     assert outcome(events) == %{outcome: :done}
 
-    # The prompt is the last message before the summary too (#712).
+    # The prompt is the last message before the summary too.
     kept = user.id
     [entry] = for %{"type" => "summary"} = e <- SessionFile.entries(core, session.id), do: e
     assert %{"summary" => "the summary", "first_kept_id" => ^kept, "last_id" => ^kept} = entry
@@ -59,7 +59,7 @@ defmodule Helyx.Session.SummaryTest do
     assert final(turn(resumed, "next")) =~ "user:S:the summary\nuser:summarize:ok\nassistant:"
   end
 
-  # docs/features/summary-compaction.md, decision 4: turn goes on with last summary.
+  # Failed or oversized summaries leave the previous summary intact and let the turn continue.
   test "failed or oversized summaries keep previous summary and turn continues", %{core: core} do
     session = start(core)
     turn(session, "summarize:ok")

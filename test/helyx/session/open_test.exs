@@ -1,7 +1,6 @@
 defmodule Helyx.Session.OpenTest do
-  # The open of a session file (#579, #605, #665, #683, #718,
-  # docs/features/session-lock.md). A second Core in the node takes the place
-  # of a second OS process: each Core takes the lock of its data folder.
+  # Session open, persistence flags, open deadlines, and caller/supervisor
+  # failure cleanup.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -15,7 +14,7 @@ defmodule Helyx.Session.OpenTest do
 
   setup :start_core
 
-  # Deadline kills the session process (#665); rest is load margin (#718).
+  # Deadline kills the session process; rest is load margin.
   @load_open_ms 2_000
 
   # Loss notice before first subscribe reaches no client; snapshot tells later clients.
@@ -71,7 +70,7 @@ defmodule Helyx.Session.OpenTest do
   test "open runs concurrently and handles caller death", %{core: core, tmp_dir: dir} do
     {caller, ref, pid} = start_held(core)
 
-    # Open runs inside the session process so a slow open does not block other starts (#605).
+    # Open runs inside the session process so a slow open does not block other starts.
     other = Task.async(fn -> Session.start(core, model: "test/ok", sessions_dir: dir) end)
     assert {:ok, _} = Task.await(other, Events.wait_ms())
     send(pid, :go)

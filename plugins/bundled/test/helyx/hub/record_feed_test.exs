@@ -1,5 +1,5 @@
 defmodule Helyx.Hub.RecordFeedTest do
-  # Bounds and state transitions of `Helyx.Hub.RecordFeed` (`docs/features/live-records.md`).
+  # Bounds and state transitions of `Helyx.Hub.RecordFeed`.
   use ExUnit.Case, async: true
 
   alias Helyx.Hub

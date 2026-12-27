@@ -1,8 +1,7 @@
 /*
- * The styles of the Helyx shell (`docs/features/helyx-desktop-v2-design.md`,
- * `docs/features/helyx-desktop-v2-comp.html`). Tone divides the docked
- * regions. A border is only on a surface that floats. No surface has a blur
- * behind it. Motion shows a change of state in 120 to 180 ms.
+ * Helyx desktop shell styles (visual tokens in DESIGN.md).
+ * Tone separates docked regions; borders belong only to floating surfaces;
+ * surfaces never blur behind; state transitions run 120-180 ms.
  */
 
 * { box-sizing: border-box; }
@@ -603,7 +602,7 @@ button.frow:not(:disabled):hover { color: var(--ink); }
 .devices-note { margin: 4px 0 8px; color: var(--ink-2); font-size: 12.5px; }
 .sm-page h2.devices-head { margin: 18px 0 2px; padding: 0; font: 500 12px/1.4 var(--sans); letter-spacing: 0; color: var(--ink-3); }
 
-/* Blank canvas, screen nav, calm failure card, Safe Mode bar, and declarative Plugin Settings (#1175). */
+/* Blank canvas, screen nav, calm failure card, Safe Mode bar, and declarative Plugin Settings. */
 .canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 32px; text-align: center; }
 .canvas-empty h1 { margin: 6px 0 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
 .screen-nav { justify-content: space-between; padding-top: 8px; }

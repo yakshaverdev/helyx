@@ -14,9 +14,8 @@ defmodule Helyx.Plugins.MixProject do
       compilers: Mix.compilers() ++ [:helyx_watchdog],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      # The test helpers in test/support call ExUnit.Assertions, and the
-      # beams of the root that Dialyzer analyzes here hold a Mix task;
-      # neither:ex_unit nor:mix is in the default PLT.
+      # Test helpers in test/support call ExUnit.Assertions, and root beams
+      # analyzed here include a Mix task; neither :ex_unit nor :mix is in the default PLT.
       dialyzer: [plt_add_apps: [:mix, :ex_unit]] ++ dialyzer_paths(:helyx_plugins)
     ]
   end

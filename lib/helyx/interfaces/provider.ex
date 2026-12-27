@@ -1,38 +1,29 @@
 defmodule Helyx.Provider do
   @moduledoc """
-  Produces assistant messages for a session. `id/0` is the prefix in a model
-  ref such as `fake/echo`. A provider that serves several prefixes defines
-  `ids/1` (receiving Core's `plugin_config` map) or `ids/0` in place of `id/0`;
-  Core calls it once at start. Every `init/3`
-  gets the prefix of the ref in the `:provider_id` option.
+  Produces assistant messages for a session. `id/0` names the prefix in a model
+  ref such as `fake/echo`. A provider serving multiple prefixes defines
+  `ids/1` (receiving Core's `plugin_config` map) or `ids/0` instead; Core calls
+  it once at start. Every `init/3` receives the matched prefix in
+  `:provider_id`.
 
-  The protocol is in `docs/features/one-provider-path.md`, "The provider
-  protocol"; ADR 0002 and ADR 0007 decide the provider process.
+  Protocol rules every provider follows:
 
-  Rules that every provider follows:
-
-    * A steer is taken at most once. The session takes a steer at the first
-      `{:user_message, steer_id}` event for it, and drops an id that is
-      not a sent steer of the turn, or is taken already.
-    * A tool call or a tool request with an empty id fails the turn: a
-      result names its call by the id.
-    * When its wire protocol reports it, a provider gives the stop reason
-      `:max_tokens` or `:refused`; `Helyx.Provider.Codex` reports neither.
-    * The arguments of a tool call or a Helyx tool request are a map; other
-      arguments fail the turn, and the error holds `%{}` in place of raw
-      text (`docs/features/rejected-tool-call.md`).
-    * A provider that keeps its own history answers `{:compact, ...}` with
-      `:ok` and gives `{:compaction, tokens_before, tokens_after}`; one that
-      keeps no history answers `:unsupported`
-      (`docs/features/harness-compaction.md`).
-    * A provider that asks for a decision on a call of its own tools gives
-      `{:approval, approval_id, call_id}`: `approval_id` is its own id of
-      the request, 1 to 256 bytes of valid UTF-8, unique among its pending
-      requests of the turn; `call_id` names an open call of the turn that
-      it runs itself. The session answers each request at most once, with
-      `{:approval, turn_id, approval_id, :allow | {:deny, reason}}`, and
-      answers every request of a provider process that it did not stop
-      (ADR 0013 §4, `docs/features/hooks.md`, "Harness approvals").
+    * A steer is taken at most once. The session accepts it on the first
+      `{:user_message, steer_id}` event and drops unknown or duplicate ids.
+    * A tool call or tool request with an empty id fails the turn.
+    * Providers report `:max_tokens` or `:refused` stop reasons when their wire
+      protocol exposes them (`Helyx.Provider.Codex` reports neither).
+    * Tool call and tool request arguments must be maps; non-map arguments fail
+      the turn and redact raw text to `%{}` in the error.
+    * Stateful providers answer `{:compact, ...}` with `:ok` and emit
+      `{:compaction, tokens_before, tokens_after}`; stateless providers answer
+      `:unsupported`.
+    * Providers requesting approval for native tool calls emit
+      `{:approval, approval_id, call_id}` where `approval_id` is 1..256 bytes of
+      valid UTF-8 unique among pending turn requests and `call_id` names an open
+      native call. The session answers each request at most once with
+      `{:approval, turn_id, approval_id, :allow | {:deny, reason}}` unless the
+      provider process is stopped first.
   """
 
   @type stop_reason :: Helyx.Message.stop_reason()

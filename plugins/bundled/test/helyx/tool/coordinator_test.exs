@@ -30,7 +30,7 @@ defmodule Helyx.Tool.CoordinatorTest.NativeReader do
 end
 
 defmodule Helyx.Tool.CoordinatorTest do
-  # The coordinator tools over a Hub (`docs/features/coordinator.md`).
+  # The coordinator tools over a Hub.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, wait_until: 1]

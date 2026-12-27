@@ -6,7 +6,7 @@ import type { Product } from "./shell/regions";
 import { Shell } from "./shell/Shell";
 
 const NO_PRODUCTS: Product[] = [];
-/** Early launch window during which holding Shift enters offline Safe Mode (#1175). */
+/** Early launch window during which holding Shift enters offline Safe Mode. */
 const SHIFT_BOOT_WINDOW_MS = 1_200;
 /** Tracks bridges whose startup launch has been counted so StrictMode never double-counts. */
 const countedLaunches = new WeakSet<Bridge>();

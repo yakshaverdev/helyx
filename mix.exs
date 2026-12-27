@@ -363,7 +363,7 @@ defmodule Helyx.MixProject do
     end
   end
 
-  defp apply_file_rule("docs/features/wire-protocol.md", plan) do
+  defp apply_file_rule("docs/wire-protocol.md", plan) do
     plan
     |> add_test("plugins/bundled")
     |> add_compile(discovered_apps())

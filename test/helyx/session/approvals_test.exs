@@ -1,9 +1,7 @@
 defmodule Helyx.Session.ApprovalsTest do
-  # Harness approvals through the `before_tool` chain (ADR 0013 §4,
-  # docs/features/hooks.md, "Harness approvals"): a provider asks for a
-  # decision on a call of its own tools with `{:approval, approval_id,
-  # call_id}`, and the session answers with `{:approval, turn_id,
-  # approval_id, decision}`.
+  # Harness tool approvals through the `before_tool` hook chain: providers
+  # request `{:approval, approval_id, call_id}` and the session answers
+  # `{:approval, turn_id, approval_id, decision}`.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [of_type: 2, snapshot: 1, wait_ms: 0, wait_until: 1]
@@ -317,7 +315,7 @@ defmodule Helyx.Session.ApprovalsTest do
     assert reason =~ "the approval chain crashed"
   end
 
-  # docs/features/hooks.md, "The owner of a call id".
+  # Ownership of a call id between Helyx tools and native provider tools.
   describe "the owner of a call id" do
     defp setup_provider_owned(:pending, core, pid, turn_id) do
       blocking(core, self())

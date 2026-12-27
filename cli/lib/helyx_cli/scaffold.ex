@@ -1,6 +1,6 @@
 defmodule HelyxCLI.Scaffold do
   @moduledoc """
-  Generates a standalone, self-contained Helyx product repository (#933).
+  Generates a standalone, self-contained Helyx product repository.
 
   All input validation (app name, module collisions, platforms, plugins, target
   directory) runs before any file is written. Generated products use versioned

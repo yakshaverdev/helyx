@@ -19,10 +19,10 @@ import uniffi.helyx_client_ffi.pairingName
 import uniffi.helyx_client_ffi.verifyEd25519
 
 /**
- * Thin Expo module over the UniFFI `Tunnel` of `clients/rust/ffi` (ADR 0018,
- * ADR 0019): one transport tunnel at a time, raw JSON-encoded `TunnelEvent`s
- * delivered via `onEvent`, and paired credentials stored in
- * EncryptedSharedPreferences backed by the Android Keystore.
+ * Thin Expo module over the UniFFI `Tunnel` in `clients/rust/ffi`: owns one
+ * transport tunnel at a time, forwards JSON-encoded `TunnelEvent`s via
+ * `onEvent`, and stores paired credentials in EncryptedSharedPreferences
+ * backed by the Android Keystore.
  */
 class HelyxFfiModule : Module() {
   private val lock = Any()

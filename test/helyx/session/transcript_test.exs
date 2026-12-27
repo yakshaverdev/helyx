@@ -4,7 +4,7 @@ defmodule Helyx.Session.TranscriptTest do
   alias Helyx.Message
   alias Helyx.Session.Transcript
 
-  # The session stopped while the call ran (docs/features/interrupted-calls.md).
+  # The session stopped while the call ran.
   @interrupted "The session stopped while this tool call ran, and its result was lost. " <>
                  "The call may have run in full, in part, or not at all. " <>
                  "Check its effects before you repeat it."
@@ -89,7 +89,7 @@ defmodule Helyx.Session.TranscriptTest do
       assert Transcript.open_calls(repaired) == [], "#{label}: open calls remain"
     end
 
-    # A call id that repeats in one message gets one derived id for each place (#649).
+    # A call id that repeats in one message gets one derived id for each place.
     repeated = [%{assistant([call("a"), call("b"), call("a")]) | id: "Xy"}, result("a")]
 
     assert [_assistant, _result, %Message{id: "Xy:1"}, %Message{id: "Xy:2"}] =
@@ -205,7 +205,7 @@ defmodule Helyx.Session.TranscriptTest do
   # replies with no tool call are generated too. ExUnit seeds `:rand` per
   # test, so `mix test --seed` repeats a failure. A call of the last
   # assistant message with no result in the file gets an interrupted
-  # result at the repair, so no id resumes (#584).
+  # result at the repair, so no id resumes.
   test "resumable/3 on random transcripts matches the label's place in the file" do
     for _round <- 1..2000 do
       file = for _ <- 1..Enum.random(0..12)//1, do: random_message()
@@ -254,7 +254,7 @@ defmodule Helyx.Session.TranscriptTest do
   end
 
   # A call of the last assistant message of the file has no result in the
-  # results right after it: more calls than results of one id (#584).
+  # results right after it: more calls than results of one id.
   defp open_call?(file) do
     {after_last, [%Message{content: calls} | _]} =
       file |> Enum.reverse() |> Enum.split_while(&(not match?(%Message{role: :assistant}, &1)))

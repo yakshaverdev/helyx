@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.QuestionTest do
   # The question tool: argument bounds, ask/answer round-trip, no-client fallback,
-  # and invalid client answers (docs/features/question-tool.md).
+  # and invalid client answers.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]

@@ -1,5 +1,5 @@
 // Calm inline error surface replacing silent empty fallbacks when a product
-// screen, card, or contribution throws (#1175).
+// screen, card, or contribution throws.
 
 export interface FailedPartCardProps {
   /** Optional human name of the broken part, e.g. `"People"` or `"Changes"`. */

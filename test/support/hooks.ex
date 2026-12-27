@@ -1,6 +1,6 @@
 defmodule Helyx.Test.Hook do
   @moduledoc false
-  # Test hook plugins (docs/features/hooks.md). Each one runs the function
+  # Test hook plugins. Each one runs the function
   # that a test set for its point and its Core (`script/3`), with the call
   # input, and sends `{:hook, module, point, input}` to the process
   # registered as `<core>.Test` first. A point with no function allows,
@@ -234,7 +234,7 @@ end
 
 defmodule Helyx.Test.Hook.SettleA do
   @moduledoc false
-  # A hook on `before_settle` only (docs/features/before-settle.md).
+  # A hook on `before_settle` only.
   use Helyx.Test.Hook, points: [:before_settle]
 end
 

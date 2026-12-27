@@ -1,6 +1,6 @@
 //! The state file of a paired client: the mode of the file and its folder,
 //! the checks of a read, and the write that never replaces a state without a
-//! new pairing (`docs/features/client-kit.md`, "A remote server").
+//! new pairing.
 
 use helyx_client_core::key::Key;
 use helyx_client_net as net;

@@ -1,5 +1,5 @@
 defmodule Helyx.Provider.Codex.ModesTest do
-  # The permission and interaction modes (docs/features/harness-modes.md).
+  # The permission and interaction modes.
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake

@@ -1,4 +1,4 @@
-// Schema value checks for wire protocol 1 (`docs/features/wire-protocol.md`).
+// Schema value checks for wire protocol 1.
 // Every violation throws `ProtocolBreakError`.
 
 import { MAX_ID_BYTES, MAX_UI_BLOCK_BYTES, utf8ByteLength } from "./bounds";

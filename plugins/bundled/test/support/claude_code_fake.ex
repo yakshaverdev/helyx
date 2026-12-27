@@ -1,16 +1,11 @@
 defmodule Helyx.Test.ClaudeCodeFake do
-  # A fake `claude` in `bin` reads stream-json lines, as the long-lived
-  # program does, and answers in the shapes that
-  # `docs/research/claude-code-stream-json.md` records. Program N saves its
-  # arguments to `args.N` and each input line to `stdin.N`. It runs
-  # For the K-th user line that starts a query it runs
-  # `turn.N.K`, for the Q-th `shouldQuery: false` line `quiet.N.Q` (by
-  # default it writes `out.quiet`: an `init` and the replay result), for
-  # a control request `ctl.N`, for a control response `resp.N`, and at the
-  # end of input `eof.N`. In their output `@U@` is the `uuid` and `@R@` the
-  # `request_id` of the line read. The dispatcher of `test_helper.exs` runs
-  # it from `bin` next to the session's working directory, so no test
-  # changes PATH. The tests that do are in `Helyx.HarnessIO.PathTest`.
+  # Fake `claude` executable speaking stream-json lines.
+  # Run N writes argv to `args.N` and stdin lines to `stdin.N`. Runs `turn.N.K`
+  # for the K-th querying user line, `quiet.N.Q` (default `out.quiet`) for
+  # `shouldQuery: false`, `ctl.N` for control requests, `resp.N` for control
+  # responses, and `eof.N` on EOF (`@U@` = `uuid`, `@R@` = `request_id`).
+  # Dispatched from `bin` next to the session cwd so tests never mutate PATH
+  # (PATH tests live in `Helyx.HarnessIO.PathTest`).
   @moduledoc false
 
   import ExUnit.Callbacks, only: [start_supervised!: 1]

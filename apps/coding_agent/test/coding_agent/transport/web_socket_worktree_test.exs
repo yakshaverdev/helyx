@@ -1,6 +1,5 @@
 defmodule CodingAgent.WebSocketWorktreeTest do
-  # The worktree params of `start`, `worktrees.*`, and `git.*` ops
-  # (`docs/features/worktree-sessions.md`).
+  # Exercises worktree params on `start`, `worktrees.*`, and `git.*` ops.
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir

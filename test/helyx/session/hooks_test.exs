@@ -1,6 +1,6 @@
 defmodule Helyx.Session.HooksTest do
   # The chain of `before_tool` and `after_tool` hooks around a Helyx tool
-  # call (ADR 0013, docs/features/hooks.md).
+  # call.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2, snapshot: 1]

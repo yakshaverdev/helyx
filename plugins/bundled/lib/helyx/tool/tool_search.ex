@@ -1,15 +1,12 @@
 defmodule Helyx.Tool.ToolSearch do
   @moduledoc """
-  `tool_search`: finds the deferred tools of the session's tool sources, such
-  as the tools of MCP servers, and activates the matches, so the next model
-  call can call them (`Helyx.Tool.deferred/2`, `Helyx.Tool.activate/1`).
+  Searches deferred tools from session tool sources (such as MCP servers) and
+  activates the matches for subsequent model calls (`Helyx.Tool.deferred/2`,
+  `Helyx.Tool.activate/1`).
 
-  It ranks the deferred entries of the ready groups by BM25 over the words of
-  the name, the description, and the parameter names and descriptions; an
-  entry whose name is a word of the query ranks first. With no match while a
-  group is starting or a source is pending, it waits for each change and
-  ranks again, at most 30,000 ms from its first look. See
-  `docs/features/mcp-client.md`.
+  Ranks deferred entries from ready groups by BM25 over names, descriptions,
+  and parameter schemas, prioritizing exact name matches. If nothing matches
+  while a group or source is still starting, waits for updates up to 30 s.
   """
 
   @behaviour Helyx.Tool

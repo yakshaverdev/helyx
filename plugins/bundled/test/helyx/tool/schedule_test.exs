@@ -1,5 +1,5 @@
 defmodule Helyx.Tool.ScheduleTest do
-  # Schedule tools over a Hub (`docs/features/coordinator.md`).
+  # Schedule tools over a Hub.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

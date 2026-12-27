@@ -1,12 +1,10 @@
-// The six named regions of the shell (`DESIGN.md`, `CONTEXT.md`). A product
+// The six named regions of the shell (`DESIGN.md`). A product
 // fills a region with contributions, and the shell draws each one. A region
 // with no contribution draws nothing. A contribution that fails draws
 // nothing, and the shell goes on.
-//
 // A contribution is data first. Only a Stage view and an Inspector detail
 // can carry a component of the product.
-//
-// Version 2 (`docs/features/helyx-desktop-v2-design.md`) adds places inside
+// Version 2 adds places inside
 // the six regions, and no region: a pick can share the chip of a second pick,
 // a mode can show as a segmented control or in the foot of the model popover,
 // an Inspector summary can carry the body of its card, an Inspector
@@ -28,7 +26,7 @@ export type Region = (typeof REGIONS)[number];
 /** Layout workspace of the shell: `"canvas"` (blank/screens-first default) or `"threads"` (opt-in thread inbox). */
 export type WorkspaceMode = "canvas" | "threads";
 
-/** A top-level full-window screen contributed by a product (#1175). */
+/** A top-level full-window screen contributed by a product. */
 export interface ScreenContribution {
   id: string;
   title: string;

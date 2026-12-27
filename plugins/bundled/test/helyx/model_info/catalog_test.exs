@@ -10,7 +10,7 @@ defmodule Helyx.ModelInfo.CatalogTest do
 
   @max_bytes 16 * 1024 * 1024
   @day_s 86_400
-  # Margin for both "no fetch occurs" and the fetch deadline (#709).
+  # Margin for both "no fetch occurs" and the fetch deadline.
   @load_ms 300
   @model "gpt-test"
   @prices %{"input" => 2, "output" => 10.0, "cache_read" => 0.5}

@@ -1,5 +1,5 @@
 // Conformance test suite running all four wire protocol 1 fixtures from
-// `test/fixtures/wire/` against `clients/shared/wire/` (ADR 0019 §3).
+// `test/fixtures/wire/` against `clients/shared/wire/`.
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";

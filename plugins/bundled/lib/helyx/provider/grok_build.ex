@@ -1,6 +1,6 @@
 defmodule Helyx.Provider.GrokBuild do
   @moduledoc """
-  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
+  A connected harness control-plane adapter that drives
   the Grok Build CLI as an Agent Client Protocol (ACP v1) agent:
   `grok agent stdio`, JSON-RPC lines on stdio. The model ref is
   `grok-build/<model>`; the `:program` option names the executable (default

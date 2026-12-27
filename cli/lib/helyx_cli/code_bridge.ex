@@ -1,7 +1,7 @@
 defmodule HelyxCLI.CodeBridge do
   @moduledoc """
   Migration bridge between standalone `helyx_cli` (owner of `helyx`) and Helyx
-  Code's dedicated launcher `helyx-code-cli` (#933).
+  Code's dedicated launcher `helyx-code-cli`.
 
   Preserves existing Code invocations (`helyx code`, `helyx --app code`,
   `serve`, `pair`, `-p`, `--list`, `--new`, directory arguments, and bare
@@ -217,7 +217,7 @@ defmodule HelyxCLI.CodeBridge do
     end)
 
     # Swap out default :erl_signal_handler so SIGTERM/SIGHUP do not trigger
-    # immediate init:stop() before the child finishes shutting down.
+    # immediate init:stop before the child finishes shutting down.
     case :gen_event.swap_handler(
            :erl_signal_server,
            {:erl_signal_handler, :swap},

@@ -103,7 +103,7 @@ defmodule Helyx.Provider.ClaudeCode.ReplayTest do
 
     # Programs 3..6: only an exact 0 ends the turn; a positive count keeps it open.
     # The delta and the result in one write, so in one read; the delta
-    # goes out before the stop (#457).
+    # goes out before the stop.
     base = JSON.decode!(result("ok"))
 
     for {count, n} <- Enum.with_index([:missing, nil, "0", 0.0], 3) do

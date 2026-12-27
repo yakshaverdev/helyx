@@ -1,5 +1,5 @@
 defmodule Helyx.Transport.WebSocket.WireTest do
-  # Wire encoding of UI blocks and snapshots (docs/features/wire-protocol.md).
+  # Wire encoding of UI blocks and snapshots.
   use ExUnit.Case, async: true
 
   alias Helyx.{Event, Message, UIBlock}
@@ -55,7 +55,7 @@ defmodule Helyx.Transport.WebSocket.WireTest do
     refute Map.has_key?(Wire.value(result), "ui_blocks")
     refute Map.has_key?(Wire.value(Message.user("hi", %{kind: :user, id: nil})), "ui_blocks")
 
-    # Core refuses 101-digit integers (ADR 0011 §2); Wire writes values verbatim.
+    # Core refuses 101-digit integers; Wire writes values verbatim.
     big = Integer.pow(10, 100)
     block = %{"kind" => "progress", "text" => "t", "n" => big}
     assert UIBlock.check(block) == :error

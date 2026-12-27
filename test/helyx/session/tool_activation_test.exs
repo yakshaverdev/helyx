@@ -1,7 +1,7 @@
 defmodule Helyx.Session.ToolActivationTest do
   # Deferred tools and their activation: `Helyx.Tool.deferred/2`,
   # `activate/1`, the caps of the activated list, the `tools_change` entry
-  # and event, and the resume (docs/features/mcp-client.md, slice 3).
+  # and event, and the resume.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

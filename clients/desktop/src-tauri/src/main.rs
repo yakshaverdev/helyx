@@ -1,5 +1,5 @@
 //! Helyx Desktop, the Tauri v2 desktop shell over the thin Rust transport tunnel
-//! (ADR 0017, ADR 0019). Rust owns TLS/SPKI pinning, Ed25519/token handshake,
+//!. Rust owns TLS/SPKI pinning, Ed25519/token handshake,
 //! local server discovery, paired server storage, native menus, and OS file
 //! helpers; `clients/shared/wire/` owns wire protocol state and operations.
 

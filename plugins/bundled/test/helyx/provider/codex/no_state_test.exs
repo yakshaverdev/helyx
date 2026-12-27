@@ -1,6 +1,5 @@
 defmodule Helyx.Provider.Codex.NoStateTest do
-  # A harness session with no stored state, `persist: false`
-  # (docs/features/harness-no-state.md).
+  # Stateless harness sessions (`persist: false`).
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake

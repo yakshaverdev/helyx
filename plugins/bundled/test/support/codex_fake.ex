@@ -1,13 +1,10 @@
 defmodule Helyx.Test.CodexFake do
-  # A fake `codex` in `bin` speaks the JSON-RPC lines of `codex app-server`
-  # in the shapes that `docs/research/codex-app-server.md` records. Run N
-  # saves its arguments to `args.N` and each line it reads to `stdin.N`;
-  # for the K-th request or notification of method M it runs `on.N.M.K`,
-  # or else `on.N.M` (M with `/` as `_`), which prints the canned answer;
-  # `out` prints a file with the id "@" set to the request's id.
-  # At the end of its input it runs `eof.N`, if any, and exits. The
-  # dispatcher of `test_helper.exs` runs it from `bin` next to the
-  # session's working directory, so no test changes PATH. The tests that do are in `Helyx.HarnessIO.PathTest`.
+  # Fake `codex` executable speaking `codex app-server` JSON-RPC lines.
+  # Run N writes argv to `args.N` and stdin lines to `stdin.N`. For the K-th
+  # request/notification of method M, it runs `on.N.M.K` or `on.N.M` (`/` as `_`),
+  # where `out` substitutes `"@"` with the request id, and runs `eof.N` on EOF.
+  # Dispatched from `bin` next to the session cwd so tests never mutate PATH
+  # (PATH tests live in `Helyx.HarnessIO.PathTest`).
   @moduledoc false
 
   import ExUnit.Assertions

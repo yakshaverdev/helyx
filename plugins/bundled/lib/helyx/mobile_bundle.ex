@@ -1,6 +1,6 @@
 defmodule Helyx.MobileBundle do
   @moduledoc """
-  Signed JS bundles of the mobile app over the wire (ADR 0015 §8, ADR 0018).
+  Signed JS bundles of the mobile app over the wire.
 
   One server owns one directory: an Ed25519 signing key (`signing.key`, mode
   `0600`, made on the first start), the bundles (`bundles/<version>.js`), and

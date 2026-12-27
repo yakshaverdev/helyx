@@ -1,7 +1,7 @@
 defmodule Helyx.Tool.Product do
   @moduledoc """
   Product lifecycle and self-guidance tool connecting the embedded agent to
-  `Helyx.ProductSupervisor` (#1169) and versioned Helyx guides (#1009).
+  `Helyx.ProductSupervisor` and versioned Helyx guides.
 
   Reads its configuration from Core's `plugin_config:` key `:product_tool`
   (falling back to `Application.get_env(:helyx_plugins, :product_tool)`):

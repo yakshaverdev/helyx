@@ -1,6 +1,5 @@
 defmodule Helyx.Session.HistoryTest do
-  # The cut of a tail snapshot and of a history page
-  # (docs/features/session-snapshot.md, "Cut", #658).
+  # Tail snapshot and history page boundary cuts.
   use ExUnit.Case, async: true
 
   alias Helyx.Message

@@ -2,20 +2,17 @@ defmodule Helyx.Hook.Approval do
   @default_limit_ms 600_000
 
   @moduledoc """
-  The approval gate: a hook plugin on `before_tool` that allows, denies,
-  or asks the user about each tool call by a rule of its config
-  (`docs/features/approval-gate.md`, ADR 0013 §7).
+  Approval gate hook on `before_tool` that allows, denies, or prompts the
+  user for each tool call according to its rules.
 
-  The config is `:approval_hook` (from Core's `plugin_config:`, falling back
-  to the `:helyx_plugins` application env): `rules`, a list of rules of
-  `tool`, `provider`, and `action`; `default`; and `limit_ms`. Of the rules
-  that match, a deny wins over an ask, and an ask over an allow. A config of
-  another shape is a failed hook: the call is denied. `:ask` asks the clients
-  with `Helyx.Hook.ask/1` and an `approval` UI block
-  (`docs/features/ui-blocks.md`), its texts cut at #{Helyx.ApprovalPrompt.max_name_bytes()} and
-  #{Helyx.ApprovalPrompt.max_arguments_bytes()} bytes; any answer but `%{"decision" => "allow"}`
-  denies the call, and with no client that can answer the call is denied at
-  once.
+  Configured via `:approval_hook` (from Core's `plugin_config:`, falling back
+  to the `:helyx_plugins` application env) with `rules` (`tool`, `provider`,
+  `action`), `default`, and `limit_ms`. Among matching rules, `:deny` beats
+  `:ask`, and `:ask` beats `:allow`; an invalid config denies the call.
+  `:ask` prompts clients via `Helyx.Hook.ask/1` with an `approval` UI block
+  whose texts are capped at #{Helyx.ApprovalPrompt.max_name_bytes()} and
+  #{Helyx.ApprovalPrompt.max_arguments_bytes()} bytes; any answer other than
+  `%{"decision" => "allow"}` (or no attached client) denies the call.
   """
 
   @behaviour Helyx.Hook

@@ -1,4 +1,4 @@
-// Wire protocol 1 data shapes and tunnel contract (ADR 0019).
+// Wire protocol 1 data shapes and tunnel contract.
 // Pure TypeScript with zero external package imports.
 
 export type JsonValue =
@@ -21,7 +21,7 @@ export type TunnelStatus =
   | { kind: "error"; reason: string; log_path?: string | null };
 
 /**
- * Single ordered event stream from the native tunnel (ADR 0019 §2).
+ * Single ordered event stream from the native tunnel.
  * Every event carries a monotonic connection `epoch` so status transitions
  * and inbound frame batches can never reorder across async bridges.
  */

@@ -1,15 +1,13 @@
 defmodule Helyx.Session.Totals do
   @moduledoc """
-  The usage totals of a session and its context state, as the snapshot
-  carries them (`docs/features/session-snapshot.md`, "State fields") and a
-  client adds each later message to them (`docs/features/usage-and-limits.md`,
-  "The footer").
+  Session usage totals and context state carried in snapshots and updated
+  incrementally by clients as messages arrive.
 
-  The four token sums count every usage that is not nil. `cost` is the sum
-  of the known costs, nil when no cost is known; `unknown` is set by a usage
-  with `cost: nil`, and `list` by a known cost that is a list price. The
-  context state is the estimate of `context/2` from the last usage whose
-  `context_tokens` is an integer, nil before one.
+  The four token sums accumulate every non-nil usage. `cost` sums known costs
+  (`nil` when none are known); `unknown` is set when any usage has `cost: nil`,
+  and `list` when any known cost is a list price. The context state tracks the
+  estimate from the last usage with an integer `context_tokens` (`nil` before
+  one).
   """
 
   alias Helyx.Message

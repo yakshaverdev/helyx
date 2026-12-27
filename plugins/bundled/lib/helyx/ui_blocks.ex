@@ -1,7 +1,7 @@
 defmodule Helyx.UIBlocks do
   @moduledoc """
   Constructors for the UI blocks of the kinds `plan`, `diagram`, `media`,
-  `html`, and `secret` (`docs/features/ui-blocks.md`). Each returns a flat block with its
+  `html`, and `secret`. Each returns a flat block with its
   fallback `text`; an optional field that is `nil` is left out. Core checks
   the block where it enters (`Helyx.UIBlock.check/1`) and cuts one over the
   bound.

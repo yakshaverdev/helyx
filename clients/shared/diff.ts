@@ -1,5 +1,4 @@
-// Unified diff text as files, hunks, and numbered lines. This is text
-// parsing only: it knows the format, and nothing of where the text is from.
+// Pure unified diff parser and wire `diff` block normalizer.
 
 export interface DiffLine {
   kind: "context" | "added" | "removed";
@@ -117,11 +116,10 @@ function isNonNegInt(value: unknown): value is number {
 
 /**
  * Decodes wire `diff` UI block hunks (`Helyx.Diff` signed string lines `"+..."`,
- * `"-..."`, `" ..."`, or already-decoded `DiffLine` objects with an explicit
+ * `"-..."`, `"..."`, or already-decoded `DiffLine` objects with an explicit
  * `header`) into numbered rows with `@@` headers. Rejects malformed hunks or
  * blocks exceeding `maxLines` (default `MAX_WIRE_DIFF_LINES`, 2,000), returning
- * empty `hunks` so the caller falls back to `block.text` per
- * `docs/features/ui-blocks.md`.
+ * empty `hunks` so the caller falls back to `block.text`.
  */
 export function decodeWireDiffHunks(
   rawHunks: unknown,

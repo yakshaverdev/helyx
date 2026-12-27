@@ -1,5 +1,5 @@
 defmodule Helyx.Tool.Write do
-  @moduledoc "Writes a file, creating parent directories. An existing regular file is replaced; another type of file is an error. The result carries a `diff` UI block against the old file (`docs/features/diff-blocks.md`)."
+  @moduledoc "Writes a file, creating parent directories. An existing regular file is replaced; another type of file is an error. The result carries a `diff` UI block against the old file."
 
   @behaviour Helyx.Tool
 

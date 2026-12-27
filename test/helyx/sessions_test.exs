@@ -1,5 +1,5 @@
 defmodule Helyx.SessionsTest do
-  # The server-management API (#657, docs/features/server-management.md).
+  # The server-management API.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -90,7 +90,7 @@ defmodule Helyx.SessionsTest do
       assert Session.pid(session) == pid
       assert [%Live{}] = Sessions.list_live(core)
 
-      # Both `Sessions.resume/2` and `Session.resume/2` (#758) restore the header cwd.
+      # Both `Sessions.resume/2` and `Session.resume/2` restore the header cwd.
       for {label, resume_fn} <- [
             {"Sessions.resume", fn -> Sessions.resume(core, id: id) end},
             {"Session.resume", fn -> Session.resume(core, sessions_dir: dir, id: id) end}
@@ -138,7 +138,7 @@ defmodule Helyx.SessionsTest do
       assert_receive {:started, ^second, {:error, :boom}}
     end
 
-    # The deadline of the open races the second start (#716), so the test kills the open.
+    # The deadline of the open races the second start, so the test kills the open.
     test "both get :open_timeout when the open is killed", %{core: core} do
       {first, pid, second} = held_pair(core)
       Process.exit(pid, :kill)

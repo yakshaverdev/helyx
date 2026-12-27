@@ -1,7 +1,6 @@
 defmodule Helyx.Session.CompactionTest do
-  # The compaction of the provider's own history
-  # (docs/features/harness-compaction.md), through the session with the
-  # fake connected provider and a provider of `Helyx.Provider.Loop`.
+  # Provider-managed history compaction via the fake connected provider and
+  # `Helyx.Provider.Loop`.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

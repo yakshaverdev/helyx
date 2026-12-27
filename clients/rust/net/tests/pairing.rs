@@ -1,6 +1,6 @@
 //! The pairing of a client over TLS with the pin, the paired connection, the
 //! refusals, and the deadline of a TLS connection
-//! (`docs/features/client-kit.md`, "A remote server").
+//!.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

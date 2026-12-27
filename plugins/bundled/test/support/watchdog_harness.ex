@@ -1,9 +1,8 @@
 defmodule Helyx.Test.WatchdogHarness do
   @moduledoc false
-  # A connected provider (ADR 0007) whose program is `sleep` under the
-  # watchdog, for the stop path end to end (#199). The program writes its
+  # A connected provider whose program is `sleep` under the
+  # watchdog, for the stop path end to end. The program writes its
   # pid, which is also its group, to `pid_path(session_id)`. Models:
-  #
   #   "block"  the turn callback blocks, so the armed kill stops the harness
   #   "flood"  the turn writes twice the watchdog stdin cap to the program,
   #            which never reads its stdin

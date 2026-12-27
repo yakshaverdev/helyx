@@ -1,5 +1,5 @@
 // Shared declarative plugin configuration schema and secret-safety helpers
-// used by both Desktop and Mobile settings UIs (#1175). Pure TypeScript with
+// used by both Desktop and Mobile settings UIs. Pure TypeScript with
 // zero platform dependencies.
 
 export const PLUGIN_FIELD_TYPES = [

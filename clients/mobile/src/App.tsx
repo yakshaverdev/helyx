@@ -217,7 +217,7 @@ function Root({ ready }: { ready: boolean }) {
   }, [connected, store, state.server, ota?.boot.safeMode]);
 
   // A `helyx://pair?link=` link asks for confirmation before pairing; a `helyx://thread/<id>` link opens the thread.
-  // Wait until `store.boot()` finishes so we know whether we are replacing an existing server.
+  // Wait until `store.boot` finishes so we know whether we are replacing an existing server.
   const url = Linking.useURL();
   const lastPairUrl = useRef<string | null>(null);
   useEffect(() => {
@@ -265,7 +265,7 @@ function Root({ ready }: { ready: boolean }) {
     );
   }
 
-  // Safe mode always keeps the thread stack so "Ask to fix" repair chat works (ADR 0015).
+  // Safe mode always keeps the thread stack so "Ask to fix" repair chat works.
   const isThreads = Boolean(ota?.boot.safeMode) || workspaceOf(products) === "threads";
 
   return (

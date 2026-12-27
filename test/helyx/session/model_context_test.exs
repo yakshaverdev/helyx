@@ -1,7 +1,7 @@
 defmodule Helyx.Session.ModelContextTest do
   # The start option `:model_context`: a session picks one of the
   # ModelContext plugins of its Core, the first by default, and a resume
-  # gets the first (docs/features/session-model-context.md).
+  # gets the first.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

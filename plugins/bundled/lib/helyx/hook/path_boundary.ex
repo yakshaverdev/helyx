@@ -4,7 +4,7 @@ defmodule Helyx.Hook.PathBoundary do
   @default_path_keys ["path", "file_path", "filePath", "notebook_path", "workdir"]
 
   @moduledoc """
-  Per-session path-boundary hook on `before_tool` (#1170).
+  Per-session path-boundary hook on `before_tool`.
 
   Prevents tool calls with absolute paths, `..` traversal, or symlinks from
   silently operating outside the session's working folder (or a configured

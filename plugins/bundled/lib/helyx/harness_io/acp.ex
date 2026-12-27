@@ -1,10 +1,9 @@
 defmodule Helyx.HarnessIO.ACP do
   @moduledoc false
   # The Agent Client Protocol (ACP v1) shared by the ACP harness providers:
-  # JSON-RPC lines on stdio (`docs/research/agent-client-protocols.md`). A
+  # JSON-RPC lines on stdio. A
   # provider passes its `id`, default `program`, and `args` to `init/4` and
   # delegates `request/3` and `info/2` here.
-  #
   # `initialize` and `session/new` (or `session/load` of a stored id) run at
   # init; a turn is one `session/prompt`, its `session/update` notifications
   # stream the reply, and an interrupt is `session/cancel`. The permission

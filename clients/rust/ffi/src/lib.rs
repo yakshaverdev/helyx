@@ -1,5 +1,4 @@
-//! Thin UniFFI transport tunnel bindings for mobile hosts (ADR 0018, ADR 0019).
-//!
+//! Thin UniFFI transport tunnel bindings for mobile hosts.
 //! Owns TCP/TLS 1.3 + SPKI certificate pinning, Ed25519/token handshake,
 //! pairing persistence through `PairingStorage`, route failover, reconnect
 //! loop, watchdog deadlines, and bounded inbound frame batching. Delivers one
@@ -53,7 +52,7 @@ pub struct Route {
 #[uniffi::export(rust, foreign)]
 pub trait TunnelListener: Send + Sync {
     /// Delivers one JSON-encoded `TunnelEvent` (`status` or `frames`) in strict
-    /// connection order (ADR 0019 §2).
+    /// connection order.
     fn on_event(&self, event_json: String) -> Result<(), NetError>;
 }
 
@@ -66,7 +65,7 @@ pub trait PairingStorage: Send + Sync {
 }
 
 /// Thin transport tunnel for one server connection. Starts on construction and
-/// stops cleanly on `close()` or `Drop` (never joining self if dropped on the
+/// stops cleanly on `close` or `Drop` (never joining self if dropped on the
 /// tunnel thread).
 #[derive(uniffi::Object)]
 pub struct Tunnel {

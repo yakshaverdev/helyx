@@ -1,13 +1,11 @@
 defmodule Helyx.Tool.Edit do
   @moduledoc """
-  Replaces one occurrence of text in a file. The search text must appear
-  exactly once; zero or several matches is an error and the file is
-  untouched. With no exact match, the text is matched again after Unicode
-  NFKC, quote, dash, line end, and trailing space normalization; only the
-  matched range changes, and the new text takes the file's line ends. A BOM
-  is text, so an `old_text` that names it replaces it. See
-  `docs/features/fuzzy-edit.md`. The result carries a `diff` UI block of the
-  change, over the changed lines and their context (`docs/features/diff-blocks.md`).
+  Replaces a single occurrence of text in a file; zero or multiple matches
+  return an error and leave the file untouched. If no exact match exists,
+  retries after Unicode NFKC, quote, dash, line-ending, and trailing-space
+  normalization; only the matched range changes and `new_text` adopts the
+  file's line endings. A BOM is treated as ordinary text. Returns a `diff` UI
+  block covering the changed lines and context.
   """
 
   @behaviour Helyx.Tool

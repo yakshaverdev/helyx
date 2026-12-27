@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.TodoTest do
   # The todo tool: checklist text and UI block, argument bounds, and UI block
-  # size at the largest list (docs/features/todo-tool.md).
+  # size at the largest list.
   use ExUnit.Case, async: true
 
   alias Helyx.Tool.Todo

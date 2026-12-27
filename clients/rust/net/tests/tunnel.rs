@@ -1,4 +1,4 @@
-//! Unit and integration tests for `helyx_client_net::tunnel` (ADR 0019).
+//! Unit and integration tests for `helyx_client_net::tunnel`.
 
 use helyx_client_core::json::REQUEST_BYTES;
 use helyx_client_net::socket::Waits;
@@ -578,7 +578,7 @@ fn late_break_during_second_upgrade_source_errors_and_failed_pairing_save() {
     assert_eq!(thread_m.join().unwrap(), "late break after failed epoch 2");
     srv_m.join().unwrap();
 
-    // 2. Failing source() before first welcome emits retryable Error at epoch >= 1,
+    // 2. Failing source before first welcome emits retryable Error at epoch >= 1,
     // and Stop emits Closed at epoch >= 1 (visible to WireClient).
     let (tx_s, rx_s) = channel();
     let (h_s, t_s) = spawn_tunnel_with(

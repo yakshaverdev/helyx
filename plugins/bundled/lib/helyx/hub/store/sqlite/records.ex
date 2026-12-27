@@ -251,7 +251,7 @@ defmodule Helyx.Hub.Store.SQLite.Records do
 
   defp marks(ids), do: Enum.map_join(ids, ", ", fn _ -> "?" end)
 
-  # Ordered by `active_at DESC, session_id ASC` (`docs/features/live-records.md`).
+  # Ordered by `active_at DESC, session_id ASC`.
   # Walks `idx_sessions_updated` with a single-snapshot tie query at the page boundary
   # so neither query needs a temp B-tree sort.
   def owned(conn, limit) when is_reference(conn), do: do_owned(conn, limit)
