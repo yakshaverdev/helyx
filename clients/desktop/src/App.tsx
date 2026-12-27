@@ -39,12 +39,16 @@ class SafeMode extends Component<{ children: (safe: boolean) => ReactNode; safe:
       return (
         <div className="gate">
           <p className="gate-title">Helyx is resting. Your data is safe.</p>
-          <p className="gate-text">Quit the app and hold ⇧ while opening it again to start in recovery mode.</p>
+          <p className="gate-text">Choose Helyx → Restore / Safe Mode…, or quit and reopen the app to recover.</p>
         </div>
       );
     }
     return this.props.children(this.props.safe || failures > 0);
   }
+}
+
+function isEditableElement(el: Element | null): boolean {
+  return !!el && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el as HTMLElement).isContentEditable);
 }
 
 export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge; products?: Product[] } = {}) {
@@ -62,36 +66,18 @@ export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge
     }
   }, [bridge]);
   const [safe, setSafe] = useState(initialSafe);
+  const [openRecovery, setOpenRecovery] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
-  // Holding ⇧ during launch enters safe mode offline without needing a network or model.
-  useEffect(() => {
-    if (safe) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Shift" || e.shiftKey) {
-        try {
-          enterSafeMode(localStorage);
-        } catch {
-          // Storage unavailable: still enter safe mode for this session.
-        }
-        setSafe(true);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    const timer = setTimeout(() => window.removeEventListener("keydown", onKey), SHIFT_BOOT_WINDOW_MS);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [safe]);
-
-  const onEnterSafeMode = useCallback(() => {
+  const onEnterSafeMode = useCallback((showRecovery = false) => {
     try {
       enterSafeMode(localStorage);
     } catch {
       // Ignore storage errors.
     }
     setSafe(true);
+    setOpenRecovery(showRecovery);
+    setAttempt((n) => n + 1);
   }, []);
 
   const onLeaveSafeMode = useCallback(() => {
@@ -101,8 +87,61 @@ export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge
       // Ignore storage errors.
     }
     setSafe(false);
+    setOpenRecovery(false);
     setAttempt((n) => n + 1);
   }, []);
+
+  // Native "Helyx → Restore / Safe Mode…" lives on `App` so it works offline
+  // even when `Shell` is unmounted after repeated crashes.
+  useEffect(() => {
+    let live = true;
+    let off: (() => void) | null = null;
+    bridge
+      .onMenu((id) => {
+        if (id === "restore") onEnterSafeMode(true);
+      })
+      .then((unlisten) => {
+        if (live) off = unlisten;
+        else unlisten();
+      }, () => {});
+    return () => {
+      live = false;
+      off?.();
+    };
+  }, [bridge, onEnterSafeMode]);
+
+  // Pressing or releasing standalone Shift during launch enters safe mode offline
+  // (catching both Shift held before launch and Shift pressed at launch) without
+  // tripping on normal capital letters typed into an input.
+  useEffect(() => {
+    if (safe) return;
+    let sawOtherKey = false;
+    const onDown = (e: KeyboardEvent) => {
+      if (e.key !== "Shift") {
+        sawOtherKey = true;
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(document.activeElement)) {
+        onEnterSafeMode(true);
+      }
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === "Shift" && !sawOtherKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(document.activeElement)) {
+        onEnterSafeMode(true);
+      }
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    const timer = setTimeout(() => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    }, SHIFT_BOOT_WINDOW_MS);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+    };
+  }, [safe, onEnterSafeMode]);
 
   return (
     <SafeMode key={attempt} safe={safe}>
@@ -112,7 +151,8 @@ export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge
           bridge={bridge}
           products={bare ? NO_PRODUCTS : products}
           safeMode={bare}
-          onEnterSafeMode={onEnterSafeMode}
+          initialSettings={openRecovery ? "recovery" : null}
+          onEnterSafeMode={() => onEnterSafeMode(true)}
           onLeaveSafeMode={onLeaveSafeMode}
         />
       )}

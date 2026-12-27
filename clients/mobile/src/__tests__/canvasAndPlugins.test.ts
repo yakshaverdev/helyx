@@ -59,6 +59,9 @@ describe("mobile canvas shell and plugin config", () => {
       region: "us-east",
       debug: true,
     });
+    expect(stripSecrets(undefined, { api_key: "sk-1", auth_token: "t", region: "us-east" })).toEqual({
+      region: "us-east",
+    });
 
     const parsed = parsePluginDescriptors([
       {

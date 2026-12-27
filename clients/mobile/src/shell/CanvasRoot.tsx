@@ -16,7 +16,7 @@ import { partitionMobileScreens, screensOf, useProducts, type ShellContext } fro
 import { ErrorGuard } from "./FailedPartCard";
 import { Icon } from "./Icon";
 import { SettingsSheet } from "./SettingsSheet";
-import { Button, IconButton, Rule, Sheet, T } from "./ui";
+import { Button, IconButton, Rule, Sheet, T, ToastView } from "./ui";
 
 export { partitionMobileScreens };
 
@@ -68,7 +68,14 @@ export function CanvasRoot() {
           <ErrorGuard
             key={active.id}
             name={active.title}
-            onUndo={ota ? () => void ota.controller.rollBack() : undefined}
+            onUndo={
+              ota
+                ? () =>
+                    void ota.controller.rollBack().then((ok) => {
+                      if (!ok) store.showToast("Could not roll back. Check your connection and try again.");
+                    })
+                : undefined
+            }
             onFix={() => setSettingsOpen(true)}
           >
             <ScreenComp ctx={ctx} />
@@ -98,6 +105,7 @@ export function CanvasRoot() {
         >
           {tabs.map((screen) => {
             const selected = active?.id === screen.id;
+            const badge = screen.badge ? screen.badge(ctx) : null;
             return (
               <Pressable
                 key={screen.id}
@@ -108,7 +116,7 @@ export function CanvasRoot() {
               >
                 {screen.icon ? <Icon name={screen.icon} color={selected ? c.ink : c.ink3} /> : null}
                 <T variant="meta" tone={selected ? "ink" : "ink3"} numberOfLines={1}>
-                  {screen.title}
+                  {badge !== null && badge !== "" ? `${screen.title} (${badge})` : screen.title}
                 </T>
               </Pressable>
             );
@@ -150,6 +158,12 @@ export function CanvasRoot() {
       </Sheet>
 
       <SettingsSheet visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <ToastView
+        toast={state.toast}
+        onUndo={() => void store.undo()}
+        onDismiss={() => store.dismissToast()}
+        bottom={insets.bottom + (showTabs ? 68 : 16)}
+      />
     </View>
   );
 }

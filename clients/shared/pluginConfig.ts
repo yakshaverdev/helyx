@@ -80,6 +80,8 @@ export function isSecretField(field: Pick<PluginConfigField, "type">): boolean {
   return field.type === "secret";
 }
 
+const SECRET_KEY_RE = /(?:^|_)(?:secret|token|password|passwd|api_?key|private_?key)(?:$|_)/i;
+
 /**
  * Strips every field whose schema type is `"secret"` (and any key matching
  * secret naming conventions when no schema is supplied) so secrets are never
@@ -93,6 +95,7 @@ export function stripSecrets(
   const clean: Record<string, string | boolean> = {};
   for (const [key, value] of Object.entries(values)) {
     if (secretKeys.has(key)) continue;
+    if (!schema && SECRET_KEY_RE.test(key)) continue;
     clean[key] = value;
   }
   return clean;

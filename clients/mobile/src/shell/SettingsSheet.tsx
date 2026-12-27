@@ -4,7 +4,7 @@
 // or `Advanced` page.
 
 import Constants from "expo-constants";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { View } from "react-native";
 import pkg from "../../package.json";
 import { providerStates } from "../lib/models";
@@ -75,7 +75,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const providers = providerStates(state.snapshot.providers);
   const version = ota?.controller.currentVersion ?? Constants.expoConfig?.version ?? pkg.version;
   const ProductSettings = products.find((p) => p.Settings)?.Settings;
-  const declaredPlugins = pluginsOf(products);
+  const declaredPlugins = useMemo(() => pluginsOf(products), [products]);
   const isThreads = workspaceOf(products) === "threads";
   const threads = store.threads();
   const activeCount = threads.filter((t) => t.status === "running" || t.status === "waiting").length;
@@ -207,7 +207,11 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
         />
       </Group>
 
-      <MobilePluginSettings store={store} initialPlugins={declaredPlugins} />
+      <MobilePluginSettings
+        key={server ? `${server.kind}:${server.name}` : "none"}
+        store={store}
+        initialPlugins={declaredPlugins}
+      />
 
       <Group title="Recovery and updates">
         <SettingRow first title="Version" sentence={version} />

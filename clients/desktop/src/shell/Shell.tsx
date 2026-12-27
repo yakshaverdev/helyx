@@ -62,18 +62,18 @@ interface ShellProps {
   bridge: Bridge;
   /** The products that fill the regions. None: the bare shell. */
   products: Product[];
-  /** True when booted into Safe Mode (product layer paused, data safe). */
+  /** True when booted into Safe Mode (product layer paused, repair chat kept, data safe). */
   safeMode?: boolean;
+  /** Optional Settings page to open immediately (e.g. `"recovery"` after native Restore). */
+  initialSettings?: string | null;
   onEnterSafeMode?: () => void;
   onLeaveSafeMode?: () => void;
 }
 
 /** Waits for the first snapshot, then draws the frame. */
-export function Shell({ bridge, products, safeMode = false, onEnterSafeMode, onLeaveSafeMode }: ShellProps) {
+export function Shell({ bridge, products, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: ShellProps) {
   const [snapshot, setSnapshot] = useState<{ state: DesktopState; at: number } | null>(null);
   const menu = useRef<(id: MenuId) => void>(() => {});
-  const enterSafeRef = useRef(onEnterSafeMode);
-  enterSafeRef.current = onEnterSafeMode;
 
   useEffect(() => {
     let live = true;
@@ -98,13 +98,7 @@ export function Shell({ bridge, products, safeMode = false, onEnterSafeMode, onL
     };
     bridge.getSnapshot().then(take, () => {});
     watchState(false);
-    bridge
-      .onMenu((id) => {
-        // Native "Restore / Safe Mode…" must work offline even before the first snapshot arrives.
-        if (id === "restore" && enterSafeRef.current) enterSafeRef.current();
-        menu.current(id);
-      })
-      .then((off) => (live ? offs.push(off) : off()), () => {});
+    bridge.onMenu((id) => menu.current(id)).then((off) => (live ? offs.push(off) : off()), () => {});
     return () => {
       live = false;
       if (retry !== null) clearTimeout(retry);
@@ -120,6 +114,37 @@ export function Shell({ bridge, products, safeMode = false, onEnterSafeMode, onL
   }, [hasSnapshot, safeMode]);
 
   if (!snapshot) {
+    if (safeMode) {
+      const appName = products[0]?.name ?? SHELL_NAME;
+      return (
+        <div className="app" data-sb="0" data-right="0" data-workspace="threads">
+          <Titlebar inset={isMac && !bridge.preview} place={null} title="Recovery" signal={null} sidebarOpen={false} showSidebarToggle={false} inspector={null} />
+          <div className="safe-bar" role="status">
+            <span>{appName} is resting. Your data is safe.</span>
+            <div className="safe-bar-acts">
+              {onLeaveSafeMode && (
+                <button type="button" className="btn ink" onClick={onLeaveSafeMode}>
+                  Resume full app
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="body">
+            <main className="stage">
+              <div className="canvas-empty">
+                <BrandMark size={32} tone="brand" />
+                <h1>Recovery</h1>
+                <RecoveryPanel
+                  safeMode={true}
+                  onEnterSafeMode={() => onEnterSafeMode?.()}
+                  onLeaveSafeMode={() => onLeaveSafeMode?.()}
+                />
+              </div>
+            </main>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="app" data-sb="0">
         <header className="titlebar" data-tauri-drag-region />
@@ -137,6 +162,7 @@ export function Shell({ bridge, products, safeMode = false, onEnterSafeMode, onL
       menu={menu}
       onState={(state) => setSnapshot({ state, at: Date.now() })}
       safeMode={safeMode}
+      initialSettings={initialSettings}
       onEnterSafeMode={onEnterSafeMode}
       onLeaveSafeMode={onLeaveSafeMode}
     />
@@ -153,10 +179,11 @@ interface FrameProps extends ShellProps {
 }
 
 /** The frame of the app for one snapshot. `Shell` draws it. A test draws it to markup. */
-export function Frame({ bridge, products, state, receivedAt, menu, onState, safeMode = false, onEnterSafeMode, onLeaveSafeMode }: FrameProps) {
+export function Frame({ bridge, products, state, receivedAt, menu, onState, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: FrameProps) {
   const registry = useMemo(() => createRegistry(products), [products]);
   const boot = useMemo(() => (bridge.preview ? bootParams(window.location.hash) : {}), [bridge]);
-  const isThreads = registry.workspace === "threads";
+  // Safe Mode always keeps the built-in thread workspace so the user can repair the app (ADR 0015).
+  const isThreads = safeMode || registry.workspace === "threads";
 
   const [selected, setSelected] = useState<string | null>(boot.thread ?? null);
   const [stageView, setStageView] = useState<string | null>(null);
@@ -164,7 +191,9 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
   /** Null: the sidebar follows the width of the window. */
   const [sidebar, setSidebar] = useState<boolean | null>(null);
   const [palette, setPalette] = useState(boot.open === "palette");
-  const [settings, setSettings] = useState<string | null>(boot.open?.startsWith("settings") ? boot.open.split(":")[1] ?? "appearance" : null);
+  const [settings, setSettings] = useState<string | null>(
+    initialSettings ?? (boot.open?.startsWith("settings") ? boot.open.split(":")[1] ?? "appearance" : null),
+  );
   const [picker, setPicker] = useState(boot.open === "model");
   const [now, setNow] = useState(Date.now);
   const [, setProductRev] = useState(0);
@@ -448,7 +477,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
   );
 
   const footOf = useCallback(
-    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id}><TurnFootPart foot={foot} turn={turn} /></Guard>),
+    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id} silent><TurnFootPart foot={foot} turn={turn} /></Guard>),
     [inspector.feet],
   );
 
@@ -502,7 +531,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
   const openRecovery = () => setSettings("recovery");
 
   return (
-    <div className="app" data-sb={sidebarMode} data-right={hasRight ? "1" : "0"} data-workspace={registry.workspace}>
+    <div className="app" data-sb={sidebarMode} data-right={hasRight ? "1" : "0"} data-workspace={isThreads ? "threads" : "canvas"}>
       <Titlebar
         inset={isMac && !bridge.preview}
         place={isThreads && !openView ? project : null}
@@ -567,14 +596,14 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
             gate
           ) : !isThreads ? (
             ScreenComp && activeScreen ? (
-              <Guard key={activeScreen.id} name={activeScreen.title} onUndo={onEnterSafeMode} onFix={openRecovery}>
+              <Guard key={activeScreen.id} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
                 <ScreenComp api={api} />
               </Guard>
             ) : (
               <BlankCanvas name={appName} onSettings={() => setSettings("appearance")} />
             )
           ) : View ? (
-            <Guard name={openView!.title} onUndo={onEnterSafeMode} onFix={openRecovery}>
+            <Guard name={openView!.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
               <View api={api} />
             </Guard>
           ) : selected ? (
@@ -607,16 +636,12 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
           api={{ state, pref, setPref, run }}
           extras={{
             usage: <Usage session={sessionUse(state)} week={weekUse(state.threads, nowSeconds)} nameOf={(ref) => catalog.find((m) => m.ref === ref)?.name ?? unknownModel(ref).name} />,
-            plugins: <PluginSettings bridge={bridge} catalog={catalog} initialPlugins={registry.plugins} toast={toast} />,
+            plugins: <PluginSettings key={serverKey(state)} bridge={bridge} catalog={catalog} initialPlugins={registry.plugins} toast={toast} />,
             recovery: (
               <RecoveryPanel
                 safeMode={safeMode}
                 onEnterSafeMode={() => onEnterSafeMode?.()}
                 onLeaveSafeMode={() => onLeaveSafeMode?.()}
-                onRestore={() => {
-                  onEnterSafeMode?.();
-                  toast("Switched to Safe Mode. Your data is safe.");
-                }}
               />
             ),
             servers: (
@@ -632,7 +657,15 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
         />
       )}
       {palette && (
-        <Palette groups={commandGroups} threads={state.threads} projects={state.projects} search={bridge.searchSessions} onCommand={run} onOpenThread={openThread} onClose={() => setPalette(false)} />
+        <Palette
+          groups={commandGroups}
+          threads={isThreads ? state.threads : []}
+          projects={isThreads ? state.projects : []}
+          search={isThreads ? bridge.searchSessions : async () => []}
+          onCommand={run}
+          onOpenThread={openThread}
+          onClose={() => setPalette(false)}
+        />
       )}
       <Toasts toasts={toasts} onUndo={onToastUndo} />
     </div>

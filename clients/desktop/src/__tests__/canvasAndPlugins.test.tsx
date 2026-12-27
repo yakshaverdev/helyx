@@ -1,18 +1,21 @@
 // @vitest-environment happy-dom
 // Behavioral tests for #1175: progressive canvas navigation (0 / 1 / 2+ screens),
-// calm Guard failure card with retry, declarative Plugin Settings across all 8
-// typed config_schema fields + write-only secret handling, and offline Safe Mode.
+// calm Guard failure card with retry, silent invisible probe guards, declarative
+// Plugin Settings across all 8 typed config_schema fields + write-only secret
+// handling + honest unsupported/blur/account behavior, and offline Safe Mode.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PLUGIN_FIELD_TYPES,
+  stripSecrets,
   type PluginDescriptor,
   type RegistryPlugin,
 } from "../../../shared/pluginConfig";
 import { App } from "../App";
 import type { Bridge } from "../lib/bridge";
+import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 import { modelCatalog } from "../lib/models";
 import { leaveSafeMode } from "../lib/safeMode";
@@ -20,7 +23,7 @@ import type { MenuId } from "../lib/types";
 import { PluginSettings } from "../shell/PluginSettings";
 import type { Product } from "../shell/regions";
 import { Frame } from "../shell/Shell";
-import { NOW, state } from "./fixtures";
+import { NOW, state, thread } from "./fixtures";
 
 const CATALOG = modelCatalog([
   { id: "kestrel", name: "Kestrel", harness: true, available: true, models: ["large-4"] },
@@ -133,7 +136,7 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(host.querySelector(".my-screen")?.textContent).toBe("Today Screen");
   });
 
-  it("renders a calm FailedPartCard when a screen throws and recovers on Try again", async () => {
+  it("renders a calm FailedPartCard on screen throws while keeping invisible inspector probes silent", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     let shouldCrash = true;
@@ -169,21 +172,53 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
       expect(card).not.toBeNull();
       expect(card?.textContent).toContain("People stopped working.");
       expect(card?.textContent).toContain("Your data is safe.");
-      expect(card?.textContent).toContain("Undo last change");
-      expect(card?.textContent).toContain("Fix it");
+      expect(card?.textContent).toContain("Open safe mode");
+      expect(card?.textContent).not.toContain("Undo last change");
 
       shouldCrash = false;
       const retry = [...host.querySelectorAll<HTMLButtonElement>(".part-error button")].find((b) => b.textContent === "Try again")!;
       await act(async () => retry.click());
       expect(host.querySelector(".part-error")).toBeNull();
       expect(host.querySelector(".recovered")?.textContent).toBe("Back online");
+
+      // A failing invisible inspector probe must NOT render a stray card into `.app`.
+      window.location.hash = "#thread=s1";
+      const badProbe: Product = {
+        id: "bad_probe",
+        name: "Bad Probe",
+        workspace: "threads",
+        inspector: [
+          {
+            id: "broken",
+            label: "Broken",
+            icon: "file",
+            detail: () => null,
+            useSummary: () => {
+              throw new Error("probe crash");
+            },
+          },
+        ],
+      };
+      await act(async () => {
+        root.render(
+          <Frame
+            bridge={createMockBridge()}
+            products={[badProbe]}
+            state={state({ threads: [thread({ session: "s1", title: "One" })] })}
+            receivedAt={NOW * 1000}
+            menu={{ current: () => {} }}
+            onState={() => {}}
+          />,
+        );
+      });
+      expect(host.querySelector(".part-error")).toBeNull();
     } finally {
       errSpy.mockRestore();
       warnSpy.mockRestore();
     }
   });
 
-  it("renders all 8 config_schema field types, sends secrets only to plugins.set_secret, tests, removes with warning, and installs", async () => {
+  it("renders all 8 config_schema field types, isolates secrets, saves text on blur, confirms account, and handles unknown_op honestly", async () => {
     const ops: { op: string; params: Record<string, unknown> }[] = [];
     const base = createMockBridge();
     const bridge: Bridge = {
@@ -192,12 +227,14 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
         ops.push({ op, params });
         if (op === "plugins.list") return {};
         if (op === "plugins.test") return { ok: true, proof: "3 events today" };
+        if (op === "plugins.connect_account") return { account: "ada@example.com" };
         return { ok: true };
       }) as Bridge["invoke"],
     };
     const toasts: string[] = [];
 
     expect(new Set(FULL_SCHEMA_PLUGIN.configSchema!.map((f) => f.type))).toEqual(new Set(PLUGIN_FIELD_TYPES));
+    expect(stripSecrets(undefined, { api_key: "secret", region: "us-east" })).toEqual({ region: "us-east" });
 
     await act(async () => {
       root.render(
@@ -232,13 +269,32 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     });
     expect(secretInput.value).toBe("");
 
+    // Schedule input must NOT fire `plugins.configure` per keystroke — only on blur/Enter.
+    const schedInput = host.querySelector<HTMLInputElement>("#plg-calendar-sync_at")!;
+    const beforeCfgCount = ops.filter((c) => c.op === "plugins.configure").length;
+    await act(async () => {
+      setVal.call(schedInput, "Daily 09:00");
+      schedInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(ops.filter((c) => c.op === "plugins.configure").length).toBe(beforeCfgCount);
+    await act(async () => {
+      schedInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    });
+    expect(ops.filter((c) => c.op === "plugins.configure")).toHaveLength(beforeCfgCount + 1);
+
+    // Account connection calls `plugins.connect_account` and shows confirmed identity.
+    const acctBtn = host.querySelector<HTMLButtonElement>("#plg-calendar-account")!;
+    await act(async () => acctBtn.click());
+    expect(ops.some((c) => c.op === "plugins.connect_account")).toBe(true);
+    expect(acctBtn.textContent).toBe("Connected (ada@example.com)");
+
     // Toggle non-secret field: must NOT include `api_key` in `plugins.configure` values.
     const toggleBtn = host.querySelector<HTMLButtonElement>("#plg-calendar-include_declined")!;
     await act(async () => toggleBtn.click());
-    const cfgCall = ops.find((c) => c.op === "plugins.configure");
-    expect(cfgCall?.params).toEqual({
+    const lastCfg = ops.filter((c) => c.op === "plugins.configure").at(-1);
+    expect(lastCfg?.params).toEqual({
       id: "calendar",
-      values: { lookahead: "7d", sync_at: "Weekdays 08:00", include_declined: true },
+      values: { lookahead: "7d", sync_at: "Daily 09:00", account: "ada@example.com", include_declined: true },
     });
 
     // Advanced field hidden until "More options" is clicked.
@@ -273,14 +329,35 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     await act(async () => installBtn.click());
     expect(ops.some((c) => c.op === "plugins.install" && c.params.id === "voice")).toBe(true);
     expect(toasts).toContain("Installed Voice Notes");
+
+    // Older server returning `InvokeError("unknown_op", "unknown operation")` disables mutations honestly.
+    const oldBridge: Bridge = {
+      ...base,
+      invoke: vi.fn(async () => {
+        throw new InvokeError("unknown_op", "unknown operation");
+      }) as Bridge["invoke"],
+    };
+    await act(async () => {
+      root.render(
+        <PluginSettings
+          bridge={oldBridge}
+          catalog={CATALOG}
+          initialPlugins={[FULL_SCHEMA_PLUGIN]}
+          initialRegistry={REGISTRY}
+          toast={() => {}}
+        />,
+      );
+    });
+    expect(host.textContent).toContain("Plugin management is not available on this server.");
   });
 
-  it("enters offline Safe Mode via native restore menu even before snapshot arrives and resumes cleanly", async () => {
+  it("opens offline Recovery even with a pending snapshot, keeps repair chat in Safe Mode, and ignores normal Shift+A typing", async () => {
     let emitMenu: ((id: MenuId) => void) | null = null;
+    let resolveSnapshot: ((s: ReturnType<typeof state>) => void) | null = null;
     const base = createMockBridge();
     const bridge: Bridge = {
       ...base,
-      getSnapshot: vi.fn(async () => state()),
+      getSnapshot: vi.fn(() => new Promise<ReturnType<typeof state>>((r) => { resolveSnapshot = r; })),
       onState: vi.fn(async () => () => {}),
       onMenu: vi.fn(async (cb) => {
         emitMenu = cb;
@@ -296,20 +373,35 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     await act(async () => {
       root.render(<App bridge={bridge} products={[product]} />);
     });
-    expect(host.querySelector(".prod-home")?.textContent).toBe("Product Live");
 
-    // Native "Helyx -> Restore / Safe Mode..." pauses product layer calmly.
+    // Typing a capital letter during launch window must NOT trigger Safe Mode.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", shiftKey: true, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
+    });
+    expect(host.querySelector(".safe-bar")).toBeNull();
+
+    // Native "Helyx -> Restore / Safe Mode..." works offline even while snapshot is still pending.
     await act(async () => {
       emitMenu!("restore");
     });
-    expect(host.querySelector(".prod-home")).toBeNull();
     expect(host.querySelector(".safe-bar")?.textContent).toContain("is resting. Your data is safe.");
+    expect(host.textContent).toContain("Recovery");
 
-    // Clicking "Resume full app" restores product layer.
+    // Once a snapshot arrives in Safe Mode, the repair chat (threads workspace) is available.
+    await act(async () => {
+      resolveSnapshot!(state());
+    });
+    expect(host.querySelector('[data-workspace="threads"]')).not.toBeNull();
+
+    // Clicking "Resume full app" restores the product canvas.
     const resumeBtn = [...host.querySelectorAll<HTMLButtonElement>(".safe-bar button")].find((b) =>
       b.textContent === "Resume full app",
     )!;
     await act(async () => resumeBtn.click());
+    await act(async () => {
+      resolveSnapshot!(state());
+    });
     expect(host.querySelector(".prod-home")?.textContent).toBe("Product Live");
   });
 });

@@ -155,6 +155,7 @@ export class Guard extends Component<
     silent?: boolean;
     onError?: () => void;
     onUndo?: () => void;
+    onSafeMode?: () => void;
     onFix?: () => void;
   },
   { failed: boolean }
@@ -176,7 +177,15 @@ export class Guard extends Component<
     if (!this.state.failed) return this.props.children;
     if (this.props.silent) return null;
     if (this.props.fallback !== undefined) return this.props.fallback;
-    return <FailedPartCard name={this.props.name} onRetry={this.retry} onUndo={this.props.onUndo} onFix={this.props.onFix} />;
+    return (
+      <FailedPartCard
+        name={this.props.name}
+        onRetry={this.retry}
+        onUndo={this.props.onUndo}
+        onSafeMode={this.props.onSafeMode}
+        onFix={this.props.onFix}
+      />
+    );
   }
 }
 

@@ -52,12 +52,12 @@ export function InspectorProbes({ contributions, api, onSummary, onTurnFoot }: P
   return (
     <>
       {contributions.filter((c) => c.useTurnFoot).map((c) => (
-        <Guard key={`foot:${c.id}:${api.thread?.session}`} onError={() => onTurnFoot(c.id, null)}>
+        <Guard key={`foot:${c.id}:${api.thread?.session}`} silent onError={() => onTurnFoot(c.id, null)}>
           <FootProbe contribution={c} api={api} onTurnFoot={onTurnFoot} />
         </Guard>
       ))}
       {contributions.filter((c) => c.useSummary).map((c) => (
-        <Guard key={`${c.id}:${api.thread?.session}`} onError={() => onSummary(c.id, null)}>
+        <Guard key={`${c.id}:${api.thread?.session}`} silent onError={() => onSummary(c.id, null)}>
           <Probe contribution={c} api={api} onSummary={onSummary} />
         </Guard>
       ))}

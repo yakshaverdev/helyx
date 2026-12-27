@@ -6,13 +6,15 @@ export interface FailedPartCardProps {
   name?: string;
   /** Resets the error boundary to retry rendering this part. */
   onRetry?: () => void;
-  /** Rolls back to the last working version (offline-capable). */
+  /** Rolls back to the last working version (only pass when real rollback is wired). */
   onUndo?: () => void;
+  /** Enters offline Safe Mode so the user can inspect or repair the app. */
+  onSafeMode?: () => void;
   /** Opens recovery or asks the builder to fix the broken part. */
   onFix?: () => void;
 }
 
-export function FailedPartCard({ name, onRetry, onUndo, onFix }: FailedPartCardProps) {
+export function FailedPartCard({ name, onRetry, onUndo, onSafeMode, onFix }: FailedPartCardProps) {
   return (
     <div className="part-error" role="status" aria-live="polite">
       <div className="part-error-title">{name ? `${name} stopped working.` : "This part stopped working."}</div>
@@ -21,6 +23,11 @@ export function FailedPartCard({ name, onRetry, onUndo, onFix }: FailedPartCardP
         {onUndo && (
           <button type="button" className="btn ink" onClick={onUndo}>
             Undo last change
+          </button>
+        )}
+        {!onUndo && onSafeMode && (
+          <button type="button" className="btn ink" onClick={onSafeMode}>
+            Open safe mode
           </button>
         )}
         {onFix && (

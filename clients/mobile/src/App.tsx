@@ -265,7 +265,8 @@ function Root({ ready }: { ready: boolean }) {
     );
   }
 
-  const isThreads = workspaceOf(products) === "threads";
+  // Safe mode always keeps the thread stack so "Ask to fix" repair chat works (ADR 0015).
+  const isThreads = Boolean(ota?.boot.safeMode) || workspaceOf(products) === "threads";
 
   return (
     <View style={{ flex: 1, backgroundColor: c.shell }}>
