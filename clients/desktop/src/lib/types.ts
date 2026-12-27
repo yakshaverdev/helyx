@@ -265,6 +265,7 @@ export type MenuId =
   | "settings"
   | "providers"
   | "pairing"
+  | "restore"
   | "toggle_sidebar"
   | "group_inbox"
   | "group_projects"

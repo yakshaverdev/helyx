@@ -67,6 +67,7 @@ const APP: &[Entry] = &[
     key("app.settings", "Settings…", "CmdOrCtrl+,"),
     item("app.providers", "Manage Providers & Models…"),
     item("app.pair", "Pair Mobile / Remote Device…"),
+    item("app.restore", "Restore / Safe Mode…"),
     Separator,
     native(Native::Services),
     Separator,

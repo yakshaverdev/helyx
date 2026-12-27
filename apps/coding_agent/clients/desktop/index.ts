@@ -57,6 +57,7 @@ const children = (api: ShellApi) => api.state.threads.filter((t) => t.parent?.ki
 export const codingAgent: Product = {
   id: "coding_agent",
   name: "Helyx Code",
+  workspace: "threads",
   useSync: useWorktreeSync,
 
   threadFacets: [

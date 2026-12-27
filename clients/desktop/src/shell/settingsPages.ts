@@ -73,11 +73,13 @@ interface Input {
   /** This web view can show a notification of the system. */
   notifications: boolean;
   version: string;
+  /** True when the active workspace supports drafting scheduled tasks in a thread. */
+  canDraftSchedule?: boolean;
   copy: (text: string, done: string) => void;
   reveal: (path: string) => void;
 }
 
-export function shellSettings({ state, catalog, products, commands, preview, notifications, version, copy, reveal }: Input): ShellGroup[] {
+export function shellSettings({ state, catalog, products, commands, preview, notifications, version, canDraftSchedule = true, copy, reveal }: Input): ShellGroup[] {
   const efforts = [...new Set(catalog.flatMap((m) => m.efforts))];
   const server = state?.server;
   const active = state?.active_server;
@@ -148,9 +150,18 @@ export function shellSettings({ state, catalog, products, commands, preview, not
             {
               title: "Scheduled tasks",
               sentence: "The agent of a thread makes a scheduled task. Ask for one in words, as “Each weekday at 9:00, summarize the open work.”",
-              control: { kind: "button", label: "Draft a scheduled task", command: "schedule.draft" },
+              control: !canDraftSchedule
+                ? { kind: "value", text: "Managed on server" }
+                : { kind: "button", label: "Draft a scheduled task", command: "schedule.draft" },
             },
           ],
+        },
+        {
+          id: "plugins",
+          name: "Plugins",
+          icon: "plug",
+          lede: "Capabilities connected to this app. Secrets stay in secure fields and never enter agent transcripts.",
+          rows: [],
         },
       ],
     },
@@ -194,6 +205,13 @@ export function shellSettings({ state, catalog, products, commands, preview, not
               g.commands.filter((c) => c.shortcut).map((c): ShellRow => ({ title: c.title, sentence: `A command of ${g.name}.`, control: { kind: "key", keys: c.shortcut! } })),
             ),
           ],
+        },
+        {
+          id: "recovery",
+          name: "Recovery",
+          icon: "restore",
+          lede: "Safe mode, offline restore, and recent changes to this app.",
+          rows: [],
         },
       ],
     },

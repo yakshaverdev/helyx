@@ -16,9 +16,12 @@ import type { Product } from "../shell/regions";
 import { Shell } from "../shell/Shell";
 import { state, thread } from "./fixtures";
 
+const threadProduct: Product = { id: "threads_test", name: "Threads Test", workspace: "threads" };
+
 const folderProduct: Product = {
   id: "folder_test",
   name: "Folder Test",
+  workspace: "threads",
   contextStrip: [
     {
       key: "project",
@@ -39,7 +42,7 @@ describe("Shell onState subscription", () => {
   let root: Root;
   const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
   const unmount = () => act(async () => root.unmount());
-  const mount = (over: Partial<Bridge>) => act(async () => { root.render(<Shell bridge={{ ...createMockBridge(), ...over }} products={[]} />); });
+  const mount = (over: Partial<Bridge>, products: Product[] = [threadProduct]) => act(async () => { root.render(<Shell bridge={{ ...createMockBridge(), ...over }} products={products} />); });
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

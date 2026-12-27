@@ -37,6 +37,7 @@ const NoView = () => null;
 const crm: Product = {
   id: "crm",
   name: "Personal CRM",
+  screens: [{ id: "people", title: "People", icon: "table", component: NoView }],
   stageView: [{ id: "contacts", title: "Contacts", icon: "table", count: () => 48, component: NoView }],
   threadFacets: [
     { key: "list", label: "List", value: (t) => (t.session === "t-vip" ? "VIP" : "All contacts"), groupDefault: () => "All contacts" },
@@ -60,11 +61,14 @@ const crm: Product = {
 
 const REGISTRY = createRegistry([crm]);
 
-describe("the six regions and the Zero Rule", () => {
-  it("registers each product contribution across the six regions within the 8-row inspector cap", () => {
-    expect(REGIONS).toEqual(["stageView", "threadFacets", "contextStrip", "inspector", "settings", "commands"]);
+describe("the regions and the Zero Rule", () => {
+  it("registers each product contribution across the regions within the 8-row inspector cap", () => {
+    expect(REGIONS).toEqual(["screens", "stageView", "threadFacets", "contextStrip", "inspector", "settings", "commands"]);
     expect(INSPECTOR_ROWS).toBe(8);
+    expect(EMPTY.workspace).toBe("canvas");
+    expect(createRegistry([{ id: "t", name: "T", workspace: "threads" }]).workspace).toBe("threads");
     for (const region of REGIONS) expect(isEmpty(REGISTRY, region), region).toBe(false);
+    expect(REGISTRY.screens.map((s) => s.id)).toEqual(["people"]);
     expect(REGISTRY.stageView.map((v) => v.id)).toEqual(["contacts"]);
     expect(REGISTRY.inspector.map((c) => c.id)).toEqual(["records", "note"]);
     expect(REGISTRY.settings).toEqual([{ name: "Personal CRM", pages: crm.settings }]);

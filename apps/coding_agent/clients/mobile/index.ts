@@ -20,6 +20,7 @@ export { CHANGES };
 export const codingAgent: Product = {
   id: "coding_agent",
   word: "Code",
+  workspace: "threads",
   grouping: projectGrouping,
   rowFacet: (thread, state) => workspaceFacet(thread, codingState(state).worktrees),
   ...threadContributions,

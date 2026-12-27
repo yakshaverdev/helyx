@@ -29,6 +29,23 @@ export function Hero({ heading, composer, links, onRun }: { heading: string; com
   );
 }
 
+/** The calm blank canvas for a fresh app with zero screens: app identity + Settings, no forced thread chrome (#1175). */
+export function BlankCanvas({ name, onSettings }: { name: string; onSettings: () => void }) {
+  return (
+    <div className="canvas-empty">
+      <BrandMark size={40} tone="brand" />
+      <h1>{name}</h1>
+      <p className="gate-text">Your app is ready. Add a screen, or open Settings to configure providers and plugins.</p>
+      <div className="ask-acts">
+        <button type="button" className="btn quiet" onClick={onSettings}>
+          <Icon name="gear" small />
+          Settings
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** The stage of a server that starts, reconnects, or stopped. */
 export function ServerGate({ server, onRetry, onShowLog }: { server: ServerStatus; onRetry: () => void; onShowLog: (path: string) => void }) {
   return (

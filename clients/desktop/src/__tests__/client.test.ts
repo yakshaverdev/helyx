@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { bootParams } from "../lib/boot";
 import { readPref, resolveTheme } from "../lib/prefs";
-import { SAFE_AFTER, beginLaunch, markHealthy } from "../lib/safeMode";
+import { SAFE_AFTER, beginLaunch, enterSafeMode, isManualSafeMode, leaveSafeMode, markHealthy } from "../lib/safeMode";
 import { displayShortcut, matchesShortcut, parseShortcut } from "../lib/shortcuts";
 
 const key = (k: string, mods: Partial<{ metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }> = {}) => ({
@@ -57,6 +57,14 @@ describe("client utilities", () => {
     expect(beginLaunch(s)).toBe(false);
     expect(beginLaunch(s)).toBe(true);
     markHealthy(s);
+    expect(beginLaunch(s)).toBe(false);
+
+    // Manual offline safe mode persists across launches until leaveSafeMode clears it.
+    enterSafeMode(s);
+    expect(isManualSafeMode(s)).toBe(true);
+    expect(beginLaunch(s)).toBe(true);
+    leaveSafeMode(s);
+    expect(isManualSafeMode(s)).toBe(false);
     expect(beginLaunch(s)).toBe(false);
   });
 

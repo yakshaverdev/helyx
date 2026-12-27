@@ -3,6 +3,7 @@
 
 import { Component, forwardRef, useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { displayShortcut } from "../lib/shortcuts";
+import { FailedPartCard } from "./FailedPartCard";
 import { Icon, type IconName } from "./icons";
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -143,9 +144,22 @@ export function Menu({ label, items, value, onPick, place = "up", width, footer 
 
 /**
  * Keeps a failure of product code inside its own place: the shell draws
- * `fallback` there and goes on.
+ * `fallback` (or a calm `FailedPartCard` by default so broken UI never
+ * silently vanishes) and goes on. Pass `silent` for invisible hooks/probes.
  */
-export class Guard extends Component<{ children: ReactNode; fallback?: ReactNode; onError?: () => void }, { failed: boolean }> {
+export class Guard extends Component<
+  {
+    children: ReactNode;
+    name?: string;
+    fallback?: ReactNode;
+    silent?: boolean;
+    onError?: () => void;
+    onUndo?: () => void;
+    onSafeMode?: () => void;
+    onFix?: () => void;
+  },
+  { failed: boolean }
+> {
   state = { failed: false };
 
   static getDerivedStateFromError() {
@@ -157,8 +171,21 @@ export class Guard extends Component<{ children: ReactNode; fallback?: ReactNode
     this.props.onError?.();
   }
 
+  private retry = () => this.setState({ failed: false });
+
   render() {
-    return this.state.failed ? this.props.fallback ?? null : this.props.children;
+    if (!this.state.failed) return this.props.children;
+    if (this.props.silent) return null;
+    if (this.props.fallback !== undefined) return this.props.fallback;
+    return (
+      <FailedPartCard
+        name={this.props.name}
+        onRetry={this.retry}
+        onUndo={this.props.onUndo}
+        onSafeMode={this.props.onSafeMode}
+        onFix={this.props.onFix}
+      />
+    );
   }
 }
 

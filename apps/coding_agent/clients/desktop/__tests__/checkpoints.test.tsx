@@ -119,11 +119,12 @@ describe("the checkpoints in the frame", () => {
   const feet = () => [...host.querySelectorAll(".turn-foot")].map((el) => el.textContent);
   const buttons = (label: string) => [...host.querySelectorAll<HTMLButtonElement>(".turn-foot button")].filter((b) => b.textContent?.startsWith(label));
 
-  it("asks for no checkpoint and draws no Restore in the bare shell", async () => {
-    await draw([], snapshot("s1", TWO_TURNS));
+  it("asks for no checkpoint and draws no Restore in a neutral thread shell", async () => {
+    const neutralThreads: Product = { id: "neutral_threads", name: "Threads", workspace: "threads" };
+    await draw([neutralThreads], snapshot("s1", TWO_TURNS));
     expect(feet()).toEqual(["Turn 1", "Turn 2"]);
-    await draw([], snapshot("s1", [...TWO_TURNS, user("u3", "Third")], true));
-    await draw([], snapshot("s1", [...TWO_TURNS, user("u3", "Third"), text("a3", "Done.")]));
+    await draw([neutralThreads], snapshot("s1", [...TWO_TURNS, user("u3", "Third")], true));
+    await draw([neutralThreads], snapshot("s1", [...TWO_TURNS, user("u3", "Third"), text("a3", "Done.")]));
     expect(feet()).toHaveLength(3);
     expect(listCalls).toEqual([]);
     expect(host.innerHTML).not.toMatch(/restore/i);

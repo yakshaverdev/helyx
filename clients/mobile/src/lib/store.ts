@@ -285,6 +285,7 @@ export class Store {
       return false;
     }
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]);
+    this.reset("connection");
     this.set({ phase: "connecting", connectError: null });
     try {
       const prev = this.state.server;
@@ -307,6 +308,7 @@ export class Store {
   /** The fallback of the gate: a local server address and its token. */
   async connectLocal(address: string, port: number, token: string, fallbacks: Route[] = []): Promise<boolean> {
     this.listen();
+    this.reset("connection");
     this.set({ phase: "connecting", connectError: null });
     try {
       const prev = this.state.server;

@@ -603,6 +603,37 @@ button.frow:not(:disabled):hover { color: var(--ink); }
 .devices-note { margin: 4px 0 8px; color: var(--ink-2); font-size: 12.5px; }
 .sm-page h2.devices-head { margin: 18px 0 2px; padding: 0; font: 500 12px/1.4 var(--sans); letter-spacing: 0; color: var(--ink-3); }
 
+/* Blank canvas, screen nav, calm failure card, Safe Mode bar, and declarative Plugin Settings (#1175). */
+.canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 32px; text-align: center; }
+.canvas-empty h1 { margin: 6px 0 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.screen-nav { justify-content: space-between; padding-top: 8px; }
+.screen-nav .sb-nav button[aria-current="page"] { background: var(--block); color: var(--ink); font-weight: 500; }
+.safe-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px; background: var(--block); border-bottom: 1px solid var(--rule); font-size: 12.5px; color: var(--ink); }
+.safe-bar-acts { display: flex; align-items: center; gap: 8px; flex: none; }
+.part-error { margin: 20px auto; max-width: 420px; padding: 16px 18px; border-radius: 10px; background: var(--block); border: 1px solid var(--rule); display: flex; flex-direction: column; gap: 8px; }
+.part-error-title { font-weight: 600; font-size: 14px; color: var(--ink); }
+.part-error-text { font-size: 12.5px; color: var(--ink-2); }
+.part-error-acts { display: flex; align-items: center; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+.plg-panel { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.plg-card { border-top: 1px solid var(--rule); padding-top: 6px; }
+.plg-src { margin-left: 6px; font-size: 11px; font-weight: 500; color: var(--ink-3); }
+.plg-meta { font-size: 11.5px; color: var(--ink-3); margin-top: 3px; }
+.plg-proof { font-size: 12px; margin-top: 4px; }
+.plg-proof.ok { color: var(--ink); }
+.plg-proof.bad { color: var(--you); }
+.plg-acts { display: flex; align-items: center; gap: 8px; flex: none; }
+.plg-form { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; margin: 6px 0 8px; border-radius: 8px; background: var(--block); }
+.plg-field { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.plg-field-head { flex: 1; min-width: 0; }
+.plg-field-ctrl { flex: none; display: flex; align-items: center; gap: 6px; }
+.plg-inline { display: flex; align-items: center; gap: 6px; }
+.plg-req { color: var(--you); }
+.plg-more { align-self: flex-start; font-size: 12px; color: var(--ink-2); padding: 2px 0; }
+.plg-foot { display: flex; align-items: center; gap: 8px; padding: 4px 0 8px; }
+.plg-warn { padding: 10px 12px; margin: 6px 0 8px; border-radius: 8px; background: var(--block); border: 1px solid var(--rule); display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.plg-warn p { margin: 0; color: var(--ink); }
+.plg-search { width: 100%; }
+
 /* Stage view, and the thread that docks on its right. */
 .threaddock { grid-column: 3; width: 340px; min-height: 0; display: flex; flex-direction: column; background: var(--shell); }
 .td-head { height: 40px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 14px; }

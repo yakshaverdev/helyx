@@ -14,6 +14,7 @@
 // can name the head of the thread groups and the heading of the new-thread stage.
 
 import type { ComponentType, ReactNode } from "react";
+import type { PluginDescriptor } from "../../../shared/pluginConfig";
 import type { Bridge } from "../lib/bridge";
 import type { Cite } from "../lib/cites";
 import type { TurnView } from "../lib/turns";
@@ -21,8 +22,20 @@ import type { Undoable } from "../lib/undo";
 import type { DesktopState, MenuId, SessionView, StartRequest, Thread, UiBlock } from "../lib/types";
 import type { IconName } from "./icons";
 
-export const REGIONS = ["stageView", "threadFacets", "contextStrip", "inspector", "settings", "commands"] as const;
+export const REGIONS = ["screens", "stageView", "threadFacets", "contextStrip", "inspector", "settings", "commands"] as const;
 export type Region = (typeof REGIONS)[number];
+
+/** Layout workspace of the shell: `"canvas"` (blank/screens-first default) or `"threads"` (opt-in thread inbox). */
+export type WorkspaceMode = "canvas" | "threads";
+
+/** A top-level full-window screen contributed by a product (#1175). */
+export interface ScreenContribution {
+  id: string;
+  title: string;
+  icon?: IconName;
+  badge?: (api: ShellApi) => string | number | null;
+  component: ComponentType<{ api: ShellApi }>;
+}
 
 /** What the shell gives to each contribution. */
 export interface ShellApi {
@@ -288,6 +301,12 @@ export interface GroupSection {
 export interface Product {
   id: string;
   name: string;
+  /** `"canvas"` (default) renders screens directly with progressive chrome; `"threads"` opts into the thread inbox workspace. */
+  workspace?: WorkspaceMode;
+  /** First-class full-window screens of the product. 0–1 screens show no sidebar; 2+ show progressive navigation. */
+  screens?: ScreenContribution[];
+  /** Declarative plugins bundled or declared by the product, rendered in Settings → Plugins. */
+  plugins?: PluginDescriptor[];
   stageView?: StageViewContribution[];
   threadFacets?: ThreadFacet[];
   contextStrip?: StripContribution[];
@@ -314,6 +333,9 @@ export interface CommandGroup {
 }
 
 export interface Registry {
+  screens: ScreenContribution[];
+  workspace: WorkspaceMode;
+  plugins: PluginDescriptor[];
   stageView: StageViewContribution[];
   threadFacets: ThreadFacet[];
   contextStrip: StripContribution[];
@@ -328,6 +350,9 @@ export interface Registry {
 
 export function createRegistry(products: Product[]): Registry {
   return {
+    screens: products.flatMap((p) => p.screens ?? []),
+    workspace: products.some((p) => p.workspace === "threads") ? "threads" : "canvas",
+    plugins: products.flatMap((p) => p.plugins ?? []),
     stageView: products.flatMap((p) => p.stageView ?? []),
     threadFacets: products.flatMap((p) => p.threadFacets ?? []),
     contextStrip: products.flatMap((p) => p.contextStrip ?? []),
@@ -343,12 +368,13 @@ export function isEmpty(registry: Registry, region: Region): boolean {
   return registry[region].length === 0;
 }
 
-/** Runs the code of a contribution. When it throws, the shell gets `fallback`. */
-export function safely<T>(run: () => T, fallback: T): T {
+/** Runs the code of a contribution. When it throws, the shell gets `fallback` and optionally reports the error. */
+export function safely<T>(run: () => T, fallback: T, onError?: (error: unknown) => void): T {
   try {
     return run();
   } catch (error) {
     console.warn("A contribution failed:", error);
+    onError?.(error);
     return fallback;
   }
 }

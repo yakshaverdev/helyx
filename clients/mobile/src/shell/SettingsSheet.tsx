@@ -4,7 +4,7 @@
 // or `Advanced` page.
 
 import Constants from "expo-constants";
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { View } from "react-native";
 import pkg from "../../package.json";
 import { providerStates } from "../lib/models";
@@ -15,7 +15,9 @@ import { useAppState, useStore, type Appearance } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
-import { useProducts, type ShellContext } from "./contributions";
+import { pluginsOf, useProducts, workspaceOf, type ShellContext } from "./contributions";
+import { ErrorGuard } from "./FailedPartCard";
+import { MobilePluginSettings } from "./PluginSettings";
 import { ProviderIcon } from "./ProviderIcon";
 import { Button, Rule, SectionLabel, Segmented, Sheet, T } from "./ui";
 
@@ -73,6 +75,10 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const providers = providerStates(state.snapshot.providers);
   const version = ota?.controller.currentVersion ?? Constants.expoConfig?.version ?? pkg.version;
   const ProductSettings = products.find((p) => p.Settings)?.Settings;
+  const declaredPlugins = useMemo(() => pluginsOf(products), [products]);
+  const isThreads = workspaceOf(products) === "threads";
+  const threads = visible ? store.threads() : [];
+  const activeCount = visible ? threads.filter((t) => t.status === "running" || t.status === "waiting").length : 0;
 
   return (
     <Sheet
@@ -164,12 +170,55 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
         </View>
       </Group>
 
-      <Group title="Updates and safe mode">
+      <Group title="Notifications">
+        <SettingRow
+          first
+          title="Activity alerts"
+          sentence="Alerts arrive when an agent asks a question or waits for input."
+        />
+      </Group>
+
+      <Group title="Usage">
+        <SettingRow
+          first
+          title="Recent activity"
+          sentence={`${threads.length} ${threads.length === 1 ? "session" : "sessions"} on this server${activeCount > 0 ? ` · ${activeCount} active` : ""}.`}
+        />
+      </Group>
+
+      <Group title="Schedules">
+        <SettingRow
+          first
+          title="Scheduled tasks"
+          sentence="Recurring runs execute on your server automatically."
+          control={
+            isThreads ? (
+              <Button
+                label="Draft"
+                kind="quiet"
+                height={34}
+                onPress={() => {
+                  onClose();
+                  store.draftNewThread("Schedule a recurring task: ");
+                }}
+              />
+            ) : undefined
+          }
+        />
+      </Group>
+
+      <MobilePluginSettings
+        key={server ? `${server.kind}:${server.name}` : "none"}
+        store={store}
+        initialPlugins={declaredPlugins}
+      />
+
+      <Group title="Recovery and updates">
         <SettingRow first title="Version" sentence={version} />
         <SettingRow
           title="Safe mode"
-          sentence={ota?.boot.safeMode ? "On: the last two starts failed, so the product layer is off." : "Off. Two failed starts in a row turn it on."}
-          control={ota?.boot.safeMode ? <Button label="Leave" kind="quiet" onPress={() => void ota.controller.leaveSafeMode()} /> : null}
+          sentence={ota?.boot.safeMode ? "On: Helyx is resting. Your data is safe." : "Off. Two failed starts in a row turn it on."}
+          control={ota?.boot.safeMode ? <Button label="Resume" kind="quiet" onPress={() => void ota.controller.leaveSafeMode()} /> : null}
         />
         <SettingRow
           title="Check for an update"
@@ -215,7 +264,11 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
         />
       </Group>
 
-      {ProductSettings ? <ProductSettings ctx={ctx} /> : null}
+      {ProductSettings ? (
+        <ErrorGuard name="Product settings">
+          <ProductSettings ctx={ctx} />
+        </ErrorGuard>
+      ) : null}
     </Sheet>
   );
 }

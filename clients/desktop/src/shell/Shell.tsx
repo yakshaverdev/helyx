@@ -13,7 +13,7 @@ import type { Cite } from "../lib/cites";
 import { BUILTIN_SLASH_COMMANDS, commandScopeOf, fetchSlashCommands, mergeSlashCommands, type SlashCommand } from "../lib/commands";
 import { formatContext, modelCatalog, providerEntries, unknownModel } from "../lib/models";
 import type { ThemePref } from "../lib/prefs";
-import { markHealthy } from "../lib/safeMode";
+import { HEALTHY_DELAY_MS, markHealthy } from "../lib/safeMode";
 import { foldTurns, type TurnView } from "../lib/turns";
 import { contextUse, sessionUse, weekUse } from "../lib/usage";
 import type { DesktopState, MenuId } from "../lib/types";
@@ -23,8 +23,12 @@ import { HandoffCard, SideChatCard } from "./Cards";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ModeTrigger, TargetStrip } from "./ContextStrip";
 import { Devices } from "./Devices";
+import { Icon } from "./icons";
+import { PluginSettings } from "./PluginSettings";
+import { RecoveryPanel } from "./RecoveryPanel";
+import { ServerMark, ServerMenu, serverName, serverPlace, serverState, type ServerChoice } from "./ServerMenu";
 import { shellCommands, useKeys, useRunner } from "./shellCommands";
-import { Hero, ServerGate } from "./Stages";
+import { BlankCanvas, Hero, ServerGate } from "./Stages";
 import { useDrafts } from "./useDrafts";
 import { useInspector } from "./useInspector";
 import { useMarks } from "./useMarks";
@@ -38,7 +42,6 @@ import { InspectorPane, InspectorProbes, InspectorRail } from "./Inspector";
 import { Palette } from "./Palette";
 import { RemoteServers } from "./RemoteServers";
 import { applyStrip, createRegistry, inspectorBlocks, pathOpener, rowFacets, safely, threadFacts, turnFacts, visibleCommands, type Product, type ShellApi, type TurnFoot } from "./regions";
-import type { ServerChoice } from "./ServerMenu";
 import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
 import { ThemePreviews } from "./ThemePreviews";
@@ -46,7 +49,7 @@ import { Titlebar } from "./Titlebar";
 import { Toasts } from "./Toasts";
 import { Transcript } from "./Transcript";
 import { Usage } from "./Usage";
-import { Dot, Guard, Ring, copyText, isMac } from "./ui";
+import { Dot, Guard, IconButton, Ring, copyText, isMac, useDismiss } from "./ui";
 
 const NEW = "new";
 const SHELL_NAME = "Helyx";
@@ -59,10 +62,16 @@ interface ShellProps {
   bridge: Bridge;
   /** The products that fill the regions. None: the bare shell. */
   products: Product[];
+  /** True when booted into Safe Mode (product layer paused, repair chat kept, data safe). */
+  safeMode?: boolean;
+  /** Optional Settings page to open immediately (e.g. `"recovery"` after native Restore). */
+  initialSettings?: string | null;
+  onEnterSafeMode?: () => void;
+  onLeaveSafeMode?: () => void;
 }
 
 /** Waits for the first snapshot, then draws the frame. */
-export function Shell({ bridge, products }: ShellProps) {
+export function Shell({ bridge, products, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: ShellProps) {
   const [snapshot, setSnapshot] = useState<{ state: DesktopState; at: number } | null>(null);
   const menu = useRef<(id: MenuId) => void>(() => {});
 
@@ -97,11 +106,45 @@ export function Shell({ bridge, products }: ShellProps) {
     };
   }, [bridge]);
 
+  const hasSnapshot = snapshot !== null;
   useEffect(() => {
-    if (snapshot) safely(() => markHealthy(localStorage), undefined);
-  }, [snapshot !== null]);
+    if (!hasSnapshot || safeMode) return;
+    const timer = setTimeout(() => safely(() => markHealthy(localStorage), undefined), HEALTHY_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [hasSnapshot, safeMode]);
 
   if (!snapshot) {
+    if (safeMode) {
+      const appName = products[0]?.name ?? SHELL_NAME;
+      return (
+        <div className="app" data-sb="0" data-right="0" data-workspace="threads">
+          <Titlebar inset={isMac && !bridge.preview} place={null} title="Recovery" signal={null} sidebarOpen={false} showSidebarToggle={false} inspector={null} />
+          <div className="safe-bar" role="status">
+            <span>{appName} is resting. Your data is safe.</span>
+            <div className="safe-bar-acts">
+              {onLeaveSafeMode && (
+                <button type="button" className="btn ink" onClick={onLeaveSafeMode}>
+                  Resume full app
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="body">
+            <main className="stage">
+              <div className="canvas-empty">
+                <BrandMark size={32} tone="brand" />
+                <h1>Recovery</h1>
+                <RecoveryPanel
+                  safeMode={true}
+                  onEnterSafeMode={() => onEnterSafeMode?.()}
+                  onLeaveSafeMode={() => onLeaveSafeMode?.()}
+                />
+              </div>
+            </main>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="app" data-sb="0">
         <header className="titlebar" data-tauri-drag-region />
@@ -109,7 +152,21 @@ export function Shell({ bridge, products }: ShellProps) {
       </div>
     );
   }
-  return <Frame key={JSON.stringify(snapshot.state.active_server)} bridge={bridge} products={products} state={snapshot.state} receivedAt={snapshot.at} menu={menu} onState={(state) => setSnapshot({ state, at: Date.now() })} />;
+  return (
+    <Frame
+      key={JSON.stringify(snapshot.state.active_server)}
+      bridge={bridge}
+      products={products}
+      state={snapshot.state}
+      receivedAt={snapshot.at}
+      menu={menu}
+      onState={(state) => setSnapshot({ state, at: Date.now() })}
+      safeMode={safeMode}
+      initialSettings={initialSettings}
+      onEnterSafeMode={onEnterSafeMode}
+      onLeaveSafeMode={onLeaveSafeMode}
+    />
+  );
 }
 
 interface FrameProps extends ShellProps {
@@ -122,16 +179,21 @@ interface FrameProps extends ShellProps {
 }
 
 /** The frame of the app for one snapshot. `Shell` draws it. A test draws it to markup. */
-export function Frame({ bridge, products, state, receivedAt, menu, onState }: FrameProps) {
+export function Frame({ bridge, products, state, receivedAt, menu, onState, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: FrameProps) {
   const registry = useMemo(() => createRegistry(products), [products]);
   const boot = useMemo(() => (bridge.preview ? bootParams(window.location.hash) : {}), [bridge]);
+  // Safe Mode always keeps the built-in thread workspace so the user can repair the app (ADR 0015).
+  const isThreads = safeMode || registry.workspace === "threads";
 
   const [selected, setSelected] = useState<string | null>(boot.thread ?? null);
   const [stageView, setStageView] = useState<string | null>(null);
+  const [activeScreenId, setActiveScreenId] = useState<string | null>(() => registry.screens[0]?.id ?? null);
   /** Null: the sidebar follows the width of the window. */
   const [sidebar, setSidebar] = useState<boolean | null>(null);
   const [palette, setPalette] = useState(boot.open === "palette");
-  const [settings, setSettings] = useState<string | null>(boot.open?.startsWith("settings") ? boot.open.split(":")[1] ?? "appearance" : null);
+  const [settings, setSettings] = useState<string | null>(
+    initialSettings ?? (boot.open?.startsWith("settings") ? boot.open.split(":")[1] ?? "appearance" : null),
+  );
   const [picker, setPicker] = useState(boot.open === "model");
   const [now, setNow] = useState(Date.now);
   const [, setProductRev] = useState(0);
@@ -174,7 +236,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
 
   const { toasts, toast, fail, dropToasts } = useToasts();
   const { mark, undoLast, onToastUndo } = useMarks({ bridge, selected, deselect: () => setSelected(null), toast, dropToasts, fail });
-  const { pref, setPref, settingsGroups } = usePrefs({ boot, bridge, state, catalog, registry, selected, toast, fail });
+  const { pref, setPref, settingsGroups } = usePrefs({ boot, bridge, state, catalog, registry, isThreads, selected, toast, fail });
   const { model, effort, memory, pickModel, pickEffort, pin } = useModelChoice({ bridge, state, catalog, selected, thread, view, pref, fail });
   const strip = useTargetStrip({ bridge, registry, state, pref, selected, view, fail });
   const { modes, setMode } = strip;
@@ -271,15 +333,24 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
   const opener = pathOpener(registry);
   const hiddenBlocks = useMemo(() => inspectorBlocks(registry), [registry]);
   const openView = registry.stageView.find((v) => v.id === stageView) ?? null;
+  const activeScreen = registry.screens.find((s) => s.id === activeScreenId) ?? registry.screens[0] ?? null;
 
   // --- Layout state ---
 
-  // The Inspector of a thread: the rail is the index, the pane is the detail. The new-thread hero has neither.
-  const inThread = !!thread && connected && !openView;
+  // In canvas mode (0–1 screens): no sidebar at all. 2+ screens earn a screen nav sidebar.
+  // In threads mode (opt-in thread-centric products): full thread sidebar + Inspector.
+  const hasScreenNav = !isThreads && registry.screens.length >= 2;
+  const inThread = isThreads && !!thread && connected && !openView;
   const showPane = inThread && !!inspector.pane;
   const showRail = inThread && !showPane && inspector.railOn && !tight;
-  const hasRight = showPane || showRail || !!openView;
-  const sidebarMode: "1" | "0" | "overlay" = narrow && (showPane || !!openView) ? (sidebar ? "overlay" : "0") : sidebar === false ? "0" : "1";
+  const hasRight = showPane || showRail || (isThreads && !!openView);
+  const sidebarMode: "1" | "0" | "overlay" = !isThreads && !hasScreenNav
+    ? "0"
+    : narrow && (showPane || !!openView)
+      ? (sidebar ? "overlay" : "0")
+      : sidebar === false
+        ? "0"
+        : "1";
   const toggleSidebar = () => setSidebar(sidebarMode === "0");
 
   // --- Commands, keys, and the native menu ---
@@ -288,6 +359,8 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
     {
       name: SHELL_NAME,
       commands: shellCommands({
+        isThreads,
+        hasSidebar: isThreads || hasScreenNav,
         thread,
         running,
         inView: !!openView,
@@ -298,6 +371,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         toggleSidebar,
         toggleInspector: inspector.toggle,
         settings: (page) => setSettings(page ?? ((s) => (s ? null : "appearance"))),
+        restore: onEnterSafeMode,
         scheduleDraft: () => (newThread(), drafts.editDraft(NEW, (text) => text || SCHEDULE_DRAFT)),
         toggleStash: drafts.toggleStash,
         attach: () => void bridge.pickFiles().then((paths) => paths.length && composer.current?.insert(paths.map((p) => `@${p}`).join(" ") + " "), fail),
@@ -403,7 +477,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
   );
 
   const footOf = useCallback(
-    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id}><TurnFootPart foot={foot} turn={turn} /></Guard>),
+    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id} silent><TurnFootPart foot={foot} turn={turn} /></Guard>),
     [inspector.feet],
   );
 
@@ -440,25 +514,53 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
   const hero = <Hero heading={registry.heading ?? HEADING} composer={composerEl(true)} links={quickLinks} onRun={run} />;
   const gate = <ServerGate server={state.server} onRetry={() => bridge.getSnapshot().then(onState, fail)} onShowLog={(path) => bridge.openInFinder(path).catch(fail)} />;
 
-  const sections = sidebarSections(state.threads, state.projects, nowSeconds);
+  const sections = isThreads ? sidebarSections(state.threads, state.projects, nowSeconds) : null;
   const project = thread ? state.projects.find((p) => p.id === thread.project)?.name ?? null : null;
-  const title = openView ? openView.title : thread ? thread.title : selected ? "Thread" : "New thread";
+  const appName = products[0]?.name ?? SHELL_NAME;
+  const title = !isThreads
+    ? activeScreen?.title ?? appName
+    : openView
+      ? openView.title
+      : thread
+        ? thread.title
+        : selected
+          ? "Thread"
+          : "New thread";
   const View = openView?.component;
+  const ScreenComp = activeScreen?.component;
+  const openRecovery = () => setSettings("recovery");
 
   return (
-    <div className="app" data-sb={sidebarMode} data-right={hasRight ? "1" : "0"}>
+    <div className="app" data-sb={sidebarMode} data-right={hasRight ? "1" : "0"} data-workspace={isThreads ? "threads" : "canvas"}>
       <Titlebar
         inset={isMac && !bridge.preview}
-        place={!openView ? project : null}
+        place={isThreads && !openView ? project : null}
         title={title}
-        signal={!openView ? signal : null}
+        signal={isThreads && !openView ? signal : null}
         sidebarOpen={sidebarMode !== "0"}
-        onToggleSidebar={toggleSidebar}
-        onNewThread={() => newThread()}
+        showSidebarToggle={isThreads || hasScreenNav}
+        onToggleSidebar={isThreads || hasScreenNav ? toggleSidebar : undefined}
+        onNewThread={isThreads ? () => newThread() : undefined}
+        onSettings={!isThreads && !hasScreenNav ? () => setSettings("appearance") : undefined}
         inspector={inThread && (!tight || showPane) ? { open: showPane || showRail, toggle: inspector.toggle } : null}
       />
+      {safeMode && (
+        <div className="safe-bar" role="status">
+          <span>{appName} is resting. Your data is safe.</span>
+          <div className="safe-bar-acts">
+            <button type="button" className="btn quiet" onClick={openRecovery}>
+              Recovery
+            </button>
+            {onLeaveSafeMode && (
+              <button type="button" className="btn ink" onClick={onLeaveSafeMode}>
+                Resume full app
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="body">
-        {sidebarMode !== "0" && (
+        {isThreads && sidebarMode !== "0" && sections && (
           <Sidebar
             sections={sections}
             selected={selected}
@@ -479,10 +581,38 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
             onSettings={() => setSettings("appearance")}
           />
         )}
+        {hasScreenNav && sidebarMode !== "0" && (
+          <ScreenNavSidebar
+            screens={registry.screens}
+            activeId={activeScreen?.id ?? null}
+            api={api}
+            server={server}
+            onSelect={setActiveScreenId}
+            onSettings={() => setSettings("appearance")}
+          />
+        )}
         <main className="stage">
-          {!connected ? gate : View ? <Guard fallback={<div className="gate"><p className="gate-text">This view failed. Your threads are not affected.</p></div>}><View api={api} /></Guard> : selected ? threadStage : hero}
+          {!connected ? (
+            gate
+          ) : !isThreads ? (
+            ScreenComp && activeScreen ? (
+              <Guard key={activeScreen.id} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+                <ScreenComp api={api} />
+              </Guard>
+            ) : (
+              <BlankCanvas name={appName} onSettings={() => setSettings("appearance")} />
+            )
+          ) : View ? (
+            <Guard name={openView!.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+              <View api={api} />
+            </Guard>
+          ) : selected ? (
+            threadStage
+          ) : (
+            hero
+          )}
         </main>
-        {connected && openView && (
+        {isThreads && connected && openView && (
           <aside className="threaddock" aria-label="Thread">
             <div className="td-head">
               <b>{thread?.title ?? "New thread"}</b>
@@ -494,11 +624,11 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         {showPane && <InspectorPane contribution={inspector.pane!.contribution} arg={inspector.pane!.arg} summary={inspector.pane!.summary} api={api} onClose={inspector.close} />}
         {showRail && <InspectorRail rows={inspector.rows} server={server} context={context} onOpen={(id) => openInspector(id)} onUsage={() => setSettings("usage")} />}
       </div>
-      {products.map((p) => (p.useSync ? <Guard key={p.id}><ProductSync useSync={p.useSync} bridge={bridge} state={state} notify={notifyProduct} /></Guard> : null))}
-      {thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
+      {products.map((p) => (p.useSync ? <Guard key={p.id} silent><ProductSync useSync={p.useSync} bridge={bridge} state={state} notify={notifyProduct} /></Guard> : null))}
+      {isThreads && thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
       {settings && (
         <Settings
-          name={products[0]?.name ?? SHELL_NAME}
+          name={appName}
           version={version}
           groups={settingsGroups}
           page={settings}
@@ -506,6 +636,14 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
           api={{ state, pref, setPref, run }}
           extras={{
             usage: <Usage session={sessionUse(state)} week={weekUse(state.threads, nowSeconds)} nameOf={(ref) => catalog.find((m) => m.ref === ref)?.name ?? unknownModel(ref).name} />,
+            plugins: <PluginSettings key={serverKey(state)} bridge={bridge} catalog={catalog} initialPlugins={registry.plugins} toast={toast} />,
+            recovery: (
+              <RecoveryPanel
+                safeMode={safeMode}
+                onEnterSafeMode={() => onEnterSafeMode?.()}
+                onLeaveSafeMode={() => onLeaveSafeMode?.()}
+              />
+            ),
             servers: (
               <>
                 <RemoteServers state={state} bridge={bridge} />
@@ -519,10 +657,71 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState }: Fr
         />
       )}
       {palette && (
-        <Palette groups={commandGroups} threads={state.threads} projects={state.projects} search={bridge.searchSessions} onCommand={run} onOpenThread={openThread} onClose={() => setPalette(false)} />
+        <Palette
+          groups={commandGroups}
+          threads={isThreads ? state.threads : []}
+          projects={isThreads ? state.projects : []}
+          search={isThreads ? bridge.searchSessions : async () => []}
+          onCommand={run}
+          onOpenThread={openThread}
+          onClose={() => setPalette(false)}
+        />
       )}
       <Toasts toasts={toasts} onUndo={onToastUndo} />
     </div>
+  );
+}
+
+/** Progressive screen-navigation sidebar shown in canvas mode when 2+ screens exist. */
+function ScreenNavSidebar({
+  screens,
+  activeId,
+  api,
+  server,
+  onSelect,
+  onSettings,
+}: {
+  screens: ReturnType<typeof createRegistry>["screens"];
+  activeId: string | null;
+  api: ShellApi;
+  server: ServerChoice;
+  onSelect: (id: string) => void;
+  onSettings: () => void;
+}) {
+  const [switching, setSwitching] = useState(false);
+  const foot = useDismiss<HTMLDivElement>(switching, () => setSwitching(false));
+  return (
+    <aside className="sidebar screen-nav" aria-label="Screens">
+      <nav className="sb-nav">
+        {screens.map((s) => {
+          const badge = s.badge ? safely(() => s.badge!(api), null) : null;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              aria-current={activeId === s.id ? "page" : undefined}
+              onClick={() => onSelect(s.id)}
+            >
+              {s.icon && <Icon name={s.icon} />}
+              {s.title}
+              {badge !== null && badge !== "" && <span className="k num">{badge}</span>}
+            </button>
+          );
+        })}
+      </nav>
+      <div className="sb-foot" ref={foot}>
+        <button type="button" className="srv" aria-haspopup="menu" aria-expanded={switching} title="Switch server" onClick={() => setSwitching((o) => !o)}>
+          <ServerMark active={server.active} status={server.status} />
+          <span className="tx">
+            <span className="nm">{serverName(server.active)}</span>
+            <span className="q">{serverState(server.status)} · {serverPlace(server.active)}</span>
+          </span>
+          <Icon name="sort" small />
+        </button>
+        <IconButton icon="gear" label="Settings" shortcut="⌘," onClick={onSettings} />
+        {switching && <ServerMenu choice={server} place="up" onClose={() => setSwitching(false)} />}
+      </div>
+    </aside>
   );
 }
 
