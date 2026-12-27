@@ -131,6 +131,13 @@ defmodule Helyx.Hook.NotifyTest do
     down = [push: :no_such_push_server]
     log = capture_log(fn -> assert Notify.notify(:ask, @input, "asked", down) == :pushed end)
     assert log =~ "the push server :no_such_push_server is not available"
+
+    down_via = [push: {:via, Registry, {:no_such_push_registry, :push}}]
+
+    via_log =
+      capture_log(fn -> assert Notify.notify(:ask, @input, "asked", down_via) == :pushed end)
+
+    assert via_log =~ "is not available"
   end
 
   defmodule ApprovalProbeProvider do
@@ -141,9 +148,13 @@ defmodule Helyx.Hook.NotifyTest do
     def id, do: "probe"
 
     @impl true
-    def init(_model, _cwd, _opts), do: {:ok, %{}}
+    def init(model, _cwd, _opts), do: {:ok, %{model: model}}
 
     @impl true
+    def request({:turn, turn_id, _ctx}, from, %{model: "hang"} = state) do
+      {:ok, [{:reply, from, :ok}, {:event, turn_id, :turn_start}], state}
+    end
+
     def request({:turn, turn_id, _ctx}, from, state) do
       call = %Helyx.Message.ToolCall{id: "c1", name: "Bash", arguments: %{"command" => "id"}}
 
@@ -252,7 +263,46 @@ defmodule Helyx.Hook.NotifyTest do
     refute_receive {:posted_live, %{"session_id" => ^ok_sid}}, 100
     refute_receive {:pushed_live, [%{"data" => %{"session_id" => ^ok_sid}}]}, 100
 
-    # 3. With Notify as the only before_tool hook, a provider native approval MUST be denied.
+    # 3. Aborted turns stay quiet (no webhook, no push alert).
+    {:ok, abort_session} = Helyx.Session.start(core, model: "probe/hang", cwd: work_dir)
+    abort_sid = abort_session.id
+    {:ok, _, _} = Helyx.Session.subscribe(abort_session)
+    :ok = Helyx.Session.prompt(abort_session, "wait")
+    assert_receive {:helyx_event, %Helyx.Event{session_id: ^abort_sid, type: :turn_start}}, 5_000
+    :ok = Helyx.Session.abort(abort_session)
+
+    assert_receive {:helyx_event,
+                    %Helyx.Event{
+                      session_id: ^abort_sid,
+                      type: :turn_end,
+                      data: %{outcome: :aborted}
+                    }},
+                   5_000
+
+    refute_receive {:posted_live, %{"session_id" => ^abort_sid}}, 100
+    refute_receive {:pushed_live, [%{"data" => %{"session_id" => ^abort_sid}}]}, 100
+
+    # 4. Feed registry outage does not crash Core; Watcher re-watches and still alerts afterward.
+    core_pid = Process.whereis(core)
+    feed_reg = Helyx.Core.feed_registry(core)
+    :ok = Supervisor.terminate_child(core, feed_reg)
+    Process.sleep(100)
+    assert Process.alive?(core_pid)
+    {:ok, _} = Supervisor.restart_child(core, feed_reg)
+    Process.sleep(100)
+
+    {:ok, err_session2} = Helyx.Session.start(core, model: "fake/missing_script", cwd: work_dir)
+    err_sid2 = err_session2.id
+    {:ok, _, _} = Helyx.Session.subscribe(err_session2)
+    :ok = Helyx.Session.prompt(err_session2, "boom again")
+
+    assert_receive {:helyx_event,
+                    %Helyx.Event{session_id: ^err_sid2, type: :turn_end, data: %{outcome: :error}}},
+                   5_000
+
+    assert_receive {:posted_live, %{"event" => "turn_end", "session_id" => ^err_sid2}}, 5_000
+
+    # 5. With Notify as the only before_tool hook, a provider native approval MUST be denied.
     {:ok, probe_session} = Helyx.Session.start(core, model: "probe/default", cwd: work_dir)
     probe_sid = probe_session.id
     {:ok, _, _} = Helyx.Session.subscribe(probe_session)
