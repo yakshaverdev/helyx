@@ -203,6 +203,7 @@ defmodule HelyxCLI.CLI do
 
   defp print_success(%{spec: spec, files: files}, detected, write) do
     rel_dir = Path.relative_to_cwd(spec.dir)
+    cd_target = shell_quote(rel_dir)
 
     write.("#{spec.display_name} is ready in #{rel_dir} (#{length(files)} files).")
 
@@ -213,11 +214,19 @@ defmodule HelyxCLI.CLI do
     write.("""
 
     Next steps:
-      cd #{rel_dir}
+      cd #{cd_target}
       mix deps.get
       mix test
       mix run --no-halt
     """)
+  end
+
+  defp shell_quote(path) do
+    if Regex.match?(~r/^[A-Za-z0-9_.\/-]+$/, path) do
+      path
+    else
+      "'" <> String.replace(path, "'", ~S('\'')) <> "'"
+    end
   end
 
   defp interactive_tty? do

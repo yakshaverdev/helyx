@@ -30,8 +30,13 @@ defmodule Mix.Tasks.Helyx.InstallTest do
     build
   end
 
-  defp install(%{prefix: prefix, bin_dir: bin_dir}, version),
-    do: capture_io(fn -> Install.install(build(prefix, version), prefix, bin_dir) end)
+  defp install(%{prefix: prefix, bin_dir: bin_dir, tmp_dir: dir}, version, opts \\ []) do
+    defaults = [mix_home: Path.join(dir, "isolated_mix_home"), path_env: bin_dir]
+
+    capture_io(fn ->
+      Install.install(build(prefix, version), prefix, bin_dir, Keyword.merge(defaults, opts))
+    end)
+  end
 
   defp serve_script(prefix, body),
     do: File.write!(Path.join(prefix, "current/bin/helyx"), "#!/bin/sh\n" <> body)
@@ -69,8 +74,9 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       end
     end
 
-    test "preserves an existing helyx_cli binary while installing helyx-code-cli",
-         %{bin_dir: bin_dir} = context do
+    test "preserves an existing helyx_cli binary in bin_dir or escripts and forwards `new` when installed later",
+         %{bin_dir: bin_dir, tmp_dir: dir} = context do
+      # Order 1: standalone helyx_cli already in bin_dir.
       File.mkdir_p!(bin_dir)
       standalone = Path.join(bin_dir, "helyx")
       File.write!(standalone, "#!/bin/sh\necho helyx_cli\n")
@@ -79,6 +85,26 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       output = install(context, "0.1.0+abc1234")
       assert output =~ "keeping existing #{standalone}"
       assert File.read!(standalone) == "#!/bin/sh\necho helyx_cli\n"
+      assert File.regular?(Path.join(bin_dir, "helyx-code-cli"))
+
+      # Order 2: Code installed alone writes compat shim; later escript install works for `helyx new`.
+      File.rm!(standalone)
+      install(context, "0.1.0+bcd2345")
+      assert File.regular?(standalone)
+
+      mix_home = Path.join(dir, "escript_mix_home")
+      escript_bin = Path.join([mix_home, "escripts", "helyx"])
+      File.mkdir_p!(Path.dirname(escript_bin))
+      File.write!(escript_bin, "#!/bin/sh\necho escript:$*\n")
+      File.chmod!(escript_bin, 0o755)
+
+      {out, 0} = System.cmd(standalone, ["new", "crm"], env: [{"MIX_HOME", mix_home}])
+      assert out == "escript:new crm\n"
+
+      # Re-running `mix helyx.install` once escript exists removes the shadowing shim.
+      upgrade_out = install(context, "0.1.0+cde3456", mix_home: mix_home)
+      assert upgrade_out =~ "helyx is provided by #{escript_bin}"
+      refute File.exists?(standalone)
       assert File.regular?(Path.join(bin_dir, "helyx-code-cli"))
     end
 

@@ -28,7 +28,7 @@ plugins/bundled/priv/helyx_watchdog
 plugins/bundled/priv/.helyx_watchdog.*
 
 # Built helyx_cli escript
-apps/helyx_cli/helyx
+cli/helyx
 
 # Cargo (clients/rust)
 target/

@@ -5,10 +5,12 @@ Standalone, zero-dependency CLI for scaffolding new Helyx products (`helyx new`)
 ## Build and install locally
 
 ```bash
-cd apps/helyx_cli
-mix escript.build
-mix escript.install
+cd cli
+MIX_ENV=prod mix escript.build
+MIX_ENV=prod mix escript.install
 ```
+
+*(Using `MIX_ENV=prod` builds with zero dependencies fetched.)*
 
 Ensure `~/.mix/escripts` is on your `PATH`, then run:
 

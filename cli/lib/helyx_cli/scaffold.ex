@@ -2,19 +2,22 @@ defmodule HelyxCLI.Scaffold do
   @moduledoc """
   Generates a standalone, self-contained Helyx product repository (#933).
 
-  All input validation (app name, platforms, plugins, target directory) runs
-  before any file is written. Generated products use versioned `:helyx` and
-  `:helyx_plugins` dependencies (or an explicit `--helyx-path` for local
-  development), package `priv/helyx_manifest.json` inside the OTP release,
-  resolve all runtime directories from environment/config (never embedding
-  compile-time build paths), and boot into the neutral blank-canvas bare shell.
+  All input validation (app name, module collisions, platforms, plugins, target
+  directory) runs before any file is written. Generated products use versioned
+  `:helyx` and `:helyx_plugins` dependencies (or an explicit `--helyx-path` for
+  local development), package `priv/helyx_manifest.json` inside the OTP release,
+  isolate each product's default data directory, enforce single-server locking
+  and path boundaries, and boot into the neutral blank-canvas bare shell.
   """
 
   alias HelyxCLI.Catalog
 
   @reserved_names MapSet.new(~w(
-    helyx helyx_plugins helyx_cli coding_agent elixir erlang kernel stdlib
-    logger mix ex_unit eex iex plug req bandit exqlite
+    helyx helyx_plugins helyx_cli coding_agent
+    elixir erlang kernel stdlib logger mix ex_unit eex iex crypto ssl public_key inets
+    plug plug_crypto req bandit exqlite jason finch telemetry mint hpax
+    nimble_options nimble_pool thousand_island websock db_connection tz
+    yaml_elixir yamerl mime cc_precompiler elixir_make
   ))
 
   @type spec :: %{
@@ -78,7 +81,7 @@ defmodule HelyxCLI.Scaffold do
     end
   end
 
-  @doc "Validates a snake_case OTP application name."
+  @doc "Validates a snake_case OTP application name and rejects reserved or colliding Elixir module names."
   @spec validate_name(String.t()) :: {:ok, String.t()} | {:error, String.t()}
   def validate_name(raw) when is_binary(raw) do
     name = raw |> String.trim() |> String.downcase() |> String.replace("-", "_")
@@ -97,12 +100,21 @@ defmodule HelyxCLI.Scaffold do
       MapSet.member?(@reserved_names, name) ->
         {:error, "app name #{inspect(name)} is reserved"}
 
+      module_collision?(name) ->
+        {:error,
+         "app name #{inspect(name)} collides with existing Elixir module #{Macro.camelize(name)}"}
+
       true ->
         {:ok, name}
     end
   end
 
   def validate_name(_), do: {:error, "app name must be a string"}
+
+  defp module_collision?(name) do
+    mod = Module.concat([Macro.camelize(name)])
+    Code.ensure_loaded?(mod)
+  end
 
   defp resolve_platforms(nil), do: {:ok, Catalog.supported_platforms()}
   defp resolve_platforms(value), do: Catalog.parse_platforms(value)
@@ -287,7 +299,7 @@ defmodule HelyxCLI.Scaffold do
   end
 
   defp render_manifest(spec) do
-    req = Catalog.framework_requirement()
+    req = if is_nil(spec.helyx_path), do: Catalog.framework_requirement(), else: "path"
 
     manifest = %{
       "schema_version" => 1,
@@ -335,14 +347,16 @@ defmodule HelyxCLI.Scaffold do
   end
 
   defp render_runtime_exs(spec) do
+    default_data_dir = "~/.helyx/products/#{spec.app}"
+
     """
     import Config
 
     # Resolve all paths at runtime so releases remain relocatable with zero build-tree references.
     data_dir =
       case System.get_env("HELYX_DATA_DIR") do
-        nil -> Path.expand("~/.helyx")
-        "" -> Path.expand("~/.helyx")
+        nil -> Path.expand(#{inspect(default_data_dir)})
+        "" -> Path.expand(#{inspect(default_data_dir)})
         dir -> Path.expand(dir)
       end
 
@@ -488,6 +502,15 @@ defmodule HelyxCLI.Scaffold do
         File.mkdir_p!(data_dir)
         File.chmod!(data_dir, 0o700)
 
+        if #{spec.module}.Server.running?(data_dir) do
+          {:error, :already_running}
+        else
+          do_start_product_tree(data_dir, opts)
+        end
+      end
+
+      defp do_start_product_tree(data_dir, opts) do
+
         core_name = Keyword.get(opts, :core_name, #{spec.module}.Core)
         hub_name = Keyword.get(opts, :hub_name, #{spec.module}.Hub)
         product_sup_name = Keyword.get(opts, :product_supervisor_name, #{spec.module}.ProductSupervisor)
@@ -498,6 +521,13 @@ defmodule HelyxCLI.Scaffold do
         port = Keyword.get(opts, :port, 0)
         source_dir = Keyword.get(opts, :source_dir)
         token = make_token()
+
+        path_boundary_cfg =
+          if is_binary(source_dir) do
+            [root: source_dir, outside: :deny]
+          else
+            [root: :cwd, outside: :ask]
+          end
 
         product_sup_opts =
           [
@@ -514,7 +544,8 @@ defmodule HelyxCLI.Scaffold do
            plugins: #{spec.module}.bare_plugins(),
            plugin_config: %{
              product_tool: [supervisor: product_sup_name],
-             coordinator_hubs: %{core_name => hub_name}
+             coordinator_hubs: %{core_name => hub_name},
+             path_boundary_hook: path_boundary_cfg
            },
            sessions_dir: data_dir,
            model: model},
@@ -562,6 +593,13 @@ defmodule HelyxCLI.Scaffold do
       @spec port(GenServer.server()) :: :inet.port_number()
       def port(server \\\\ __MODULE__), do: GenServer.call(server, :port)
 
+      @doc "Returns true when another live server currently holds `server.lock` in `data_dir`."
+      @spec running?(Path.t()) :: boolean()
+      def running?(data_dir) do
+        lock_file = Path.join(data_dir, "server.lock")
+        File.regular?(lock_file) and not stale_lock?(lock_file)
+      end
+
       @impl true
       def init(opts) do
         Process.flag(:trap_exit, true)
@@ -571,24 +609,35 @@ defmodule HelyxCLI.Scaffold do
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
         token = Keyword.fetch!(opts, :token)
+        lock_file = Path.join(data_dir, "server.lock")
+        server_file = Path.join(data_dir, "server.json")
+        nonce = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
 
-        authority = Helyx.Hub.authority(hub)
+        with :ok <- acquire_lock(lock_file, nonce),
+             authority <- Helyx.Hub.authority(hub),
+             {:ok, transport} <- WebSocket.start_link(core: core, ip: ip, port: port, authority: authority) do
+          bound_port = WebSocket.port(transport)
 
-        case WebSocket.start_link(core: core, ip: ip, port: port, authority: authority) do
-          {:ok, transport} ->
-            bound_port = WebSocket.port(transport)
-            server_file = Path.join(data_dir, "server.json")
+          case write_server_file(server_file, ip, bound_port, token) do
+            :ok ->
+              Logger.info("#{spec.app}: serving on ws://\#{:inet.ntoa(ip)}:\#{bound_port}")
 
-            case write_server_file(server_file, ip, bound_port, token) do
-              :ok ->
-                Logger.info("#{spec.app}: serving on ws://\#{:inet.ntoa(ip)}:\#{bound_port}")
-                {:ok, %{transport: transport, port: bound_port, server_file: server_file}}
+              {:ok,
+               %{
+                 transport: transport,
+                 port: bound_port,
+                 server_file: server_file,
+                 lock_file: lock_file,
+                 nonce: nonce,
+                 token: token
+               }}
 
-              {:error, reason} ->
-                Supervisor.stop(transport)
-                {:stop, reason}
-            end
-
+            {:error, reason} ->
+              Supervisor.stop(transport)
+              release_lock(lock_file, nonce)
+              {:stop, reason}
+          end
+        else
           {:error, reason} ->
             {:stop, reason}
         end
@@ -608,7 +657,8 @@ defmodule HelyxCLI.Scaffold do
 
       @impl true
       def terminate(_reason, state) do
-        _ = File.rm(state.server_file)
+        remove_owned_server_file(state.server_file, state.token)
+        release_lock(state.lock_file, state.nonce)
 
         if is_pid(state.transport) and Process.alive?(state.transport) do
           try do
@@ -619,6 +669,93 @@ defmodule HelyxCLI.Scaffold do
         end
 
         :ok
+      end
+
+      defp acquire_lock(path, nonce) do
+        content = "\#{System.pid()} \#{nonce}\\n"
+
+        case write_exclusive(path, content) do
+          :ok ->
+            :ok
+
+          {:error, :eexist} ->
+            if stale_lock?(path) do
+              _ = File.rm(path)
+              write_exclusive(path, content)
+            else
+              {:error, :already_running}
+            end
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+      end
+
+      defp write_exclusive(path, content) do
+        case :file.open(path, [:write, :exclusive, :raw]) do
+          {:ok, fd} ->
+            res = :file.write(fd, content)
+            :ok = :file.close(fd)
+            _ = File.chmod(path, 0o600)
+            res
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+      end
+
+      defp stale_lock?(path) do
+        case File.read(path) do
+          {:ok, raw} ->
+            case String.split(String.trim(raw)) do
+              [pid_str | _] -> not pid_alive?(pid_str)
+              _ -> true
+            end
+
+          {:error, :enoent} ->
+            true
+
+          _ ->
+            false
+        end
+      end
+
+      defp pid_alive?(pid_str) do
+        case Integer.parse(pid_str) do
+          {pid, ""} when pid > 0 ->
+            if pid_str == System.pid() do
+              true
+            else
+              case System.cmd("kill", ["-0", pid_str], stderr_to_stdout: true) do
+                {_, 0} -> true
+                _ -> false
+              end
+            end
+
+          _ ->
+            false
+        end
+      end
+
+      defp release_lock(path, nonce) do
+        case File.read(path) do
+          {:ok, raw} ->
+            if String.contains?(raw, nonce), do: _ = File.rm(path)
+
+          _ ->
+            :ok
+        end
+      end
+
+      defp remove_owned_server_file(path, token) do
+        expected = token.()
+
+        with {:ok, raw} <- File.read(path),
+             {:ok, %{"token" => ^expected}} <- Helyx.JSON.decode(raw) do
+          _ = File.rm(path)
+        else
+          _ -> :ok
+        end
       end
 
       defp write_server_file(path, ip, port, token) do
@@ -721,7 +858,8 @@ defmodule HelyxCLI.Scaffold do
         assert decoded["app"] == "#{spec.app}"
       end
 
-      test "boots Core, Hub, WebSocket, and ProductSupervisor confined to data_dir", %{tmp_dir: dir} do
+      test "boots Core, Hub, WebSocket, and ProductSupervisor confined to data_dir and locks against duplicates",
+           %{tmp_dir: dir} do
         data_dir = Path.join(dir, "data")
 
         {:ok, sup} =
@@ -744,6 +882,20 @@ defmodule HelyxCLI.Scaffold do
         assert File.regular?(Path.join(data_dir, "helyx.db"))
         assert File.regular?(Path.join(data_dir, "server.json"))
         assert %{mode: :full, running: true} = Helyx.ProductSupervisor.status(psup)
+
+        # A second server on the same data_dir is rejected without disturbing the first.
+        assert {:error, :already_running} =
+                 #{spec.module}.Application.start_product_tree(
+                   data_dir: data_dir,
+                   model: "fake/echo",
+                   supervisor_name: :"#{spec.app}_dup_sup_\#{System.unique_integer([:positive])}",
+                   core_name: :"#{spec.app}_dup_core_\#{System.unique_integer([:positive])}",
+                   hub_name: :"#{spec.app}_dup_hub_\#{System.unique_integer([:positive])}",
+                   server_name: :"#{spec.app}_dup_srv_\#{System.unique_integer([:positive])}",
+                   product_supervisor_name: :"#{spec.app}_dup_psup_\#{System.unique_integer([:positive])}"
+                 )
+
+        assert File.regular?(Path.join(data_dir, "server.json"))
       end
     end
     """
@@ -769,8 +921,12 @@ defmodule HelyxCLI.Scaffold do
   defp render_desktop_entry(spec) do
     """
     // Desktop entrypoint for #{spec.display_name}.
-    // Run via: HELYX_ENTRY=<path-to-this-file> npm run dev (in clients/desktop)
+    // Run via: HELYX_DATA_DIR=~/.helyx/products/#{spec.app} HELYX_ENTRY=<path-to-this-file> npm run tauri dev
 
+    import "@fontsource/commit-mono/400.css";
+    import "@fontsource/hanken-grotesk/400.css";
+    import "@fontsource/hanken-grotesk/500.css";
+    import "@fontsource/hanken-grotesk/600.css";
     import { StrictMode } from "react";
     import { createRoot } from "react-dom/client";
     import "@helyx/desktop-shell/styles/tokens.css";
@@ -809,7 +965,7 @@ defmodule HelyxCLI.Scaffold do
     // Mobile entrypoint for #{spec.display_name}.
     // Loads the product lazily inside ProductLoader so OTA safe mode stays intact.
 
-    import HelyxApp, { type ProductLoader } from "@helyx/mobile-shell/App";
+    import { HelyxApp, type ProductLoader } from "@helyx/mobile-shell/App";
 
     const loadProduct: ProductLoader = () => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -828,6 +984,7 @@ defmodule HelyxCLI.Scaffold do
 
   defp render_readme(spec) do
     intent_line = if spec.intent == "", do: "", else: "\n#{spec.intent}\n"
+    default_data_dir = "~/.helyx/products/#{spec.app}"
 
     """
     # #{spec.display_name}
@@ -842,14 +999,25 @@ defmodule HelyxCLI.Scaffold do
     mix run --no-halt
     ```
 
-    `mix run --no-halt` starts `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor`, and writes `<data_dir>/server.json` (default `~/.helyx/server.json`) so the native Desktop and Mobile shells connect automatically.
+    `mix run --no-halt` starts `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor`, and writes `#{default_data_dir}/server.json`.
+
+    ## Connect Desktop and Mobile clients
+
+    Point the shared Desktop shell at this product's data directory and client entry:
+
+    ```bash
+    cd /path/to/helyx/clients/desktop
+    HELYX_DATA_DIR=#{default_data_dir} HELYX_ENTRY=/path/to/#{spec.app}/clients/desktop/main.tsx npm run tauri dev
+    ```
+
+    For Mobile, build with `HELYX_APP_ENTRY=/path/to/#{spec.app}/clients/mobile/App.tsx` in `clients/mobile` and connect using the server's address and token (or a TLS pairing listener).
 
     ## Configuration (runtime environment variables)
 
-    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, and safe-mode state (default `~/.helyx`)
+    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, `server.lock`, and safe-mode state (default `#{default_data_dir}`)
     - `HELYX_PORT` — WebSocket port (default `0`, OS-assigned)
     - `HELYX_MODEL` — default model ref (default `#{spec.model}`)
-    - `HELYX_SOURCE_DIR` — optional source checkout path for live developer reloads
+    - `HELYX_SOURCE_DIR` — optional source checkout path for live developer reloads and strict edit boundaries
 
     ## Build a standalone release
 

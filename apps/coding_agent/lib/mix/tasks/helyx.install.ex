@@ -41,8 +41,8 @@ defmodule Mix.Tasks.Helyx.Install do
   end
 
   @doc false
-  @spec install(Path.t(), Path.t(), Path.t()) :: :ok
-  def install(build, prefix, bin_dir) do
+  @spec install(Path.t(), Path.t(), Path.t(), keyword()) :: :ok
+  def install(build, prefix, bin_dir, opts \\ []) do
     releases = Path.join(prefix, "releases")
     current = Path.join(prefix, "current")
     previous = previous(current)
@@ -60,7 +60,7 @@ defmodule Mix.Tasks.Helyx.Install do
     swap_current!(releases, current, name)
 
     try do
-      write_launcher(current, bin_dir)
+      write_launcher(current, bin_dir, opts)
     rescue
       error ->
         restore_current(releases, current, previous)
@@ -136,7 +136,7 @@ defmodule Mix.Tasks.Helyx.Install do
 
   @code_launcher_name "helyx-code-cli"
 
-  defp write_launcher(current, bin_dir) do
+  defp write_launcher(current, bin_dir, opts) do
     File.mkdir_p!(bin_dir)
     code_launcher = Path.join(bin_dir, @code_launcher_name)
     tmp = Path.join(bin_dir, ".helyx-install")
@@ -158,47 +158,81 @@ defmodule Mix.Tasks.Helyx.Install do
     File.chmod!(tmp, 0o755)
     File.rename!(tmp, code_launcher)
 
-    maybe_write_compat_shim(bin_dir, code_launcher)
+    maybe_write_compat_shim(bin_dir, code_launcher, opts)
   end
 
-  defp maybe_write_compat_shim(bin_dir, code_launcher) do
+  defp maybe_write_compat_shim(bin_dir, code_launcher, opts) do
     compat = Path.join(bin_dir, "helyx")
+    external_cli = find_standalone_cli(compat, opts)
 
-    if owns_compat_path?(compat) do
-      tmp = Path.join(bin_dir, ".helyx-compat-install")
+    cond do
+      is_binary(external_cli) ->
+        # A standalone helyx_cli already exists on PATH or in MIX_HOME/escripts;
+        # never shadow it, and clean up any old Code launcher/shim we owned.
+        if legacy_code_file?(compat), do: _ = File.rm(compat)
 
-      File.write!(tmp, """
-      #!/bin/sh
-      # Helyx Code compatibility shim (delegates to #{@code_launcher_name})
-      exec #{sh_quote(code_launcher)} "$@"
-      """)
+        Mix.shell().info(
+          "helyx is provided by #{external_cli}; Helyx Code launcher installed at #{code_launcher}"
+        )
 
-      File.chmod!(tmp, 0o755)
-      File.rename!(tmp, compat)
+      owns_compat_path?(compat) ->
+        tmp = Path.join(bin_dir, ".helyx-compat-install")
+
+        File.write!(tmp, """
+        #!/bin/sh
+        # Helyx Code compatibility shim (delegates to #{@code_launcher_name})
+        if [ "$1" = "new" ] && [ -x "${MIX_HOME:-$HOME/.mix}/escripts/helyx" ]; then
+          exec "${MIX_HOME:-$HOME/.mix}/escripts/helyx" "$@"
+        fi
+        exec #{sh_quote(code_launcher)} "$@"
+        """)
+
+        File.chmod!(tmp, 0o755)
+        File.rename!(tmp, compat)
+
+      true ->
+        Mix.shell().info(
+          "keeping existing #{compat} (owned by helyx_cli); Helyx Code launcher installed at #{code_launcher}"
+        )
+    end
+  end
+
+  defp find_standalone_cli(compat_path, opts) do
+    expanded_compat = Path.expand(compat_path)
+
+    mix_home =
+      Keyword.get_lazy(opts, :mix_home, fn ->
+        System.get_env("MIX_HOME") || Path.expand("~/.mix")
+      end)
+
+    path_env = Keyword.get_lazy(opts, :path_env, fn -> System.get_env("PATH") || "" end)
+    escript_candidate = Path.join([mix_home, "escripts", "helyx"])
+
+    path_candidates =
+      path_env
+      |> String.split(":", trim: true)
+      |> Enum.map(&Path.expand(Path.join(&1, "helyx")))
+
+    Enum.find([escript_candidate | path_candidates], fn candidate ->
+      candidate != expanded_compat and File.regular?(candidate) and
+        not legacy_code_file?(candidate)
+    end)
+  end
+
+  defp legacy_code_file?(path) do
+    with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
+         {:ok, content} <- File.read(path) do
+      String.contains?(content, "CodingAgent.CLI.main") or
+        String.contains?(content, @code_launcher_name)
     else
-      Mix.shell().info(
-        "keeping existing #{compat} (owned by helyx_cli); Helyx Code launcher installed at #{code_launcher}"
-      )
+      _ -> false
     end
   end
 
   defp owns_compat_path?(path) do
     case File.lstat(path) do
-      {:error, :enoent} ->
-        true
-
-      {:ok, %File.Stat{type: :regular}} ->
-        case File.read(path) do
-          {:ok, content} ->
-            String.contains?(content, "CodingAgent.CLI.main") or
-              String.contains?(content, @code_launcher_name)
-
-          _ ->
-            false
-        end
-
-      _ ->
-        false
+      {:error, :enoent} -> true
+      _ -> legacy_code_file?(path)
     end
   end
 

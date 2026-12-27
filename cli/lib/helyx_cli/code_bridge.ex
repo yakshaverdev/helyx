@@ -1,0 +1,221 @@
+defmodule HelyxCLI.CodeBridge do
+  @moduledoc """
+  Migration bridge between standalone `helyx_cli` (owner of `helyx`) and Helyx
+  Code's dedicated launcher `helyx-code-cli` (#933).
+
+  Preserves existing Code invocations (`helyx code`, `helyx --app code`,
+  `serve`, `pair`, `-p`, `--list`, `--new`, directory arguments, and bare
+  `helyx` when Code is installed) while preserving stdin/EOF, TTY descriptors,
+  exit status, and POSIX signals, and showing a clear install hint when only
+  `helyx_cli` is installed.
+  """
+
+  @code_bin "helyx-code-cli"
+  @code_commands MapSet.new(~w(code serve pair mobile))
+  @code_flags MapSet.new(~w(--app -p --print --list --all --new --resume --session --model))
+
+  @doc "Locates the `helyx-code-cli` executable if Helyx Code is installed."
+  @spec find_code_cli(keyword()) :: Path.t() | nil
+  def find_code_cli(opts \\ []) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+    find_exe = Keyword.get(opts, :find_executable, &System.find_executable/1)
+    file_regular? = Keyword.get(opts, :file_regular?, &File.regular?/1)
+
+    override = get_env.("HELYX_CODE_CLI")
+
+    cond do
+      is_binary(override) and override != "" and file_regular?.(override) ->
+        override
+
+      is_binary(exe = find_exe.(@code_bin)) ->
+        exe
+
+      true ->
+        fallback = Path.expand("~/.local/bin/#{@code_bin}")
+        if file_regular?.(fallback), do: fallback, else: nil
+    end
+  end
+
+  @doc """
+  Detects a legacy Helyx Code launcher or shim named `helyx` sitting strictly
+  earlier on `PATH` than the running `helyx_cli` binary so upgrading users get
+  a clear warning without false positives once `helyx_cli` takes precedence.
+  """
+  @spec legacy_launcher_warning(keyword()) :: String.t() | nil
+  def legacy_launcher_warning(opts \\ []) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+    read_file = Keyword.get(opts, :read_file, &File.read/1)
+    self_path = Keyword.get(opts, :self_path, current_escript_path())
+    path_env = get_env.("PATH") || ""
+
+    path_env
+    |> String.split(":", trim: true)
+    |> Enum.reduce_while(nil, fn dir, _acc ->
+      candidate = Path.expand(Path.join(dir, "helyx"))
+
+      cond do
+        is_binary(self_path) and candidate == self_path ->
+          {:halt, nil}
+
+        warning = check_legacy_candidate(candidate, read_file) ->
+          {:halt, warning}
+
+        true ->
+          {:cont, nil}
+      end
+    end)
+  end
+
+  defp check_legacy_candidate(candidate, read_file) do
+    with {:ok, content} <- read_file.(candidate),
+         true <- legacy_code_launcher?(content) do
+      "Warning: legacy Helyx Code launcher found earlier on PATH at #{candidate}. " <>
+        "Remove #{candidate} or re-run `mix helyx.install` (in apps/coding_agent) so `helyx` resolves directly to helyx_cli."
+    else
+      _ -> nil
+    end
+  end
+
+  defp legacy_code_launcher?(content) do
+    String.contains?(content, "CodingAgent.CLI.main") or
+      String.contains?(content, @code_bin)
+  end
+
+  defp current_escript_path do
+    case :escript.script_name() do
+      name when is_list(name) and name != [] -> Path.expand(List.to_string(name))
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  @doc "Returns true when `argv` is a Helyx Code command or legacy invocation."
+  @spec code_invocation?([String.t()], keyword()) :: boolean()
+  def code_invocation?(argv, opts \\ [])
+
+  def code_invocation?([], _opts), do: false
+
+  def code_invocation?([first | _rest], opts) do
+    dir? = Keyword.get(opts, :dir?, &File.dir?/1)
+
+    MapSet.member?(@code_commands, first) or
+      MapSet.member?(@code_flags, first) or
+      Enum.any?(@code_flags, &String.starts_with?(first, &1 <> "=")) or
+      dir?.(first)
+  end
+
+  @doc """
+  Delegates `argv` to `helyx-code-cli`, inheriting stdin/stdout/stderr/TTY directly
+  via `:nouse_stdio` and forwarding POSIX termination signals to the child process.
+  """
+  @spec delegate(Path.t(), [String.t()], keyword()) :: non_neg_integer()
+  def delegate(executable, argv, opts \\ []) do
+    runner = Keyword.get(opts, :run_cmd, &default_run_cmd/2)
+    runner.(executable, argv)
+  end
+
+  @doc """
+  Helpful message shown when a user runs a Helyx Code command without Code
+  installed. Omits raw argument values so secrets/pairing links never leak.
+  """
+  @spec install_hint([String.t()]) :: String.t()
+  def install_hint(argv) do
+    label = command_label(argv)
+
+    """
+    #{label} requires Helyx Code (`#{@code_bin}`), which is not installed.
+
+    Install Helyx Code from the repository:
+      cd apps/coding_agent && mix helyx.install
+
+    Or run `helyx new <app>` to create a standalone Helyx product.
+    """
+    |> String.trim_trailing()
+  end
+
+  defp command_label([first | _]) when first in ~w(code serve pair mobile),
+    do: "`helyx #{first}`"
+
+  defp command_label(["--app", "code" | _]), do: "`helyx --app code`"
+  defp command_label(_), do: "That command"
+
+  defp default_run_cmd(executable, argv) do
+    port = Port.open({:spawn_executable, executable}, [:nouse_stdio, :exit_status, args: argv])
+    os_pid = port_os_pid(port)
+    handler_id = install_signal_forwarder(os_pid)
+
+    try do
+      receive do
+        {^port, {:exit_status, status}} -> status
+      end
+    after
+      remove_signal_forwarder(handler_id)
+    end
+  end
+
+  defp port_os_pid(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, pid} when is_integer(pid) -> pid
+      _ -> nil
+    end
+  end
+
+  defp install_signal_forwarder(nil), do: nil
+
+  defp install_signal_forwarder(os_pid) do
+    handler_id = {HelyxCLI.SignalForwarder, make_ref()}
+
+    Enum.each([:sigterm, :sighup, :sigint], fn sig ->
+      try do
+        :os.set_signal(sig, :handle)
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    case :gen_event.add_handler(:erl_signal_server, handler_id, os_pid) do
+      :ok -> handler_id
+      _ -> nil
+    end
+  catch
+    _, _ -> nil
+  end
+
+  defp remove_signal_forwarder(nil), do: :ok
+
+  defp remove_signal_forwarder(handler_id) do
+    :gen_event.delete_handler(:erl_signal_server, handler_id, :done)
+  catch
+    _, _ -> :ok
+  end
+end
+
+defmodule HelyxCLI.SignalForwarder do
+  @moduledoc false
+  @behaviour :gen_event
+
+  @impl true
+  def init(os_pid), do: {:ok, os_pid}
+
+  @impl true
+  def handle_event(signal, os_pid) when signal in [:sigterm, :sighup, :sigint] do
+    flag =
+      case signal do
+        :sigterm -> "-TERM"
+        :sighup -> "-HUP"
+        :sigint -> "-INT"
+      end
+
+    _ = System.cmd("kill", [flag, Integer.to_string(os_pid)], stderr_to_stdout: true)
+    {:ok, os_pid}
+  end
+
+  def handle_event(_other, os_pid), do: {:ok, os_pid}
+
+  @impl true
+  def handle_call(_req, os_pid), do: {:ok, :ok, os_pid}
+
+  @impl true
+  def handle_info(_msg, os_pid), do: {:ok, os_pid}
+end

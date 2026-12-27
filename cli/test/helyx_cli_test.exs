@@ -14,10 +14,36 @@ defmodule HelyxCLITest do
       assert msg =~ "unknown platform"
     end
 
-    test "validates starter plugins and detects local providers" do
-      assert {:ok, ["memory", "skills"]} = Catalog.parse_plugins("memory,skills,memory")
+    test "validates starter plugins, includes path_boundary by default, pairs MCP with ToolSearch, and matches real bundled modules" do
+      assert "path_boundary" in Catalog.default_plugins()
+      assert Catalog.plugin_modules(["mcp"]) == ["Helyx.Tool.MCP", "Helyx.Tool.ToolSearch"]
+      assert Catalog.plugin_modules(["render_html"]) == ["Helyx.Tool.RenderHTML"]
+      assert {:ok, ["skills", "mcp"]} = Catalog.parse_plugins("skills,mcp,skills")
       assert {:error, msg} = Catalog.parse_plugins("nonexistent")
       assert msg =~ "unknown plugin"
+
+      # Every catalog module must exist as a real defmodule in plugins/bundled/lib.
+      repo_root = Path.expand("../..", __DIR__)
+      bundled_lib = Path.join([repo_root, "plugins", "bundled", "lib"])
+
+      if File.dir?(bundled_lib) do
+        defined_modules =
+          bundled_lib
+          |> Path.join("**/*.ex")
+          |> Path.wildcard()
+          |> Enum.flat_map(fn file ->
+            content = File.read!(file)
+
+            Regex.scan(~r/defmodule\s+([A-Z][A-Za-z0-9_.]+)/, content)
+            |> Enum.map(&Enum.at(&1, 1))
+          end)
+          |> MapSet.new()
+
+        for mod <- Catalog.plugin_modules(Catalog.supported_plugins()) do
+          assert MapSet.member?(defined_modules, mod),
+                 "Catalog module #{mod} not found in plugins/bundled/lib"
+        end
+      end
 
       assert %{label: "Claude Code", model: "claude-code/sonnet"} =
                Catalog.detect_provider(
@@ -46,9 +72,8 @@ defmodule HelyxCLITest do
   end
 
   describe "Scaffold" do
-    test "generates a complete standalone product with defaults, manifest, and UI templates", %{
-      tmp_dir: dir
-    } do
+    test "generates a complete standalone product with per-app data_dir, path_boundary, manifest, and UI templates",
+         %{tmp_dir: dir} do
       target = Path.join(dir, "crm")
 
       assert {:ok, %{spec: spec, files: files}} =
@@ -68,11 +93,17 @@ defmodule HelyxCLITest do
       assert mix_exs =~ ~s|{:helyx_plugins, "~> 0.1.0"}|
       refute mix_exs =~ target
 
-      # Runtime config resolves paths from env and never embeds build paths.
+      # Runtime config uses a product-specific default data_dir and never embeds build paths.
       runtime_exs = File.read!(Path.join(target, "config/runtime.exs"))
       assert runtime_exs =~ "HELYX_DATA_DIR"
+      assert runtime_exs =~ "~/.helyx/products/crm"
       assert runtime_exs =~ "HELYX_SOURCE_DIR"
       refute runtime_exs =~ target
+
+      # Application configures path_boundary_hook by default (ADR 0015).
+      app_ex = File.read!(Path.join(target, "lib/crm/application.ex"))
+      assert app_ex =~ "path_boundary_hook:"
+      assert File.read!(Path.join(target, "lib/crm.ex")) =~ "Helyx.Hook.PathBoundary"
 
       # Packaged manifest distinguishes generator version from framework requirements.
       manifest = target |> Path.join("priv/helyx_manifest.json") |> File.read!() |> JSON.decode!()
@@ -86,14 +117,18 @@ defmodule HelyxCLITest do
 
       assert manifest["intent"] == "Remember people I meet and when to follow up."
 
-      # Desktop and Mobile templates boot into neutral blank-canvas bare shell with lazy mobile loader.
+      # Desktop imports fonts + neutral canvas; Mobile uses named HelyxApp export + lazy loader.
       assert File.read!(Path.join(target, "clients/desktop/index.ts")) =~ ~s|workspace: "canvas"|
 
-      assert File.read!(Path.join(target, "clients/mobile/App.tsx")) =~
-               "loadProduct: ProductLoader"
+      assert File.read!(Path.join(target, "clients/desktop/main.tsx")) =~
+               "@fontsource/hanken-grotesk"
+
+      mobile_app = File.read!(Path.join(target, "clients/mobile/App.tsx"))
+      assert mobile_app =~ "import { HelyxApp, type ProductLoader }"
+      assert mobile_app =~ "loadProduct: ProductLoader"
     end
 
-    test "supports server-only generation and rejects bad input or non-empty target before writing",
+    test "supports server-only generation and rejects colliding stdlib/dep names or non-empty target before writing",
          %{tmp_dir: dir} do
       server_dir = Path.join(dir, "daemon_app")
 
@@ -116,25 +151,36 @@ defmodule HelyxCLITest do
       assert msg =~ "not empty"
       assert File.ls!(nonempty) == ["keep.txt"]
 
-      # Reserved or invalid app names rejected before creating target dir.
-      for bad <- ["", "123app", "helyx", "coding_agent", "bad__name", "bad_"] do
+      # Reserved, dependency, invalid, and Elixir stdlib-colliding names rejected before writing.
+      for bad <- [
+            "",
+            "123app",
+            "helyx",
+            "coding_agent",
+            "calendar",
+            "agent",
+            "task",
+            "registry",
+            "jason",
+            "finch",
+            "bad__name",
+            "bad_"
+          ] do
         bad_dir = Path.join(dir, "never_created_#{:erlang.phash2(bad)}")
-        assert {:error, _} = Scaffold.generate(bad, dir: bad_dir)
+        assert {:error, _} = Scaffold.generate(bad, dir: bad_dir), "expected rejection for #{bad}"
         refute File.exists?(bad_dir)
       end
     end
   end
 
   describe "Wizard and CLI" do
-    test "3-step wizard collects defaults and generates without provider credentials", %{
-      tmp_dir: dir
-    } do
-      target = Path.join(dir, "fieldnotes")
+    test "3-step wizard collects defaults, quotes cd path with spaces, and works without provider credentials",
+         %{tmp_dir: dir} do
+      target = Path.join(dir, "crm + notes")
 
-      answers =
+      {:ok, agent} =
         Agent.start_link(fn -> ["fieldnotes\n", "\n", "Track field research notes.\n"] end)
 
-      {:ok, agent} = answers
       on_exit(fn -> if Process.alive?(agent), do: Agent.stop(agent) end)
 
       read = fn _prompt ->
@@ -175,25 +221,34 @@ defmodule HelyxCLITest do
       assert File.regular?(Path.join(target, "mix.exs"))
       output = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.join("\n")
       assert output =~ "Fieldnotes is ready"
+      assert output =~ "'#{Path.relative_to_cwd(target)}'"
     end
 
-    test "delegates Code invocations when helyx-code-cli is installed and hints when absent", %{
-      tmp_dir: dir
-    } do
+    test "delegates Code invocations when helyx-code-cli is installed, hints without leaking args when absent, and checks PATH order",
+         %{tmp_dir: dir} do
       {out_a, err_a, status_a} = run_cli(["--version"], code_cli: nil)
       assert status_a == 0
       assert out_a =~ "helyx_cli #{Catalog.generator_version()}"
       assert err_a == ""
 
-      # With only helyx_cli installed: bare `helyx` shows help (exit 0); Code commands hint (exit 1).
+      # With only helyx_cli installed: bare `helyx` shows help (exit 0); Code commands hint without leaking args.
       {out_help, _, status_help} = run_cli([], code_cli: nil)
       assert status_help == 0
       assert out_help =~ "helyx new"
 
-      for argv <- [["code"], ["--app", "code"], ["serve"], ["pair"], ["-p", "hi"], [dir]] do
+      for argv <- [
+            ["code"],
+            ["--app", "code"],
+            ["serve"],
+            ["pair", "--token", "super-secret-link"],
+            ["-p", "secret-prompt"],
+            [dir]
+          ] do
         {_out, err, status} = run_cli(argv, code_cli: nil)
         assert status == 1
         assert err =~ "helyx-code-cli"
+        refute err =~ "super-secret-link"
+        refute err =~ "secret-prompt"
       end
 
       # With helyx-code-cli installed: delegates Code commands and bare `helyx` preserving argv & exit status.
@@ -212,39 +267,108 @@ defmodule HelyxCLITest do
 
       assert Agent.get(delegated, &length/1) == 5
 
-      # Legacy Code launcher earlier on PATH emits a clear warning.
+      # Legacy Code launcher warning triggers ONLY when earlier on PATH than self_path.
       legacy_dir = Path.join(dir, "legacy_bin")
+      escript_dir = Path.join(dir, "escript_bin")
       File.mkdir_p!(legacy_dir)
-      File.write!(Path.join(legacy_dir, "helyx"), "#!/bin/sh\nCodingAgent.CLI.main\n")
+      File.mkdir_p!(escript_dir)
+      File.write!(Path.join(legacy_dir, "helyx"), "#!/bin/sh\nexec helyx-code-cli \"$@\"\n")
+      self_bin = Path.join(escript_dir, "helyx")
 
-      warning =
-        CodeBridge.legacy_launcher_warning(
-          get_env: fn
-            "PATH" -> legacy_dir
-            _ -> nil
-          end
-        )
+      assert CodeBridge.legacy_launcher_warning(
+               self_path: self_bin,
+               get_env: fn
+                 "PATH" -> "#{legacy_dir}:#{escript_dir}"
+                 _ -> nil
+               end
+             ) =~ "legacy Helyx Code launcher"
 
-      assert warning =~ "legacy Helyx Code launcher"
+      assert nil ==
+               CodeBridge.legacy_launcher_warning(
+                 self_path: self_bin,
+                 get_env: fn
+                   "PATH" -> "#{escript_dir}:#{legacy_dir}"
+                   _ -> nil
+                 end
+               )
     end
   end
 
-  describe "standalone escript, generated tests, and relocatable prod release" do
+  describe "end-to-end escript" do
     @describetag :integration
 
-    test "escript generates a product that passes mix test and boots as a relocated prod release",
+    @tag timeout: 600_000
+    test "delegates stdin/signals, scaffolds all plugins, checks UI, and boots a relocated release",
          %{tmp_dir: dir} do
-      repo_root = Path.expand("../../..", __DIR__)
+      repo_root = Path.expand("../..", __DIR__)
       cli_dir = Path.expand("..", __DIR__)
       escript_path = Path.join(cli_dir, "helyx")
 
-      assert {_, 0} = System.cmd("mix", ["escript.build"], cd: cli_dir, stderr_to_stdout: true)
+      assert {_, 0} =
+               System.cmd("mix", ["escript.build"],
+                 cd: cli_dir,
+                 env: [{"MIX_ENV", "prod"}],
+                 stderr_to_stdout: true
+               )
+
       assert File.regular?(escript_path)
 
       {ver_out, 0} = System.cmd(escript_path, ["--version"], stderr_to_stdout: true)
       assert ver_out =~ "helyx_cli #{Catalog.generator_version()}"
 
+      # 1. Verify real subprocess delegation preserves piped stdin/EOF, exit code, and SIGTERM (no orphan).
+      stub_code = Path.join(dir, "helyx-code-cli")
+
+      File.write!(stub_code, """
+      #!/bin/sh
+      if [ "$1" = "-p" ]; then
+        data=$(cat)
+        printf 'stdin=%s arg=%s\\n' "$data" "$2"
+        exit 0
+      fi
+      trap 'echo got_term > "$OUT/sig"; exit 13' TERM
+      echo "$$" > "$OUT/pid"
+      while :; do sleep 0.05; done
+      """)
+
+      File.chmod!(stub_code, 0o755)
+
+      {pipe_out, 0} =
+        System.cmd(
+          "sh",
+          ["-c", ~s(printf 'hello-stdin' | "$0" -p prompt1), escript_path],
+          env: [{"HELYX_CODE_CLI", stub_code}],
+          stderr_to_stdout: false
+        )
+
+      assert pipe_out == "stdin=hello-stdin arg=prompt1\n"
+
+      sig_dir = Path.join(dir, "sig_test")
+      File.mkdir_p!(sig_dir)
+
+      port =
+        Port.open({:spawn_executable, escript_path}, [
+          :exit_status,
+          args: ["serve"],
+          env: [
+            {~c"HELYX_CODE_CLI", String.to_charlist(stub_code)},
+            {~c"OUT", String.to_charlist(sig_dir)}
+          ]
+        ])
+
+      {:os_pid, escript_pid} = Port.info(port, :os_pid)
+      wait_for_file(Path.join(sig_dir, "pid"), 5_000)
+      child_pid = sig_dir |> Path.join("pid") |> File.read!() |> String.trim()
+
+      assert {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(escript_pid)])
+      assert_receive {^port, {:exit_status, 13}}, 5_000
+      assert File.read!(Path.join(sig_dir, "sig")) == "got_term\n"
+      assert {_, code} = System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true)
+      assert code != 0
+
+      # 2. Generate a product enabling ALL catalog plugins to prove every plugin loads into Core.
       product_dir = Path.join(dir, "fieldnotes")
+      all_plugins = Enum.join(Catalog.supported_plugins(), ",")
 
       {gen_out, 0} =
         System.cmd(
@@ -257,7 +381,7 @@ defmodule HelyxCLITest do
             "--platforms",
             "server,desktop,mobile",
             "--plugins",
-            "read,write,schedule,compaction",
+            all_plugins,
             "--helyx-path",
             repo_root,
             "--no-interactive"
@@ -267,7 +391,6 @@ defmodule HelyxCLITest do
 
       assert gen_out =~ "Fieldnotes is ready"
 
-      # Reuse the repo's already-fetched deps offline-friendly when available, then run `mix test`.
       deps_src = Path.join([repo_root, "plugins", "bundled", "deps"])
       if File.dir?(deps_src), do: File.cp_r!(deps_src, Path.join(product_dir, "deps"))
 
@@ -286,7 +409,7 @@ defmodule HelyxCLITest do
       assert test_status == 0, test_out
       assert test_out =~ "3 passed"
 
-      # Verify generated Desktop UI contribution loads cleanly into the shared Desktop shell.
+      # 3. Verify generated Desktop & Mobile UI templates type-check and bundle cleanly when node_modules exist.
       desktop_dir = Path.join([repo_root, "clients", "desktop"])
 
       if File.dir?(Path.join(desktop_dir, "node_modules")) do
@@ -302,7 +425,44 @@ defmodule HelyxCLITest do
         assert vite_status == 0, vite_out
       end
 
-      # Build a prod release, relocate it to a clean directory, and DELETE the original build tree.
+      mobile_dir = Path.join([repo_root, "clients", "mobile"])
+
+      if File.dir?(Path.join(mobile_dir, "node_modules")) do
+        tsconfig_tmp = Path.join(dir, "mobile-check.tsconfig.json")
+
+        File.write!(
+          tsconfig_tmp,
+          JSON.encode!(%{
+            extends: Path.join(mobile_dir, "tsconfig.json"),
+            compilerOptions: %{
+              typeRoots: [Path.join(mobile_dir, "node_modules/@types")],
+              paths: %{
+                "@helyx/mobile-shell/*" => [Path.join(mobile_dir, "src/*")],
+                "react" => [Path.join(mobile_dir, "node_modules/@types/react")],
+                "react/*" => [Path.join(mobile_dir, "node_modules/@types/react/*")],
+                "react-native" => [
+                  Path.join(mobile_dir, "node_modules/react-native/types_generated/index.d.ts")
+                ],
+                "react-native-svg" => [Path.join(mobile_dir, "node_modules/react-native-svg")]
+              }
+            },
+            include: [
+              Path.join(product_dir, "clients/mobile/**/*.ts"),
+              Path.join(product_dir, "clients/mobile/**/*.tsx")
+            ]
+          })
+        )
+
+        {tsc_out, tsc_status} =
+          System.cmd("npx", ["tsc", "--noEmit", "-p", tsconfig_tmp],
+            cd: mobile_dir,
+            stderr_to_stdout: true
+          )
+
+        assert tsc_status == 0, tsc_out
+      end
+
+      # 4. Build a prod release, relocate it to a clean directory, and DELETE the original build tree.
       {rel_out, rel_status} =
         System.cmd("mix", ["release", "--overwrite"],
           cd: product_dir,
@@ -317,7 +477,7 @@ defmodule HelyxCLITest do
       File.rm_rf!(product_dir)
       refute File.exists?(product_dir)
 
-      # Boot the relocated release confined to an isolated data_dir and verify manifest + versions + server.json.
+      # 5. Boot the relocated release confined to an isolated data_dir and verify manifest, versions, and clean stop.
       data_dir = Path.join(dir, "prod_data")
       bin = Path.join(relocated, "bin/fieldnotes")
 
@@ -369,8 +529,27 @@ defmodule HelyxCLITest do
       assert decoded["srv_exists"] == true
       assert decoded["mode"] == "full"
       assert decoded["running"] == true
-      # Server file is cleaned up on graceful shutdown.
       refute File.exists?(Path.join(data_dir, "server.json"))
+      refute File.exists?(Path.join(data_dir, "server.lock"))
+    end
+  end
+
+  defp wait_for_file(path, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_file(path, deadline)
+  end
+
+  defp do_wait_for_file(path, deadline) do
+    cond do
+      File.regular?(path) and String.trim(File.read!(path)) != "" ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("timed out waiting for #{path}")
+
+      true ->
+        Process.sleep(25)
+        do_wait_for_file(path, deadline)
     end
   end
 

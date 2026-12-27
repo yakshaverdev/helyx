@@ -21,7 +21,7 @@ defmodule HelyxCLI.Catalog do
 
   @type plugin_entry :: %{
           id: String.t(),
-          module: String.t(),
+          modules: [String.t()],
           description: String.t(),
           default: boolean()
         }
@@ -29,115 +29,109 @@ defmodule HelyxCLI.Catalog do
   @plugins [
     %{
       id: "read",
-      module: "Helyx.Tool.Read",
+      modules: ["Helyx.Tool.Read"],
       description: "Read files in the workspace",
       default: true
     },
     %{
       id: "write",
-      module: "Helyx.Tool.Write",
+      modules: ["Helyx.Tool.Write"],
       description: "Write files in the workspace",
       default: true
     },
     %{
       id: "edit",
-      module: "Helyx.Tool.Edit",
+      modules: ["Helyx.Tool.Edit"],
       description: "Edit files cleanly by exact match",
       default: true
     },
     %{
       id: "find",
-      module: "Helyx.Tool.Find",
+      modules: ["Helyx.Tool.Find"],
       description: "Find files by glob pattern",
       default: true
     },
     %{
       id: "grep",
-      module: "Helyx.Tool.Grep",
+      modules: ["Helyx.Tool.Grep"],
       description: "Search file contents",
       default: true
     },
     %{
       id: "bash",
-      module: "Helyx.Tool.Bash",
+      modules: ["Helyx.Tool.Bash"],
       description: "Run shell commands",
       default: false
     },
     %{
       id: "todo",
-      module: "Helyx.Tool.Todo",
+      modules: ["Helyx.Tool.Todo"],
       description: "Track structured task lists",
       default: true
     },
     %{
       id: "question",
-      module: "Helyx.Tool.Question",
+      modules: ["Helyx.Tool.Question"],
       description: "Ask the user clarifying questions",
       default: true
     },
     %{
       id: "schedule",
-      module: "Helyx.Tool.Schedule",
+      modules: ["Helyx.Tool.Schedule", "Helyx.Tool.ScheduleList", "Helyx.Tool.ScheduleDelete"],
       description: "Create and manage recurring schedules",
       default: true
     },
     %{
       id: "web_fetch",
-      module: "Helyx.Tool.WebFetch",
+      modules: ["Helyx.Tool.WebFetch"],
       description: "Fetch web pages and APIs",
       default: false
     },
     %{
       id: "skills",
-      module: "Helyx.Tool.Skill",
+      modules: ["Helyx.Tool.Skill"],
       description: "Load reusable markdown skills",
       default: false
     },
     %{
       id: "mcp",
-      module: "Helyx.Tool.MCP",
-      description: "Connect Model Context Protocol servers",
+      modules: ["Helyx.Tool.MCP", "Helyx.Tool.ToolSearch"],
+      description: "Connect Model Context Protocol servers with deferred tool search",
       default: false
     },
     %{
       id: "render_html",
-      module: "Helyx.Tool.RenderHtml",
+      modules: ["Helyx.Tool.RenderHTML"],
       description: "Render interactive HTML cards",
       default: false
     },
     %{
       id: "request_secret",
-      module: "Helyx.Tool.RequestSecret",
+      modules: ["Helyx.Tool.RequestSecret"],
       description: "Request secrets out-of-band without chat leaks",
       default: false
     },
     %{
-      id: "memory",
-      module: "Helyx.Tool.Read",
-      description: "Workspace notes and persistent memory files",
-      default: false
-    },
-    %{
       id: "approval",
-      module: "Helyx.Hook.Approval",
+      modules: ["Helyx.Hook.Approval"],
       description: "Gate sensitive tool calls with user approval",
       default: false
     },
     %{
       id: "notify",
-      module: "Helyx.Hook.Notify",
+      modules: ["Helyx.Hook.Notify"],
       description: "Push alerts when a turn asks or finishes",
       default: false
     },
     %{
       id: "path_boundary",
-      module: "Helyx.Hook.PathBoundary",
-      description: "Restrict file tools to allowed directories",
-      default: false
+      modules: ["Helyx.Hook.PathBoundary"],
+      description: "Restrict file tools to allowed directories (ADR 0015)",
+      default: true
     },
     %{
       id: "compaction",
-      module: "Helyx.Compaction.Summary",
+      modules: ["Helyx.Compaction.Summary"],
       description: "Summarize long sessions automatically",
       default: true
     }
@@ -238,15 +232,10 @@ defmodule HelyxCLI.Catalog do
   @doc "Returns the unique Elixir module names for the given plugin ids."
   @spec plugin_modules([String.t()]) :: [String.t()]
   def plugin_modules(ids) do
-    by_id = Map.new(@plugins, &{&1.id, &1.module})
+    by_id = Map.new(@plugins, &{&1.id, &1.modules})
 
     ids
-    |> Enum.flat_map(fn id ->
-      case Map.fetch(by_id, id) do
-        {:ok, mod} -> [mod]
-        :error -> []
-      end
-    end)
+    |> Enum.flat_map(fn id -> Map.get(by_id, id, []) end)
     |> Enum.uniq()
   end
 
