@@ -315,8 +315,6 @@ defmodule HelyxCLI.ControlClient do
     end
   end
 
-  defp normalize_loopback_host(_), do: :error
-
   defp auth_headers(nil), do: []
 
   defp auth_headers(token) when is_binary(token) do

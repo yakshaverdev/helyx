@@ -32,7 +32,7 @@ defmodule Helyx.ProductControl do
   end
 
   @doc "Reads a packaged versioned Helyx guide by topic name."
-  @spec read_guide(String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  @spec read_guide(term()) :: {:ok, String.t()} | {:error, String.t()}
   def read_guide(topic) when is_binary(topic) do
     case Map.fetch(@guide_files, topic) do
       {:ok, filename} ->
