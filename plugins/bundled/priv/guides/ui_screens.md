@@ -101,9 +101,11 @@ cd /path/to/helyx/clients/mobile
 HELYX_APP_ENTRY=/path/to/<app>/clients/mobile/App.tsx npx expo export
 ```
 
-## 3. Calling product ops from screens
+## 3. Calling product ops and subscribing to live changes
 
 - **Desktop:** `const res = await api.bridge.invoke<MyResult>("op_name", params);` (resolves with the parsed server reply; rejects with `InvokeError`).
 - **Mobile:** `const send = await ctx.store.bridge.invokeOp("op_name", JSON.stringify(params));` (returns a send ID; read replies via `ctx.store.onReplies(...)` or `ctx.state.snapshot.replies`).
+- **Live refresh without polling:** Call `changes.wait` (`{ after?: { boot, revs }, wait_ms?: 25000 }`) in a loop, always echoing the full `revs` map returned by the previous response (sending only a subset causes immediate returns). Whenever server code calls `Helyx.Changes.touch(core, "app.people")` or `ProductSupervisor` bumps `"helyx.product"`, `changes.wait` resolves with `{ boot, revs, changed: true }`; re-fetch only the screens whose topic revision advanced (or all screens if `boot` changed).
+- Note: `welcome.extensions` lists extension IDs present at handshake time; wire ops added by a later `reload` are immediately callable on open connections without reconnecting.
 
 Keep durable state on the Elixir server; screens should stay thin projections over server ops.

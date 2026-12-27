@@ -1204,6 +1204,55 @@ defmodule Helyx.ProductSupervisorTest do
       Process.demonitor(ref, [:flush])
       :ok = Sessions.stop(session)
     end
+  end
+
+  defmodule DemoWireExtension do
+    @moduledoc false
+    @behaviour Helyx.Transport.WebSocket.Extension
+
+    @impl true
+    def id, do: "items"
+
+    @impl true
+    def ops(_opts) do
+      %{
+        "items.list" => %{access: :credential, params: %{}},
+        "items.bad_cast" => %{
+          access: :credential,
+          params: %{
+            "v" =>
+              {:required,
+               fn
+                 1 -> raise "boom"
+                 2 -> throw(:nope)
+                 3 -> exit(:noproc)
+               end}
+          }
+        }
+      }
+    end
+
+    @impl true
+    def run("items.list", _params, _env, _opts), do: {:ok, %{"items" => ["a", "b"]}}
+    def run("items.bad_cast", _params, _env, _opts), do: {:ok, %{}}
+  end
+
+  defmodule ReservedWireExtension do
+    @moduledoc false
+    @behaviour Helyx.Transport.WebSocket.Extension
+
+    @impl true
+    def id, do: "bad_reserved"
+
+    @impl true
+    def ops(_opts), do: %{"product.hijack" => %{access: :credential, params: %{}}}
+
+    @impl true
+    def run(_op, _params, _env, _opts), do: {:ok, %{}}
+  end
+
+  describe "ProductControl, async reload, and live wire extensions" do
+    @describetag :tmp_dir
 
     test "ProductControl exposes WebSocket product.* ops and authenticated loopback POST /control",
          %{tmp_dir: dir} do
@@ -1236,6 +1285,7 @@ defmodule Helyx.ProductSupervisorTest do
          name: sup,
          core: core,
          product_plugins: [DemoTool],
+         wire_extensions: [DemoWireExtension],
          project_dir: dir,
          app: :fieldnotes,
          compiler: nil},
@@ -1250,11 +1300,52 @@ defmodule Helyx.ProductSupervisorTest do
 
       port = Helyx.Transport.WebSocket.port(transport)
 
-      # 1. WebSocket auto-registers "product_control" extension and serves product.* wire ops.
+      # 1. WebSocket auto-registers "product_control" and "changes", and serves dynamic product wire ops.
       client = Helyx.Test.WireClient.open(port, token)
 
-      assert %{"ok" => true, "result" => %{"app" => "fieldnotes", "mode" => "full"}} =
-               Helyx.Test.WireClient.request(client, "c1", "product.status", %{})
+      assert %{
+               "ok" => true,
+               "result" => %{
+                 "app" => "fieldnotes",
+                 "mode" => "full",
+                 "reloading" => false,
+                 "wire_extensions" => [ext_mod]
+               }
+             } = Helyx.Test.WireClient.request(client, "c1", "product.status", %{})
+
+      assert ext_mod =~ "DemoWireExtension"
+
+      assert %{"ok" => true, "result" => %{"items" => ["a", "b"]}} =
+               Helyx.Test.WireClient.request(client, "c1b", "items.list", %{})
+
+      # Raising, throwing, or exiting custom casters return bad_params without dropping the connection.
+      for v <- [1, 2, 3] do
+        assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
+                 Helyx.Test.WireClient.request(client, "c1c_#{v}", "items.bad_cast", %{"v" => v})
+      end
+
+      # Bind both a dynamic op and `start` BEFORE safe mode; executing either stale binding after safe mode MUST fail.
+      env_for_bind = %{
+        core: core,
+        push: nil,
+        extensions: %{
+          ops: %{},
+          start_params: Helyx.Transport.WebSocket.Ops.start_params(),
+          hooks: [],
+          names: []
+        }
+      }
+
+      {:ok, bound_before_safe} =
+        Helyx.Transport.WebSocket.Ops.bind(env_for_bind, "items.list", %{})
+
+      {:ok, start_before_safe} = Helyx.Transport.WebSocket.Ops.bind(env_for_bind, "start", %{})
+
+      assert %{"ok" => true, "result" => %{"boot" => boot, "revs" => revs}} =
+               Helyx.Test.WireClient.request(client, "c1d", "changes.wait", %{})
+
+      assert is_integer(revs["helyx.product"]) and revs["helyx.product"] >= 1
+      prev_rev = revs["helyx.product"]
 
       assert %{"ok" => true, "result" => %{"topic" => "extend", "content" => guide}} =
                Helyx.Test.WireClient.request(client, "c2", "product.guide", %{"topic" => "extend"})
@@ -1264,8 +1355,26 @@ defmodule Helyx.ProductSupervisorTest do
       assert %{"ok" => true, "result" => %{"mode" => "safe"}} =
                Helyx.Test.WireClient.request(client, "c3", "product.enter_safe_mode", %{})
 
+      # Safe mode clears dynamic product wire ops on open connections and advances "helyx.product".
+      assert {:error, "unavailable", _} = bound_before_safe.call.()
+      assert {:error, "unavailable", _} = start_before_safe.call.()
+
+      assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
+               Helyx.Test.WireClient.request(client, "c3b", "items.list", %{})
+
+      assert %{"ok" => true, "result" => %{"changed" => true, "revs" => next_revs}} =
+               Helyx.Test.WireClient.request(client, "c3c", "changes.wait", %{
+                 "after" => %{"boot" => boot, "revs" => revs},
+                 "wait_ms" => 1_000
+               })
+
+      assert next_revs["helyx.product"] > prev_rev
+
       assert %{"ok" => true, "result" => %{"mode" => "full"}} =
                Helyx.Test.WireClient.request(client, "c4", "product.restart_full", %{})
+
+      assert %{"ok" => true, "result" => %{"items" => ["a", "b"]}} =
+               Helyx.Test.WireClient.request(client, "c4b", "items.list", %{})
 
       :ok = :gen_tcp.close(client)
 
@@ -1319,6 +1428,130 @@ defmodule Helyx.ProductSupervisorTest do
         |> Helyx.ProductControl.Plug.call(%{core: core, authority: nil, key: nil})
 
       assert conn.status == 403
+    end
+
+    test "async reload keeps status responsive, rejects concurrent reloads, cancels on safe mode, and rejects reserved wire extensions",
+         %{tmp_dir: dir} do
+      uid = System.unique_integer([:positive])
+      core = :"async_rel_core_#{uid}"
+      sup = :"async_rel_sup_#{uid}"
+      fake_mix = Path.join(dir, "slow_mix")
+
+      File.write!(fake_mix, "#!/bin/sh\nsleep 5\nexit 0\n")
+      File.chmod!(fake_mix, 0o755)
+      File.write!(Path.join(dir, "mix.exs"), "defmodule FakeMix do end\n")
+
+      start_supervised!({Core, name: core, plugins: [Fake]}, id: :async_core)
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: sup,
+         core: core,
+         product_plugins: [DemoTool],
+         project_dir: dir,
+         app: :demo_async,
+         compiler: fake_mix},
+        id: :async_sup
+      )
+
+      reload_task = Task.async(fn -> ProductSupervisor.reload(sup) end)
+
+      # Wait briefly for compile worker to start; status/1 must respond immediately with reloading: true.
+      Process.sleep(50)
+      status = ProductSupervisor.status(sup, 500)
+      assert status.mode == :full
+      assert status.reloading == true
+
+      # Concurrent reload and restart_full are rejected immediately.
+      assert {:error, :reload_in_progress} = ProductSupervisor.reload(sup, 500)
+      assert {:error, :reload_in_progress} = ProductSupervisor.restart_full(sup)
+
+      # Entering safe mode cancels the in-flight compile cleanly and transitions to :safe.
+      assert :ok = ProductSupervisor.enter_safe_mode(sup)
+      assert {:error, :reload_canceled} = Task.await(reload_task, 2_000)
+      after_safe = ProductSupervisor.status(sup, 500)
+      assert after_safe.mode == :safe
+      assert after_safe.reloading == false
+
+      # A failed compile still bumps "helyx.product" on start and on completion so clients clear reloading.
+      fail_mix = Path.join(dir, "fail_mix")
+      File.write!(fail_mix, "#!/bin/sh\nexit 1\n")
+      File.chmod!(fail_mix, 0o755)
+      fail_sup = :"fail_rel_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: fail_sup,
+         core: core,
+         product_plugins: [DemoTool],
+         wire_extensions: [DemoWireExtension],
+         project_dir: dir,
+         app: :demo_fail,
+         compiler: fail_mix},
+        id: :fail_sup
+      )
+
+      rev_before_fail = Helyx.Changes.snapshot(core).revs["helyx.product"] || 0
+      assert {:error, {:compile_failed, 1, _}} = ProductSupervisor.reload(fail_sup)
+      assert Helyx.Changes.snapshot(core).revs["helyx.product"] >= rev_before_fail + 2
+
+      # Brutally killing ProductSupervisor (no terminate/2) clears dynamic wire extensions via monitor.
+      assert {_, %{ops: %{"items.list" => _}}} =
+               Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      stop_supervised!(:fail_sup)
+      assert nil == Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      {:ok, brutal_pid} =
+        GenServer.start(ProductSupervisor,
+          core: core,
+          product_plugins: [DemoTool],
+          wire_extensions: [DemoWireExtension]
+        )
+
+      assert {_, %{ops: %{"items.list" => _}}} =
+               Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      brutal_ref = Process.monitor(brutal_pid)
+      Process.exit(brutal_pid, :kill)
+      assert_receive {:DOWN, ^brutal_ref, :process, ^brutal_pid, :killed}, 1_000
+      # Synchronize through ProductExtensions mailbox via public call so :DOWN is processed.
+      :ok = Helyx.Transport.WebSocket.ProductExtensions.clear(:__sync_noop__)
+      assert nil == Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      # Static welcome.extensions IDs are reserved before dynamic product IDs are truncated.
+      many_dyn = %{
+        ops: %{},
+        extra_start_params: %{},
+        hooks: [],
+        names: for(i <- 1..64, do: "aaa_dyn_#{String.pad_leading(Integer.to_string(i), 2, "0")}")
+      }
+
+      Helyx.Transport.WebSocket.ProductExtensions.put_indexed(core, self(), many_dyn)
+
+      advertised =
+        Helyx.Transport.WebSocket.Extension.advertised(%{
+          core: core,
+          push: :fake_push,
+          extensions: %{names: ["zzz_static"]}
+        })
+
+      assert length(advertised) == 64
+      assert "push" in advertised
+      assert "zzz_static" in advertised
+      Helyx.Transport.WebSocket.ProductExtensions.clear(core)
+
+      # Product wire extension attempting to claim reserved "product.*" prefix enters safe mode.
+      bad_sup = :"reserved_ext_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor, name: bad_sup, core: core, wire_extensions: [ReservedWireExtension]},
+        id: :reserved_sup
+      )
+
+      bad_status = ProductSupervisor.status(bad_sup)
+      assert bad_status.mode == :safe
+      assert bad_status.last_error =~ "reserved extension"
     end
   end
 end

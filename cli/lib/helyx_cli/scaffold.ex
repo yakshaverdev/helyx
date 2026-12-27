@@ -462,6 +462,10 @@ defmodule HelyxCLI.Scaffold do
       @spec children() :: [Supervisor.child_spec()]
       def children, do: []
 
+      @doc "Product-owned WebSocket extensions managed live by `Helyx.ProductSupervisor`."
+      @spec wire_extensions() :: [module() | {module(), term()}]
+      def wire_extensions, do: []
+
       @doc "Reads the packaged `priv/helyx_manifest.json` from the OTP application directory."
       @spec manifest() :: {:ok, map()} | {:error, term()}
       def manifest do

@@ -67,11 +67,13 @@ defmodule Helyx.ProductControl do
          "app" => if(is_atom(app) and not is_nil(app), do: Atom.to_string(app), else: app),
          "mode" => Atom.to_string(status.mode),
          "running" => status.running,
+         "reloading" => status.reloading,
          "source_dir" => source_dir,
          "can_reload" => status.can_reload,
          "versions" => runtime_versions(app),
          "children" => Enum.map(status.children, &inspect/1),
          "plugins" => Enum.map(status.plugins, &inspect/1),
+         "wire_extensions" => Enum.map(status.wire_extensions, &inspect/1),
          "last_error" => format_optional_error(status.last_error)
        }}
     end

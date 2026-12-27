@@ -67,9 +67,11 @@ defmodule MyProduct.Hooks.AuditTool do
 end
 ```
 
-## 3. Register plugins and supervised children in `lib/<app>.ex`
+## 3. Register plugins, children, and live wire extensions in `lib/<app>.ex`
 
-`Helyx.ProductSupervisor` calls `plugins/0` and `children/0` on boot and after every `product` `reload`.
+`Helyx.ProductSupervisor` calls `plugins/0`, `children/0`, and optional `wire_extensions/0` on boot and after every `product` `reload`.
+
+To expose custom WebSocket operations to Desktop/Mobile screens without restarting the server, implement `Helyx.Transport.WebSocket.Extension` (never using reserved prefixes `product.`, `changes.`, `mobile.`, `pair.`, `hub.`, `push.`, `records.`) and bump a static topic with `Helyx.Changes.touch(core, "app.<topic>")` whenever server state changes.
 
 ```elixir
 defmodule MyProduct.Worker do
@@ -94,6 +96,8 @@ defmodule MyProduct.RegistryExample do
       MyProduct.Worker
     ]
   end
+
+  def wire_extensions, do: []
 end
 ```
 

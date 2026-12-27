@@ -32,17 +32,26 @@ defmodule Helyx.ProductSupervisor do
      hard-purging active sessions), atomically loads changed `.beam`s with
      `:code.atomic_load/1`, publishes validated beams and switches the app code
      path to active ebin, and unloads removed product modules.
-  5. Calls `product_module.plugins/0` and `product_module.children/0`, atomically
-     swaps product plugins into `Helyx.Core`, and starts the product children.
+  5. Calls `product_module.plugins/0`, `product_module.children/0`, and
+     optional `product_module.wire_extensions/0`, atomically swaps product
+     plugins and WebSocket extensions, and starts the product children.
+
+  The compilation stage runs in an isolated worker process so `status/1` stays
+  responsive during compilation and concurrent reloads return
+  `{:error, :reload_in_progress}`. Every boot, reload, and mode transition
+  bumps the `"helyx.product"` topic in `Helyx.Changes`.
 
   Options of `start_link/1`:
 
     * `:name` - optional GenServer name
-    * `:core` - optional `Helyx.Core.name()` whose product plugins are managed
-    * `:product_module` - optional product entrypoint module exposing `plugins/0`
-      and/or `children/0`
+    * `:core` - optional `Helyx.Core.name()` whose product plugins and dynamic
+      wire extensions are managed
+    * `:product_module` - optional product entrypoint module exposing `plugins/0`,
+      `children/0`, and/or `wire_extensions/0`
     * `:product_plugins` - fallback static list of product plugin modules (default `[]`)
     * `:children` - fallback static child specs or 0-arity factory (default `[]`)
+    * `:wire_extensions` - fallback static list of `Helyx.Transport.WebSocket.Extension`
+      modules or `{module, opts}` pairs (default `[]`)
     * `:project_dir` - optional absolute path to the product Mix project root
     * `:app` - optional OTP application atom of the product (inferred from
       `Application.get_application(product_module)` when omitted)
@@ -65,7 +74,9 @@ defmodule Helyx.ProductSupervisor do
 
   require Logger
 
+  alias Helyx.Changes
   alias Helyx.ProductSupervisor.Reloader
+  alias Helyx.Transport.WebSocket.{Extension, ProductExtensions}
 
   @default_compile_timeout_ms 120_000
   @max_error_bytes 4_096
@@ -101,8 +112,10 @@ defmodule Helyx.ProductSupervisor do
   @type status :: %{
           mode: mode(),
           running: boolean(),
+          reloading: boolean(),
           children: [term()],
           plugins: [module()],
+          wire_extensions: [module()],
           loaded_modules: [module()],
           project_dir: Path.t() | nil,
           can_reload: boolean(),
@@ -172,6 +185,21 @@ defmodule Helyx.ProductSupervisor do
 
   defp sanitize_error(:reload_not_configured),
     do: "live reload is not configured (missing :project_dir or :app)"
+
+  defp sanitize_error(:reload_in_progress),
+    do: "a reload is already in progress"
+
+  defp sanitize_error(:reload_canceled),
+    do: "reload canceled because safe mode was entered"
+
+  defp sanitize_error(:reserved_extension),
+    do: "product wire extension uses a reserved extension id or operation prefix"
+
+  defp sanitize_error({:invalid_wire_extensions, reason}),
+    do: "invalid product wire_extensions/0 (#{safe_tag(reason)})"
+
+  defp sanitize_error({:wire_extensions_callback_failed, reason}),
+    do: "product wire_extensions/0 failed (#{summarize_exit(reason)})"
 
   defp sanitize_error({:missing_product_module, mod}),
     do: "product module #{inspect(mod)} is not loaded"
@@ -312,6 +340,7 @@ defmodule Helyx.ProductSupervisor do
         product_module: product_module,
         static_plugins: Keyword.get(opts, :product_plugins, []),
         static_children: Keyword.get(opts, :children, []),
+        static_wire_extensions: Keyword.get(opts, :wire_extensions, []),
         project_dir: project_dir,
         app: app,
         build_dir: build_dir,
@@ -323,7 +352,12 @@ defmodule Helyx.ProductSupervisor do
         module_hashes: module_hashes,
         loaded_modules: module_hashes |> Map.keys() |> Enum.sort(),
         active_plugins: [],
+        active_wire_extensions: [],
+        indexed_wire_extensions: nil,
+        ext_store_ref: nil,
+        ext_store_timer: nil,
         plugin_generation: nil,
+        reloading: nil,
         state_file: state_file,
         on_error: Keyword.get(opts, :on_error),
         max_restarts: Keyword.get(opts, :max_restarts, 3),
@@ -336,7 +370,7 @@ defmodule Helyx.ProductSupervisor do
       }
 
       register_with_core(state.core)
-      {:ok, boot_product(state, opts)}
+      {:ok, state |> watch_product_extensions() |> boot_product(opts)}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -349,8 +383,10 @@ defmodule Helyx.ProductSupervisor do
     reply = %{
       mode: state.mode,
       running: running,
+      reloading: state.reloading != nil,
       children: children,
       plugins: state.active_plugins,
+      wire_extensions: state.active_wire_extensions,
       loaded_modules: state.loaded_modules,
       project_dir: state.project_dir,
       can_reload: can_reload?(state),
@@ -361,13 +397,19 @@ defmodule Helyx.ProductSupervisor do
   end
 
   def handle_call(:enter_safe_mode, _from, state) do
+    state = cancel_reload(state, {:error, :reload_canceled})
     state = stop_and_disable(state)
     state = %{state | mode: :safe, last_error: "manual"}
+    touch_product_change(state.core)
 
     case write_state_file(state.state_file, "manual") do
       :ok -> {:reply, :ok, state}
       {:error, reason} -> {:reply, {:error, {:state_file, reason}}, state}
     end
+  end
+
+  def handle_call(:restart_full, _from, %{reloading: %{}} = state) do
+    {:reply, {:error, :reload_in_progress}, state}
   end
 
   def handle_call(:restart_full, _from, state) do
@@ -383,20 +425,72 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  def handle_call(:reload, _from, state) do
-    was_full? = state.mode == :full
+  def handle_call(:reload, _from, %{reloading: %{}} = state) do
+    {:reply, {:error, :reload_in_progress}, state}
+  end
 
-    case Reloader.compile_and_plan(state) do
-      {:error, reason} ->
-        # Compile/deps/namespace failure leaves running product completely untouched.
-        {:reply, {:error, reason}, state}
+  def handle_call(:reload, from, state) do
+    parent = self()
 
-      {:ok, plan} ->
-        apply_reload_plan(state, plan, was_full?)
-    end
+    compile_cfg =
+      Map.take(state, [
+        :project_dir,
+        :app,
+        :build_dir,
+        :mix_env,
+        :namespace,
+        :compile_timeout_ms,
+        :compiler,
+        :deps_fingerprint,
+        :module_hashes
+      ])
+
+    {pid, ref} =
+      :erlang.spawn_opt(
+        fn ->
+          send(parent, {:reload_compiled, self(), Reloader.compile_and_plan(compile_cfg)})
+        end,
+        [:link, :monitor]
+      )
+
+    reloading = %{from: from, pid: pid, ref: ref, was_full?: state.mode == :full}
+    touch_product_change(state.core)
+    {:noreply, %{state | reloading: reloading}}
   end
 
   @impl true
+  def handle_info({:reload_compiled, pid, result}, %{reloading: %{pid: pid} = rel} = state) do
+    Process.demonitor(rel.ref, [:flush])
+    {:noreply, finish_async_reload(%{state | reloading: nil}, rel, result)}
+  end
+
+  def handle_info({:reload_compiled, _stale_pid, _result}, state), do: {:noreply, state}
+
+  def handle_info(:rebind_product_extensions, %{ext_store_ref: nil} = state) do
+    {:noreply, watch_product_extensions(%{state | ext_store_timer: nil})}
+  end
+
+  def handle_info(:rebind_product_extensions, state), do: {:noreply, state}
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{ext_store_ref: ref} = state) do
+    {:noreply, watch_product_extensions(%{state | ext_store_ref: nil})}
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, reason},
+        %{reloading: %{ref: ref, pid: pid} = rel} = state
+      ) do
+    # Prefer an already-queued compile result if the worker exited immediately after sending it.
+    result =
+      receive do
+        {:reload_compiled, ^pid, res} -> res
+      after
+        0 -> {:error, {:compile_failed, reason}}
+      end
+
+    {:noreply, finish_async_reload(%{state | reloading: nil}, rel, result)}
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, reason}, state)
       when is_map_key(state.child_monitors, ref) do
     {id, monitors} = Map.pop!(state.child_monitors, ref)
@@ -431,6 +525,8 @@ defmodule Helyx.ProductSupervisor do
 
   @impl true
   def terminate(_reason, state) do
+    stop_reload_worker(state.reloading)
+    ProductExtensions.clear(state.core)
     disable_core_plugins(state.core)
     _ = stop_isolated(state.sup)
     :ok
@@ -438,11 +534,51 @@ defmodule Helyx.ProductSupervisor do
 
   # Lifecycle helpers
 
+  defp finish_async_reload(state, rel, {:error, reason}) do
+    # Compile/deps/namespace failure leaves running product completely untouched;
+    # still bump "helyx.product" so clients observing reloading: true see it clear.
+    touch_product_change(state.core)
+    GenServer.reply(rel.from, {:error, reason})
+    state
+  end
+
+  defp finish_async_reload(state, rel, {:ok, plan}) do
+    {:reply, reply, next} = apply_reload_plan(state, plan, rel.was_full?)
+    GenServer.reply(rel.from, reply)
+    next
+  end
+
+  defp cancel_reload(%{reloading: nil} = state, _reply), do: state
+
+  defp cancel_reload(%{reloading: %{pid: pid, ref: ref, from: from}} = state, reply) do
+    Process.exit(pid, :kill)
+    Process.demonitor(ref, [:flush])
+
+    receive do
+      {:reload_compiled, ^pid, _} -> :ok
+    after
+      0 -> :ok
+    end
+
+    GenServer.reply(from, reply)
+    %{state | reloading: nil}
+  end
+
+  defp stop_reload_worker(nil), do: :ok
+
+  defp stop_reload_worker(%{pid: pid, ref: ref}) do
+    Process.exit(pid, :kill)
+    Process.demonitor(ref, [:flush])
+    :ok
+  end
+
   defp boot_product(state, opts) do
     case initial_safe_reason(opts, state.state_file) do
       {:safe, reason} ->
+        ProductExtensions.clear(state.core)
         disable_core_plugins(state.core)
-        %{state | mode: :safe, last_error: reason, active_plugins: []}
+        touch_product_change(state.core)
+        %{state | mode: :safe, last_error: reason, active_plugins: [], active_wire_extensions: []}
 
       :full ->
         case start_full(state) do
@@ -519,7 +655,11 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp maybe_restore_after_abort(state, false), do: state
+  defp maybe_restore_after_abort(state, false) do
+    # Still bump "helyx.product" so clients observing reloading: true see it clear.
+    touch_product_change(state.core)
+    state
+  end
 
   defp maybe_restore_after_abort(state, true) do
     case start_full(state) do
@@ -534,8 +674,12 @@ defmodule Helyx.ProductSupervisor do
     with :ok <- check_product_module(state.product_module),
          {:ok, plugins} <- resolve_plugins(state),
          {:ok, children} <- resolve_children(state),
+         {:ok, wire_mods, indexed_wire} <- resolve_wire_extensions(state),
          {:ok, sup} <- start_isolated(children, state.max_restarts, state.max_seconds),
          {:ok, gen} <- set_core_plugins_or_stop(state.core, plugins, sup) do
+      ProductExtensions.put_indexed(state.core, self(), indexed_wire)
+      touch_product_change(state.core)
+
       next = %{
         state
         | sup: sup,
@@ -543,6 +687,8 @@ defmodule Helyx.ProductSupervisor do
           mode: :full,
           last_error: nil,
           active_plugins: plugins,
+          active_wire_extensions: wire_mods,
+          indexed_wire_extensions: indexed_wire,
           plugin_generation: gen
       }
 
@@ -581,12 +727,96 @@ defmodule Helyx.ProductSupervisor do
       end
 
     notify_error(state.on_error, reason)
-    %{state | mode: :safe, last_error: formatted}
+    touch_product_change(state.core)
+
+    reloading =
+      case state.reloading do
+        nil -> nil
+        rel -> %{rel | was_full?: false}
+      end
+
+    %{state | mode: :safe, last_error: formatted, reloading: reloading}
   end
 
   defp stop_and_disable(state) do
+    ProductExtensions.clear(state.core)
     disable_core_plugins(state.core)
-    %{clear_sup(state) | active_plugins: [], plugin_generation: nil}
+
+    %{
+      clear_sup(state)
+      | active_plugins: [],
+        active_wire_extensions: [],
+        indexed_wire_extensions: nil,
+        plugin_generation: nil
+    }
+  end
+
+  defp watch_product_extensions(%{core: nil} = state), do: state
+
+  defp watch_product_extensions(state) do
+    if state.ext_store_timer, do: Process.cancel_timer(state.ext_store_timer)
+    if state.ext_store_ref, do: Process.demonitor(state.ext_store_ref, [:flush])
+
+    case Process.whereis(ProductExtensions) do
+      pid when is_pid(pid) ->
+        ref = Process.monitor(pid)
+
+        if state.mode == :full and state.indexed_wire_extensions != nil do
+          ProductExtensions.put_indexed(state.core, self(), state.indexed_wire_extensions)
+        end
+
+        %{state | ext_store_ref: ref, ext_store_timer: nil}
+
+      nil ->
+        timer = Process.send_after(self(), :rebind_product_extensions, 50)
+        %{state | ext_store_ref: nil, ext_store_timer: timer}
+    end
+  end
+
+  defp touch_product_change(nil), do: :ok
+
+  defp touch_product_change(core) do
+    _ = Changes.touch(core, "helyx.product")
+    :ok
+  end
+
+  defp resolve_wire_extensions(%{product_module: mod, static_wire_extensions: fallback}) do
+    entries =
+      if is_atom(mod) and mod != nil and function_exported?(mod, :wire_extensions, 0) do
+        mod.wire_extensions()
+      else
+        fallback
+      end
+
+    if is_list(entries) do
+      case Extension.index_product(entries) do
+        {:ok, indexed} ->
+          {:ok, extract_extension_modules(entries), indexed}
+
+        {:error, :reserved_extension} ->
+          {:error, :reserved_extension}
+
+        {:error, {:wire_extensions_callback_failed, reason}} ->
+          {:error, {:wire_extensions_callback_failed, summarize_exit(reason)}}
+
+        {:error, reason} ->
+          {:error, {:invalid_wire_extensions, reason}}
+      end
+    else
+      {:error, {:invalid_wire_extensions, safe_tag(entries)}}
+    end
+  rescue
+    e -> {:error, {:wire_extensions_callback_failed, summarize_exit(e)}}
+  catch
+    kind, reason ->
+      {:error, {:wire_extensions_callback_failed, "#{kind}: #{summarize_exit(reason)}"}}
+  end
+
+  defp extract_extension_modules(entries) do
+    Enum.map(entries, fn
+      {mod, _opts} when is_atom(mod) -> mod
+      mod when is_atom(mod) -> mod
+    end)
   end
 
   defp clear_sup(state) do

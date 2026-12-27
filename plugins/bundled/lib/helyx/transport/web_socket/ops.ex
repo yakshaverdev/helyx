@@ -2,7 +2,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
 
   alias Helyx.Session
-  alias Helyx.Transport.WebSocket.{Bounds, Extension, Outbound, Wire}
+  alias Helyx.Transport.WebSocket.{Bounds, Extension, Outbound, ProductExtensions, Wire}
 
   @default_tail 200
   @max_effort_bytes Bounds.get("effort_bytes")
@@ -217,46 +217,59 @@ defmodule Helyx.Transport.WebSocket.Ops do
   end
 
   def bind(state, op, params) do
-    case state.extensions.ops[op] do
+    case Extension.resolve_op(state, op) do
       nil ->
         with {:ok, call} <- builtin(state, op, params) do
           {:ok, %{call: call, access: nil, slot?: slot?(op), deadline: deadline(op)}}
         end
 
-      spec ->
-        bind_extension(state.core, op, params, spec)
+      {:static, spec} ->
+        bind_extension(state.core, op, params, spec, nil)
+
+      {:dynamic, gen, spec} ->
+        bind_extension(state.core, op, params, spec, gen)
     end
   end
 
-  defp bind_extension(core, op, params, spec) do
+  defp bind_extension(core, op, params, spec, dynamic_gen) do
     with {:ok, values} <- typed(core, spec.params, params) do
-      call = fn -> extension_call(spec, op, values, core) end
+      call = fn -> extension_call(spec, op, values, core, dynamic_gen) end
       {:ok, %{call: call, access: spec.access, slot?: spec.slot?, deadline: spec.deadline}}
     end
   end
 
-  defp extension_call(spec, op, values, core) do
-    case spec.module.run(op, values, %{core: core}, spec.opts) do
-      {:error, code} when is_atom(code) -> error(op, Atom.to_string(code))
-      other -> other
+  defp extension_call(spec, op, values, core, dynamic_gen) do
+    if dynamic_gen == nil or ProductExtensions.current?(core, dynamic_gen) do
+      case spec.module.run(op, values, %{core: core}, spec.opts) do
+        {:error, code} when is_atom(code) -> error(op, Atom.to_string(code))
+        other -> other
+      end
+    else
+      {:error, "unavailable", "product reloaded or entered safe mode"}
     end
   end
 
   defp builtin(env, op, params) when op in @push_ops, do: push(env.push, op, params)
 
-  defp builtin(%{core: core, extensions: extensions}, "start", params) do
+  defp builtin(%{core: core} = env, "start", params) do
+    {extensions, dynamic_gen} = Extension.merged_start(env)
+
     with {:ok, values} <- typed(core, extensions.start_params, params) do
-      {:ok, fn -> start(core, values, extensions) end}
+      {:ok, fn -> start(core, values, extensions, dynamic_gen) end}
     end
   end
 
   defp builtin(env, op, params), do: check(env.core, op, params)
 
-  defp start(core, values, extensions) do
-    with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
-         core_values = Map.take(values, Map.keys(@start_params)),
-         {:ok, result} <- start_session(core, core_values) do
-      {:ok, Map.merge(extra, result)}
+  defp start(core, values, extensions, dynamic_gen) do
+    if dynamic_gen == nil or ProductExtensions.current?(core, dynamic_gen) do
+      with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
+           core_values = Map.take(values, Map.keys(@start_params)),
+           {:ok, result} <- start_session(core, core_values) do
+        {:ok, Map.merge(extra, result)}
+      end
+    else
+      {:error, "unavailable", "product reloaded or entered safe mode"}
     end
   end
 
@@ -473,9 +486,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp cast(_core, caster, value) when is_function(caster, 1) do
     case caster.(value) do
-      :error -> :bad_params
-      ok -> ok
+      {:ok, _} = ok -> ok
+      _ -> :bad_params
     end
+  rescue
+    _ -> :bad_params
+  catch
+    _kind, _reason -> :bad_params
   end
 
   defp cast(_core, :string, value) when is_binary(value), do: {:ok, value}
