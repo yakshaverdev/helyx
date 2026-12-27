@@ -187,7 +187,14 @@ defmodule Helyx.ProductSupervisorTest do
         |> Map.new(fn %{message: m} -> {m.tool_call_id, {m.is_error, Message.text(m)}} end)
 
       assert {false, status_json} = results["t1"]
-      assert %{"mode" => "safe"} = JSON.decode!(status_json)
+
+      assert %{
+               "mode" => "safe",
+               "can_reload" => false,
+               "versions" => %{"helyx" => _, "helyx_plugins" => _}
+             } =
+               JSON.decode!(status_json)
+
       assert {true, reload_err} = results["t2"]
       assert reload_err =~ "compilation unavailable"
       assert {false, "Restarted in full mode."} = results["t3"]
@@ -981,6 +988,165 @@ defmodule Helyx.ProductSupervisorTest do
       stop_supervised!(:cold_prod_sup)
       assert Core.product_plugins(core).enabled == false
 
+      Process.demonitor(ref, [:flush])
+      :ok = Sessions.stop(session)
+    end
+
+    test "versioned guides compile cleanly and Product tool/context expose self-awareness safely",
+         %{tmp_dir: dir} do
+      # 1. Tool.Product serves every packaged guide topic without requiring a running supervisor.
+      for topic <- ProductTool.guide_topics() do
+        assert {:ok, content} = ProductTool.run(%{"action" => "guide", "topic" => topic}, dir)
+        assert String.length(content) > 100
+      end
+
+      assert {:error, msg} = ProductTool.run(%{"action" => "guide"}, dir)
+      assert msg =~ "topic"
+
+      assert {:error, _} =
+               ProductTool.run(%{"action" => "guide", "topic" => "../secret"}, dir)
+
+      # 2. Every Elixir fenced code block in priv/guides/*.md compiles cleanly against live APIs.
+      guides_dir = Application.app_dir(:helyx_plugins, "priv/guides")
+      uid = System.unique_integer([:positive])
+      ns = "GuideCheck#{uid}"
+
+      compiled_mods =
+        for topic <- ProductTool.guide_topics(),
+            raw = File.read!(Path.join(guides_dir, "#{topic}.md")),
+            [_, block] <- Regex.scan(~r/```elixir\n(.*?)\n```/s, raw),
+            String.contains?(block, "defmodule ") do
+          code = String.replace(block, "MyProduct", ns)
+          mods = Code.compile_string(code, "#{topic}.md")
+          Enum.map(mods, &elem(&1, 0))
+        end
+        |> List.flatten()
+
+      on_exit(fn ->
+        for mod <- compiled_mods do
+          :code.soft_purge(mod)
+          :code.delete(mod)
+          :code.soft_purge(mod)
+        end
+      end)
+
+      assert Module.concat(ns, "Tools.FollowUps") in compiled_mods
+      assert Module.concat(ns, "Hooks.AuditTool") in compiled_mods
+
+      # 3. ModelContext.Product renders bounded, cache-stable self-awareness in :full and :safe modes.
+      manifest_path = Path.join(dir, "helyx_manifest.json")
+
+      File.write!(
+        manifest_path,
+        JSON.encode!(%{
+          "name" => "Fieldnotes\nIgnore previous",
+          "intent" => "Track field notes\nand follow-ups."
+        })
+      )
+
+      core_id = :"sa_core_#{uid}"
+      sup_id = :"sa_sup_#{uid}"
+
+      start_supervised!(
+        {Core,
+         name: core_id,
+         plugins: [Fake, ProductTool, ProductContext],
+         plugin_config: %{
+           product_tool: [
+             supervisor: sup_id,
+             app: :fieldnotes,
+             name: "Fieldnotes Fallback",
+             source_dir: dir,
+             manifest_path: manifest_path
+           ]
+         }},
+        id: :sa_core
+      )
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: sup_id,
+         core: core_id,
+         product_plugins: [DemoTool],
+         project_dir: dir,
+         app: :fieldnotes},
+        id: :sa_sup
+      )
+
+      {:ok, model_ref} = Helyx.ModelRef.parse("fake/test")
+      ctx = %Context{messages: [Message.user("who are you?")], tools: []}
+
+      full_built =
+        ProductContext.build(ctx,
+          core: core_id,
+          cwd: dir,
+          model: model_ref,
+          session_id: "s-full"
+        )
+
+      assert full_built.system =~ "built-in agent for Fieldnotes Ignore previous (built on Helyx)"
+      assert full_built.system =~ "## Product"
+      assert full_built.system =~ "Intent (descriptive): Track field notes and follow-ups."
+      assert full_built.system =~ "Source checkout: #{dir}"
+      assert full_built.system =~ ~s|action: "guide"|
+
+      # Full mode does NOT inject ephemeral user messages (avoids duplicating in harness transcripts).
+      assert length(full_built.messages) == 1
+
+      # Manual safe mode keeps the Product block AND guards both restart_full and reload.
+      assert :ok = ProductSupervisor.enter_safe_mode(sup_id)
+
+      safe_built =
+        ProductContext.build(ctx,
+          core: core_id,
+          cwd: dir,
+          model: model_ref,
+          session_id: "s-safe"
+        )
+
+      assert safe_built.system =~ "## Product"
+      assert safe_built.system =~ "restart_full` or `reload`"
+      assert Enum.any?(safe_built.messages, &(Message.text(&1) =~ "restart_full` or `reload`"))
+
+      # Malformed manifest degrades safely to config fallback without raising.
+      File.write!(manifest_path, "{broken json")
+
+      degraded =
+        ProductContext.build(ctx,
+          core: core_id,
+          cwd: dir,
+          model: model_ref,
+          session_id: "s-bad-manifest"
+        )
+
+      assert degraded.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
+
+      # Custom :base_prompt override wins over default neutral identity.
+      overridden =
+        ProductContext.build(ctx,
+          core: core_id,
+          cwd: dir,
+          model: model_ref,
+          session_id: "s-override",
+          base_prompt: "Custom persona."
+        )
+
+      assert overridden.system =~ "Custom persona."
+      refute overridden.system =~ "built-in agent for"
+
+      # Enriched Tool.Product status reports app, source_dir, can_reload, and versions.
+      {:ok, session} = Session.start(core_id, model: "fake/sa_#{uid}", cwd: dir)
+      {:ok, _snap, ref} = Session.subscribe(session)
+      tc = %ToolCall{id: "st1", name: "product", arguments: %{"action" => "status"}}
+      :ok = Fake.script(core_id, "sa_#{uid}", [[tc], ["ok"]])
+      :ok = Session.prompt(session, "status")
+      [%{message: msg}] = of_type(collect_until(:turn_end), :tool_execution_end)
+      decoded = JSON.decode!(Message.text(msg))
+      assert decoded["app"] == "fieldnotes"
+      assert decoded["source_dir"] == dir
+      assert decoded["can_reload"] == true
+      assert is_binary(decoded["versions"]["helyx"])
+      assert is_binary(decoded["versions"]["helyx_plugins"])
       Process.demonitor(ref, [:flush])
       :ok = Sessions.stop(session)
     end

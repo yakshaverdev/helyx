@@ -187,6 +187,8 @@ defmodule HelyxCLI.Scaffold do
       {".formatter.exs", render_formatter_exs()},
       {".gitignore", render_gitignore()},
       {"README.md", render_readme(spec)},
+      {"AGENTS.md", render_agents_md(spec)},
+      {"CLAUDE.md", "@AGENTS.md\n"},
       {"priv/helyx_manifest.json", render_manifest(spec)},
       {"config/config.exs", render_config_exs(spec)},
       {"config/test.exs", render_test_exs(spec)},
@@ -370,11 +372,17 @@ defmodule HelyxCLI.Scaffold do
         dir -> Path.expand(dir)
       end
 
-    source_dir =
+    {source_dir, strict_boundary} =
       case System.get_env("HELYX_SOURCE_DIR") do
-        nil -> nil
-        "" -> nil
-        dir -> Path.expand(dir)
+        dir when is_binary(dir) and dir != "" ->
+          {Path.expand(dir), true}
+
+        _ ->
+          if config_env() == :dev and File.regular?("mix.exs") do
+            {File.cwd!(), false}
+          else
+            {nil, false}
+          end
       end
 
     port =
@@ -402,6 +410,7 @@ defmodule HelyxCLI.Scaffold do
     config :#{spec.app},
       data_dir: data_dir,
       source_dir: source_dir,
+      strict_boundary: strict_boundary,
       port: port,
       model: model
     """
@@ -496,6 +505,7 @@ defmodule HelyxCLI.Scaffold do
           start_product_tree(
             data_dir: Application.fetch_env!(:#{spec.app}, :data_dir),
             source_dir: Application.get_env(:#{spec.app}, :source_dir),
+            strict_boundary: Application.get_env(:#{spec.app}, :strict_boundary, false),
             ip: Application.get_env(:#{spec.app}, :ip, {127, 0, 0, 1}),
             port: Application.get_env(:#{spec.app}, :port, 0),
             model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
@@ -532,13 +542,19 @@ defmodule HelyxCLI.Scaffold do
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
         source_dir = Keyword.get(opts, :source_dir)
+        strict_boundary = Keyword.get(opts, :strict_boundary, false)
         token = make_token()
 
         path_boundary_cfg =
-          if is_binary(source_dir) do
-            [root: source_dir, outside: :deny]
-          else
-            [root: :cwd, outside: :ask]
+          cond do
+            is_binary(source_dir) and strict_boundary ->
+              [root: source_dir, outside: :deny]
+
+            is_binary(source_dir) ->
+              [root: source_dir, outside: :ask]
+
+            true ->
+              [root: :cwd, outside: :ask]
           end
 
         product_sup_opts =
@@ -555,7 +571,12 @@ defmodule HelyxCLI.Scaffold do
            name: core_name,
            plugins: #{spec.module}.bare_plugins(),
            plugin_config: %{
-             product_tool: [supervisor: product_sup_name],
+             product_tool: [
+               supervisor: product_sup_name,
+               app: :#{spec.app},
+               name: #{inspect(spec.display_name)},
+               source_dir: source_dir
+             ],
              coordinator_hubs: %{core_name => hub_name},
              path_boundary_hook: path_boundary_cfg
            },
@@ -1076,7 +1097,7 @@ defmodule HelyxCLI.Scaffold do
     - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, `server.lock.db`, and safe-mode state (default `#{default_data_dir}`)
     - `HELYX_PORT` — WebSocket port (default `0`, OS-assigned)
     - `HELYX_MODEL` — default model ref (default `#{spec.model}`)
-    - `HELYX_SOURCE_DIR` — optional source checkout path for live developer reloads and strict edit boundaries
+    - `HELYX_SOURCE_DIR` — optional source checkout path for strict edit boundaries (`outside: :deny`) and live reload (defaults to the project root in `:dev` with `outside: :ask`)
 
     ## Build a standalone release
 
@@ -1084,6 +1105,52 @@ defmodule HelyxCLI.Scaffold do
     MIX_ENV=prod mix release
     HELYX_DATA_DIR=/tmp/#{spec.app}-data _build/prod/rel/#{spec.app}/bin/#{spec.app} start
     ```
+    """
+  end
+
+  defp render_agents_md(spec) do
+    guides_path =
+      case spec.helyx_path do
+        nil -> "deps/helyx_plugins/priv/guides/"
+        helyx_path -> Path.join([helyx_path, "plugins", "bundled", "priv", "guides"]) <> "/"
+      end
+
+    client_lines =
+      [
+        if("desktop" in spec.platforms,
+          do: "- `clients/desktop/index.ts` — Desktop product screens & contributions"
+        ),
+        if("mobile" in spec.platforms,
+          do: "- `clients/mobile/index.ts` — Mobile product screens & contributions"
+        )
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("\n")
+
+    client_block = if client_lines == "", do: "", else: "\n" <> client_lines
+
+    """
+    # AGENTS.md
+
+    #{spec.display_name} (`:#{spec.app}`, module `#{spec.module}`) is a standalone Helyx product.
+    `CLAUDE.md` imports this file; treat this file as developer-owned project policy.
+
+    ## Project layout
+
+    - `priv/helyx_manifest.json` — product metadata and dependency requirements
+    - `lib/#{spec.app}.ex` — root product module (`plugins/0` and `children/0`)
+    - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
+
+    ## Versioned Helyx guides (read before modifying this app)
+
+    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"`) and `product` (`action: "status"`).
+    - **From an external coding agent:** read the version-matched guides in `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`).
+
+    ## Guardrails
+
+    - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
+    - Run `mix test` to verify changes.
+    - `product` (`action: "reload"`) compiles and reloads Elixir product code only; `mix.exs`/`mix.lock` changes require a restart, and Desktop/Mobile client edits require rebuilding the client shell.
     """
   end
 

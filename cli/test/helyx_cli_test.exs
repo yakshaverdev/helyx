@@ -85,7 +85,13 @@ defmodule HelyxCLITest do
       assert spec.app == "crm"
       assert spec.module == "Crm"
       assert spec.platforms == ["server", "desktop", "mobile"]
-      assert length(files) == 18
+      assert length(files) == 20
+
+      # AGENTS.md and CLAUDE.md point external and harness agents to versioned Helyx guides.
+      agents_md = File.read!(Path.join(target, "AGENTS.md"))
+      assert agents_md =~ "deps/helyx_plugins/priv/guides/"
+      assert agents_md =~ ~s|action: "guide"|
+      assert File.read!(Path.join(target, "CLAUDE.md")) == "@AGENTS.md\n"
 
       # Default mix.exs uses versioned Hex requirements (no local build paths).
       mix_exs = File.read!(Path.join(target, "mix.exs"))
@@ -100,9 +106,12 @@ defmodule HelyxCLITest do
       assert runtime_exs =~ "HELYX_SOURCE_DIR"
       refute runtime_exs =~ target
 
-      # Application configures path_boundary_hook by default (ADR 0015).
+      # Application configures path_boundary_hook and static product_tool metadata by default.
       app_ex = File.read!(Path.join(target, "lib/crm/application.ex"))
       assert app_ex =~ "path_boundary_hook:"
+      assert app_ex =~ "app: :crm"
+      assert app_ex =~ ~s|name: "Crm"|
+      assert app_ex =~ "source_dir: source_dir"
       assert File.read!(Path.join(target, "lib/crm.ex")) =~ "Helyx.Hook.PathBoundary"
 
       # Packaged manifest distinguishes generator version from framework requirements.
@@ -520,6 +529,7 @@ defmodule HelyxCLITest do
       eval_script = """
       {:ok, _apps} = Application.ensure_all_started(:fieldnotes)
       {:ok, manifest} = Fieldnotes.manifest()
+      {:ok, guide_text} = Helyx.Tool.Product.read_guide("extend")
       versions = Fieldnotes.runtime_versions()
       port = Fieldnotes.Server.port()
       db_exists = File.regular?(Path.join(#{inspect(data_dir)}, "helyx.db"))
@@ -529,6 +539,8 @@ defmodule HelyxCLITest do
       still_running = Fieldnotes.Server.running?(#{inspect(data_dir)})
       IO.puts(JSON.encode!(%{
         app: manifest["app"],
+        guide_ok: String.contains?(guide_text, "Helyx.Tool"),
+        can_reload: psup_status.can_reload,
         helyx: versions.helyx,
         helyx_plugins: versions.helyx_plugins,
         port: port,
@@ -560,6 +572,8 @@ defmodule HelyxCLITest do
       assert is_binary(json_line), eval_out
       decoded = JSON.decode!(json_line)
       assert decoded["app"] == "fieldnotes"
+      assert decoded["guide_ok"] == true
+      assert decoded["can_reload"] == false
       assert decoded["helyx"] != "unknown"
       assert decoded["helyx_plugins"] != "unknown"
       assert decoded["port"] > 0

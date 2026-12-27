@@ -1,0 +1,97 @@
+# Extending a Helyx Product (Tools, Hooks, Children, and Tests)
+
+Product-owned plugins and OTP children are declared on your product's root module (`lib/<app>.ex`) via `plugins/0` and `children/0`. Keep all product modules under your product's namespace (never `Helyx.*`).
+
+## 1. Add a `Helyx.Tool`
+
+```elixir
+defmodule MyProduct.Tools.FollowUps do
+  @moduledoc "List pending follow-ups for a contact."
+
+  @behaviour Helyx.Tool
+
+  @impl true
+  def name, do: "follow_ups_list"
+
+  @impl true
+  def concurrent?, do: true
+
+  @impl true
+  def description, do: "Return upcoming follow-ups, optionally filtered by status."
+
+  @impl true
+  def parameters do
+    %{
+      "type" => "object",
+      "properties" => %{
+        "status" => %{"type" => "string", "enum" => ["open", "done"]}
+      },
+      "additionalProperties" => false
+    }
+  end
+
+  @impl true
+  def run(args, _cwd) do
+    status = Map.get(args, "status", "open")
+    {:ok, JSON.encode!(%{"status" => status, "items" => []})}
+  end
+end
+```
+
+## 2. Add a `Helyx.Hook`
+
+Hooks observe or gate lifecycle events (`before_tool/1`, `after_tool/1`, `before_model/1`, `after_model/1`). A `before_tool/1` hook is fail-closed: raising denies the tool call.
+
+```elixir
+defmodule MyProduct.Hooks.AuditTool do
+  @moduledoc false
+
+  @behaviour Helyx.Hook
+
+  @impl true
+  def before_tool(%{tool: "follow_ups_list"} = event) do
+    {:ok, event}
+  end
+
+  def before_tool(event), do: {:ok, event}
+end
+```
+
+## 3. Register plugins and supervised children in `lib/<app>.ex`
+
+`Helyx.ProductSupervisor` calls `plugins/0` and `children/0` on boot and after every `product` `reload`.
+
+```elixir
+defmodule MyProduct.Worker do
+  use GenServer
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @impl true
+  def init(opts), do: {:ok, opts}
+end
+
+defmodule MyProduct.RegistryExample do
+  def plugins do
+    [
+      MyProduct.Tools.FollowUps,
+      MyProduct.Hooks.AuditTool
+    ]
+  end
+
+  def children do
+    [
+      MyProduct.Worker
+    ]
+  end
+end
+```
+
+## 4. Verify with ExUnit
+
+Write a focused test for each new tool or hook (e.g. `test/<app>_test.exs`) and run `mix test` before or after reloading:
+
+```elixir
+assert {:ok, raw} = MyProduct.Tools.FollowUps.run(%{"status" => "open"}, ".")
+assert {:ok, %{"status" => "open", "items" => []}} = Helyx.JSON.decode(raw)
+```
