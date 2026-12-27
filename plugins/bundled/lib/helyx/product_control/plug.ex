@@ -29,9 +29,9 @@ defmodule Helyx.ProductControl.Plug do
         send_json(conn, 405, %{"ok" => false, "error" => "method not allowed"})
 
       true ->
-        with :ok <- authenticate(conn, config),
+        with {:ok, auth_ctx} <- authenticate(conn, config),
              {:ok, params, conn} <- read_json_body(conn) do
-          execute(conn, config.core, params)
+          execute(conn, config.core, params, auth_ctx)
         else
           {:error, status, msg, conn} -> send_json(conn, status, %{"ok" => false, "error" => msg})
           {:error, status, msg} -> send_json(conn, status, %{"ok" => false, "error" => msg})
@@ -39,26 +39,34 @@ defmodule Helyx.ProductControl.Plug do
     end
   end
 
-  defp execute(conn, core, params) do
-    case ProductControl.dispatch(core, params) do
+  defp execute(conn, core, params, auth_ctx) do
+    opts = [authorize: &check_access(auth_ctx, &1, &2)]
+
+    case ProductControl.dispatch(core, params, opts) do
       {:ok, result} ->
         send_json(conn, 200, %{"ok" => true, "result" => result})
 
       {:error, :bad_params, msg} ->
         send_json(conn, 400, %{"ok" => false, "error" => msg})
 
+      {:error, :forbidden, msg} ->
+        send_json(conn, 403, %{"ok" => false, "error" => msg})
+
+      {:error, :unavailable, msg} ->
+        send_json(conn, 503, %{"ok" => false, "error" => msg})
+
       {:error, :failed, msg} ->
         send_json(conn, 422, %{"ok" => false, "error" => msg})
     end
   end
 
-  defp authenticate(_conn, %{authority: nil, key: nil}), do: :ok
+  defp authenticate(_conn, %{authority: nil, key: nil}), do: {:ok, nil}
 
   defp authenticate(conn, %{authority: nil, key: key}) do
     with {:ok, nonce} <- single_header(conn, "x-helyx-nonce", 16..64),
          {:ok, proof} <- single_header(conn, "x-helyx-proof", 1..128),
          true <- Authorize.proof?(key, nonce, proof) do
-      :ok
+      {:ok, nil}
     else
       _ -> {:error, 401, "unauthorized"}
     end
@@ -67,23 +75,37 @@ defmodule Helyx.ProductControl.Plug do
   defp authenticate(conn, %{authority: {mod, arg} = authority}) do
     with {:ok, nonce} <- single_header(conn, "x-helyx-nonce", 16..64),
          {:ok, proof} <- single_header(conn, "x-helyx-proof", 1..128) do
-      case Authorize.hello(authority, nonce, %{"token" => nil, "proof" => proof}) do
-        {:ok, auth} -> check_operator(mod, arg, auth)
-        {:close, 4503} -> {:error, 503, "authority unavailable"}
-        {:close, _code} -> {:error, 401, "unauthorized"}
-      end
+      authenticate_authority(authority, mod, arg, nonce, proof)
     else
       _ -> {:error, 401, "unauthorized"}
     end
   end
 
-  defp check_operator(mod, arg, auth) do
-    case mod.check(arg, auth, :operator, %{}) do
+  defp authenticate_authority(authority, mod, arg, nonce, proof) do
+    case Authorize.hello(authority, nonce, %{"token" => nil, "proof" => proof}) do
+      {:ok, auth} -> authorize_operator(mod, arg, auth)
+      {:close, 4503} -> {:error, 503, "authority unavailable"}
+      {:close, _code} -> {:error, 401, "unauthorized"}
+    end
+  end
+
+  defp authorize_operator(mod, arg, auth) do
+    case check_access({mod, arg, auth}, :operator, %{}) do
+      :ok -> {:ok, {mod, arg, auth}}
+      {:error, :forbidden, msg} -> {:error, 403, msg}
+      {:error, :unavailable, msg} -> {:error, 503, msg}
+    end
+  end
+
+  defp check_access(nil, _access, _params), do: :ok
+
+  defp check_access({mod, arg, auth}, access, params) do
+    case mod.check(arg, auth, access, params) do
       :ok -> :ok
-      {:error, _code} -> {:error, 403, "forbidden"}
+      {:error, _code} -> {:error, :forbidden, "forbidden"}
     end
   catch
-    :exit, _reason -> {:error, 503, "authority unavailable"}
+    :exit, _reason -> {:error, :unavailable, "authority unavailable"}
   end
 
   defp single_header(conn, name, size_range) do

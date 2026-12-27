@@ -85,19 +85,48 @@ defmodule HelyxCLITest do
       assert spec.app == "crm"
       assert spec.module == "Crm"
       assert spec.platforms == ["server", "desktop", "mobile"]
-      assert length(files) == 20
+      assert length(files) == 21
+
+      # .tool-versions pins Erlang and Elixir so mise picks the right toolchain inside the new repo.
+      tool_versions = File.read!(Path.join(target, ".tool-versions"))
+      assert tool_versions =~ "erlang #{Catalog.erlang_version()}"
+      assert tool_versions =~ "elixir #{Catalog.elixir_version()}"
 
       # AGENTS.md and CLAUDE.md point external and harness agents to versioned Helyx guides.
       agents_md = File.read!(Path.join(target, "AGENTS.md"))
-      assert agents_md =~ "deps/helyx_plugins/priv/guides/"
+      assert agents_md =~ "deps/helyx_plugins/plugins/bundled/priv/guides/"
       assert agents_md =~ ~s|action: "guide"|
+      assert agents_md =~ "helyx_discover"
       assert File.read!(Path.join(target, "CLAUDE.md")) == "@AGENTS.md\n"
 
-      # Default mix.exs uses versioned Hex requirements (no local build paths).
+      # Default mix.exs uses GitHub deps on yakshaverdev/helyx (no local build paths).
       mix_exs = File.read!(Path.join(target, "mix.exs"))
-      assert mix_exs =~ ~s|{:helyx, "~> 0.1.0"}|
-      assert mix_exs =~ ~s|{:helyx_plugins, "~> 0.1.0"}|
+      assert mix_exs =~ ~s|github: "yakshaverdev/helyx", branch: "master", override: true|
+
+      assert mix_exs =~
+               ~s|github: "yakshaverdev/helyx", subdir: "plugins/bundled", branch: "master"|
+
       refute mix_exs =~ target
+
+      # --helyx-ref pins an explicit git ref and conflicts with --helyx-path.
+      ref_target = Path.join(dir, "crm_ref")
+      assert {:ok, _} = Scaffold.generate("crm_ref", dir: ref_target, helyx_ref: "v0.1.0")
+      ref_mix = File.read!(Path.join(ref_target, "mix.exs"))
+      assert ref_mix =~ ~s|github: "yakshaverdev/helyx", ref: "v0.1.0", override: true|
+      assert ref_mix =~ ~s|subdir: "plugins/bundled", ref: "v0.1.0"|
+
+      assert {:error, conflict_src} =
+               Scaffold.generate("crm_bad",
+                 dir: Path.join(dir, "crm_bad"),
+                 helyx_path: Path.expand("../..", __DIR__),
+                 helyx_ref: "v0.1.0"
+               )
+
+      assert conflict_src =~ "not both"
+
+      # Overlong app name (> 63 chars) is rejected cleanly without raising SystemLimitError.
+      assert {:error, too_long} = Scaffold.validate_name(String.duplicate("a", 250))
+      assert too_long =~ "too long"
 
       # Runtime config uses a product-specific default data_dir and never embeds build paths.
       runtime_exs = File.read!(Path.join(target, "config/runtime.exs"))
@@ -120,8 +149,8 @@ defmodule HelyxCLITest do
       assert manifest["generator_version"] == Catalog.generator_version()
 
       assert manifest["dependency_requirements"] == %{
-               "helyx" => "~> 0.1.0",
-               "helyx_plugins" => "~> 0.1.0"
+               "helyx" => "github:yakshaverdev/helyx@master",
+               "helyx_plugins" => "github:yakshaverdev/helyx@master"
              }
 
       assert manifest["intent"] == "Remember people I meet and when to follow up."
@@ -513,6 +542,19 @@ defmodule HelyxCLITest do
                "ok" => true,
                "result" => %{"loaded" => [], "unloaded" => [], "plugins" => []}
              })}
+
+          %{"action" => "ops"} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "ops" => [%{"name" => "items.list", "access" => "credential", "params" => %{}}]
+               }
+             })}
+
+          %{"action" => "invoke", "op" => "items.list", "params" => p} ->
+            {:ok, 200,
+             JSON.encode!(%{"ok" => true, "result" => %{"items" => ["a"], "echo" => p}})}
         end
       end
 
@@ -522,7 +564,7 @@ defmodule HelyxCLITest do
                  http_post: http_post
                )
 
-      # CLI commands format JSON/plain output cleanly.
+      # CLI commands format JSON/plain output cleanly (including `ops` and `op`).
       {status_out, status_err, status_code} =
         run_cli(["status", "--data-dir", fn_dir, "--json"], http_post: http_post)
 
@@ -530,7 +572,17 @@ defmodule HelyxCLITest do
       assert status_err == ""
       assert %{"app" => "fieldnotes", "mode" => "full"} = JSON.decode!(status_out)
 
-      # MCP stdio server handles initialize, notification, ping, tools/list, tools/call, and parse errors.
+      {ops_out, "", 0} = run_cli(["ops", "--data-dir", fn_dir, "--json"], http_post: http_post)
+      assert %{"ops" => [%{"name" => "items.list"}]} = JSON.decode!(ops_out)
+
+      {op_out, "", 0} =
+        run_cli(["op", "items.list", ~s({"limit":1}), "--data-dir", fn_dir], http_post: http_post)
+
+      assert %{"items" => ["a"], "echo" => %{"limit" => 1}} = JSON.decode!(op_out)
+
+      # 2-tool progressive MCP stdio server (`helyx_discover` + `helyx_run`).
+      new_mcp_dir = Path.join(dir, "mcp_created_app")
+
       inputs = [
         JSON.encode!(%{
           "jsonrpc" => "2.0",
@@ -545,20 +597,51 @@ defmodule HelyxCLITest do
           "jsonrpc" => "2.0",
           "id" => 4,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_status", "arguments" => %{}}
+          "params" => %{"name" => "helyx_discover", "arguments" => %{"query" => "items"}}
         }),
         JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => 5,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_guide", "arguments" => %{"topic" => "extend"}}
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "guide", "params" => %{"topic" => "extend"}}
+          }
         }),
         # Per-call `product` MUST override startup `--data-dir` (never hit fieldnotes!).
         JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => 6,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_status", "arguments" => %{"product" => "crm"}}
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "status", "params" => %{"product" => "crm"}}
+          }
+        }),
+        # `helyx_run` invokes live product wire_extensions ops and scaffolds new products via `new`.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 13,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{
+              "action" => "op",
+              "params" => %{"op" => "items.list", "params" => %{"limit" => 2}}
+            }
+          }
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 14,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{
+              "action" => "new",
+              "params" => %{"name" => "mcp_demo", "dir" => new_mcp_dir}
+            }
+          }
         }),
         # Malformed params / non-map arguments / invalid target args must fail without mutating startup target.
         JSON.encode!(%{
@@ -571,25 +654,64 @@ defmodule HelyxCLITest do
           "jsonrpc" => "2.0",
           "id" => 8,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_reload", "arguments" => false}
+          "params" => %{"name" => "helyx_run", "arguments" => false}
         }),
         JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => 9,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_reload", "arguments" => nil}
+          "params" => %{"name" => "helyx_run", "arguments" => nil}
         }),
         JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => 10,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_reload", "arguments" => %{"product" => false}}
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "reload", "params" => %{"product" => false}}
+          }
         }),
         JSON.encode!(%{
           "jsonrpc" => "2.0",
           "id" => 11,
           "method" => "tools/call",
-          "params" => %{"name" => "helyx_reload", "arguments" => %{"data_dir" => ""}}
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "reload", "params" => %{"data_dir" => ""}}
+          }
+        }),
+        # Misplaced top-level `product` or unknown param key MUST fail instead of hitting startup target.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 15,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{
+              "action" => "safe_mode",
+              "product" => "crm",
+              "params" => %{"mode" => "enter"}
+            }
+          }
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 16,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "reload", "params" => %{"prodcut" => "crm"}}
+          }
+        }),
+        # Invalid explicit target in `helyx_discover` MUST return an error instead of empty ops.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 17,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_discover",
+            "arguments" => %{"product" => "my-app"}
+          }
         }),
         # JSON-RPC response frame must produce no reply.
         JSON.encode!(%{"jsonrpc" => "2.0", "id" => 12, "result" => %{}}),
@@ -618,17 +740,21 @@ defmodule HelyxCLITest do
                )
 
       replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
-      # Notification + response frame produced no replies -> 12 replies for 14 inputs.
-      assert length(replies) == 12
+      # Notification + response frame produced no replies -> 17 replies for 19 inputs.
+      assert length(replies) == 17
       assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
       assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
       assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
-      assert "helyx_reload" in Enum.map(tools, & &1["name"])
+      assert Enum.map(tools, & &1["name"]) == ["helyx_discover", "helyx_run"]
 
-      assert %{"id" => 4, "result" => %{"isError" => false, "content" => [%{"text" => st_text}]}} =
+      assert %{
+               "id" => 4,
+               "result" => %{"isError" => false, "content" => [%{"text" => disc_text}]}
+             } =
                Enum.at(replies, 3)
 
-      assert %{"app" => "fieldnotes"} = JSON.decode!(st_text)
+      assert %{"ops_target" => "fieldnotes", "product_ops" => [%{"name" => "items.list"}]} =
+               JSON.decode!(disc_text)
 
       assert %{
                "id" => 5,
@@ -640,12 +766,30 @@ defmodule HelyxCLITest do
                Enum.at(replies, 5)
 
       assert %{"app" => "crm"} = JSON.decode!(crm_text)
-      assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 6)
-      assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 7)
-      assert %{"id" => 9, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
-      assert %{"id" => 10, "result" => %{"isError" => true}} = Enum.at(replies, 9)
-      assert %{"id" => 11, "result" => %{"isError" => true}} = Enum.at(replies, 10)
-      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 11)
+
+      assert %{"id" => 13, "result" => %{"isError" => false, "content" => [%{"text" => op_text}]}} =
+               Enum.at(replies, 6)
+
+      assert %{"items" => ["a"], "echo" => %{"limit" => 2}} = JSON.decode!(op_text)
+
+      assert %{
+               "id" => 14,
+               "result" => %{"isError" => false, "content" => [%{"text" => new_text}]}
+             } =
+               Enum.at(replies, 7)
+
+      assert %{"app" => "mcp_demo", "dir" => ^new_mcp_dir} = JSON.decode!(new_text)
+      assert File.regular?(Path.join(new_mcp_dir, ".tool-versions"))
+
+      assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
+      assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 9)
+      assert %{"id" => 9, "error" => %{"code" => -32_602}} = Enum.at(replies, 10)
+      assert %{"id" => 10, "result" => %{"isError" => true}} = Enum.at(replies, 11)
+      assert %{"id" => 11, "result" => %{"isError" => true}} = Enum.at(replies, 12)
+      assert %{"id" => 15, "result" => %{"isError" => true}} = Enum.at(replies, 13)
+      assert %{"id" => 16, "result" => %{"isError" => true}} = Enum.at(replies, 14)
+      assert %{"id" => 17, "result" => %{"isError" => true}} = Enum.at(replies, 15)
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 16)
     end
   end
 
@@ -940,8 +1084,11 @@ defmodule HelyxCLITest do
               "id" => 2,
               "method" => "tools/call",
               "params" => %{
-                "name" => "helyx_guide",
-                "arguments" => %{"topic" => "reload_and_safety"}
+                "name" => "helyx_run",
+                "arguments" => %{
+                  "action" => "guide",
+                  "params" => %{"topic" => "reload_and_safety"}
+                }
               }
             }),
             JSON.encode!(%{
@@ -949,8 +1096,8 @@ defmodule HelyxCLITest do
               "id" => 3,
               "method" => "tools/call",
               "params" => %{
-                "name" => "helyx_safe_mode",
-                "arguments" => %{"action" => "enter"}
+                "name" => "helyx_run",
+                "arguments" => %{"action" => "safe_mode", "params" => %{"mode" => "enter"}}
               }
             })
           ],

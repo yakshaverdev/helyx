@@ -1,6 +1,6 @@
 # `helyx_cli`
 
-Standalone, zero-dependency CLI for creating and controlling Helyx products (`helyx new`, `helyx status`, `helyx reload`, `helyx safe-mode`, `helyx guide`, `helyx mcp`) independently of Helyx Code.
+Standalone, zero-dependency CLI for creating and controlling Helyx products (`helyx new`, `helyx status`, `helyx reload`, `helyx safe-mode`, `helyx guide`, `helyx ops`, `helyx op`, `helyx mcp`) independently of Helyx Code.
 
 ## Build and install locally
 
@@ -12,17 +12,19 @@ MIX_ENV=prod mix escript.install --force
 
 *(Using `MIX_ENV=prod` builds with zero dependencies fetched.)*
 
-Ensure `~/.mix/escripts` is on your `PATH`, then scaffold and run a product:
+Ensure your escripts directory (or a symlink in `~/.local/bin/helyx`) is on `PATH`, then scaffold and run a product:
 
 ```bash
-helyx new fieldnotes --helyx-path /path/to/helyx
+helyx new fieldnotes
 cd fieldnotes
 mix deps.get
 mix test
 mix run --no-halt
 ```
 
-## Inspect and reload a running product
+Generated products include `.tool-versions` (`erlang 28.5.0.6` / `elixir 1.20.5-otp-28`) and pull `:helyx` / `:helyx_plugins` from `yakshaverdev/helyx` on GitHub (`--helyx-ref <ref>` pins a tag or commit SHA, or `--helyx-path <dir>` uses a local checkout).
+
+## Inspect, reload, and invoke product ops
 
 From the product checkout (or with `--product <name>` / `--data-dir <dir>`):
 
@@ -32,16 +34,18 @@ helyx reload --json
 helyx safe-mode enter
 helyx safe-mode exit
 helyx guide extend
+helyx ops --json
+helyx op items.list '{}'
 ```
 
 ## Connect via MCP (Claude Code, Codex, Cursor, Claude Desktop)
 
-`helyx mcp` runs a stdio MCP server backed by the product's authenticated loopback `/control` endpoint and follows `server.json` across restarts:
+`helyx mcp` runs a thin **2-tool progressive stdio MCP server** (`helyx_discover` + `helyx_run`) that can scaffold new products (`action: "new"`), inspect/reload running products, read guides, and discover + invoke any running product's live `wire_extensions` ops:
 
 ```bash
-# Claude Code
-claude mcp add fieldnotes -- helyx mcp --product fieldnotes
+# Claude Code (user scope so it works in any directory)
+claude mcp add -s user helyx -- helyx mcp
 
 # Codex
-codex mcp add fieldnotes -- helyx mcp --product fieldnotes
+codex mcp add helyx -- helyx mcp
 ```

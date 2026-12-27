@@ -18,6 +18,8 @@ defmodule HelyxCLI.CLI do
     helyx reload [--product NAME | --data-dir DIR] [--json]
     helyx safe-mode <enter|exit> [--product NAME | --data-dir DIR] [--json]
     helyx guide <extend|ui_screens|reload_and_safety> [--product NAME | --data-dir DIR]
+    helyx ops [--product NAME | --data-dir DIR] [--json]
+    helyx op <name> [json_params] [--product NAME | --data-dir DIR] [--json]
     helyx mcp [--product NAME | --data-dir DIR]
     helyx --version
     helyx --help
@@ -27,7 +29,8 @@ defmodule HelyxCLI.CLI do
     --platforms LIST       Comma-separated platforms: server,desktop,mobile (default: server,desktop,mobile)
     --plugins LIST         Comma-separated starter plugins (default: starter set)
     --intent TEXT          Optional one-sentence description of what the app is for
-    --helyx-path DIR       Use a local Helyx checkout instead of Hex dependencies
+    --helyx-ref REF        Pin a git tag or commit SHA on yakshaverdev/helyx (default: branch master)
+    --helyx-path DIR       Use a local Helyx checkout instead of GitHub dependencies
     --no-interactive       Skip interactive wizard prompts
   """
 
@@ -90,6 +93,14 @@ defmodule HelyxCLI.CLI do
     run_guide(rest, opts, write, write_err)
   end
 
+  defp dispatch(["ops" | rest], opts, write, write_err) do
+    run_control("ops", rest, opts, write, write_err)
+  end
+
+  defp dispatch(["op" | rest], opts, write, write_err) do
+    run_op(rest, opts, write, write_err)
+  end
+
   defp dispatch(["mcp" | rest], opts, _write, write_err) do
     run_mcp(rest, opts, write_err)
   end
@@ -148,6 +159,7 @@ defmodule HelyxCLI.CLI do
              plugins: parsed.plugins,
              intent: answers.intent,
              helyx_path: parsed.helyx_path,
+             helyx_ref: parsed.helyx_ref,
              model: model
            ) do
       print_success(result, detected, write)
@@ -197,6 +209,7 @@ defmodule HelyxCLI.CLI do
       plugins: :string,
       intent: :string,
       helyx_path: :string,
+      helyx_ref: :string,
       no_interactive: :boolean
     ]
 
@@ -224,6 +237,7 @@ defmodule HelyxCLI.CLI do
       plugins: Keyword.get(flags, :plugins),
       intent: Keyword.get(flags, :intent),
       helyx_path: Keyword.get(flags, :helyx_path),
+      helyx_ref: Keyword.get(flags, :helyx_ref),
       no_interactive: Keyword.get(flags, :no_interactive, false)
     }
   end
@@ -288,6 +302,46 @@ defmodule HelyxCLI.CLI do
         write_err.("error: #{reason}")
         1
     end
+  end
+
+  defp run_op(argv, opts, write, write_err) do
+    with {:ok, flags, pos} <- parse_control_args(argv, allow_json: true),
+         {:ok, op, op_params} <- parse_op_positional(pos),
+         {:ok, result} <-
+           ControlClient.call(
+             "invoke",
+             %{"op" => op, "params" => op_params},
+             merge_control_opts(opts, flags)
+           ) do
+      write.(JSON.encode!(result))
+      0
+    else
+      {:error, reason} ->
+        write_err.("error: #{reason}")
+        1
+    end
+  end
+
+  defp parse_op_positional([op]) when is_binary(op) and op != "", do: {:ok, op, %{}}
+
+  defp parse_op_positional([op, raw_json]) when is_binary(op) and op != "" do
+    case decode_json_object(raw_json) do
+      {:ok, map} -> {:ok, op, map}
+      :error -> {:error, "params must be a valid JSON object"}
+    end
+  end
+
+  defp parse_op_positional(_other) do
+    {:error, "usage: helyx op <name> [json_params] [--product NAME | --data-dir DIR] [--json]"}
+  end
+
+  defp decode_json_object(raw) do
+    case JSON.decode!(raw) do
+      map when is_map(map) -> {:ok, map}
+      _ -> :error
+    end
+  rescue
+    _ -> :error
   end
 
   defp run_mcp(argv, opts, write_err) do
@@ -367,6 +421,17 @@ defmodule HelyxCLI.CLI do
         "unloaded: #{length(result["unloaded"] || [])}, " <>
         "plugins: #{format_list(result["plugins"])})"
     )
+  end
+
+  defp format_control_output("ops", %{"ops" => ops}, false, write) when is_list(ops) do
+    case ops do
+      [] ->
+        write.("No product wire extensions registered.")
+
+      list ->
+        lines = Enum.map(list, fn op -> "#{op["name"]} (#{op["access"]})" end)
+        write.(Enum.join(lines, "\n"))
+    end
   end
 
   defp format_control_output(_action, %{"message" => msg}, false, write), do: write.(msg)

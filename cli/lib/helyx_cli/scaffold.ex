@@ -30,6 +30,7 @@ defmodule HelyxCLI.Scaffold do
           plugins: [String.t()],
           intent: String.t(),
           helyx_path: Path.t() | nil,
+          helyx_ref: String.t() | nil,
           model: String.t()
         }
 
@@ -56,7 +57,8 @@ defmodule HelyxCLI.Scaffold do
     with {:ok, app} <- validate_name(name),
          {:ok, platforms} <- resolve_platforms(Keyword.get(opts, :platforms)),
          {:ok, plugins} <- resolve_plugins(Keyword.get(opts, :plugins)),
-         {:ok, helyx_path} <- validate_helyx_path(Keyword.get(opts, :helyx_path)) do
+         {:ok, helyx_path, helyx_ref} <-
+           validate_helyx_source(Keyword.get(opts, :helyx_path), Keyword.get(opts, :helyx_ref)) do
       dir =
         case Keyword.get(opts, :dir) do
           nil -> Path.expand(app)
@@ -77,6 +79,7 @@ defmodule HelyxCLI.Scaffold do
          plugins: plugins,
          intent: intent,
          helyx_path: helyx_path,
+         helyx_ref: helyx_ref,
          model: model
        }}
     end
@@ -90,6 +93,9 @@ defmodule HelyxCLI.Scaffold do
     cond do
       name == "" ->
         {:error, "app name cannot be empty"}
+
+      byte_size(name) > 63 ->
+        {:error, "app name #{inspect(raw)} is too long (maximum 63 characters)"}
 
       not Regex.match?(~r/^[a-z][a-z0-9_]*$/, name) ->
         {:error,
@@ -113,8 +119,10 @@ defmodule HelyxCLI.Scaffold do
   def validate_name(_), do: {:error, "app name must be a string"}
 
   defp module_collision?(name) do
-    mod = Module.concat([Macro.camelize(name)])
+    mod = String.to_existing_atom("Elixir." <> Macro.camelize(name))
     Code.ensure_loaded?(mod)
+  rescue
+    ArgumentError -> false
   end
 
   defp resolve_platforms(nil), do: {:ok, Catalog.supported_platforms()}
@@ -122,6 +130,30 @@ defmodule HelyxCLI.Scaffold do
 
   defp resolve_plugins(nil), do: {:ok, Catalog.default_plugins()}
   defp resolve_plugins(value), do: Catalog.parse_plugins(value)
+
+  defp validate_helyx_source(path, ref) when not is_nil(path) and not is_nil(ref) do
+    {:error, "pass either `--helyx-path` or `--helyx-ref`, not both"}
+  end
+
+  defp validate_helyx_source(path, nil) do
+    with {:ok, valid_path} <- validate_helyx_path(path), do: {:ok, valid_path, nil}
+  end
+
+  defp validate_helyx_source(nil, ref) do
+    with {:ok, valid_ref} <- validate_helyx_ref(ref), do: {:ok, nil, valid_ref}
+  end
+
+  defp validate_helyx_ref(ref) when is_binary(ref) do
+    if ref != "" and byte_size(ref) <= 128 and Regex.match?(~r/\A[A-Za-z0-9._\/-]+\z/, ref) do
+      {:ok, ref}
+    else
+      {:error, "--helyx-ref #{inspect(ref)} must be a valid git tag or commit SHA"}
+    end
+  end
+
+  defp validate_helyx_ref(other) do
+    {:error, "--helyx-ref #{inspect(other)} must be a non-empty string"}
+  end
 
   defp validate_helyx_path(nil), do: {:ok, nil}
 
@@ -184,6 +216,7 @@ defmodule HelyxCLI.Scaffold do
   def render_files(spec) do
     base = [
       {"mix.exs", render_mix_exs(spec)},
+      {".tool-versions", render_tool_versions()},
       {".formatter.exs", render_formatter_exs()},
       {".gitignore", render_gitignore()},
       {"README.md", render_readme(spec)},
@@ -235,18 +268,29 @@ defmodule HelyxCLI.Scaffold do
 
   defp render_mix_exs(spec) do
     deps_block =
-      case spec.helyx_path do
-        nil ->
-          req = Catalog.framework_requirement()
+      case {spec.helyx_path, spec.helyx_ref} do
+        {nil, nil} ->
+          repo = Catalog.github_repo()
+          branch = Catalog.default_branch()
 
           """
               [
-                {:helyx, #{inspect(req)}},
-                {:helyx_plugins, #{inspect(req)}}
+                {:helyx, github: #{inspect(repo)}, branch: #{inspect(branch)}, override: true},
+                {:helyx_plugins, github: #{inspect(repo)}, subdir: "plugins/bundled", branch: #{inspect(branch)}}
               ]
           """
 
-        helyx_path ->
+        {nil, ref} ->
+          repo = Catalog.github_repo()
+
+          """
+              [
+                {:helyx, github: #{inspect(repo)}, ref: #{inspect(ref)}, override: true},
+                {:helyx_plugins, github: #{inspect(repo)}, subdir: "plugins/bundled", ref: #{inspect(ref)}}
+              ]
+          """
+
+        {helyx_path, _ref} ->
           bundled_path = Path.join([helyx_path, "plugins", "bundled"])
 
           """
@@ -292,6 +336,13 @@ defmodule HelyxCLI.Scaffold do
     """
   end
 
+  defp render_tool_versions do
+    """
+    erlang #{Catalog.erlang_version()}
+    elixir #{Catalog.elixir_version()}
+    """
+  end
+
   defp render_formatter_exs do
     """
     [
@@ -311,7 +362,12 @@ defmodule HelyxCLI.Scaffold do
   end
 
   defp render_manifest(spec) do
-    req = if is_nil(spec.helyx_path), do: Catalog.framework_requirement(), else: "path"
+    req =
+      case {spec.helyx_path, spec.helyx_ref} do
+        {nil, nil} -> "github:#{Catalog.github_repo()}@#{Catalog.default_branch()}"
+        {nil, ref} -> "github:#{Catalog.github_repo()}@#{ref}"
+        {_path, _} -> "path"
+      end
 
     manifest = %{
       "schema_version" => 1,
@@ -1115,7 +1171,7 @@ defmodule HelyxCLI.Scaffold do
   defp render_agents_md(spec) do
     guides_path =
       case spec.helyx_path do
-        nil -> "deps/helyx_plugins/priv/guides/"
+        nil -> "deps/helyx_plugins/plugins/bundled/priv/guides/"
         helyx_path -> Path.join([helyx_path, "plugins", "bundled", "priv", "guides"]) <> "/"
       end
 
@@ -1142,13 +1198,13 @@ defmodule HelyxCLI.Scaffold do
     ## Project layout
 
     - `priv/helyx_manifest.json` — product metadata and dependency requirements
-    - `lib/#{spec.app}.ex` — root product module (`plugins/0` and `children/0`)
+    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/0`, `wire_extensions/0`)
     - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
 
     ## Versioned Helyx guides & live control (read before modifying this app)
 
     - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"`) and `product` (`action: "status"` / `"reload"`).
-    - **From an external coding agent (CLI or MCP):** read the version-matched guides in `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`), and inspect or hot-reload the running server with `helyx status` / `helyx reload` (or connect `helyx mcp --product #{spec.app}`).
+    - **From an external coding agent (CLI or MCP):** read the version-matched guides in `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`), and inspect, hot-reload, or invoke product ops with `helyx status`, `helyx reload`, `helyx ops`, `helyx op <name> [json]` (or via `helyx mcp` using `helyx_discover` + `helyx_run`).
 
     ## Guardrails
 
