@@ -252,20 +252,24 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp builtin(env, op, params) when op in @push_ops, do: push(env.push, op, params)
 
   defp builtin(%{core: core} = env, "start", params) do
-    extensions = Extension.merged_start(env)
+    {extensions, dynamic_gen} = Extension.merged_start(env)
 
     with {:ok, values} <- typed(core, extensions.start_params, params) do
-      {:ok, fn -> start(core, values, extensions) end}
+      {:ok, fn -> start(core, values, extensions, dynamic_gen) end}
     end
   end
 
   defp builtin(env, op, params), do: check(env.core, op, params)
 
-  defp start(core, values, extensions) do
-    with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
-         core_values = Map.take(values, Map.keys(@start_params)),
-         {:ok, result} <- start_session(core, core_values) do
-      {:ok, Map.merge(extra, result)}
+  defp start(core, values, extensions, dynamic_gen) do
+    if dynamic_gen == nil or ProductExtensions.current?(core, dynamic_gen) do
+      with {:ok, values, extra} <- Extension.prepare(extensions, values, %{core: core}),
+           core_values = Map.take(values, Map.keys(@start_params)),
+           {:ok, result} <- start_session(core, core_values) do
+        {:ok, Map.merge(extra, result)}
+      end
+    else
+      {:error, "unavailable", "product reloaded or entered safe mode"}
     end
   end
 

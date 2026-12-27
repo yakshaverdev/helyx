@@ -655,7 +655,11 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp maybe_restore_after_abort(state, false), do: state
+  defp maybe_restore_after_abort(state, false) do
+    # Still bump "helyx.product" so clients observing reloading: true see it clear.
+    touch_product_change(state.core)
+    state
+  end
 
   defp maybe_restore_after_abort(state, true) do
     case start_full(state) do

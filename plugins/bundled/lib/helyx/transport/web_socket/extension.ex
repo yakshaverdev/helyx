@@ -153,15 +153,17 @@ defmodule Helyx.Transport.WebSocket.Extension do
   def merged_start(%{core: core, extensions: static}) do
     case ProductExtensions.get(core) do
       nil ->
-        static
+        {static, nil}
 
-      {_gen, dynamic} ->
+      {gen, dynamic} ->
         # Static start_params win on key collisions so products cannot shadow built-in/static params.
-        %{
+        merged = %{
           static
           | start_params: Map.merge(dynamic.extra_start_params, static.start_params),
             hooks: static.hooks ++ dynamic.hooks
         }
+
+        {merged, gen}
     end
   end
 

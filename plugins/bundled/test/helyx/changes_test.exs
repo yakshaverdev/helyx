@@ -55,16 +55,16 @@ defmodule Helyx.ChangesTest do
 
     clamped =
       Task.async(fn ->
-        Changes.wait(core, %{boot: first.boot, revs: res.revs}, wait_ms: 120, coalesce_ms: 500)
+        Changes.wait(core, %{boot: first.boot, revs: res.revs}, wait_ms: 150, coalesce_ms: 500)
       end)
 
-    Process.sleep(80)
+    Process.sleep(110)
     assert :ok = Changes.touch(core, "app.people")
     clamped_res = Task.await(clamped, 500)
     elapsed = System.monotonic_time(:millisecond) - t0
     assert clamped_res.changed == true
     assert clamped_res.revs["app.people"] == 6
-    assert elapsed < 250
+    assert elapsed < 220
 
     # Stale revision cursor returns immediately without waiting.
     stale_rev =

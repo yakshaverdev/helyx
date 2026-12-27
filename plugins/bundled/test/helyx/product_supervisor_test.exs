@@ -1324,17 +1324,22 @@ defmodule Helyx.ProductSupervisorTest do
                  Helyx.Test.WireClient.request(client, "c1c_#{v}", "items.bad_cast", %{"v" => v})
       end
 
-      # Bind a dynamic op BEFORE safe mode; executing the stale binding after safe mode MUST fail.
+      # Bind both a dynamic op and `start` BEFORE safe mode; executing either stale binding after safe mode MUST fail.
+      env_for_bind = %{
+        core: core,
+        push: nil,
+        extensions: %{
+          ops: %{},
+          start_params: Helyx.Transport.WebSocket.Ops.start_params(),
+          hooks: [],
+          names: []
+        }
+      }
+
       {:ok, bound_before_safe} =
-        Helyx.Transport.WebSocket.Ops.bind(
-          %{
-            core: core,
-            push: nil,
-            extensions: %{ops: %{}, start_params: %{}, hooks: [], names: []}
-          },
-          "items.list",
-          %{}
-        )
+        Helyx.Transport.WebSocket.Ops.bind(env_for_bind, "items.list", %{})
+
+      {:ok, start_before_safe} = Helyx.Transport.WebSocket.Ops.bind(env_for_bind, "start", %{})
 
       assert %{"ok" => true, "result" => %{"boot" => boot, "revs" => revs}} =
                Helyx.Test.WireClient.request(client, "c1d", "changes.wait", %{})
@@ -1352,6 +1357,7 @@ defmodule Helyx.ProductSupervisorTest do
 
       # Safe mode clears dynamic product wire ops on open connections and advances "helyx.product".
       assert {:error, "unavailable", _} = bound_before_safe.call.()
+      assert {:error, "unavailable", _} = start_before_safe.call.()
 
       assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
                Helyx.Test.WireClient.request(client, "c3b", "items.list", %{})
