@@ -14,9 +14,9 @@ defmodule Helyx.Hook do
   may hold OS resources via `Helyx.Tool.hold/1` and optional `release/3`, and
   (for `before_tool` and `after_tool`) may ask clients via `ask/1`. For
   `before_settle`, `tool` and `call_id` are `nil` and `ask/1` returns
-  `{:error, :not_running}`. Every `before_tool` answer and every `after_tool`/`before_settle`
-  replace, continue, or failure is persisted as a `hook` entry in `Helyx.Store`;
-  `:keep` and `:settle` are not written.
+  `{:error, :not_running}`. Every `before_tool` allow, deny, or failure and every
+  `after_tool`/`before_settle` replace, continue, or failure is persisted as a
+  `hook` entry in `Helyx.Store`; `:pass`, `:keep`, and `:settle` are not written.
   """
 
   @type point :: :before_tool | :after_tool | :before_settle
@@ -41,8 +41,14 @@ defmodule Helyx.Hook do
   @doc """
   Before a call runs. A deny ends the chain, and the call does not run. A
   failed hook denies the call.
+
+  Return `:pass` from observer-only hooks so they neither decide the call nor
+  write an audit entry. For Helyx-owned tools (`provider: nil`), an all-`:pass`
+  chain runs the tool; for provider-owned tool approvals (`provider != nil`),
+  at least one hook must explicitly return `:allow` or `{:allow, reason}` or
+  the call is denied.
   """
-  @callback before_tool(call()) :: :allow | {:allow, String.t()} | {:deny, String.t()}
+  @callback before_tool(call()) :: :allow | {:allow, String.t()} | :pass | {:deny, String.t()}
 
   @doc """
   After a call. Each hook gets the result that the hook before it left. A

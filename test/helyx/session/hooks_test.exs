@@ -133,6 +133,30 @@ defmodule Helyx.Session.HooksTest do
       assert [{"c1", true, text} | _] = results(events3)
       assert byte_size(text) <= Message.max_result_bytes() and String.valid?(text)
       assert text =~ "[cut to"
+
+      # :pass abstains without persisting an entry; the next deciding hook gets full tool/args,
+      # and an all-:pass chain still runs a Helyx-owned tool with zero entries recorded.
+      Hook.script(core, Hook.A, :before_tool, fn _ -> :pass end)
+      Hook.script(core, Hook.B, :before_tool, fn _ -> {:allow, "decided"} end)
+      {_sid4, events4} = run_turn(core, "loop", sessions_dir: dir)
+      turn4 = List.last(events4).turn_id
+      assert [{"c1", false, "HI"}, {"c2", true, "unknown tool: nope"}] = results(events4)
+
+      assert [
+               %{
+                 "hook" => "Helyx.Test.Hook.B",
+                 "answer" => "allow",
+                 "reason" => "decided",
+                 "tool" => "upcase",
+                 "arguments" => ~s({"text":"hi"})
+               }
+             ] = for(%{"turn_id" => ^turn4} = e <- hook_entries(dir), do: e)
+
+      Hook.script(core, Hook.B, :before_tool, fn _ -> :pass end)
+      {_sid5, events5} = run_turn(core, "loop", sessions_dir: dir)
+      turn5 = List.last(events5).turn_id
+      assert [{"c1", false, "HI"}, {"c2", true, "unknown tool: nope"}] = results(events5)
+      assert [] == for(%{"turn_id" => ^turn5} = e <- hook_entries(dir), do: e)
     end
 
     @tag :tmp_dir

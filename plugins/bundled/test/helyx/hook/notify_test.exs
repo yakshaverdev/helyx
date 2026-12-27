@@ -43,10 +43,10 @@ defmodule Helyx.Hook.NotifyTest do
     assert_receive {:posted, "POST", _headers, %{"event" => "turn_end"}}
     refute_received {:posted, _, _, _}
 
-    # Hook points never block or alter a tool call or turn.
+    # Hook points never block, decide, or alter a tool call or turn.
     question = Map.put(@input, :tool, "question")
-    assert Notify.before_tool(Map.put(question, :arguments, %{"questions" => []})) == :allow
-    assert Notify.before_tool(Map.put(@input, :arguments, %{})) == :allow
+    assert Notify.before_tool(Map.put(question, :arguments, %{"questions" => []})) == :pass
+    assert Notify.before_tool(Map.put(@input, :arguments, %{})) == :pass
     assert Notify.after_tool(Map.put(@input, :result, {:error, "boom"})) == :keep
     assert Notify.after_tool(Map.put(@input, :result, {:ok, "fine"})) == :keep
     assert Notify.before_settle(Map.put(@input, :stop_reason, :done)) == :settle
@@ -131,6 +131,143 @@ defmodule Helyx.Hook.NotifyTest do
     down = [push: :no_such_push_server]
     log = capture_log(fn -> assert Notify.notify(:ask, @input, "asked", down) == :pushed end)
     assert log =~ "the push server :no_such_push_server is not available"
+  end
+
+  defmodule ApprovalProbeProvider do
+    @moduledoc false
+    @behaviour Helyx.Provider
+
+    @impl true
+    def id, do: "probe"
+
+    @impl true
+    def init(_model, _cwd, _opts), do: {:ok, %{}}
+
+    @impl true
+    def request({:turn, turn_id, _ctx}, from, state) do
+      call = %Helyx.Message.ToolCall{id: "c1", name: "Bash", arguments: %{"command" => "id"}}
+
+      {:ok,
+       [
+         {:reply, from, :ok},
+         {:event, turn_id, {:tool_call, call}},
+         {:event, turn_id, {:approval, "a1", "c1"}}
+       ], state}
+    end
+
+    def request({:approval, turn_id, "a1", decision}, from, state) do
+      {:ok,
+       [
+         {:reply, from, :ok},
+         {:event, turn_id, {:text_delta, inspect(decision)}},
+         {:event, turn_id, {:done, %{stop_reason: :end_turn, usage: nil}}}
+       ], state}
+    end
+
+    def request({:interrupt, _turn_id}, from, state), do: {:ok, [{:reply, from, :ok}], state}
+    def request(:close, from, state), do: {:stop, :normal, [{:reply, from, :ok}], state}
+    def request(_other, from, state), do: {:ok, [{:reply, from, :unsupported}], state}
+
+    @impl true
+    def info(_msg, state), do: {:ok, [], state}
+  end
+
+  @tag :tmp_dir
+  test "watcher alerts on failed turns, does not duplicate done turns, and never approves provider native tools",
+       %{test: test_name, tmp_dir: dir} do
+    test = self()
+    uid = System.unique_integer([:positive])
+    push_stub = {__MODULE__, :push, test_name}
+
+    Req.Test.stub(push_stub, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test, {:pushed_live, JSON.decode!(body)})
+      Req.Test.json(conn, %{"data" => [%{"status" => "ok"}]})
+    end)
+
+    hook_plug = fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test, {:posted_live, JSON.decode!(body)})
+      Req.Test.json(conn, %{})
+    end
+
+    push =
+      start_supervised!(
+        {Helyx.Push, dir: Path.join(dir, "push"), req_options: [plug: {Req.Test, push_stub}]}
+      )
+
+    Req.Test.allow(push_stub, self(), push)
+    :ok = Helyx.Push.register(push, "phone", "ExponentPushToken[err123]")
+
+    core = :"notify_watcher_core_#{uid}"
+    work_dir = Path.join(dir, "myproj")
+    File.mkdir_p!(work_dir)
+
+    notify_cfg = [
+      url: "https://ntfy.example/live",
+      push: push,
+      req_options: [plug: hook_plug]
+    ]
+
+    start_supervised!(
+      {Helyx.Core,
+       name: core,
+       plugins: [Helyx.Provider.Fake, ApprovalProbeProvider, Notify],
+       plugin_config: %{notify_hook: notify_cfg}},
+      id: :notify_core
+    )
+
+    # 1. Failed turn triggers both webhook and push alert via Watcher (before_settle never ran).
+    {:ok, err_session} = Helyx.Session.start(core, model: "fake/missing_script", cwd: work_dir)
+    {:ok, _, _} = Helyx.Session.subscribe(err_session)
+    :ok = Helyx.Session.prompt(err_session, "boom")
+    assert_receive {:helyx_event, %Helyx.Event{type: :turn_end, data: %{outcome: :error}}}, 5_000
+
+    assert_receive {:posted_live,
+                    %{"event" => "turn_end", "text" => err_text, "session_id" => err_sid}},
+                   5_000
+
+    assert err_sid == err_session.id
+    assert err_text =~ "the turn failed:"
+
+    assert_receive {:pushed_live,
+                    [
+                      %{
+                        "title" => "myproj · error",
+                        "body" => "The turn stopped with an error.",
+                        "data" => %{"kind" => "turn_end", "session_id" => ^err_sid}
+                      }
+                    ]},
+                   5_000
+
+    # 2. Normal done turn notifies exactly once (via before_settle, not duplicated by Watcher).
+    {:ok, ok_session} = Helyx.Session.start(core, model: "fake/echo", cwd: work_dir)
+    {:ok, _, _} = Helyx.Session.subscribe(ok_session)
+    :ok = Helyx.Session.prompt(ok_session, "hello")
+    assert_receive {:helyx_event, %Helyx.Event{type: :turn_end, data: %{outcome: :done}}}, 5_000
+
+    assert_receive {:posted_live, %{"event" => "turn_end", "session_id" => ok_sid}}, 5_000
+    assert ok_sid == ok_session.id
+    assert_receive {:pushed_live, [%{"title" => "myproj · end_turn"}]}, 5_000
+    refute_receive {:posted_live, %{"session_id" => ^ok_sid}}, 100
+    refute_receive {:pushed_live, [%{"data" => %{"session_id" => ^ok_sid}}]}, 100
+
+    # 3. With Notify as the only before_tool hook, a provider native approval MUST be denied.
+    {:ok, probe_session} = Helyx.Session.start(core, model: "probe/default", cwd: work_dir)
+    probe_sid = probe_session.id
+    {:ok, _, _} = Helyx.Session.subscribe(probe_session)
+    :ok = Helyx.Session.prompt(probe_session, "run native tool")
+
+    assert_receive {:helyx_event,
+                    %Helyx.Event{
+                      session_id: ^probe_sid,
+                      type: :message_end,
+                      data: %{message: %Helyx.Message{role: :assistant} = msg}
+                    }},
+                   5_000
+
+    assert Helyx.Message.text(msg) =~ ":deny"
+    assert Helyx.Message.text(msg) =~ "no before_tool hook decided"
   end
 end
 

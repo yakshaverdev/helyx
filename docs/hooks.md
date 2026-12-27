@@ -4,8 +4,8 @@
 
 ## Hook points
 
-- **`before_tool(call)`** → `:allow | {:allow, text} | {:deny, text}`
-  Runs in plugin order before each tool call. A `:deny`, exception, timeout, or invalid return stops the chain and denies the call (fail-closed).
+- **`before_tool(call)`** → `:allow | {:allow, text} | :pass | {:deny, text}`
+  Runs in plugin order before each tool call. A `:deny`, exception, timeout, or invalid return stops the chain and denies the call (fail-closed). Observer-only hooks return `:pass` so they neither write an audit entry nor approve provider-owned tool calls (which require at least one explicit `:allow`).
 - **`after_tool(event)`** → `:keep | {:replace, {:ok | :error, text}}`
   Runs after each tool call. A failure keeps the previous result and emits a `:notice`.
 - **`before_settle(settle)`** → `:settle | {:continue, text}`

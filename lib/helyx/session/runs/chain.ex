@@ -18,7 +18,7 @@ defmodule Helyx.Session.Runs.Chain do
     input = input(call, cwd, turn_id, nil)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
 
-    with :allow <- before(Map.get(hooks, :before_tool, []), input, :first),
+    with {:ok, _decided?} <- before(Map.get(hooks, :before_tool, []), input, :first, false),
          :ok <- check_call_fresh(tool) do
       after_tool(run_tool(tool, call, cwd))
     end
@@ -33,10 +33,11 @@ defmodule Helyx.Session.Runs.Chain do
         ) ::
           :allow | {:deny, String.t()}
   def approve(%ToolCall{} = call, cwd, turn_id, hooks, provider) do
-    with :allow <- before(hooks, input(call, cwd, turn_id, provider), :first),
+    with {:ok, true} <- before(hooks, input(call, cwd, turn_id, provider), :first, false),
          :ok <- check_call_fresh(nil) do
       :allow
     else
+      {:ok, false} -> {:deny, "no before_tool hook decided the call of the provider's own tools"}
       {:error, text} -> {:deny, text}
     end
   end
@@ -141,15 +142,18 @@ defmodule Helyx.Session.Runs.Chain do
     }
   end
 
-  defp before([], _input, _record), do: :allow
+  defp before([], _input, _record, decided?), do: {:ok, decided?}
 
-  defp before([{module, ms} | rest], input, record) do
+  defp before([{module, ms} | rest], input, record, decided?) do
     case step(module, ms, :before_tool, input, record) do
       {:answer, :allow} ->
-        before(rest, input, nil)
+        before(rest, input, nil, true)
 
       {:answer, {:allow, _reason}} ->
-        before(rest, input, nil)
+        before(rest, input, nil, true)
+
+      {:answer, :pass} ->
+        before(rest, input, record, decided?)
 
       {:answer, {:deny, reason}} ->
         {:error, "the hook #{inspect(module)} denied the call: " <> reason}
@@ -208,6 +212,7 @@ defmodule Helyx.Session.Runs.Chain do
 
   defp answer?(:before_tool, :allow), do: true
   defp answer?(:before_tool, {:allow, reason}), do: text?(reason)
+  defp answer?(:before_tool, :pass), do: true
   defp answer?(:before_tool, {:deny, reason}), do: text?(reason)
   defp answer?(:after_tool, :keep), do: true
 
