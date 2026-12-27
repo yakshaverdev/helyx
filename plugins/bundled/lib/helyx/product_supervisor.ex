@@ -104,6 +104,8 @@ defmodule Helyx.ProductSupervisor do
           children: [term()],
           plugins: [module()],
           loaded_modules: [module()],
+          project_dir: Path.t() | nil,
+          can_reload: boolean(),
           last_error: term()
         }
 
@@ -350,6 +352,8 @@ defmodule Helyx.ProductSupervisor do
       children: children,
       plugins: state.active_plugins,
       loaded_modules: state.loaded_modules,
+      project_dir: state.project_dir,
+      can_reload: can_reload?(state),
       last_error: state.last_error
     }
 
@@ -801,6 +805,11 @@ defmodule Helyx.ProductSupervisor do
     else
       _other -> "safe mode state file present (unreadable)"
     end
+  end
+
+  defp can_reload?(state) do
+    is_binary(state.project_dir) and not is_nil(state.app) and
+      match?({:ok, _}, Reloader.resolve_compiler(state.compiler))
   end
 
   defp remove_state_file(nil), do: :ok
