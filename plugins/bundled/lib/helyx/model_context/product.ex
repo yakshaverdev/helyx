@@ -125,7 +125,7 @@ defmodule Helyx.ModelContext.Product do
         "Source checkout: #{identity.source_dir} " <>
           "(check `can_reload` via `product` `status`; client UI changes require rebuilding clients)"
       else
-        "Source checkout: not configured (live Elixir reload via `product` `reload` is unavailable)"
+        "Source checkout: not configured (check `product` `status` for `source_dir` and `can_reload`)"
       end
 
     guide_line =

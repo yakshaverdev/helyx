@@ -1144,7 +1144,10 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert degraded.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
 
-      File.write!(manifest_path, String.duplicate("a", 20_000))
+      File.write!(
+        manifest_path,
+        JSON.encode!(%{"name" => "Too Big", "pad" => String.duplicate("a", 20_000)})
+      )
 
       oversized =
         ProductContext.build(ctx,
@@ -1155,6 +1158,7 @@ defmodule Helyx.ProductSupervisorTest do
         )
 
       assert oversized.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
+      refute oversized.system =~ "Too Big"
 
       # can_reload is false when the configured compiler is missing even with project_dir set.
       no_mix_sup =
