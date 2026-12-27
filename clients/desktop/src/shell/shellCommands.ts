@@ -8,6 +8,8 @@ import { safely, type CommandContribution, type ShellApi } from "./regions";
 import { isMac } from "./ui";
 
 export interface CommandDeps {
+  isThreads?: boolean;
+  hasSidebar?: boolean;
   thread: Thread | null;
   running: boolean;
   /** A stage view of a product is open. */
@@ -20,6 +22,8 @@ export interface CommandDeps {
   toggleInspector: () => void;
   /** Opens a page of Settings. With no page: opens Settings, or closes it. */
   settings: (page?: string) => void;
+  /** Enters offline Safe Mode / Recovery. */
+  restore?: () => void;
   scheduleDraft: () => void;
   toggleStash: () => void;
   attach: () => void;
@@ -31,27 +35,31 @@ export interface CommandDeps {
 
 export function shellCommands(d: CommandDeps): CommandContribution[] {
   const { thread, mark } = d;
+  const threadsOn = d.isThreads !== false;
+  const sidebarOn = d.hasSidebar ?? threadsOn;
   return [
-    { id: "thread.new", title: "New thread", shortcut: "⌘N", menu: ["new_thread"], run: () => d.newThread() },
-    { id: "sidebar.toggle", title: "Show or hide the sidebar", shortcut: "⌘B", menu: ["toggle_sidebar"], run: () => d.toggleSidebar() },
-    { id: "inspector.toggle", title: "Show or hide the Inspector", shortcut: "⌘I", when: () => !!thread && !d.inView, run: () => d.toggleInspector() },
+    { id: "thread.new", title: "New thread", shortcut: "⌘N", menu: ["new_thread"], when: () => threadsOn, run: () => d.newThread() },
+    { id: "sidebar.toggle", title: "Show or hide the sidebar", shortcut: "⌘B", menu: ["toggle_sidebar"], when: () => sidebarOn, run: () => d.toggleSidebar() },
+    { id: "inspector.toggle", title: "Show or hide the Inspector", shortcut: "⌘I", when: () => threadsOn && !!thread && !d.inView, run: () => d.toggleInspector() },
     { id: "settings.open", title: "Settings", shortcut: "⌘,", menu: ["settings"], run: () => d.settings() },
+    { id: "settings.plugins", title: "Plugins", run: () => d.settings("plugins") },
+    { id: "settings.recovery", title: "Restore / Safe Mode", menu: ["restore"], run: () => (d.restore?.(), d.settings("recovery")) },
     { id: "settings.providers", title: "Providers and models", menu: ["providers"], run: () => d.settings("providers") },
     { id: "settings.servers", title: "Servers and devices", menu: ["pairing"], quickLink: "Pair a remote server", icon: "server", run: () => d.settings("servers") },
     { id: "settings.usage", title: "Usage", run: () => d.settings("usage") },
     { id: "settings.shortcuts", title: "Keyboard shortcuts", menu: ["shortcuts"], run: () => d.settings("desktop") },
     { id: "schedule.open", title: "Scheduled tasks", run: () => d.settings("scheduled") },
-    { id: "schedule.draft", title: "Schedule a recurring task", quickLink: "Schedule a recurring task", icon: "clock", run: () => d.scheduleDraft() },
-    { id: "draft.stash", title: "Stash or restore the draft", shortcut: "⌘S", menu: ["stash"], run: d.toggleStash },
-    { id: "draft.attach", title: "Attach files", shortcut: "⌥⌘A", menu: ["attach"], run: () => d.attach() },
-    { id: "thread.aside", title: "Side chat (/btw)", shortcut: "⌘/", menu: ["side_chat"], when: () => !!thread, run: () => (d.draft.startsWith("/btw ") || d.setDraft("/btw " + d.draft), d.focusComposer()) },
-    { id: "thread.handoff", title: "Hand off to a new thread (/handoff)", menu: ["handoff"], when: () => !!thread, run: () => (d.setDraft("/handoff "), d.focusComposer()) },
-    { id: "thread.interrupt", title: "Interrupt the turn", shortcut: "esc", menu: ["interrupt"], when: () => d.running, run: () => d.abort() },
-    { id: "thread.pin", title: thread?.inbox.pinned ? "Unpin the thread" : "Pin the thread", shortcut: "⌘P", menu: ["pin"], when: () => !!thread, run: () => thread && mark(thread, { action: thread.inbox.pinned ? "unpin" : "pin" }) },
-    { id: "thread.settle", title: "Settle the thread", shortcut: "⇧⌘E", menu: ["settle"], when: () => !!thread, run: () => thread && mark(thread, { action: "settle" }) },
-    { id: "thread.archive", title: "Archive the thread", menu: ["archive"], when: () => !!thread, run: () => thread && mark(thread, { action: "archive" }) },
-    { id: "thread.read", title: "Mark the thread as read", menu: ["mark_read"], when: () => !!thread?.inbox.unread, run: () => thread && mark(thread, { action: "mark_read" }) },
-    { id: "mark.undo", title: "Undo the last mark", shortcut: "⌘Z", menu: ["undo"], run: () => d.undoLast() },
+    { id: "schedule.draft", title: "Schedule a recurring task", quickLink: "Schedule a recurring task", icon: "clock", when: () => threadsOn, run: () => d.scheduleDraft() },
+    { id: "draft.stash", title: "Stash or restore the draft", shortcut: "⌘S", menu: ["stash"], when: () => threadsOn, run: d.toggleStash },
+    { id: "draft.attach", title: "Attach files", shortcut: "⌥⌘A", menu: ["attach"], when: () => threadsOn, run: () => d.attach() },
+    { id: "thread.aside", title: "Side chat (/btw)", shortcut: "⌘/", menu: ["side_chat"], when: () => threadsOn && !!thread, run: () => (d.draft.startsWith("/btw ") || d.setDraft("/btw " + d.draft), d.focusComposer()) },
+    { id: "thread.handoff", title: "Hand off to a new thread (/handoff)", menu: ["handoff"], when: () => threadsOn && !!thread, run: () => (d.setDraft("/handoff "), d.focusComposer()) },
+    { id: "thread.interrupt", title: "Interrupt the turn", shortcut: "esc", menu: ["interrupt"], when: () => threadsOn && d.running, run: () => d.abort() },
+    { id: "thread.pin", title: thread?.inbox.pinned ? "Unpin the thread" : "Pin the thread", shortcut: "⌘P", menu: ["pin"], when: () => threadsOn && !!thread, run: () => thread && mark(thread, { action: thread.inbox.pinned ? "unpin" : "pin" }) },
+    { id: "thread.settle", title: "Settle the thread", shortcut: "⇧⌘E", menu: ["settle"], when: () => threadsOn && !!thread, run: () => thread && mark(thread, { action: "settle" }) },
+    { id: "thread.archive", title: "Archive the thread", menu: ["archive"], when: () => threadsOn && !!thread, run: () => thread && mark(thread, { action: "archive" }) },
+    { id: "thread.read", title: "Mark the thread as read", menu: ["mark_read"], when: () => threadsOn && !!thread?.inbox.unread, run: () => thread && mark(thread, { action: "mark_read" }) },
+    { id: "mark.undo", title: "Undo the last mark", shortcut: "⌘Z", menu: ["undo"], when: () => threadsOn, run: () => d.undoLast() },
     { id: "theme.system", title: "Theme: follow the system", menu: ["appearance_system"], run: () => d.setPref("appearance.theme", "system") },
     { id: "theme.light", title: "Theme: light", menu: ["appearance_light"], run: () => d.setPref("appearance.theme", "light") },
     { id: "theme.dark", title: "Theme: dark", menu: ["appearance_dark"], run: () => d.setPref("appearance.theme", "dark") },

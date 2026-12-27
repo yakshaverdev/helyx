@@ -137,6 +137,7 @@ const MENU_MAP: Record<string, MenuId> = {
   "app.settings": "settings",
   "app.providers": "providers",
   "app.pair": "pairing",
+  "app.restore": "restore",
   "file.new_thread": "new_thread",
   "file.open_project": "open_project",
   "file.attach": "attach",

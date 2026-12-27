@@ -152,6 +152,13 @@ export function shellSettings({ state, catalog, products, commands, preview, not
             },
           ],
         },
+        {
+          id: "plugins",
+          name: "Plugins",
+          icon: "plug",
+          lede: "Capabilities connected to this app. Secrets stay in secure fields and never enter agent transcripts.",
+          rows: [],
+        },
       ],
     },
     {
@@ -194,6 +201,13 @@ export function shellSettings({ state, catalog, products, commands, preview, not
               g.commands.filter((c) => c.shortcut).map((c): ShellRow => ({ title: c.title, sentence: `A command of ${g.name}.`, control: { kind: "key", keys: c.shortcut! } })),
             ),
           ],
+        },
+        {
+          id: "recovery",
+          name: "Recovery",
+          icon: "restore",
+          lede: "Safe mode, offline restore, and recent changes to this app.",
+          rows: [],
         },
       ],
     },

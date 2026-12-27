@@ -20,7 +20,8 @@ import { onThreadTap, registrationPayload, requestPushToken, threadIdOf } from "
 import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { BrandMark } from "./shell/BrandMark";
-import { followTurnEnds, type Product, ProductsProvider, useProducts } from "./shell/contributions";
+import { CanvasRoot } from "./shell/CanvasRoot";
+import { followTurnEnds, type Product, ProductsProvider, useProducts, workspaceOf } from "./shell/contributions";
 import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
 import { ThreadScreen } from "./shell/ThreadScreen";
@@ -264,12 +265,16 @@ function Root({ ready }: { ready: boolean }) {
     );
   }
 
+  const isThreads = workspaceOf(products) === "threads";
+
   return (
     <View style={{ flex: 1, backgroundColor: c.shell }}>
       <StatusBar style={dark ? "light" : "dark"} />
       <SafeModeBanner />
       {state.phase === "unpaired" ? (
         <PairingScreen />
+      ) : !isThreads ? (
+        <CanvasRoot />
       ) : (
         <NavigationContainer ref={navigation} theme={navTheme}>
           <Stack.Navigator screenOptions={{ headerShown: false, contentStyle: { backgroundColor: c.shell } }}>
@@ -282,7 +287,7 @@ function Root({ ready }: { ready: boolean }) {
   );
 }
 
-/** Safe mode: the bare shell after two failed starts, with one tap to roll back or to repair. */
+/** Safe mode: calm bare shell after two failed starts, with one tap to roll back or repair. */
 function SafeModeBanner() {
   const { c } = useTheme();
   const store = useStore();
@@ -291,14 +296,14 @@ function SafeModeBanner() {
   const [rollbackFailed, setRollbackFailed] = useState(false);
   if (!ota?.boot.safeMode) return null;
   return (
-    <View style={{ paddingTop: insets.top + 8, paddingBottom: 10, paddingHorizontal: 16, backgroundColor: c.youSoft, gap: 8 }} accessibilityRole="alert">
+    <View style={{ paddingTop: insets.top + 8, paddingBottom: 10, paddingHorizontal: 16, backgroundColor: c.block, borderBottomWidth: 1, borderBottomColor: c.rule, gap: 8 }} accessibilityRole="alert">
       <T variant="ui" tone="ink">
-        Safe mode. The last two starts failed, so the product layer is off.
+        Helyx is resting. Your data is safe.
       </T>
-      {rollbackFailed && <T variant="ui" tone="ink">Roll back failed. Check the connection and try again.</T>}
+      {rollbackFailed && <T variant="meta" tone="ink2">Roll back failed. Check the connection and try again.</T>}
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <Button label="Roll back" kind="ink" onPress={() => void ota.controller.rollBack().then((ok) => setRollbackFailed(!ok))} style={{ flex: 1 }} />
-        <Button label="Repair chat" kind="quiet" onPress={() => store.draftNewThread("The last app update failed to start twice. Find the cause and fix it.")} style={{ flex: 1 }} />
+        <Button label="Go back to before last change" kind="ink" onPress={() => void ota.controller.rollBack().then((ok) => setRollbackFailed(!ok))} style={{ flex: 1 }} />
+        <Button label="Ask to fix" kind="quiet" onPress={() => store.draftNewThread("The last app update failed to start twice. Find the cause and fix it.")} style={{ flex: 1 }} />
       </View>
     </View>
   );

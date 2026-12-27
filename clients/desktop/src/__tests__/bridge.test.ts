@@ -247,6 +247,7 @@ describe("mapMenuId", () => {
   it("maps native src-tauri menu ids", () => {
     const cases: [string, string | null][] = [
       ["app.settings", "settings"],
+      ["app.restore", "restore"],
       ["file.new_thread", "new_thread"],
       ["file.attach", "attach"],
       ["edit.search_threads", "command_palette"],

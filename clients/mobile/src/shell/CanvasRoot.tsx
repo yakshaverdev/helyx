@@ -1,0 +1,155 @@
+// Progressive canvas shell for Mobile (#1175):
+// - 0 screens: calm blank canvas + top header with Settings gear (no tab bar).
+// - 1 screen: full-screen product view wrapped in ErrorGuard + minimal header (no tab bar).
+// - 2–4 screens: bottom tab bar, one tab per screen.
+// - 5+ screens: 4 primary tabs + "More" sheet.
+
+import { useState } from "react";
+import { Pressable, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useOta } from "../lib/otaRuntime";
+import { useAppState, useStore } from "../lib/store";
+import { useTheme } from "../theme/ThemeProvider";
+import { TOUCH } from "../theme/tokens";
+import { BrandMark } from "./BrandMark";
+import { partitionMobileScreens, screensOf, useProducts, type ShellContext } from "./contributions";
+import { ErrorGuard } from "./FailedPartCard";
+import { Icon } from "./Icon";
+import { SettingsSheet } from "./SettingsSheet";
+import { Button, IconButton, Rule, Sheet, T } from "./ui";
+
+export { partitionMobileScreens };
+
+export function CanvasRoot() {
+  const { c } = useTheme();
+  const insets = useSafeAreaInsets();
+  const store = useStore();
+  const state = useAppState();
+  const products = useProducts();
+  const ota = useOta();
+  const screens = screensOf(products);
+  const [activeId, setActiveId] = useState<string | null>(() => screens[0]?.id ?? null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+
+  const active = screens.find((s) => s.id === activeId) ?? screens[0] ?? null;
+  const appName = products[0]?.word ? `Helyx ${products[0].word}` : "Helyx";
+  const title = active?.title ?? appName;
+  const ctx: ShellContext = { store, state, thread: null };
+  const { showTabs, tabs, overflow } = partitionMobileScreens(screens);
+  const ScreenComp = active?.component;
+
+  return (
+    <View style={{ flex: 1, backgroundColor: c.stage }}>
+      <View
+        style={{
+          paddingTop: insets.top + 4,
+          paddingHorizontal: 14,
+          height: insets.top + 52,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          backgroundColor: c.shell,
+          borderBottomWidth: 1,
+          borderBottomColor: c.rule,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+          <BrandMark size={18} tone="brand" />
+          <T variant="title" numberOfLines={1}>
+            {title}
+          </T>
+        </View>
+        <IconButton name="gear" label="Settings" onPress={() => setSettingsOpen(true)} />
+      </View>
+
+      <View style={{ flex: 1 }}>
+        {ScreenComp && active ? (
+          <ErrorGuard
+            key={active.id}
+            name={active.title}
+            onUndo={ota ? () => void ota.controller.rollBack() : undefined}
+            onFix={() => setSettingsOpen(true)}
+          >
+            <ScreenComp ctx={ctx} />
+          </ErrorGuard>
+        ) : (
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 12 }}>
+            <BrandMark size={40} tone="brand" />
+            <T variant="title">{appName}</T>
+            <T variant="body" tone="ink2" style={{ textAlign: "center" }}>
+              Your app is ready. Add a screen, or open Settings to configure providers and plugins.
+            </T>
+            <Button label="Settings" icon="gear" kind="quiet" onPress={() => setSettingsOpen(true)} />
+          </View>
+        )}
+      </View>
+
+      {showTabs ? (
+        <View
+          accessibilityRole="tablist"
+          style={{
+            flexDirection: "row",
+            backgroundColor: c.shell,
+            borderTopWidth: 1,
+            borderTopColor: c.rule,
+            paddingBottom: insets.bottom,
+          }}
+        >
+          {tabs.map((screen) => {
+            const selected = active?.id === screen.id;
+            return (
+              <Pressable
+                key={screen.id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                onPress={() => setActiveId(screen.id)}
+                style={{ flex: 1, minHeight: TOUCH + 6, alignItems: "center", justifyContent: "center", gap: 2, paddingHorizontal: 4 }}
+              >
+                {screen.icon ? <Icon name={screen.icon} color={selected ? c.ink : c.ink3} /> : null}
+                <T variant="meta" tone={selected ? "ink" : "ink3"} numberOfLines={1}>
+                  {screen.title}
+                </T>
+              </Pressable>
+            );
+          })}
+          {overflow.length > 0 ? (
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityLabel="More screens"
+              onPress={() => setMoreOpen(true)}
+              style={{ flex: 1, minHeight: TOUCH + 6, alignItems: "center", justifyContent: "center", gap: 2, paddingHorizontal: 4 }}
+            >
+              <Icon name="more" color={overflow.some((s) => s.id === active?.id) ? c.ink : c.ink3} />
+              <T variant="meta" tone={overflow.some((s) => s.id === active?.id) ? "ink" : "ink3"}>
+                More
+              </T>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} title="More">
+        <View style={{ paddingHorizontal: 16 }}>
+          {overflow.map((screen, idx) => (
+            <View key={screen.id}>
+              {idx > 0 ? <Rule /> : null}
+              <Pressable
+                onPress={() => {
+                  setActiveId(screen.id);
+                  setMoreOpen(false);
+                }}
+                style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 10 }}
+              >
+                {screen.icon ? <Icon name={screen.icon} /> : null}
+                <T variant="ui">{screen.title}</T>
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      </Sheet>
+
+      <SettingsSheet visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
+    </View>
+  );
+}

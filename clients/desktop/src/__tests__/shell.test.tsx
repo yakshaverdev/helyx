@@ -32,6 +32,7 @@ import { keys } from "../shell/ui";
 import { NOW, state, thread, view } from "./fixtures";
 
 const BARE = createRegistry([]);
+const THREAD_WORKSPACE: Product = { id: "threads", name: "Threads", workspace: "threads" };
 const STUB_PRODUCT: Product = {
   id: "crm",
   name: "CRM",
@@ -153,12 +154,12 @@ describe("the bare shell", () => {
     expect(titlebar(null)).not.toContain("Inspector");
     const groups = shellSettings(settingsInput);
     expect(groups.map((g) => g.name)).toEqual(["Workspace", "App", "Connections"]);
-    expect(groups.flatMap((g) => g.pages.map((p) => p.name))).toEqual(["Usage", "Scheduled", "Appearance", "Notifications", "Desktop app", "Providers", "Servers & Devices"]);
+    expect(groups.flatMap((g) => g.pages.map((p) => p.name))).toEqual(["Usage", "Scheduled", "Plugins", "Appearance", "Notifications", "Desktop app", "Recovery", "Providers", "Servers & Devices"]);
     expect(modesAt(BARE, "foot", { permission: "full_access" })).toEqual([]);
     expect(between(picker(), 'class="mp-foot"')).not.toContain("<button");
   });
 
-  it("renders a flat sidebar list, bare hero, and custom product elevated strip triggers", () => {
+  it("renders a blank canvas with no sidebar when empty, a thread hero when opted in, and custom elevated strip triggers", () => {
     const html = sidebar(BARE);
     inOrder(html, ["New thread", "Search", "Scheduled", ">Threads<", "Fix the race", 'aria-label="Settings"']);
     expect(html).not.toMatch(/Projects|Add project|add-proj|class="facet/);
@@ -169,10 +170,18 @@ describe("the bare shell", () => {
     expect(sidebar(BARE, { threads: [], projects: [] })).not.toContain("sb-label");
 
     const bare = frame([], state({ providers: [KESTREL] }));
-    expect(bare).toContain("<h1>What should we work on?</h1>");
-    expect(text(between(bare, 'class="quick"', "</main>"))).toBe("Pair a remote serverSchedule a recurring task");
-    expect(text(between(bare, 'class="c-target"', 'class="quick"'))).toBe("Runs onLocal");
-    expect(frame([], state({ providers: [KESTREL] }), "#open=model")).not.toContain('class="perm');
+    expect(bare).toContain('data-workspace="canvas"');
+    expect(bare).toContain('data-sb="0"');
+    expect(bare).toContain('class="canvas-empty"');
+    expect(bare).toContain('aria-label="Settings"');
+    expect(bare).not.toContain('class="sidebar"');
+    expect(bare).not.toContain('class="composer');
+
+    const threaded = frame([THREAD_WORKSPACE], state({ providers: [KESTREL] }));
+    expect(threaded).toContain("<h1>What should we work on?</h1>");
+    expect(text(between(threaded, 'class="quick"', "</main>"))).toBe("Pair a remote serverSchedule a recurring task");
+    expect(text(between(threaded, 'class="c-target"', 'class="quick"'))).toBe("Runs onLocal");
+    expect(frame([THREAD_WORKSPACE], state({ providers: [KESTREL] }), "#open=model")).not.toContain('class="perm');
 
     expect(strip(WITH_STUB, { values: null, modes: { tone: "calm" } })).toContain('class="tchip "');
     expect(strip(WITH_STUB, { values: null, modes: { tone: "loud" } })).toContain('class="tchip elev"');
@@ -314,10 +323,10 @@ describe("Settings", () => {
     expect(text(nav.slice(0, nav.indexOf('class="sm-groups')))).toBe("Helyx0.1.0/");
     hasAll(nav, ['placeholder="Search settings"', "<kbd>/</kbd>"]);
     expect(captures(nav, /class="sm-g">([^<]+)</g)).toEqual(["Workspace", "App", "Products", "Connections"]);
-    expect(captures(nav, /class="sm-item"[^>]*>(?:<svg.*?<\/svg>)?([^<]+)</g)).toEqual(["Usage", "Scheduled", "Appearance", "Notifications", "Desktop app", "CRM", "Providers", "Servers &amp; Devices"]);
+    expect(captures(nav, /class="sm-item"[^>]*>(?:<svg.*?<\/svg>)?([^<]+)</g)).toEqual(["Usage", "Scheduled", "Plugins", "Appearance", "Notifications", "Desktop app", "Recovery", "CRM", "Providers", "Servers &amp; Devices"]);
     expect(count(nav, /aria-current="true"/g)).toBe(1);
 
-    const win = frame([], state({ providers: [KESTREL] }), "#open=settings");
+    const win = frame([THREAD_WORKSPACE], state({ providers: [KESTREL] }), "#open=settings");
     inOrder(win, ['class="sidebar"', '<div class="hero">', "</main>", '<div class="modal-scrim">', 'role="dialog" aria-modal="true" aria-label="Settings"', "<h2>Appearance</h2>"]);
     expect(win).toContain('class="tp t-light"');
     const bare = settings(BARE, "appearance");
@@ -371,7 +380,7 @@ describe("Settings", () => {
     const pages = (input = settingsInput) => Object.fromEntries(shellSettings(input).flatMap((g) => g.pages).map((p) => [p.id, p]));
     const withStub = shellSettings({ ...settingsInput, products: WITH_STUB.settings });
     expect([withStub.map((g) => g.name), withStub[2].pages.map((p) => p.id)]).toEqual([["Workspace", "App", "Products", "Connections"], ["crm"]]);
-    expect(Object.values(pages()).map((p) => p.icon)).toEqual(["chart", "clock", "contrast", "bell", "monitor", "plug", "server"]);
+    expect(Object.values(pages()).map((p) => p.icon)).toEqual(["chart", "clock", "plug", "contrast", "bell", "monitor", "restore", "plug", "server"]);
     expect(prefDefaults(shellSettings(settingsInput) as Parameters<typeof prefDefaults>[0])).toMatchObject({ "appearance.theme": "system", "appearance.codeFont": "commit", "appearance.codeSize": 12, "notifications.asks": true, "keyboard.send": "enter" });
 
     expect(pages().notifications.rows.map((r) => r.control)).toEqual([{ kind: "switch", key: "notifications.asks", default: true }, { kind: "switch", key: "notifications.done", default: false }]);

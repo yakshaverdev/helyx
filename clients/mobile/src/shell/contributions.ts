@@ -5,11 +5,25 @@
 // no pill, no strip, and no footer facts.
 
 import { createContext, useContext, type ComponentType } from "react";
+import type { PluginDescriptor } from "../../../shared/pluginConfig";
 import type { Grouping, Thread } from "../lib/attention";
 import type { AppState, Store } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
 import type { BlockView, StartRequest } from "../lib/types";
+import type { IconName } from "./Icon";
 import type { MenuItem } from "./ui";
+
+/** Layout workspace of the mobile shell: `"canvas"` (default blank/screens) or `"threads"` (opt-in thread inbox). */
+export type WorkspaceMode = "canvas" | "threads";
+
+/** A top-level screen contributed by a mobile product (#1175). */
+export interface ScreenContribution {
+  id: string;
+  title: string;
+  icon?: IconName;
+  badge?: (ctx: ShellContext) => string | number | null;
+  component: ComponentType<{ ctx: ShellContext }>;
+}
 
 /** What a contribution reads: the store, its state, and the open thread. */
 export interface ShellContext {
@@ -48,6 +62,12 @@ export interface Product {
   id: string;
   /** The word of the wordmark: `Helyx` `Code`. */
   word: string;
+  /** `"canvas"` (default) renders screens directly with progressive tabs; `"threads"` opts into the thread inbox stack. */
+  workspace?: WorkspaceMode;
+  /** First-class full-screen views. 0–1 screens show no tab bar; 2–4 show bottom tabs; 5+ show 4 tabs + More. */
+  screens?: ScreenContribution[];
+  /** Declarative plugins rendered automatically in Settings → Plugins. */
+  plugins?: PluginDescriptor[];
   /** Groups the open threads in place of `Working` and `Idle`. */
   grouping?: Grouping;
   /** The second line of a row, for a facet that differs from the default of its group. */
@@ -101,4 +121,36 @@ export function blockViewOf(products: Product[], type: string): ComponentType<{ 
     if (view) return view;
   }
   return null;
+}
+
+/** First-class screens contributed by products. */
+export function screensOf(products: Product[]): ScreenContribution[] {
+  return products.flatMap((p) => p.screens ?? []);
+}
+
+/** Workspace mode: `"threads"` only when a product explicitly opts in; otherwise `"canvas"`. */
+export function workspaceOf(products: Product[]): WorkspaceMode {
+  return products.some((p) => p.workspace === "threads") ? "threads" : "canvas";
+}
+
+/** Declarative plugins contributed by products. */
+export function pluginsOf(products: Product[]): PluginDescriptor[] {
+  return products.flatMap((p) => p.plugins ?? []);
+}
+
+const MAX_PRIMARY_TABS = 4;
+
+/** Splits screens into bottom-tab destinations (2–4) and overflow items for "More" (5+). */
+export function partitionMobileScreens(screens: ScreenContribution[]): {
+  showTabs: boolean;
+  tabs: ScreenContribution[];
+  overflow: ScreenContribution[];
+} {
+  if (screens.length < 2) return { showTabs: false, tabs: [], overflow: [] };
+  if (screens.length <= MAX_PRIMARY_TABS) return { showTabs: true, tabs: screens, overflow: [] };
+  return {
+    showTabs: true,
+    tabs: screens.slice(0, MAX_PRIMARY_TABS),
+    overflow: screens.slice(MAX_PRIMARY_TABS),
+  };
 }
