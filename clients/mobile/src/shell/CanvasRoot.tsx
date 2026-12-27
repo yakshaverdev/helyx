@@ -105,7 +105,14 @@ export function CanvasRoot() {
         >
           {tabs.map((screen) => {
             const selected = active?.id === screen.id;
-            const badge = screen.badge ? screen.badge(ctx) : null;
+            let badge: string | number | null = null;
+            if (screen.badge) {
+              try {
+                badge = screen.badge(ctx);
+              } catch {
+                badge = null;
+              }
+            }
             return (
               <Pressable
                 key={screen.id}

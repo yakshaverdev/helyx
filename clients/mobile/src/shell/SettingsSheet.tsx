@@ -77,8 +77,8 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const ProductSettings = products.find((p) => p.Settings)?.Settings;
   const declaredPlugins = useMemo(() => pluginsOf(products), [products]);
   const isThreads = workspaceOf(products) === "threads";
-  const threads = store.threads();
-  const activeCount = threads.filter((t) => t.status === "running" || t.status === "waiting").length;
+  const threads = visible ? store.threads() : [];
+  const activeCount = visible ? threads.filter((t) => t.status === "running" || t.status === "waiting").length : 0;
 
   return (
     <Sheet

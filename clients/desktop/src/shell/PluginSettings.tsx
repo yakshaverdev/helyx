@@ -62,6 +62,44 @@ export function PluginSettings({
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const pluginsRef = useRef(plugins);
+  pluginsRef.current = plugins;
+  const fieldDraftsRef = useRef(fieldDrafts);
+  fieldDraftsRef.current = fieldDrafts;
+  const serverSupportedRef = useRef(serverSupported);
+  serverSupportedRef.current = serverSupported;
+
+  // Flush any dirty text/schedule/folder drafts when Settings closes (e.g. Escape)
+  // so typed edits are not silently discarded when inputs unmount before blur.
+  useEffect(() => {
+    return () => {
+      if (!serverSupportedRef.current) return;
+      const drafts = fieldDraftsRef.current;
+      const byPlugin = new Map<string, Record<string, string>>();
+      for (const [compound, val] of Object.entries(drafts)) {
+        const idx = compound.indexOf(":");
+        if (idx <= 0) continue;
+        const pluginId = compound.slice(0, idx);
+        const fieldKey = compound.slice(idx + 1);
+        const plugin = pluginsRef.current.find((p) => p.id === pluginId);
+        if (!plugin) continue;
+        const field = plugin.configSchema?.find((f) => f.key === fieldKey);
+        if (!field || field.type === "secret") continue;
+        const stored = String(plugin.values?.[fieldKey] ?? field.default ?? "");
+        if (val === stored) continue;
+        const patch = byPlugin.get(pluginId) ?? {};
+        patch[fieldKey] = val;
+        byPlugin.set(pluginId, patch);
+      }
+      for (const [pluginId, patch] of byPlugin) {
+        const plugin = pluginsRef.current.find((p) => p.id === pluginId);
+        if (!plugin) continue;
+        const nextValues = stripSecrets(plugin.configSchema, { ...(plugin.values ?? {}), ...patch });
+        void bridge.invoke("plugins.configure", { id: pluginId, values: nextValues }).catch(() => {});
+      }
+    };
+  }, [bridge]);
+
   // Merge newly declared product plugins without re-adding plugins removed in this session.
   useEffect(() => {
     const declared = initialPlugins ?? [];
@@ -89,7 +127,11 @@ export function PluginSettings({
         setServerSupported(true);
         const remote = parsePluginDescriptors(res?.plugins);
         if (remote.length > 0) {
-          const byId = new Map(initialPluginsRef.current.filter((p) => !removedIdsRef.current.has(p.id)).map((p) => [p.id, p]));
+          const byId = new Map(
+            initialPluginsRef.current
+              .filter((p) => !removedIdsRef.current.has(p.id))
+              .map((p) => [p.id, p]),
+          );
           for (const p of remote) byId.set(p.id, p);
           setPlugins([...byId.values()]);
         }
@@ -122,20 +164,30 @@ export function PluginSettings({
     setPlugins((list) => list.map((p) => (p.id === id ? patch(p) : p)));
   };
 
-  const nextWriteSeq = (id: string): number => {
-    const seq = (writeSeqRef.current.get(id) ?? 0) + 1;
-    writeSeqRef.current.set(id, seq);
+  const nextWriteSeq = (key: string): number => {
+    const seq = (writeSeqRef.current.get(key) ?? 0) + 1;
+    writeSeqRef.current.set(key, seq);
     return seq;
+  };
+
+  const clearDraft = (compoundKey: string) => {
+    setFieldDrafts((d) => {
+      if (!(compoundKey in d)) return d;
+      const next = { ...d };
+      delete next[compoundKey];
+      return next;
+    });
   };
 
   const toggleEnabled = async (plugin: PluginDescriptor) => {
     const enabled = !plugin.enabled;
-    const seq = nextWriteSeq(plugin.id);
+    const seqKey = `${plugin.id}:enabled`;
+    const seq = nextWriteSeq(seqKey);
     updatePlugin(plugin.id, (p) => ({ ...p, enabled }));
     try {
       await bridge.invoke("plugins.configure", { id: plugin.id, enabled });
     } catch (e) {
-      if (writeSeqRef.current.get(plugin.id) === seq) {
+      if (writeSeqRef.current.get(seqKey) === seq) {
         updatePlugin(plugin.id, (p) => ({ ...p, enabled: !enabled }));
       }
       if (isUnknownPluginOp(e)) {
@@ -149,15 +201,28 @@ export function PluginSettings({
 
   const saveFieldValue = async (plugin: PluginDescriptor, field: PluginConfigField, value: string | boolean) => {
     if (field.type === "secret") return; // Secrets only flow through `saveSecret`.
-    const previous = plugin.values;
-    const nextValues = stripSecrets(plugin.configSchema, { ...(previous ?? {}), [field.key]: value });
-    const seq = nextWriteSeq(plugin.id);
-    updatePlugin(plugin.id, (p) => ({ ...p, values: nextValues }));
+    const compoundKey = `${plugin.id}:${field.key}`;
+    clearDraft(compoundKey);
+    const latest = pluginsRef.current.find((p) => p.id === plugin.id) ?? plugin;
+    const hadPrevious = !!latest.values && field.key in latest.values;
+    const previousValue = latest.values?.[field.key];
+    const seqKey = `${plugin.id}:field:${field.key}`;
+    const seq = nextWriteSeq(seqKey);
+    const nextValues = stripSecrets(latest.configSchema, { ...(latest.values ?? {}), [field.key]: value });
+    updatePlugin(plugin.id, (p) => ({
+      ...p,
+      values: stripSecrets(p.configSchema, { ...(p.values ?? {}), [field.key]: value }),
+    }));
     try {
       await bridge.invoke("plugins.configure", { id: plugin.id, values: nextValues });
     } catch (e) {
-      if (writeSeqRef.current.get(plugin.id) === seq) {
-        updatePlugin(plugin.id, (p) => ({ ...p, values: previous }));
+      if (writeSeqRef.current.get(seqKey) === seq) {
+        updatePlugin(plugin.id, (p) => {
+          const restored = { ...(p.values ?? {}) };
+          if (hadPrevious && previousValue !== undefined) restored[field.key] = previousValue;
+          else delete restored[field.key];
+          return { ...p, values: restored };
+        });
       }
       if (isUnknownPluginOp(e)) {
         setServerSupported(false);
@@ -181,8 +246,11 @@ export function PluginSettings({
         toast("Account sign-in did not return an account identity.");
         return;
       }
-      const nextValues = stripSecrets(plugin.configSchema, { ...(plugin.values ?? {}), [field.key]: account });
-      updatePlugin(plugin.id, (p) => ({ ...p, values: nextValues }));
+      // Merge into current `p.values` so concurrent edits to other fields are preserved.
+      updatePlugin(plugin.id, (p) => ({
+        ...p,
+        values: stripSecrets(p.configSchema, { ...(p.values ?? {}), [field.key]: account }),
+      }));
       toast(`Connected ${account}`);
     } catch (e) {
       if (isUnknownPluginOp(e)) {
@@ -225,11 +293,14 @@ export function PluginSettings({
     setBusyId(`test:${plugin.id}`);
     try {
       const res = await bridge.invoke<{ ok?: boolean; proof?: string }>("plugins.test", { id: plugin.id });
-      const status = {
-        ok: res?.ok !== false,
-        proof: typeof res?.proof === "string" ? res.proof : "Connected",
-      };
-      updatePlugin(plugin.id, (p) => ({ ...p, status }));
+      const ok = res?.ok !== false;
+      const proof =
+        typeof res?.proof === "string" && res.proof.trim()
+          ? res.proof
+          : ok
+            ? "Connected"
+            : "Connection failed";
+      updatePlugin(plugin.id, (p) => ({ ...p, status: { ok, proof } }));
     } catch (e) {
       const proof = isUnknownPluginOp(e) ? UNAVAILABLE_MSG : e instanceof Error ? e.message : String(e);
       if (isUnknownPluginOp(e)) setServerSupported(false);
@@ -245,6 +316,7 @@ export function PluginSettings({
       await bridge.invoke("plugins.remove", { id: plugin.id });
       removedIdsRef.current.add(plugin.id);
       setPlugins((list) => list.filter((p) => p.id !== plugin.id));
+      setRegistry((list) => list.map((r) => (r.id === plugin.id ? { ...r, installed: false } : r)));
       setConfirmRemove(null);
       toast(`Removed ${plugin.name}`);
     } catch (e) {
@@ -298,6 +370,33 @@ export function PluginSettings({
     registry.filter((r) => !installedIds.has(r.id) && !r.installed),
     search,
   );
+
+  const renderField = (plugin: PluginDescriptor, field: PluginConfigField) => {
+    const compoundKey = `${plugin.id}:${field.key}`;
+    const stored = String(plugin.values?.[field.key] ?? field.default ?? "");
+    return (
+      <FieldRow
+        key={field.key}
+        plugin={plugin}
+        field={field}
+        catalog={catalog}
+        bridge={bridge}
+        disabled={!serverSupported}
+        draft={fieldDrafts[compoundKey]}
+        onDraft={(v) => {
+          if (v === stored) clearDraft(compoundKey);
+          else setFieldDrafts((d) => ({ ...d, [compoundKey]: v }));
+        }}
+        onSaveDraft={(v) => void saveFieldValue(plugin, field, v)}
+        secretDraft={secretDrafts[compoundKey] ?? ""}
+        onSecretDraft={(v) => setSecretDrafts((d) => ({ ...d, [compoundKey]: v }))}
+        onSaveSecret={() => void saveSecret(plugin, field)}
+        onConnectAccount={() => void connectAccount(plugin, field)}
+        onChange={(v) => void saveFieldValue(plugin, field, v)}
+        busy={busyId === compoundKey}
+      />
+    );
+  };
 
   return (
     <div className="plg-panel">
@@ -361,32 +460,7 @@ export function PluginSettings({
 
               {isOpen && hasConfig && (
                 <div className="plg-form">
-                  {primary.map((field) => (
-                    <FieldRow
-                      key={field.key}
-                      plugin={plugin}
-                      field={field}
-                      catalog={catalog}
-                      bridge={bridge}
-                      disabled={!serverSupported}
-                      draft={fieldDrafts[`${plugin.id}:${field.key}`]}
-                      onDraft={(v) => setFieldDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                      onSaveDraft={(v) => {
-                        setFieldDrafts((d) => {
-                          const next = { ...d };
-                          delete next[`${plugin.id}:${field.key}`];
-                          return next;
-                        });
-                        void saveFieldValue(plugin, field, v);
-                      }}
-                      secretDraft={secretDrafts[`${plugin.id}:${field.key}`] ?? ""}
-                      onSecretDraft={(v) => setSecretDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                      onSaveSecret={() => void saveSecret(plugin, field)}
-                      onConnectAccount={() => void connectAccount(plugin, field)}
-                      onChange={(v) => void saveFieldValue(plugin, field, v)}
-                      busy={busyId === `${plugin.id}:${field.key}`}
-                    />
-                  ))}
+                  {primary.map((field) => renderField(plugin, field))}
                   {advanced.length > 0 && (
                     <>
                       <button
@@ -397,33 +471,7 @@ export function PluginSettings({
                       >
                         {showAdvanced[plugin.id] ? "Fewer options" : "More options"}
                       </button>
-                      {showAdvanced[plugin.id] &&
-                        advanced.map((field) => (
-                          <FieldRow
-                            key={field.key}
-                            plugin={plugin}
-                            field={field}
-                            catalog={catalog}
-                            bridge={bridge}
-                            disabled={!serverSupported}
-                            draft={fieldDrafts[`${plugin.id}:${field.key}`]}
-                            onDraft={(v) => setFieldDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                            onSaveDraft={(v) => {
-                              setFieldDrafts((d) => {
-                                const next = { ...d };
-                                delete next[`${plugin.id}:${field.key}`];
-                                return next;
-                              });
-                              void saveFieldValue(plugin, field, v);
-                            }}
-                            secretDraft={secretDrafts[`${plugin.id}:${field.key}`] ?? ""}
-                            onSecretDraft={(v) => setSecretDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                            onSaveSecret={() => void saveSecret(plugin, field)}
-                            onConnectAccount={() => void connectAccount(plugin, field)}
-                            onChange={(v) => void saveFieldValue(plugin, field, v)}
-                            busy={busyId === `${plugin.id}:${field.key}`}
-                          />
-                        ))}
+                      {showAdvanced[plugin.id] && advanced.map((field) => renderField(plugin, field))}
                     </>
                   )}
                   <div className="plg-foot">

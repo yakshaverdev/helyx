@@ -91,11 +91,12 @@ export function stripSecrets(
   schema: readonly PluginConfigField[] | undefined,
   values: Record<string, string | boolean>,
 ): Record<string, string | boolean> {
+  const hasSchema = Array.isArray(schema) && schema.length > 0;
   const secretKeys = new Set((schema ?? []).filter(isSecretField).map((f) => f.key));
   const clean: Record<string, string | boolean> = {};
   for (const [key, value] of Object.entries(values)) {
     if (secretKeys.has(key)) continue;
-    if (!schema && SECRET_KEY_RE.test(key)) continue;
+    if (!hasSchema && SECRET_KEY_RE.test(key)) continue;
     clean[key] = value;
   }
   return clean;

@@ -62,6 +62,9 @@ describe("mobile canvas shell and plugin config", () => {
     expect(stripSecrets(undefined, { api_key: "sk-1", auth_token: "t", region: "us-east" })).toEqual({
       region: "us-east",
     });
+    expect(
+      parsePluginDescriptors([{ id: "no-schema", name: "Raw", description: "D", enabled: true, values: { api_key: "sk-1", host: "ok" } }])[0].values,
+    ).toEqual({ host: "ok" });
 
     const parsed = parsePluginDescriptors([
       {

@@ -22,13 +22,15 @@ interface Input {
   state: DesktopState;
   catalog: ModelEntry[];
   registry: Registry;
+  /** True when the active workspace supports thread-based scheduled task drafting. */
+  isThreads?: boolean;
   /** The open thread: it needs no notice while the person looks at it. */
   selected: string | null;
   toast: (message: string) => void;
   fail: (e: unknown) => void;
 }
 
-export function usePrefs({ boot, bridge, state, catalog, registry, selected, toast, fail }: Input) {
+export function usePrefs({ boot, bridge, state, catalog, registry, isThreads = true, selected, toast, fail }: Input) {
   const [prefs, setPrefs] = useState<Prefs>(() => ({
     ...loadPrefs(),
     ...(boot.theme ? { "appearance.theme": boot.theme } : {}),
@@ -46,10 +48,11 @@ export function usePrefs({ boot, bridge, state, catalog, registry, selected, toa
         preview: bridge.preview,
         notifications: canNotify(),
         version,
+        canDraftSchedule: isThreads,
         copy: (text, done) => copyText(text).then(() => toast(done), fail),
         reveal: (path) => bridge.openInFinder(path).catch(fail),
       }),
-    [state, catalog, registry, bridge, toast, fail],
+    [state, catalog, registry, isThreads, bridge, toast, fail],
   );
   const defaults = useMemo(() => prefDefaults(settingsGroups as Parameters<typeof prefDefaults>[0]), [settingsGroups]);
   const pref = useCallback(<T,>(key: string) => readPref<T>(prefs, defaults, key), [prefs, defaults]);

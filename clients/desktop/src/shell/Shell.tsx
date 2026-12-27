@@ -236,7 +236,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
 
   const { toasts, toast, fail, dropToasts } = useToasts();
   const { mark, undoLast, onToastUndo } = useMarks({ bridge, selected, deselect: () => setSelected(null), toast, dropToasts, fail });
-  const { pref, setPref, settingsGroups } = usePrefs({ boot, bridge, state, catalog, registry, selected, toast, fail });
+  const { pref, setPref, settingsGroups } = usePrefs({ boot, bridge, state, catalog, registry, isThreads, selected, toast, fail });
   const { model, effort, memory, pickModel, pickEffort, pin } = useModelChoice({ bridge, state, catalog, selected, thread, view, pref, fail });
   const strip = useTargetStrip({ bridge, registry, state, pref, selected, view, fail });
   const { modes, setMode } = strip;

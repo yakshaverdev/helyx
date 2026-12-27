@@ -16,7 +16,7 @@ import {
   type PluginDescriptor,
   type RegistryPlugin,
 } from "../../../shared/pluginConfig";
-import type { Store } from "../lib/store";
+import { useAppState, type Store } from "../lib/store";
 import type { Snapshot } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
@@ -88,6 +88,9 @@ function usePluginInvoker(store: Store, onConnectionReset: () => void) {
 
   return useCallback(
     async (op: string, params: Record<string, unknown>): Promise<PluginOpResult> => {
+      if (store.getState().phase !== "ready") {
+        return { ok: false, error: "Not connected to a server", unsupported: false };
+      }
       inFlightRef.current += 1;
       try {
         let sendId: number | null = null;
@@ -142,6 +145,7 @@ export function MobilePluginSettings({
   initialRegistry,
 }: MobilePluginSettingsProps) {
   const { c } = useTheme();
+  const appState = useAppState();
   const initialPluginsRef = useRef<PluginDescriptor[]>(initialPlugins ?? []);
   initialPluginsRef.current = initialPlugins ?? [];
   const removedIdsRef = useRef(new Set<string>());
@@ -157,6 +161,13 @@ export function MobilePluginSettings({
   const [showAdvanced, setShowAdvanced] = useState<Record<string, boolean>>({});
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, string>>({});
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+
+  const pluginsRef = useRef(plugins);
+  pluginsRef.current = plugins;
+  const fieldDraftsRef = useRef(fieldDrafts);
+  fieldDraftsRef.current = fieldDrafts;
+  const serverSupportedRef = useRef(serverSupported);
+  serverSupportedRef.current = serverSupported;
 
   // Clear all per-server drafts & state whenever the connection changes so a
   // secret typed for server A can never be sent to server B.
@@ -174,6 +185,39 @@ export function MobilePluginSettings({
   }, []);
 
   const invoke = usePluginInvoker(store, handleConnectionReset);
+  const canEdit = serverSupported && appState.phase === "ready";
+
+  // Flush dirty text/schedule/folder drafts when the Settings sheet closes.
+  useEffect(() => {
+    return () => {
+      if (!serverSupportedRef.current || store.getState().phase !== "ready") return;
+      const drafts = fieldDraftsRef.current;
+      const byPlugin = new Map<string, Record<string, string>>();
+      for (const [compound, val] of Object.entries(drafts)) {
+        const idx = compound.indexOf(":");
+        if (idx <= 0) continue;
+        const pluginId = compound.slice(0, idx);
+        const fieldKey = compound.slice(idx + 1);
+        const plugin = pluginsRef.current.find((p) => p.id === pluginId);
+        if (!plugin) continue;
+        const field = plugin.configSchema?.find((f) => f.key === fieldKey);
+        if (!field || field.type === "secret") continue;
+        const stored = String(plugin.values?.[fieldKey] ?? field.default ?? "");
+        if (val === stored) continue;
+        const patch = byPlugin.get(pluginId) ?? {};
+        patch[fieldKey] = val;
+        byPlugin.set(pluginId, patch);
+      }
+      for (const [pluginId, patch] of byPlugin) {
+        const plugin = pluginsRef.current.find((p) => p.id === pluginId);
+        if (!plugin) continue;
+        const nextValues = stripSecrets(plugin.configSchema, { ...(plugin.values ?? {}), ...patch });
+        void store
+          .silentSend(() => store.bridge.invokeOp("plugins.configure", JSON.stringify({ id: pluginId, values: nextValues })))
+          .catch(() => {});
+      }
+    };
+  }, [store]);
 
   useEffect(() => {
     const declared = initialPlugins ?? [];
@@ -191,8 +235,9 @@ export function MobilePluginSettings({
     });
   }, [initialPlugins]);
 
-  // Fetch `plugins.list` once per connection (never on unstable array props).
+  // Fetch `plugins.list` once per ready connection (never on unstable array props).
   useEffect(() => {
+    if (appState.phase !== "ready") return;
     let live = true;
     const gen = connGenRef.current;
     void invoke("plugins.list", {}).then((res) => {
@@ -204,7 +249,11 @@ export function MobilePluginSettings({
       setServerSupported(true);
       const remote = parsePluginDescriptors(res.data.plugins);
       if (remote.length > 0) {
-        const byId = new Map(initialPluginsRef.current.filter((p) => !removedIdsRef.current.has(p.id)).map((p) => [p.id, p]));
+        const byId = new Map(
+          initialPluginsRef.current
+            .filter((p) => !removedIdsRef.current.has(p.id))
+            .map((p) => [p.id, p]),
+        );
         for (const p of remote) byId.set(p.id, p);
         setPlugins([...byId.values()]);
       }
@@ -227,27 +276,38 @@ export function MobilePluginSettings({
     return () => {
       live = false;
     };
-  }, [invoke, connEpoch]);
+  }, [invoke, connEpoch, appState.phase]);
 
   const updatePlugin = (id: string, fn: (p: PluginDescriptor) => PluginDescriptor) => {
     setPlugins((list) => list.map((p) => (p.id === id ? fn(p) : p)));
   };
 
-  const nextWriteSeq = (id: string): number => {
-    const seq = (writeSeqRef.current.get(id) ?? 0) + 1;
-    writeSeqRef.current.set(id, seq);
+  const nextWriteSeq = (key: string): number => {
+    const seq = (writeSeqRef.current.get(key) ?? 0) + 1;
+    writeSeqRef.current.set(key, seq);
     return seq;
   };
 
+  const clearDraft = (compoundKey: string) => {
+    setFieldDrafts((d) => {
+      if (!(compoundKey in d)) return d;
+      const next = { ...d };
+      delete next[compoundKey];
+      return next;
+    });
+  };
+
   const toggleEnabled = (plugin: PluginDescriptor) => {
+    if (store.getState().phase !== "ready") return;
     const enabled = !plugin.enabled;
     const gen = connGenRef.current;
-    const seq = nextWriteSeq(plugin.id);
+    const seqKey = `${plugin.id}:enabled`;
+    const seq = nextWriteSeq(seqKey);
     updatePlugin(plugin.id, (p) => ({ ...p, enabled }));
     void invoke("plugins.configure", { id: plugin.id, enabled }).then((res) => {
       if (gen !== connGenRef.current) return;
       if (!res.ok) {
-        if (writeSeqRef.current.get(plugin.id) === seq) {
+        if (writeSeqRef.current.get(seqKey) === seq) {
           updatePlugin(plugin.id, (p) => ({ ...p, enabled: !enabled }));
         }
         if (res.unsupported) {
@@ -261,17 +321,30 @@ export function MobilePluginSettings({
   };
 
   const saveFieldValue = (plugin: PluginDescriptor, field: PluginConfigField, value: string | boolean) => {
-    if (field.type === "secret") return;
-    const previous = plugin.values;
-    const next = stripSecrets(plugin.configSchema, { ...(previous ?? {}), [field.key]: value });
+    if (field.type === "secret" || store.getState().phase !== "ready") return;
+    const compoundKey = `${plugin.id}:${field.key}`;
+    clearDraft(compoundKey);
+    const latest = pluginsRef.current.find((p) => p.id === plugin.id) ?? plugin;
+    const hadPrevious = !!latest.values && field.key in latest.values;
+    const previousValue = latest.values?.[field.key];
+    const next = stripSecrets(latest.configSchema, { ...(latest.values ?? {}), [field.key]: value });
     const gen = connGenRef.current;
-    const seq = nextWriteSeq(plugin.id);
-    updatePlugin(plugin.id, (p) => ({ ...p, values: next }));
+    const seqKey = `${plugin.id}:field:${field.key}`;
+    const seq = nextWriteSeq(seqKey);
+    updatePlugin(plugin.id, (p) => ({
+      ...p,
+      values: stripSecrets(p.configSchema, { ...(p.values ?? {}), [field.key]: value }),
+    }));
     void invoke("plugins.configure", { id: plugin.id, values: next }).then((res) => {
       if (gen !== connGenRef.current) return;
       if (!res.ok) {
-        if (writeSeqRef.current.get(plugin.id) === seq) {
-          updatePlugin(plugin.id, (p) => ({ ...p, values: previous }));
+        if (writeSeqRef.current.get(seqKey) === seq) {
+          updatePlugin(plugin.id, (p) => {
+            const restored = { ...(p.values ?? {}) };
+            if (hadPrevious && previousValue !== undefined) restored[field.key] = previousValue;
+            else delete restored[field.key];
+            return { ...p, values: restored };
+          });
         }
         if (res.unsupported) {
           setServerSupported(false);
@@ -284,6 +357,7 @@ export function MobilePluginSettings({
   };
 
   const connectAccount = (plugin: PluginDescriptor, field: PluginConfigField) => {
+    if (store.getState().phase !== "ready") return;
     const gen = connGenRef.current;
     void invoke("plugins.connect_account", { id: plugin.id, key: field.key }).then((res) => {
       if (gen !== connGenRef.current) return;
@@ -301,13 +375,17 @@ export function MobilePluginSettings({
         store.showToast("Account sign-in did not return an account identity.");
         return;
       }
-      const next = stripSecrets(plugin.configSchema, { ...(plugin.values ?? {}), [field.key]: account });
-      updatePlugin(plugin.id, (p) => ({ ...p, values: next }));
+      // Merge into current `p.values` so concurrent edits to other fields are preserved.
+      updatePlugin(plugin.id, (p) => ({
+        ...p,
+        values: stripSecrets(p.configSchema, { ...(p.values ?? {}), [field.key]: account }),
+      }));
       store.showToast(`Connected ${account}`);
     });
   };
 
   const saveSecret = (plugin: PluginDescriptor, field: PluginConfigField) => {
+    if (store.getState().phase !== "ready") return;
     const key = `${plugin.id}:${field.key}`;
     const value = (secretDrafts[key] ?? "").trim();
     if (!value) return;
@@ -331,12 +409,19 @@ export function MobilePluginSettings({
   };
 
   const testPlugin = (plugin: PluginDescriptor) => {
+    if (store.getState().phase !== "ready") return;
     const gen = connGenRef.current;
     void invoke("plugins.test", { id: plugin.id }).then((res) => {
       if (gen !== connGenRef.current) return;
       if (res.ok) {
-        const proof = typeof res.data.proof === "string" ? res.data.proof : "Connected";
-        updatePlugin(plugin.id, (p) => ({ ...p, status: { ok: res.data.ok !== false, proof } }));
+        const ok = res.data.ok !== false;
+        const proof =
+          typeof res.data.proof === "string" && res.data.proof.trim()
+            ? res.data.proof
+            : ok
+              ? "Connected"
+              : "Connection failed";
+        updatePlugin(plugin.id, (p) => ({ ...p, status: { ok, proof } }));
       } else {
         if (res.unsupported) setServerSupported(false);
         updatePlugin(plugin.id, (p) => ({ ...p, status: { ok: false, proof: res.unsupported ? UNAVAILABLE_MSG : res.error } }));
@@ -345,18 +430,21 @@ export function MobilePluginSettings({
   };
 
   const confirmRemove = (plugin: PluginDescriptor) => {
+    if (store.getState().phase !== "ready") return;
     Alert.alert(`Remove ${plugin.name}?`, removalWarning(plugin), [
       { text: "Cancel", style: "cancel" },
       {
         text: "Remove",
         style: "destructive",
         onPress: () => {
+          if (store.getState().phase !== "ready") return;
           const gen = connGenRef.current;
           void invoke("plugins.remove", { id: plugin.id }).then((res) => {
             if (gen !== connGenRef.current) return;
             if (res.ok) {
               removedIdsRef.current.add(plugin.id);
               setPlugins((list) => list.filter((p) => p.id !== plugin.id));
+              setRegistry((list) => list.map((r) => (r.id === plugin.id ? { ...r, installed: false } : r)));
               store.showToast(`Removed ${plugin.name}`);
             } else if (res.unsupported) {
               setServerSupported(false);
@@ -371,6 +459,7 @@ export function MobilePluginSettings({
   };
 
   const installPlugin = (entry: RegistryPlugin) => {
+    if (store.getState().phase !== "ready") return;
     const gen = connGenRef.current;
     void invoke("plugins.install", { id: entry.id, source: entry.source }).then((res) => {
       if (gen !== connGenRef.current) return;
@@ -397,6 +486,30 @@ export function MobilePluginSettings({
     registry.filter((r) => !installedIds.has(r.id) && !r.installed),
     query,
   );
+
+  const renderField = (plugin: PluginDescriptor, field: PluginConfigField) => {
+    const compoundKey = `${plugin.id}:${field.key}`;
+    const stored = String(plugin.values?.[field.key] ?? field.default ?? "");
+    return (
+      <MobileFieldRow
+        key={field.key}
+        plugin={plugin}
+        field={field}
+        disabled={!canEdit}
+        draft={fieldDrafts[compoundKey]}
+        onDraft={(v) => {
+          if (v === stored) clearDraft(compoundKey);
+          else setFieldDrafts((d) => ({ ...d, [compoundKey]: v }));
+        }}
+        onSaveDraft={(v) => saveFieldValue(plugin, field, v)}
+        secretDraft={secretDrafts[compoundKey] ?? ""}
+        onSecretDraft={(v) => setSecretDrafts((d) => ({ ...d, [compoundKey]: v }))}
+        onSaveSecret={() => saveSecret(plugin, field)}
+        onConnectAccount={() => connectAccount(plugin, field)}
+        onChange={(v) => saveFieldValue(plugin, field, v)}
+      />
+    );
+  };
 
   return (
     <View>
@@ -444,7 +557,7 @@ export function MobilePluginSettings({
                     </View>
                     <Switch
                       value={plugin.enabled}
-                      disabled={!serverSupported}
+                      disabled={!canEdit}
                       onValueChange={() => toggleEnabled(plugin)}
                       accessibilityLabel={`Enable ${plugin.name}`}
                     />
@@ -454,34 +567,12 @@ export function MobilePluginSettings({
                     {hasConfig ? (
                       <Button label={open ? "Hide" : "Configure"} kind="quiet" height={34} onPress={() => setExpanded((e) => ({ ...e, [plugin.id]: !open }))} />
                     ) : null}
-                    <Button label="Remove" kind="quiet" height={34} disabled={!serverSupported} onPress={() => confirmRemove(plugin)} />
+                    <Button label="Remove" kind="quiet" height={34} disabled={!canEdit} onPress={() => confirmRemove(plugin)} />
                   </View>
 
                   {open && hasConfig ? (
                     <View style={{ gap: 10, paddingTop: 6 }}>
-                      {primary.map((field) => (
-                        <MobileFieldRow
-                          key={field.key}
-                          plugin={plugin}
-                          field={field}
-                          disabled={!serverSupported}
-                          draft={fieldDrafts[`${plugin.id}:${field.key}`]}
-                          onDraft={(v) => setFieldDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                          onSaveDraft={(v) => {
-                            setFieldDrafts((d) => {
-                              const next = { ...d };
-                              delete next[`${plugin.id}:${field.key}`];
-                              return next;
-                            });
-                            saveFieldValue(plugin, field, v);
-                          }}
-                          secretDraft={secretDrafts[`${plugin.id}:${field.key}`] ?? ""}
-                          onSecretDraft={(v) => setSecretDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                          onSaveSecret={() => saveSecret(plugin, field)}
-                          onConnectAccount={() => connectAccount(plugin, field)}
-                          onChange={(v) => saveFieldValue(plugin, field, v)}
-                        />
-                      ))}
+                      {primary.map((field) => renderField(plugin, field))}
                       {advanced.length > 0 ? (
                         <View style={{ gap: 8 }}>
                           <Button
@@ -490,34 +581,10 @@ export function MobilePluginSettings({
                             height={32}
                             onPress={() => setShowAdvanced((s) => ({ ...s, [plugin.id]: !s[plugin.id] }))}
                           />
-                          {showAdvanced[plugin.id]
-                            ? advanced.map((field) => (
-                                <MobileFieldRow
-                                  key={field.key}
-                                  plugin={plugin}
-                                  field={field}
-                                  disabled={!serverSupported}
-                                  draft={fieldDrafts[`${plugin.id}:${field.key}`]}
-                                  onDraft={(v) => setFieldDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                                  onSaveDraft={(v) => {
-                                    setFieldDrafts((d) => {
-                                      const next = { ...d };
-                                      delete next[`${plugin.id}:${field.key}`];
-                                      return next;
-                                    });
-                                    saveFieldValue(plugin, field, v);
-                                  }}
-                                  secretDraft={secretDrafts[`${plugin.id}:${field.key}`] ?? ""}
-                                  onSecretDraft={(v) => setSecretDrafts((d) => ({ ...d, [`${plugin.id}:${field.key}`]: v }))}
-                                  onSaveSecret={() => saveSecret(plugin, field)}
-                                  onConnectAccount={() => connectAccount(plugin, field)}
-                                  onChange={(v) => saveFieldValue(plugin, field, v)}
-                                />
-                              ))
-                            : null}
+                          {showAdvanced[plugin.id] ? advanced.map((field) => renderField(plugin, field)) : null}
                         </View>
                       ) : null}
-                      <Button label="Test connection" kind="quiet" height={36} disabled={!serverSupported} onPress={() => testPlugin(plugin)} />
+                      <Button label="Test connection" kind="quiet" height={36} disabled={!canEdit} onPress={() => testPlugin(plugin)} />
                     </View>
                   ) : null}
                 </View>
@@ -551,7 +618,7 @@ export function MobilePluginSettings({
                   {`${entry.job} · ${entry.source} · ${entry.description}`}
                 </T>
               </View>
-              <Button label="Install" kind="quiet" height={34} disabled={!serverSupported} onPress={() => installPlugin(entry)} />
+              <Button label="Install" kind="quiet" height={34} disabled={!canEdit} onPress={() => installPlugin(entry)} />
             </View>
           ))}
         </View>

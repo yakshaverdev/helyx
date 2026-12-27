@@ -21,21 +21,24 @@ function defaultBridge(): Bridge {
  * Safe mode: a failure that the guards of the regions did not hold restarts
  * the frame as the bare shell, with no product. A second failure stops.
  */
-class SafeMode extends Component<{ children: (safe: boolean) => ReactNode; safe: boolean }, { failures: number }> {
-  state = { failures: 0 };
+class SafeMode extends Component<
+  { children: (safe: boolean) => ReactNode; safe: boolean },
+  { failures: number; tripped: boolean }
+> {
+  state = { failures: 0, tripped: false };
 
-  static getDerivedStateFromError(): null {
-    return null;
+  static getDerivedStateFromError(): { tripped: boolean } {
+    return { tripped: true };
   }
 
   componentDidCatch(error: unknown) {
     console.error("The shell failed:", error);
-    this.setState((s) => ({ failures: s.failures + 1 }));
+    this.setState((s) => ({ failures: s.failures + 1, tripped: true }));
   }
 
   render() {
-    const { failures } = this.state;
-    if (failures >= 2) {
+    const { failures, tripped } = this.state;
+    if (failures >= 2 || (tripped && (this.props.safe || failures >= 1))) {
       return (
         <div className="gate">
           <p className="gate-title">Helyx is resting. Your data is safe.</p>
@@ -43,7 +46,7 @@ class SafeMode extends Component<{ children: (safe: boolean) => ReactNode; safe:
         </div>
       );
     }
-    return this.props.children(this.props.safe || failures > 0);
+    return this.props.children(this.props.safe || tripped || failures > 0);
   }
 }
 
@@ -110,24 +113,19 @@ export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge
     };
   }, [bridge, onEnterSafeMode]);
 
-  // Pressing or releasing standalone Shift during launch enters safe mode offline
-  // (catching both Shift held before launch and Shift pressed at launch) without
-  // tripping on normal capital letters typed into an input.
+  // Releasing a standalone Shift during launch enters safe mode offline
+  // without tripping on Shift+letter typing or Shift+shortcut combos.
   useEffect(() => {
     if (safe) return;
     let sawOtherKey = false;
     const onDown = (e: KeyboardEvent) => {
-      if (e.key !== "Shift") {
-        sawOtherKey = true;
-        return;
-      }
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(document.activeElement)) {
-        onEnterSafeMode(true);
-      }
+      if (e.key !== "Shift") sawOtherKey = true;
     };
     const onUp = (e: KeyboardEvent) => {
-      if (e.key === "Shift" && !sawOtherKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(document.activeElement)) {
-        onEnterSafeMode(true);
+      if (e.key === "Shift") {
+        const standalone = !sawOtherKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(document.activeElement);
+        sawOtherKey = false;
+        if (standalone) onEnterSafeMode(true);
       }
     };
     window.addEventListener("keydown", onDown);

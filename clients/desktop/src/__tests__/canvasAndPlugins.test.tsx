@@ -9,6 +9,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PLUGIN_FIELD_TYPES,
+  parsePluginDescriptors,
   stripSecrets,
   type PluginDescriptor,
   type RegistryPlugin,
@@ -374,8 +375,9 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
       root.render(<App bridge={bridge} products={[product]} />);
     });
 
-    // Typing a capital letter during launch window must NOT trigger Safe Mode.
+    // Typing a capital letter (full Shift down -> A -> Shift up) during launch window must NOT trigger Safe Mode.
     await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Shift", shiftKey: true, bubbles: true }));
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", shiftKey: true, bubbles: true }));
       window.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
     });
@@ -403,5 +405,82 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
       resolveSnapshot!(state());
     });
     expect(host.querySelector(".prod-home")?.textContent).toBe("Product Live");
+  });
+
+  it("isolates concurrent plugin writes, flushes dirty draft on unmount, and handles ok:false test and schemaless secrets", async () => {
+    expect(
+      parsePluginDescriptors([{ id: "p", name: "P", description: "D", enabled: true, values: { api_key: "sk-1", region: "us" } }])[0].values,
+    ).toEqual({ region: "us" });
+
+    let resolveAccount!: (v: { account: string }) => void;
+    let rejectSchedule!: (e: Error) => void;
+    const ops: { op: string; params: Record<string, unknown> }[] = [];
+    const base = createMockBridge();
+    const bridge: Bridge = {
+      ...base,
+      invoke: vi.fn((op: string, params: Record<string, unknown> = {}) => {
+        ops.push({ op, params });
+        if (op === "plugins.list") return Promise.resolve({});
+        if (op === "plugins.connect_account") return new Promise((r) => { resolveAccount = r; });
+        if (op === "plugins.test") return Promise.resolve({ ok: false });
+        if (op === "plugins.configure" && (params.values as Record<string, unknown> | undefined)?.sync_at === "BAD") {
+          return new Promise((_, rej) => { rejectSchedule = rej; });
+        }
+        return Promise.resolve({ ok: true });
+      }) as Bridge["invoke"],
+    };
+
+    await act(async () => {
+      root.render(
+        <PluginSettings
+          bridge={bridge}
+          catalog={CATALOG}
+          initialPlugins={[FULL_SCHEMA_PLUGIN]}
+          initialRegistry={[]}
+          toast={() => {}}
+        />,
+      );
+    });
+    const cfgBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Configure")!;
+    await act(async () => cfgBtn.click());
+
+    // 1. Concurrent account connect must NOT overwrite a folder saved while sign-in is pending.
+    const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => host.querySelector<HTMLButtonElement>("#plg-calendar-account")!.click());
+    const folderInput = host.querySelector<HTMLInputElement>("#plg-calendar-export_dir")!;
+    await act(async () => {
+      setVal.call(folderInput, "/new-folder");
+      folderInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => folderInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    await act(async () => resolveAccount({ account: "ada@example.com" }));
+    expect(host.querySelector<HTMLInputElement>("#plg-calendar-export_dir")!.value).toBe("/new-folder");
+    expect(host.querySelector<HTMLButtonElement>("#plg-calendar-account")!.textContent).toBe("Connected (ada@example.com)");
+
+    // 2. Rejected schedule save must still roll back even after an independent enable toggle runs.
+    const schedInput = host.querySelector<HTMLInputElement>("#plg-calendar-sync_at")!;
+    await act(async () => {
+      setVal.call(schedInput, "BAD");
+      schedInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => schedInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Enable Google Calendar"]')!.click());
+    await act(async () => rejectSchedule(new Error("invalid schedule")));
+    expect(host.querySelector<HTMLInputElement>("#plg-calendar-sync_at")!.value).toBe("Weekdays 08:00");
+
+    // 3. `{ ok: false }` test with no proof shows "Connection failed", never "Connected".
+    const testBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Test connection")!;
+    await act(async () => testBtn.click());
+    expect(host.querySelector(".plg-proof.bad")?.textContent).toBe("Connection failed");
+
+    // 4. Unmounting flushes a dirty typed draft so closing Settings via Escape does not discard it.
+    await act(async () => {
+      setVal.call(schedInput, "Daily 10:00");
+      schedInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => root.unmount());
+    expect(
+      ops.some((c) => c.op === "plugins.configure" && (c.params.values as Record<string, unknown> | undefined)?.sync_at === "Daily 10:00"),
+    ).toBe(true);
   });
 });
