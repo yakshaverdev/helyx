@@ -13,7 +13,7 @@ Clients connect to `Helyx.Transport.WebSocket` over WebSocket using UTF-8 JSON t
 
 - **Requests:** `{"type": "req", "id": "<string>", "op": "<name>", "params": {...}}`
 - **Replies:** `{"type": "res", "id": "<string>", "ok": true, "result": {...}}` or `{"type": "res", "id": "<string>", "ok": false, "error": {"code": "<error_code>", "text": "..."}}`
-- **Core ops:** `sessions.live`, `sessions.saved`, `start`, `resume`, `subscribe`, `unsubscribe`, `prompt`, `steer`, `follow_up`, `abort`, `stop`, `answer`, `history`, `providers.list`, `set_model`, `set_modes`, `commands.list`, `compact`, `records.subscribe`, `records.unsubscribe`, plus Hub/pairing and optional extension ops (`worktrees.*`, `git.*`, `checkpoints.*`, `mobile.*`).
+- **Core ops:** `sessions.live`, `sessions.saved`, `start`, `resume`, `subscribe`, `unsubscribe`, `prompt`, `steer`, `follow_up`, `abort`, `stop`, `answer`, `history`, `providers.list`, `set_model`, `set_mode`, `commands.list`, `compact`, `records.subscribe`, `records.unsubscribe`, plus Hub/pairing and optional extension ops (`worktrees.*`, `git.*`, `checkpoints.*`, `mobile.*`).
 - **Subscriptions & acks:** `subscribe` returns a `snapshot` (or `replay` events when resuming with `after: {instance_id, seq}`), followed by `{"type": "event", "sub": "...", "event": {"seq": N, ...}}` frames and `session_end`. Clients send separate `{"type": "ack", "sub": "...", "seq": N}` frames for back-pressure; unacked buffers past the limit close with `4408`.
 - **Keepalive:** Server pings every 15 s and closes idle connections after 45 s (`4408`).
 
