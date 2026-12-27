@@ -1,7 +1,7 @@
 defmodule HelyxCLITest do
   use ExUnit.Case, async: true
 
-  alias HelyxCLI.{Catalog, CLI, CodeBridge, Scaffold, Wizard}
+  alias HelyxCLI.{Catalog, CLI, CodeBridge, ControlClient, MCP, Scaffold, Wizard}
 
   @moduletag :tmp_dir
 
@@ -305,6 +305,180 @@ defmodule HelyxCLITest do
                  end
                )
     end
+
+    test "ControlClient resolves targets, signs HMAC proofs, rejects non-loopback server.json, and MCP handles stdio JSON-RPC",
+         %{tmp_dir: dir} do
+      products_root = Path.join(dir, "products")
+      fn_dir = Path.join(products_root, "fieldnotes")
+      File.mkdir_p!(fn_dir)
+
+      token = "top-secret-token"
+
+      File.write!(
+        Path.join(fn_dir, "server.json"),
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_234, "token" => token})
+      )
+
+      # Resolves from explicit --product, checkout manifest, and single-product fallback; rejects ambiguity.
+      assert {:ok, %{app: "fieldnotes", data_dir: ^fn_dir}} =
+               ControlClient.resolve_target(
+                 product: "fieldnotes",
+                 products_root: products_root,
+                 cwd: dir,
+                 get_env: fn _ -> nil end
+               )
+
+      assert {:ok, %{app: "fieldnotes", data_dir: ^fn_dir}} =
+               ControlClient.resolve_target(
+                 products_root: products_root,
+                 cwd: dir,
+                 get_env: fn _ -> nil end
+               )
+
+      other_dir = Path.join(products_root, "crm")
+      File.mkdir_p!(other_dir)
+
+      File.write!(
+        Path.join(other_dir, "server.json"),
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_235, "token" => "tok2"})
+      )
+
+      assert {:error, ambig} =
+               ControlClient.resolve_target(
+                 products_root: products_root,
+                 cwd: dir,
+                 get_env: fn _ -> nil end
+               )
+
+      assert ambig =~ "multiple Helyx products"
+
+      # Refuses non-loopback address in server.json.
+      bad_dir = Path.join(dir, "remote_srv")
+      File.mkdir_p!(bad_dir)
+
+      File.write!(
+        Path.join(bad_dir, "server.json"),
+        JSON.encode!(%{"address" => "203.0.113.10", "port" => 4040, "token" => "t"})
+      )
+
+      assert {:error, non_loop} = ControlClient.call("status", %{}, data_dir: bad_dir)
+      assert non_loop =~ "non-loopback"
+
+      # Verifies HMAC-SHA256 proof headers and never sends the raw token.
+      http_post = fn url, headers, body, _timeout ->
+        assert url == "http://127.0.0.1:41234/control"
+        header_map = Map.new(headers)
+        nonce = header_map["x-helyx-nonce"]
+        proof = header_map["x-helyx-proof"]
+        refute proof == token
+        expected = Base.encode64(:crypto.mac(:hmac, :sha256, :crypto.hash(:sha256, token), nonce))
+        assert proof == expected
+
+        case JSON.decode!(body) do
+          %{"action" => "status"} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"app" => "fieldnotes", "mode" => "full", "running" => true}
+             })}
+
+          %{"action" => "guide", "topic" => "extend"} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"topic" => "extend", "content" => "# Extending Helyx"}
+             })}
+
+          %{"action" => "reload"} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"loaded" => [], "unloaded" => [], "plugins" => []}
+             })}
+        end
+      end
+
+      assert {:ok, %{"app" => "fieldnotes"}} =
+               ControlClient.call("status", %{},
+                 data_dir: fn_dir,
+                 http_post: http_post
+               )
+
+      # CLI commands format JSON/plain output cleanly.
+      {status_out, status_err, status_code} =
+        run_cli(["status", "--data-dir", fn_dir, "--json"], http_post: http_post)
+
+      assert status_code == 0
+      assert status_err == ""
+      assert %{"app" => "fieldnotes", "mode" => "full"} = JSON.decode!(status_out)
+
+      # MCP stdio server handles initialize, notification, ping, tools/list, tools/call, and parse errors.
+      inputs = [
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "initialize",
+          "params" => %{"protocolVersion" => "2025-06-18"}
+        }),
+        JSON.encode!(%{"jsonrpc" => "2.0", "method" => "notifications/initialized"}),
+        JSON.encode!(%{"jsonrpc" => "2.0", "id" => 2, "method" => "ping"}),
+        JSON.encode!(%{"jsonrpc" => "2.0", "id" => 3, "method" => "tools/list"}),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 4,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_status", "arguments" => %{}}
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 5,
+          "method" => "tools/call",
+          "params" => %{"name" => "helyx_guide", "arguments" => %{"topic" => "extend"}}
+        }),
+        "{not json"
+      ]
+
+      {:ok, in_agent} = Agent.start_link(fn -> inputs end)
+      {:ok, out_agent} = Agent.start_link(fn -> [] end)
+      on_exit(fn -> if Process.alive?(in_agent), do: Agent.stop(in_agent) end)
+      on_exit(fn -> if Process.alive?(out_agent), do: Agent.stop(out_agent) end)
+
+      read_line = fn ->
+        Agent.get_and_update(in_agent, fn
+          [h | t] -> {h <> "\n", t}
+          [] -> {:eof, []}
+        end)
+      end
+
+      assert 0 ==
+               MCP.serve(
+                 data_dir: fn_dir,
+                 http_post: http_post,
+                 read_line: read_line,
+                 write_line: fn line -> Agent.update(out_agent, &[line | &1]) end
+               )
+
+      replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
+      # Notification produced no reply -> 6 replies for 7 inputs.
+      assert length(replies) == 6
+      assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
+      assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
+      assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
+      assert "helyx_reload" in Enum.map(tools, & &1["name"])
+
+      assert %{"id" => 4, "result" => %{"isError" => false, "content" => [%{"text" => st_text}]}} =
+               Enum.at(replies, 3)
+
+      assert %{"app" => "fieldnotes"} = JSON.decode!(st_text)
+
+      assert %{
+               "id" => 5,
+               "result" => %{"isError" => false, "content" => [%{"text" => "# Extending Helyx"}]}
+             } =
+               Enum.at(replies, 4)
+
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 5)
+    end
   end
 
   describe "end-to-end escript" do
@@ -535,8 +709,6 @@ defmodule HelyxCLITest do
       db_exists = File.regular?(Path.join(#{inspect(data_dir)}, "helyx.db"))
       srv_exists = File.regular?(Path.join(#{inspect(data_dir)}, "server.json"))
       psup_status = Helyx.ProductSupervisor.status(Fieldnotes.ProductSupervisor)
-      :ok = Application.stop(:fieldnotes)
-      still_running = Fieldnotes.Server.running?(#{inspect(data_dir)})
       IO.puts(JSON.encode!(%{
         app: manifest["app"],
         guide_ok: String.contains?(guide_text, "Helyx.Tool"),
@@ -546,31 +718,127 @@ defmodule HelyxCLITest do
         port: port,
         db_exists: db_exists,
         srv_exists: srv_exists,
-        still_running: still_running,
         mode: Atom.to_string(psup_status.mode),
         running: psup_status.running
       }))
+      stop_flag = Path.join(#{inspect(data_dir)}, "stop.flag")
+      wait_stop = fn f ->
+        if File.exists?(stop_flag), do: :ok, else: (Process.sleep(50); f.(f))
+      end
+      wait_stop.(wait_stop)
+      :ok = Application.stop(:fieldnotes)
+      still_running = Fieldnotes.Server.running?(#{inspect(data_dir)})
+      IO.puts(JSON.encode!(%{still_running: still_running}))
       """
 
-      {eval_out, eval_status} =
-        System.cmd(bin, ["eval", eval_script],
+      rel_port =
+        Port.open({:spawn_executable, bin}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          args: ["eval", eval_script],
           cd: dir,
-          env: [{"HELYX_DATA_DIR", data_dir}, {"HELYX_MODEL", "fake/echo"}],
+          env: [
+            {~c"HELYX_DATA_DIR", String.to_charlist(data_dir)},
+            {~c"HELYX_MODEL", ~c"fake/echo"}
+          ]
+        ])
+
+      wait_for_file(Path.join(data_dir, "server.json"), 15_000)
+
+      # Exercise the real compiled `helyx` escript (`status`, `mcp`, `safe-mode`) against the live release.
+      {cli_st_out, 0} =
+        System.cmd(escript_path, ["status", "--data-dir", data_dir, "--json"],
+          stderr_to_stdout: false
+        )
+
+      cli_st = JSON.decode!(String.trim(cli_st_out))
+      assert cli_st["app"] == "fieldnotes"
+      assert cli_st["mode"] == "full"
+      assert cli_st["can_reload"] == false
+
+      mcp_in =
+        Enum.join(
+          [
+            JSON.encode!(%{
+              "jsonrpc" => "2.0",
+              "id" => 1,
+              "method" => "initialize",
+              "params" => %{"protocolVersion" => "2025-06-18"}
+            }),
+            JSON.encode!(%{
+              "jsonrpc" => "2.0",
+              "id" => 2,
+              "method" => "tools/call",
+              "params" => %{"name" => "helyx_guide", "arguments" => %{"topic" => "extend"}}
+            }),
+            JSON.encode!(%{
+              "jsonrpc" => "2.0",
+              "id" => 3,
+              "method" => "tools/call",
+              "params" => %{
+                "name" => "helyx_safe_mode",
+                "arguments" => %{"action" => "enter"}
+              }
+            })
+          ],
+          "\n"
+        ) <> "\n"
+
+      {mcp_out, 0} =
+        System.cmd(
+          "sh",
+          ["-c", ~s(printf '%s' "$MCP_IN" | "$0" mcp --data-dir "$1"), escript_path, data_dir],
+          env: [{"MCP_IN", mcp_in}],
+          stderr_to_stdout: false
+        )
+
+      mcp_replies = mcp_out |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      assert length(mcp_replies) == 3
+
+      assert %{
+               "id" => 2,
+               "result" => %{"isError" => false, "content" => [%{"text" => guide_body}]}
+             } = Enum.at(mcp_replies, 1)
+
+      assert guide_body =~ "Helyx.Tool"
+
+      assert %{"id" => 3, "result" => %{"isError" => false}} = Enum.at(mcp_replies, 2)
+
+      {safe_st_out, 0} =
+        System.cmd(escript_path, ["status", "--data-dir", data_dir, "--json"],
+          stderr_to_stdout: false
+        )
+
+      assert %{"mode" => "safe"} = JSON.decode!(String.trim(safe_st_out))
+
+      {_, 0} =
+        System.cmd(escript_path, ["safe-mode", "exit", "--data-dir", data_dir],
           stderr_to_stdout: true
         )
+
+      {full_st_out, 0} =
+        System.cmd(escript_path, ["status", "--data-dir", data_dir, "--json"],
+          stderr_to_stdout: false
+        )
+
+      assert %{"mode" => "full"} = JSON.decode!(String.trim(full_st_out))
+
+      # Signal clean stop and collect release output.
+      File.write!(Path.join(data_dir, "stop.flag"), "stop")
+      {eval_out, eval_status} = collect_port(rel_port, "", 15_000)
 
       assert eval_status == 0, eval_out
       # The original deleted build tree must NEVER be recreated.
       refute File.exists?(product_dir)
 
-      json_line =
+      json_lines =
         eval_out
         |> String.split("\n", trim: true)
-        |> Enum.reverse()
-        |> Enum.find(&String.starts_with?(&1, "{"))
+        |> Enum.filter(&String.starts_with?(&1, "{"))
+        |> Enum.map(&JSON.decode!/1)
 
-      assert is_binary(json_line), eval_out
-      decoded = JSON.decode!(json_line)
+      assert [decoded, %{"still_running" => false}] = json_lines
       assert decoded["app"] == "fieldnotes"
       assert decoded["guide_ok"] == true
       assert decoded["can_reload"] == false
@@ -579,10 +847,23 @@ defmodule HelyxCLITest do
       assert decoded["port"] > 0
       assert decoded["db_exists"] == true
       assert decoded["srv_exists"] == true
-      assert decoded["still_running"] == false
       assert decoded["mode"] == "full"
       assert decoded["running"] == true
       refute File.exists?(Path.join(data_dir, "server.json"))
+    end
+  end
+
+  defp collect_port(port, acc, timeout_ms) do
+    receive do
+      {^port, {:data, chunk}} ->
+        collect_port(port, acc <> chunk, timeout_ms)
+
+      {^port, {:exit_status, status}} ->
+        {acc, status}
+    after
+      timeout_ms ->
+        Port.close(port)
+        flunk("timed out waiting for relocated release to stop; output:\n#{acc}")
     end
   end
 
@@ -631,18 +912,22 @@ defmodule HelyxCLITest do
 
     code_cli = Keyword.get(opts, :code_cli)
     run_cmd = Keyword.get(opts, :run_cmd, fn _exe, _argv -> 0 end)
+    extra = Keyword.take(opts, [:http_post, :products_root, :cwd])
 
     status =
-      CLI.run(argv,
-        write: fn line -> Agent.update(out, &[line | &1]) end,
-        write_err: fn line -> Agent.update(err, &[line | &1]) end,
-        get_env: fn
-          "HELYX_CODE_CLI" -> code_cli
-          _ -> nil
-        end,
-        find_executable: fn _ -> nil end,
-        file_regular?: fn path -> path == code_cli end,
-        run_cmd: run_cmd
+      CLI.run(
+        argv,
+        [
+          write: fn line -> Agent.update(out, &[line | &1]) end,
+          write_err: fn line -> Agent.update(err, &[line | &1]) end,
+          get_env: fn
+            "HELYX_CODE_CLI" -> code_cli
+            _ -> nil
+          end,
+          find_executable: fn _ -> nil end,
+          file_regular?: fn path -> path == code_cli end,
+          run_cmd: run_cmd
+        ] ++ extra
       )
 
     out_str = out |> Agent.get(&Enum.reverse/1) |> Enum.join("\n")

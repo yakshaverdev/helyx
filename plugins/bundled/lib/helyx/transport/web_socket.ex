@@ -71,6 +71,7 @@ defmodule Helyx.Transport.WebSocket do
 
   @max_connections Helyx.Transport.WebSocket.Bounds.get("connections")
   @max_mcp_requests 64
+  @max_control_requests 16
   @max_webhooks 16
   @max_payload 1_048_576
 
@@ -88,7 +89,7 @@ defmodule Helyx.Transport.WebSocket do
   connection that gets HTTP 503 when full.
   """
   @spec tcp_connections() :: pos_integer()
-  def tcp_connections, do: @max_connections + @max_mcp_requests + 1
+  def tcp_connections, do: @max_connections + @max_mcp_requests + @max_control_requests + 1
 
   @doc "The protocol number of the server."
   @spec protocol() :: pos_integer()
@@ -124,13 +125,18 @@ defmodule Helyx.Transport.WebSocket do
     tls = Keyword.get(opts, :tls)
     hub = Keyword.get(opts, :pairing)
 
+    core = Keyword.fetch!(opts, :core)
+
     with :ok <- if(Keyword.has_key?(opts, :coding), do: {:error, :invalid_options}, else: :ok),
          :ok <- options(token, origins, authority, ip),
          :ok <- public_options(public, tls, hub),
          {:ok, mobile} <- mobile_option(Keyword.get(opts, :mobile_bundle)),
          {:ok, extensions} <-
            __MODULE__.Extension.index(
-             with_mobile_extension(Keyword.get(opts, :extensions, []), mobile)
+             opts
+             |> Keyword.get(:extensions, [])
+             |> with_mobile_extension(mobile)
+             |> with_product_control_extension(core)
            ) do
       # Wrap hashed key in a closure so `inspect/1` and logs never leak it.
       key = token && :crypto.hash(:sha256, token)
@@ -138,7 +144,7 @@ defmodule Helyx.Transport.WebSocket do
       if tls, do: {:ok, _apps} = Application.ensure_all_started(:ssl)
 
       config = %{
-        core: Keyword.fetch!(opts, :core),
+        core: core,
         key: key && fn -> key end,
         origins: origins,
         authority: authority,
@@ -201,7 +207,8 @@ defmodule Helyx.Transport.WebSocket do
       loopback: @max_connections,
       public: @max_connections,
       webhook: @max_webhooks,
-      mcp: @max_mcp_requests
+      mcp: @max_mcp_requests,
+      control: @max_control_requests
     }
 
     started =
@@ -441,6 +448,25 @@ defmodule Helyx.Transport.WebSocket do
 
   defp with_mobile_extension(extensions, _mobile), do: extensions
 
+  defp with_product_control_extension(extensions, core) when is_list(extensions) do
+    if Helyx.ProductControl.configured?(core) and
+         not has_extension?(extensions, Helyx.ProductControl.Extension) do
+      extensions ++ [Helyx.ProductControl.Extension]
+    else
+      extensions
+    end
+  end
+
+  defp with_product_control_extension(extensions, _core), do: extensions
+
+  defp has_extension?(extensions, target) do
+    Enum.any?(extensions, fn
+      ^target -> true
+      {^target, _opts} -> true
+      _ -> false
+    end)
+  end
+
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
   defp loopback?(_ip), do: false
@@ -452,9 +478,9 @@ defmodule Helyx.Transport.WebSocket do
   def call(%Plug.Conn{path_info: ["ota", "manifest"]} = conn, config), do: mobile(conn, config)
   def call(%Plug.Conn{path_info: ["mobile" | _]} = conn, config), do: mobile(conn, config)
 
-  # Public listener never serves webhooks or `/mcp`.
+  # Public listener never serves webhooks, `/mcp`, or `/control`.
   def call(conn, %{listener: :public} = config) do
-    if webhook_path?(conn) or conn.path_info == ["mcp"] do
+    if webhook_path?(conn) or conn.path_info in [["mcp"], ["control"]] do
       conn |> Plug.Conn.send_resp(404, "") |> Plug.Conn.halt()
     else
       websocket(conn, config)
@@ -462,6 +488,7 @@ defmodule Helyx.Transport.WebSocket do
   end
 
   def call(%Plug.Conn{path_info: ["mcp"]} = conn, config), do: mcp(conn, config)
+  def call(%Plug.Conn{path_info: ["control"]} = conn, config), do: control(conn, config)
 
   def call(conn, config) do
     if webhook_path?(conn) do
@@ -486,6 +513,20 @@ defmodule Helyx.Transport.WebSocket do
           Helyx.MCPServer.call(conn, config.core)
         after
           Helyx.Transport.WebSocket.Gate.leave(config.gate, :mcp)
+        end
+    end
+  end
+
+  defp control(conn, config) do
+    case Helyx.Transport.WebSocket.Gate.enter(config.gate, :control) do
+      :full ->
+        conn |> Plug.Conn.send_resp(503, "") |> Plug.Conn.halt()
+
+      :ok ->
+        try do
+          Helyx.ProductControl.Plug.call(conn, config)
+        after
+          Helyx.Transport.WebSocket.Gate.leave(config.gate, :control)
         end
     end
   end
