@@ -6,6 +6,10 @@ defmodule HelyxCLI.Catalog do
 
   @generator_version Mix.Project.config()[:version] || "0.1.0"
   @framework_requirement "~> 0.1.0"
+  @github_repo "yakshaverdev/helyx"
+  @default_branch "master"
+  @erlang_version "28.5.0.6"
+  @elixir_version "1.20.5-otp-28"
 
   @supported_platforms ~w(server desktop mobile)
   @platform_aliases %{
@@ -144,6 +148,22 @@ defmodule HelyxCLI.Catalog do
   @doc "Default Hex requirement written for `:helyx` and `:helyx_plugins`."
   @spec framework_requirement() :: String.t()
   def framework_requirement, do: @framework_requirement
+
+  @doc "Default GitHub repository (`owner/repo`) used for framework dependencies."
+  @spec github_repo() :: String.t()
+  def github_repo, do: @github_repo
+
+  @doc "Default Git branch used when no `--helyx-ref` or `--helyx-path` is specified."
+  @spec default_branch() :: String.t()
+  def default_branch, do: @default_branch
+
+  @doc "Pinned Erlang/OTP version written to generated `.tool-versions`."
+  @spec erlang_version() :: String.t()
+  def erlang_version, do: @erlang_version
+
+  @doc "Pinned Elixir version written to generated `.tool-versions`."
+  @spec elixir_version() :: String.t()
+  def elixir_version, do: @elixir_version
 
   @doc "Canonical platform names supported by `helyx new`."
   @spec supported_platforms() :: [String.t()]

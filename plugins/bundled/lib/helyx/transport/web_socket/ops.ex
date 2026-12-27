@@ -466,6 +466,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  @doc false
+  def cast_params(core, spec, params) when is_map(spec) and is_map(params) do
+    typed(core, spec, params)
+  end
+
+  def cast_params(_core, _spec, _params), do: :bad_params
+
   defp typed(core, spec, params) do
     if Enum.all?(spec, fn {key, {need, _}} -> need == :optional or Map.has_key?(params, key) end) and
          Enum.all?(Map.keys(params), &Map.has_key?(spec, &1)) do

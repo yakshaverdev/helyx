@@ -9,6 +9,7 @@ defmodule Helyx.ProductControl do
   """
 
   alias Helyx.ProductSupervisor
+  alias Helyx.Transport.WebSocket.{Ops, ProductExtensions}
 
   @guide_files %{
     "extend" => "extend.md",
@@ -130,7 +131,50 @@ defmodule Helyx.ProductControl do
     end
   end
 
-  @doc ~s|Dispatches a structured control request map ("action", optional "topic").|
+  @doc "Lists live product-owned `wire_extensions` operations and parameter schemas."
+  @spec ops(Helyx.Core.name() | nil) :: {:ok, map()} | {:error, String.t()}
+  def ops(core) do
+    with {:ok, _sup, _cfg} <- supervisor_and_config(core) do
+      {:ok, %{"ops" => list_product_ops(core)}}
+    end
+  end
+
+  defp list_product_ops(core) do
+    case ProductExtensions.get(core) do
+      {_gen, %{ops: op_map}} ->
+        op_map
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.map(&format_op_entry/1)
+
+      nil ->
+        []
+    end
+  end
+
+  defp format_op_entry({name, spec}) do
+    %{
+      "name" => name,
+      "access" => Atom.to_string(spec.access),
+      "params" => format_param_specs(spec.params)
+    }
+  end
+
+  @doc "Invokes a live product-owned `wire_extensions` operation with validated parameters."
+  @spec invoke(Helyx.Core.name() | nil, String.t(), map()) ::
+          {:ok, map()} | {:error, :bad_params | :failed, String.t()}
+  def invoke(core, op, params) when is_binary(op) and is_map(params) do
+    with {:ok, _sup, _cfg} <- wrap_failed_check(supervisor_and_config(core)),
+         {:ok, gen, spec} <- fetch_product_op(core, op),
+         {:ok, values} <- cast_product_params(core, spec.params, params) do
+      run_product_op(core, gen, op, spec, values)
+    end
+  end
+
+  def invoke(_core, _op, _params) do
+    {:error, :bad_params, ~s|expected "op" string and optional "params" object|}
+  end
+
+  @doc ~s|Dispatches a structured control request map ("action", optional "topic"/"op"/"params").|
   @spec dispatch(Helyx.Core.name() | nil, map()) ::
           {:ok, map()} | {:error, :bad_params | :failed, String.t()}
   def dispatch(_core, %{"action" => "guide"} = params) do
@@ -146,16 +190,103 @@ defmodule Helyx.ProductControl do
   def dispatch(core, %{"action" => "reload"}), do: wrap_failed(reload(core))
   def dispatch(core, %{"action" => "enter_safe_mode"}), do: wrap_failed(enter_safe_mode(core))
   def dispatch(core, %{"action" => "restart_full"}), do: wrap_failed(restart_full(core))
+  def dispatch(core, %{"action" => "ops"}), do: wrap_failed(ops(core))
+
+  def dispatch(core, %{"action" => "invoke"} = req) do
+    op = Map.get(req, "op")
+    op_params = Map.get(req, "params", %{})
+    invoke(core, op, op_params)
+  end
 
   def dispatch(_core, %{"action" => action}) do
     {:error, :bad_params,
-     "unknown action #{inspect(action)}; expected one of: status, guide, reload, enter_safe_mode, restart_full"}
+     "unknown action #{inspect(action)}; expected one of: status, guide, reload, enter_safe_mode, restart_full, ops, invoke"}
   end
 
   def dispatch(_core, _params), do: {:error, :bad_params, ~s|missing required "action"|}
 
   defp wrap_failed({:ok, result}), do: {:ok, result}
   defp wrap_failed({:error, reason}), do: {:error, :failed, reason}
+
+  defp wrap_failed_check({:ok, _, _} = ok), do: ok
+  defp wrap_failed_check({:error, reason}), do: {:error, :failed, reason}
+
+  defp fetch_product_op(core, op) do
+    with {gen, %{ops: op_map}} <- ProductExtensions.get(core),
+         {:ok, spec} <- Map.fetch(op_map, op) do
+      {:ok, gen, spec}
+    else
+      _ -> {:error, :bad_params, "unknown product operation #{inspect(op)}"}
+    end
+  end
+
+  defp cast_product_params(core, spec_params, params) do
+    case Ops.cast_params(core, spec_params, params) do
+      {:ok, values} -> {:ok, values}
+      :bad_params -> {:error, :bad_params, "invalid parameters for product operation"}
+    end
+  end
+
+  defp run_product_op(core, gen, op, spec, values) do
+    parent = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result =
+          if ProductExtensions.current?(core, gen) do
+            spec.module.run(op, values, %{core: core}, spec.opts)
+          else
+            {:error, "unavailable", "product reloaded or entered safe mode"}
+          end
+
+        send(parent, {:product_op_result, self(), result})
+      end)
+
+    receive do
+      {:product_op_result, ^pid, result} ->
+        Process.demonitor(ref, [:flush])
+        normalize_op_result(result)
+
+      {:DOWN, ^ref, :process, ^pid, _reason} ->
+        receive do
+          {:product_op_result, ^pid, result} -> normalize_op_result(result)
+        after
+          0 -> {:error, :failed, "product operation #{op} crashed"}
+        end
+    after
+      spec.deadline ->
+        Process.exit(pid, :kill)
+        Process.demonitor(ref, [:flush])
+        {:error, :failed, "product operation #{op} timed out"}
+    end
+  end
+
+  defp normalize_op_result(:ok), do: {:ok, %{}}
+
+  defp normalize_op_result({:ok, map}) when is_map(map) do
+    _ = JSON.encode!(map)
+    {:ok, map}
+  rescue
+    _ -> {:error, :failed, "product operation returned non-JSON result"}
+  end
+
+  defp normalize_op_result(:bad_params), do: {:error, :bad_params, "invalid parameters"}
+
+  defp normalize_op_result({:error, _code, text}) when is_binary(text),
+    do: {:error, :failed, text}
+
+  defp normalize_op_result({:error, code}) when is_atom(code),
+    do: {:error, :failed, Atom.to_string(code)}
+
+  defp normalize_op_result(_other),
+    do: {:error, :failed, "product operation returned invalid result"}
+
+  defp format_param_specs(params) do
+    Map.new(params, fn {name, {need, kind}} ->
+      type = if is_atom(kind), do: Atom.to_string(kind), else: "custom"
+      {name, %{"required" => need == :required, "type" => type}}
+    end)
+  end
 
   defp supervisor_and_config(core) do
     env = Helyx.PluginConfig.get(core, :product_tool)

@@ -1405,6 +1405,32 @@ defmodule Helyx.ProductSupervisorTest do
       assert {:ok, %{status: 200, body: %{"ok" => true, "result" => %{"app" => "fieldnotes"}}}} =
                Req.post(url, body: body, headers: auth_headers, retry: false)
 
+      # /control discovers live product wire_extensions ops and invokes them with param validation.
+      assert {:ok, %{status: 200, body: %{"ok" => true, "result" => %{"ops" => ops_list}}}} =
+               Req.post(url,
+                 body: JSON.encode!(%{"action" => "ops"}),
+                 headers: auth_headers,
+                 retry: false
+               )
+
+      assert Enum.any?(ops_list, &(&1["name"] == "items.list"))
+
+      assert {:ok, %{status: 200, body: %{"ok" => true, "result" => %{"items" => ["a", "b"]}}}} =
+               Req.post(url,
+                 body:
+                   JSON.encode!(%{"action" => "invoke", "op" => "items.list", "params" => %{}}),
+                 headers: auth_headers,
+                 retry: false
+               )
+
+      assert {:ok, %{status: 400, body: %{"ok" => false}}} =
+               Req.post(url,
+                 body:
+                   JSON.encode!(%{"action" => "invoke", "op" => "items.nope", "params" => %{}}),
+                 headers: auth_headers,
+                 retry: false
+               )
+
       # Browser Origin header -> 403 even with valid proof
       assert {:ok, %{status: 403}} =
                Req.post(url,
