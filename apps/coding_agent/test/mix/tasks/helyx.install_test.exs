@@ -101,8 +101,15 @@ defmodule Mix.Tasks.Helyx.InstallTest do
       {out, 0} = System.cmd(standalone, ["new", "crm"], env: [{"MIX_HOME", mix_home}])
       assert out == "escript:new crm\n"
 
-      # Re-running `mix helyx.install` once escript exists removes the shadowing shim.
-      upgrade_out = install(context, "0.1.0+cde3456", mix_home: mix_home)
+      # When MIX_HOME/escripts is NOT on PATH, `mix helyx.install` keeps the compat shim
+      # so `helyx` never disappears from PATH.
+      install(context, "0.1.0+cde3456", path_env: bin_dir)
+      assert File.regular?(standalone)
+
+      # Once MIX_HOME/escripts IS on PATH, re-running `mix helyx.install` removes the shadowing shim.
+      upgrade_out =
+        install(context, "0.1.0+def4567", path_env: "#{bin_dir}:#{Path.dirname(escript_bin)}")
+
       assert upgrade_out =~ "helyx is provided by #{escript_bin}"
       refute File.exists?(standalone)
       assert File.regular?(Path.join(bin_dir, "helyx-code-cli"))

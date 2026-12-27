@@ -6,13 +6,51 @@ defmodule HelyxCLI.CodeBridge do
   Preserves existing Code invocations (`helyx code`, `helyx --app code`,
   `serve`, `pair`, `-p`, `--list`, `--new`, directory arguments, and bare
   `helyx` when Code is installed) while preserving stdin/EOF, TTY descriptors,
-  exit status, and POSIX signals, and showing a clear install hint when only
-  `helyx_cli` is installed.
+  exit status, and POSIX signals (SIGTERM, SIGHUP, SIGINT/Ctrl-C), and showing
+  a clear install hint when only `helyx_cli` is installed.
   """
 
   @code_bin "helyx-code-cli"
   @code_commands MapSet.new(~w(code serve pair mobile))
   @code_flags MapSet.new(~w(--app -p --print --list --all --new --resume --session --model))
+
+  # Pure POSIX sh supervisor wrapper:
+  # - Preserves fd 0 (piped stdin/EOF or TTY) across background launch via fd 3.
+  # - Forwards TERM/HUP/INT to the child and waits for its exact exit status.
+  # - Watches the parent BEAM PID so Ctrl-C / SIGINT / SIGKILL killing the escript
+  #   always stops the child instead of leaving an orphan.
+  @wrapper_script ~S"""
+  ppid="$1"
+  shift
+  exec 3<&0
+  "$@" <&3 3<&- &
+  child=$!
+  exec 3<&-
+  trapped=0
+  trap 'trapped=1; kill -TERM "$child" 2>/dev/null' TERM
+  trap 'trapped=1; kill -HUP "$child" 2>/dev/null' HUP
+  trap 'trapped=1; kill -INT "$child" 2>/dev/null' INT
+  (
+    while kill -0 "$ppid" 2>/dev/null; do
+      sleep 0.1
+    done
+    kill -INT "$child" 2>/dev/null
+    sleep 0.2
+    kill -TERM "$child" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  watcher=$!
+  while :; do
+    trapped=0
+    wait "$child"
+    status=$?
+    if [ "$trapped" -eq 1 ]; then
+      continue
+    fi
+    break
+  done
+  kill "$watcher" 2>/dev/null
+  exit "$status"
+  """
 
   @doc "Locates the `helyx-code-cli` executable if Helyx Code is installed."
   @spec find_code_cli(keyword()) :: Path.t() | nil
@@ -107,7 +145,9 @@ defmodule HelyxCLI.CodeBridge do
 
   @doc """
   Delegates `argv` to `helyx-code-cli`, inheriting stdin/stdout/stderr/TTY directly
-  via `:nouse_stdio` and forwarding POSIX termination signals to the child process.
+  via `:nouse_stdio`, swapping `:erl_signal_handler` so SIGTERM/SIGHUP wait for the
+  child's real exit status, and tying child lifetime to the escript PID so SIGINT /
+  Ctrl-C never leaves an orphan process.
   """
   @spec delegate(Path.t(), [String.t()], keyword()) :: non_neg_integer()
   def delegate(executable, argv, opts \\ []) do
@@ -141,16 +181,18 @@ defmodule HelyxCLI.CodeBridge do
   defp command_label(_), do: "That command"
 
   defp default_run_cmd(executable, argv) do
-    port = Port.open({:spawn_executable, executable}, [:nouse_stdio, :exit_status, args: argv])
+    sh = System.find_executable("sh") || "/bin/sh"
+    args = ["-c", @wrapper_script, "helyx-bridge", System.pid(), executable | argv]
+    port = Port.open({:spawn_executable, sh}, [:nouse_stdio, :exit_status, args: args])
     os_pid = port_os_pid(port)
-    handler_id = install_signal_forwarder(os_pid)
+    forwarder = install_signal_forwarder(os_pid)
 
     try do
       receive do
         {^port, {:exit_status, status}} -> status
       end
     after
-      remove_signal_forwarder(handler_id)
+      remove_signal_forwarder(forwarder)
     end
   end
 
@@ -166,7 +208,7 @@ defmodule HelyxCLI.CodeBridge do
   defp install_signal_forwarder(os_pid) do
     handler_id = {HelyxCLI.SignalForwarder, make_ref()}
 
-    Enum.each([:sigterm, :sighup, :sigint], fn sig ->
+    Enum.each([:sigterm, :sighup], fn sig ->
       try do
         :os.set_signal(sig, :handle)
       catch
@@ -174,9 +216,21 @@ defmodule HelyxCLI.CodeBridge do
       end
     end)
 
-    case :gen_event.add_handler(:erl_signal_server, handler_id, os_pid) do
-      :ok -> handler_id
-      _ -> nil
+    # Swap out default :erl_signal_handler so SIGTERM/SIGHUP do not trigger
+    # immediate init:stop() before the child finishes shutting down.
+    case :gen_event.swap_handler(
+           :erl_signal_server,
+           {:erl_signal_handler, :swap},
+           {handler_id, os_pid}
+         ) do
+      :ok ->
+        {:swapped, handler_id}
+
+      _ ->
+        case :gen_event.add_handler(:erl_signal_server, handler_id, os_pid) do
+          :ok -> {:added, handler_id}
+          _ -> nil
+        end
     end
   catch
     _, _ -> nil
@@ -184,7 +238,13 @@ defmodule HelyxCLI.CodeBridge do
 
   defp remove_signal_forwarder(nil), do: :ok
 
-  defp remove_signal_forwarder(handler_id) do
+  defp remove_signal_forwarder({:swapped, handler_id}) do
+    :gen_event.swap_handler(:erl_signal_server, {handler_id, :done}, {:erl_signal_handler, []})
+  catch
+    _, _ -> :ok
+  end
+
+  defp remove_signal_forwarder({:added, handler_id}) do
     :gen_event.delete_handler(:erl_signal_server, handler_id, :done)
   catch
     _, _ -> :ok
@@ -196,17 +256,12 @@ defmodule HelyxCLI.SignalForwarder do
   @behaviour :gen_event
 
   @impl true
+  def init({os_pid, _prev}), do: {:ok, os_pid}
   def init(os_pid), do: {:ok, os_pid}
 
   @impl true
-  def handle_event(signal, os_pid) when signal in [:sigterm, :sighup, :sigint] do
-    flag =
-      case signal do
-        :sigterm -> "-TERM"
-        :sighup -> "-HUP"
-        :sigint -> "-INT"
-      end
-
+  def handle_event(signal, os_pid) when signal in [:sigterm, :sighup] do
+    flag = if signal == :sigterm, do: "-TERM", else: "-HUP"
     _ = System.cmd("kill", [flag, Integer.to_string(os_pid)], stderr_to_stdout: true)
     {:ok, os_pid}
   end

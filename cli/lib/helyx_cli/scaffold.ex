@@ -13,6 +13,7 @@ defmodule HelyxCLI.Scaffold do
   alias HelyxCLI.Catalog
 
   @reserved_names MapSet.new(~w(
+    nil true false and or not in fn do end when after else catch rescue hex
     helyx helyx_plugins helyx_cli coding_agent
     elixir erlang kernel stdlib logger mix ex_unit eex iex crypto ssl public_key inets
     plug plug_crypto req bandit exqlite jason finch telemetry mint hpax
@@ -218,7 +219,16 @@ defmodule HelyxCLI.Scaffold do
         []
       end
 
-    base ++ desktop ++ mobile
+    (base ++ desktop ++ mobile)
+    |> Enum.map(fn {rel, content} -> {rel, maybe_format_elixir(rel, content)} end)
+  end
+
+  defp maybe_format_elixir(rel, content) do
+    if Path.extname(rel) in [".ex", ".exs"] do
+      content |> Code.format_string!() |> IO.iodata_to_binary() |> Kernel.<>("\n")
+    else
+      content
+    end
   end
 
   defp render_mix_exs(spec) do
@@ -510,10 +520,12 @@ defmodule HelyxCLI.Scaffold do
       end
 
       defp do_start_product_tree(data_dir, opts) do
-
         core_name = Keyword.get(opts, :core_name, #{spec.module}.Core)
         hub_name = Keyword.get(opts, :hub_name, #{spec.module}.Hub)
-        product_sup_name = Keyword.get(opts, :product_supervisor_name, #{spec.module}.ProductSupervisor)
+
+        product_sup_name =
+          Keyword.get(opts, :product_supervisor_name, #{spec.module}.ProductSupervisor)
+
         server_name = Keyword.get(opts, :server_name, #{spec.module}.Server)
         sup_name = Keyword.get(opts, :supervisor_name, #{spec.module}.Supervisor)
         model = Keyword.get(opts, :model, "fake/echo")
@@ -561,7 +573,13 @@ defmodule HelyxCLI.Scaffold do
           {Helyx.ProductSupervisor, product_sup_opts}
         ]
 
-        Supervisor.start_link(children, strategy: :rest_for_one, name: sup_name)
+        case Supervisor.start_link(children, strategy: :rest_for_one, name: sup_name) do
+          {:error, {:shutdown, {:failed_to_start_child, _child, :already_running}}} ->
+            {:error, :already_running}
+
+          other ->
+            other
+        end
       end
 
       defp make_token do
@@ -593,11 +611,26 @@ defmodule HelyxCLI.Scaffold do
       @spec port(GenServer.server()) :: :inet.port_number()
       def port(server \\\\ __MODULE__), do: GenServer.call(server, :port)
 
-      @doc "Returns true when another live server currently holds `server.lock` in `data_dir`."
+      @doc "Returns true when another live server currently holds the exclusive lock in `data_dir`."
       @spec running?(Path.t()) :: boolean()
       def running?(data_dir) do
-        lock_file = Path.join(data_dir, "server.lock")
-        File.regular?(lock_file) and not stale_lock?(lock_file)
+        lock_db = Path.join(data_dir, "server.lock.db")
+
+        if File.regular?(lock_db) do
+          case acquire_lock(lock_db) do
+            {:ok, conn} ->
+              release_lock(conn)
+              false
+
+            {:error, :already_running} ->
+              true
+
+            {:error, _} ->
+              false
+          end
+        else
+          false
+        end
       end
 
       @impl true
@@ -609,35 +642,13 @@ defmodule HelyxCLI.Scaffold do
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
         token = Keyword.fetch!(opts, :token)
-        lock_file = Path.join(data_dir, "server.lock")
+        lock_db = Path.join(data_dir, "server.lock.db")
         server_file = Path.join(data_dir, "server.json")
-        nonce = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
 
-        with :ok <- acquire_lock(lock_file, nonce),
-             authority <- Helyx.Hub.authority(hub),
-             {:ok, transport} <- WebSocket.start_link(core: core, ip: ip, port: port, authority: authority) do
-          bound_port = WebSocket.port(transport)
+        case acquire_lock(lock_db) do
+          {:ok, lock_conn} ->
+            start_listener(core, hub, ip, port, token, server_file, lock_conn)
 
-          case write_server_file(server_file, ip, bound_port, token) do
-            :ok ->
-              Logger.info("#{spec.app}: serving on ws://\#{:inet.ntoa(ip)}:\#{bound_port}")
-
-              {:ok,
-               %{
-                 transport: transport,
-                 port: bound_port,
-                 server_file: server_file,
-                 lock_file: lock_file,
-                 nonce: nonce,
-                 token: token
-               }}
-
-            {:error, reason} ->
-              Supervisor.stop(transport)
-              release_lock(lock_file, nonce)
-              {:stop, reason}
-          end
-        else
           {:error, reason} ->
             {:stop, reason}
         end
@@ -658,7 +669,7 @@ defmodule HelyxCLI.Scaffold do
       @impl true
       def terminate(_reason, state) do
         remove_owned_server_file(state.server_file, state.token)
-        release_lock(state.lock_file, state.nonce)
+        release_lock(state.lock_conn)
 
         if is_pid(state.transport) and Process.alive?(state.transport) do
           try do
@@ -671,80 +682,75 @@ defmodule HelyxCLI.Scaffold do
         :ok
       end
 
-      defp acquire_lock(path, nonce) do
-        content = "\#{System.pid()} \#{nonce}\\n"
+      defp start_listener(core, hub, ip, port, token, server_file, lock_conn) do
+        authority = Helyx.Hub.authority(hub)
 
-        case write_exclusive(path, content) do
-          :ok ->
-            :ok
+        case WebSocket.start_link(core: core, ip: ip, port: port, authority: authority) do
+          {:ok, transport} ->
+            bound_port = WebSocket.port(transport)
 
-          {:error, :eexist} ->
-            if stale_lock?(path) do
-              _ = File.rm(path)
-              write_exclusive(path, content)
-            else
-              {:error, :already_running}
+            case write_server_file(server_file, ip, bound_port, token) do
+              :ok ->
+                Logger.info("#{spec.app}: serving on ws://\#{:inet.ntoa(ip)}:\#{bound_port}")
+
+                {:ok,
+                 %{
+                   transport: transport,
+                   port: bound_port,
+                   server_file: server_file,
+                   lock_conn: lock_conn,
+                   token: token
+                 }}
+
+              {:error, reason} ->
+                Supervisor.stop(transport)
+                release_lock(lock_conn)
+                {:stop, reason}
             end
 
           {:error, reason} ->
-            {:error, reason}
+            release_lock(lock_conn)
+            {:stop, reason}
         end
       end
 
-      defp write_exclusive(path, content) do
-        case :file.open(path, [:write, :exclusive, :raw]) do
-          {:ok, fd} ->
-            res = :file.write(fd, content)
-            :ok = :file.close(fd)
-            _ = File.chmod(path, 0o600)
-            res
+      # Kernel-released exclusive lock via SQLite: atomic across concurrent starts,
+      # released automatically by the OS on SIGKILL/crash, and immune to PID reuse.
+      defp acquire_lock(path) do
+        case Exqlite.Sqlite3.open(path) do
+          {:ok, conn} ->
+            with :ok <- Exqlite.Sqlite3.execute(conn, "PRAGMA busy_timeout = 0"),
+                 :ok <- Exqlite.Sqlite3.execute(conn, "PRAGMA locking_mode = EXCLUSIVE"),
+                 :ok <- Exqlite.Sqlite3.execute(conn, "BEGIN EXCLUSIVE") do
+              _ = File.chmod(path, 0o600)
+              {:ok, conn}
+            else
+              {:error, reason} ->
+                _ = Exqlite.Sqlite3.close(conn)
+                {:error, classify_lock_error(reason)}
+            end
 
           {:error, reason} ->
-            {:error, reason}
+            {:error, classify_lock_error(reason)}
         end
       end
 
-      defp stale_lock?(path) do
-        case File.read(path) do
-          {:ok, raw} ->
-            case String.split(String.trim(raw)) do
-              [pid_str | _] -> not pid_alive?(pid_str)
-              _ -> true
-            end
+      defp classify_lock_error(reason) do
+        msg = String.downcase(to_string(reason))
 
-          {:error, :enoent} ->
-            true
-
-          _ ->
-            false
+        if String.contains?(msg, "locked") or String.contains?(msg, "busy") do
+          :already_running
+        else
+          reason
         end
       end
 
-      defp pid_alive?(pid_str) do
-        case Integer.parse(pid_str) do
-          {pid, ""} when pid > 0 ->
-            if pid_str == System.pid() do
-              true
-            else
-              case System.cmd("kill", ["-0", pid_str], stderr_to_stdout: true) do
-                {_, 0} -> true
-                _ -> false
-              end
-            end
+      defp release_lock(nil), do: :ok
 
-          _ ->
-            false
-        end
-      end
-
-      defp release_lock(path, nonce) do
-        case File.read(path) do
-          {:ok, raw} ->
-            if String.contains?(raw, nonce), do: _ = File.rm(path)
-
-          _ ->
-            :ok
-        end
+      defp release_lock(conn) do
+        _ = Exqlite.Sqlite3.execute(conn, "ROLLBACK")
+        _ = Exqlite.Sqlite3.close(conn)
+        :ok
       end
 
       defp remove_owned_server_file(path, token) do
@@ -897,6 +903,60 @@ defmodule HelyxCLI.Scaffold do
 
         assert File.regular?(Path.join(data_dir, "server.json"))
       end
+
+      test "releases server lock if WebSocket startup fails so retry succeeds", %{tmp_dir: dir} do
+        data_dir = Path.join(dir, "retry_data")
+        {:ok, occupied} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, reuseaddr: true])
+        {:ok, busy_port} = :inet.port(occupied)
+
+        prev_trap = Process.flag(:trap_exit, true)
+
+        try do
+          assert {:error, _} =
+                   #{spec.module}.Application.start_product_tree(
+                     data_dir: data_dir,
+                     port: busy_port,
+                     model: "fake/echo",
+                     supervisor_name:
+                       :"#{spec.app}_fail_sup_\#{System.unique_integer([:positive])}",
+                     core_name: :"#{spec.app}_fail_core_\#{System.unique_integer([:positive])}",
+                     hub_name: :"#{spec.app}_fail_hub_\#{System.unique_integer([:positive])}",
+                     server_name: :"#{spec.app}_fail_srv_\#{System.unique_integer([:positive])}",
+                     product_supervisor_name:
+                       :"#{spec.app}_fail_psup_\#{System.unique_integer([:positive])}"
+                   )
+
+          receive do
+            {:EXIT, _pid, _reason} -> :ok
+          after
+            0 -> :ok
+          end
+        after
+          Process.flag(:trap_exit, prev_trap)
+        end
+
+        :ok = :gen_tcp.close(occupied)
+        refute #{spec.module}.Server.running?(data_dir)
+
+        {:ok, sup} =
+          #{spec.module}.Application.start_product_tree(
+            data_dir: data_dir,
+            port: busy_port,
+            model: "fake/echo",
+            supervisor_name: :"#{spec.app}_ok_sup_\#{System.unique_integer([:positive])}",
+            core_name: :"#{spec.app}_ok_core_\#{System.unique_integer([:positive])}",
+            hub_name: :"#{spec.app}_ok_hub_\#{System.unique_integer([:positive])}",
+            server_name: :"#{spec.app}_ok_srv_\#{System.unique_integer([:positive])}",
+            product_supervisor_name:
+              :"#{spec.app}_ok_psup_\#{System.unique_integer([:positive])}"
+          )
+
+        on_exit(fn ->
+          if Process.alive?(sup), do: Supervisor.stop(sup, :shutdown, 5_000)
+        end)
+
+        assert #{spec.module}.Server.running?(data_dir)
+      end
     end
     """
   end
@@ -1014,7 +1074,7 @@ defmodule HelyxCLI.Scaffold do
 
     ## Configuration (runtime environment variables)
 
-    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, `server.lock`, and safe-mode state (default `#{default_data_dir}`)
+    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, `server.lock.db`, and safe-mode state (default `#{default_data_dir}`)
     - `HELYX_PORT` — WebSocket port (default `0`, OS-assigned)
     - `HELYX_MODEL` — default model ref (default `#{spec.model}`)
     - `HELYX_SOURCE_DIR` — optional source checkout path for live developer reloads and strict edit boundaries

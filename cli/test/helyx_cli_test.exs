@@ -151,10 +151,14 @@ defmodule HelyxCLITest do
       assert msg =~ "not empty"
       assert File.ls!(nonempty) == ["keep.txt"]
 
-      # Reserved, dependency, invalid, and Elixir stdlib-colliding names rejected before writing.
+      # Reserved, keyword, dependency, invalid, and Elixir stdlib-colliding names rejected before writing.
       for bad <- [
             "",
             "123app",
+            "nil",
+            "true",
+            "false",
+            "hex",
             "helyx",
             "coding_agent",
             "calendar",
@@ -316,7 +320,7 @@ defmodule HelyxCLITest do
       {ver_out, 0} = System.cmd(escript_path, ["--version"], stderr_to_stdout: true)
       assert ver_out =~ "helyx_cli #{Catalog.generator_version()}"
 
-      # 1. Verify real subprocess delegation preserves piped stdin/EOF, exit code, and SIGTERM (no orphan).
+      # 1. Verify real subprocess delegation preserves piped stdin/EOF, slow SIGTERM exit status, and SIGINT cleanup.
       stub_code = Path.join(dir, "helyx-code-cli")
 
       File.write!(stub_code, """
@@ -326,7 +330,8 @@ defmodule HelyxCLITest do
         printf 'stdin=%s arg=%s\\n' "$data" "$2"
         exit 0
       fi
-      trap 'echo got_term > "$OUT/sig"; exit 13' TERM
+      trap 'sleep 1.2; echo got_term > "$OUT/sig"; exit 13' TERM
+      trap 'echo got_int > "$OUT/sig"; exit 130' INT
       echo "$$" > "$OUT/pid"
       while :; do sleep 0.05; done
       """)
@@ -343,7 +348,8 @@ defmodule HelyxCLITest do
 
       assert pipe_out == "stdin=hello-stdin arg=prompt1\n"
 
-      sig_dir = Path.join(dir, "sig_test")
+      # Slow SIGTERM: escript must wait for child shutdown and return 13 (not 0).
+      sig_dir = Path.join(dir, "sig_term_test")
       File.mkdir_p!(sig_dir)
 
       port =
@@ -361,10 +367,32 @@ defmodule HelyxCLITest do
       child_pid = sig_dir |> Path.join("pid") |> File.read!() |> String.trim()
 
       assert {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(escript_pid)])
-      assert_receive {^port, {:exit_status, 13}}, 5_000
+      assert_receive {^port, {:exit_status, 13}}, 10_000
       assert File.read!(Path.join(sig_dir, "sig")) == "got_term\n"
       assert {_, code} = System.cmd("kill", ["-0", child_pid], stderr_to_stdout: true)
       assert code != 0
+
+      # SIGINT: killing the escript must stop the child (zero orphan).
+      int_dir = Path.join(dir, "sig_int_test")
+      File.mkdir_p!(int_dir)
+
+      int_port =
+        Port.open({:spawn_executable, escript_path}, [
+          :exit_status,
+          args: ["serve"],
+          env: [
+            {~c"HELYX_CODE_CLI", String.to_charlist(stub_code)},
+            {~c"OUT", String.to_charlist(int_dir)}
+          ]
+        ])
+
+      {:os_pid, int_escript_pid} = Port.info(int_port, :os_pid)
+      wait_for_file(Path.join(int_dir, "pid"), 5_000)
+      int_child_pid = int_dir |> Path.join("pid") |> File.read!() |> String.trim()
+
+      assert {_, 0} = System.cmd("kill", ["-INT", Integer.to_string(int_escript_pid)])
+      assert_receive {^int_port, {:exit_status, _}}, 5_000
+      wait_for_pid_exit(int_child_pid, 5_000)
 
       # 2. Generate a product enabling ALL catalog plugins to prove every plugin loads into Core.
       product_dir = Path.join(dir, "fieldnotes")
@@ -399,6 +427,14 @@ defmodule HelyxCLITest do
 
       assert deps_status == 0, deps_out
 
+      {fmt_out, fmt_status} =
+        System.cmd("mix", ["format", "--check-formatted"],
+          cd: product_dir,
+          stderr_to_stdout: true
+        )
+
+      assert fmt_status == 0, fmt_out
+
       {test_out, test_status} =
         System.cmd("mix", ["test"],
           cd: product_dir,
@@ -407,7 +443,7 @@ defmodule HelyxCLITest do
         )
 
       assert test_status == 0, test_out
-      assert test_out =~ "3 passed"
+      assert test_out =~ "4 passed"
 
       # 3. Verify generated Desktop & Mobile UI templates type-check and bundle cleanly when node_modules exist.
       desktop_dir = Path.join([repo_root, "clients", "desktop"])
@@ -490,6 +526,7 @@ defmodule HelyxCLITest do
       srv_exists = File.regular?(Path.join(#{inspect(data_dir)}, "server.json"))
       psup_status = Helyx.ProductSupervisor.status(Fieldnotes.ProductSupervisor)
       :ok = Application.stop(:fieldnotes)
+      still_running = Fieldnotes.Server.running?(#{inspect(data_dir)})
       IO.puts(JSON.encode!(%{
         app: manifest["app"],
         helyx: versions.helyx,
@@ -497,6 +534,7 @@ defmodule HelyxCLITest do
         port: port,
         db_exists: db_exists,
         srv_exists: srv_exists,
+        still_running: still_running,
         mode: Atom.to_string(psup_status.mode),
         running: psup_status.running
       }))
@@ -527,10 +565,30 @@ defmodule HelyxCLITest do
       assert decoded["port"] > 0
       assert decoded["db_exists"] == true
       assert decoded["srv_exists"] == true
+      assert decoded["still_running"] == false
       assert decoded["mode"] == "full"
       assert decoded["running"] == true
       refute File.exists?(Path.join(data_dir, "server.json"))
-      refute File.exists?(Path.join(data_dir, "server.lock"))
+    end
+  end
+
+  defp wait_for_pid_exit(pid, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_pid_exit(pid, deadline)
+  end
+
+  defp do_wait_for_pid_exit(pid, deadline) do
+    case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
+      {_, 0} ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("child process #{pid} remained alive after SIGINT")
+        else
+          Process.sleep(50)
+          do_wait_for_pid_exit(pid, deadline)
+        end
+
+      _ ->
+        :ok
     end
   end
 

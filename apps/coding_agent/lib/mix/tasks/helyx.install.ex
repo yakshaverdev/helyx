@@ -199,21 +199,12 @@ defmodule Mix.Tasks.Helyx.Install do
 
   defp find_standalone_cli(compat_path, opts) do
     expanded_compat = Path.expand(compat_path)
-
-    mix_home =
-      Keyword.get_lazy(opts, :mix_home, fn ->
-        System.get_env("MIX_HOME") || Path.expand("~/.mix")
-      end)
-
     path_env = Keyword.get_lazy(opts, :path_env, fn -> System.get_env("PATH") || "" end)
-    escript_candidate = Path.join([mix_home, "escripts", "helyx"])
 
-    path_candidates =
-      path_env
-      |> String.split(":", trim: true)
-      |> Enum.map(&Path.expand(Path.join(&1, "helyx")))
-
-    Enum.find([escript_candidate | path_candidates], fn candidate ->
+    path_env
+    |> String.split(":", trim: true)
+    |> Enum.map(&Path.expand(Path.join(&1, "helyx")))
+    |> Enum.find(fn candidate ->
       candidate != expanded_compat and File.regular?(candidate) and
         not legacy_code_file?(candidate)
     end)
