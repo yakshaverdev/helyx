@@ -808,7 +808,8 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp can_reload?(state) do
-    is_binary(state.project_dir) and not is_nil(state.app) and state.compiler != nil
+    is_binary(state.project_dir) and not is_nil(state.app) and
+      match?({:ok, _}, Reloader.resolve_compiler(state.compiler))
   end
 
   defp remove_state_file(nil), do: :ok

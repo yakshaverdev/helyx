@@ -1030,8 +1030,31 @@ defmodule Helyx.ProductSupervisorTest do
         end
       end)
 
-      assert Module.concat(ns, "Tools.FollowUps") in compiled_mods
-      assert Module.concat(ns, "Hooks.AuditTool") in compiled_mods
+      follow_ups_mod = Module.concat(ns, "Tools.FollowUps")
+      audit_hook_mod = Module.concat(ns, "Hooks.AuditTool")
+      assert follow_ups_mod in compiled_mods
+      assert audit_hook_mod in compiled_mods
+
+      # Register the compiled guide tool + hook in a real Core and execute a tool call through Session.
+      guide_core = :"guide_core_#{uid}"
+      start_supervised!({Core, name: guide_core, plugins: [Fake]}, id: :guide_core)
+      assert :ok = Core.set_product_plugins(guide_core, [follow_ups_mod, audit_hook_mod])
+
+      {:ok, g_sess} = Session.start(guide_core, model: "fake/guide_#{uid}", cwd: dir)
+      {:ok, _snap, g_ref} = Session.subscribe(g_sess)
+
+      tc_guide = %ToolCall{
+        id: "g1",
+        name: "follow_ups_list",
+        arguments: %{"status" => "open"}
+      }
+
+      :ok = Fake.script(guide_core, "guide_#{uid}", [[tc_guide], ["done"]])
+      :ok = Session.prompt(g_sess, "list follow ups")
+      [%{message: g_msg}] = of_type(collect_until(:turn_end), :tool_execution_end)
+      assert %{"status" => "open", "items" => []} = JSON.decode!(Message.text(g_msg))
+      Process.demonitor(g_ref, [:flush])
+      :ok = Sessions.stop(g_sess)
 
       # 3. ModelContext.Product renders bounded, cache-stable self-awareness in :full and :safe modes.
       manifest_path = Path.join(dir, "helyx_manifest.json")
@@ -1108,7 +1131,7 @@ defmodule Helyx.ProductSupervisorTest do
       assert safe_built.system =~ "restart_full` or `reload`"
       assert Enum.any?(safe_built.messages, &(Message.text(&1) =~ "restart_full` or `reload`"))
 
-      # Malformed manifest degrades safely to config fallback without raising.
+      # Malformed or oversized manifest degrades safely to config fallback without raising.
       File.write!(manifest_path, "{broken json")
 
       degraded =
@@ -1120,6 +1143,33 @@ defmodule Helyx.ProductSupervisorTest do
         )
 
       assert degraded.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
+
+      File.write!(manifest_path, String.duplicate("a", 20_000))
+
+      oversized =
+        ProductContext.build(ctx,
+          core: core_id,
+          cwd: dir,
+          model: model_ref,
+          session_id: "s-big-manifest"
+        )
+
+      assert oversized.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
+
+      # can_reload is false when the configured compiler is missing even with project_dir set.
+      no_mix_sup =
+        start_supervised!(
+          {ProductSupervisor,
+           name: :"sa_nomix_#{uid}",
+           core: core_id,
+           product_plugins: [],
+           project_dir: dir,
+           app: :fieldnotes,
+           compiler: Path.join(dir, "missing-mix")},
+          id: :sa_nomix_sup
+        )
+
+      assert ProductSupervisor.status(no_mix_sup).can_reload == false
 
       # Custom :base_prompt override wins over default neutral identity.
       overridden =

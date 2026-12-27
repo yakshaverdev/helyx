@@ -33,6 +33,7 @@ defmodule Helyx.ModelContext.Product do
 
   @status_timeout_ms 200
   @max_value_bytes 2_000
+  @max_manifest_bytes 16_384
   @max_name_bytes 120
   @max_intent_bytes 300
   @max_path_bytes 1_024
@@ -122,9 +123,9 @@ defmodule Helyx.ModelContext.Product do
     source_line =
       if is_binary(identity.source_dir) do
         "Source checkout: #{identity.source_dir} " <>
-          "(live Elixir reload via `product` tool; client UI changes require rebuilding clients)"
+          "(check `can_reload` via `product` `status`; client UI changes require rebuilding clients)"
       else
-        "Source checkout: unavailable (code edits and live reload are disabled in this runtime)"
+        "Source checkout: not configured (live Elixir reload via `product` `reload` is unavailable)"
       end
 
     guide_line =
@@ -203,7 +204,7 @@ defmodule Helyx.ModelContext.Product do
     path = resolve_manifest_path(cfg, app)
 
     with true <- is_binary(path),
-         {:ok, raw} <- File.read(path),
+         {:ok, raw} <- Helyx.Text.read_file(path, @max_manifest_bytes),
          {:ok, decoded} when is_map(decoded) <- decode_json_safely(raw) do
       decoded
     else

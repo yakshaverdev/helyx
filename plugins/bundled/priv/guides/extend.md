@@ -40,7 +40,12 @@ end
 
 ## 2. Add a `Helyx.Hook`
 
-Hooks observe or gate lifecycle events (`before_tool/1`, `after_tool/1`, `before_model/1`, `after_model/1`). A `before_tool/1` hook is fail-closed: raising denies the tool call.
+Hooks observe or gate lifecycle points (`before_tool/1`, `after_tool/1`, `before_settle/1`) and must export `limit/1` (or `limit/2`) returning a timeout in ms (`1..600_000`). A `before_tool/1` hook is fail-closed: raising or returning an invalid value denies the tool call.
+
+Return contracts:
+- `before_tool/1` → `:allow | {:allow, text} | {:deny, text}`
+- `after_tool/1` → `:keep | {:replace, {:ok | :error, text}}`
+- `before_settle/1` → `:settle | {:continue, text}`
 
 ```elixir
 defmodule MyProduct.Hooks.AuditTool do
@@ -49,11 +54,14 @@ defmodule MyProduct.Hooks.AuditTool do
   @behaviour Helyx.Hook
 
   @impl true
-  def before_tool(%{tool: "follow_ups_list"} = event) do
-    {:ok, event}
+  def limit(_point), do: 5_000
+
+  @impl true
+  def before_tool(%{tool: "follow_ups_list"}) do
+    :allow
   end
 
-  def before_tool(event), do: {:ok, event}
+  def before_tool(_call), do: :allow
 end
 ```
 

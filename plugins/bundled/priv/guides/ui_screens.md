@@ -2,14 +2,16 @@
 
 Helyx ships a neutral blank-canvas bare shell for both Desktop (Tauri + React/TypeScript) and Mobile (Expo / React Native). Products contribute screens declaratively without editing the framework shells.
 
-> **Important:** `product` `reload` only compiles and hot-reloads Elixir server code. Changes to `clients/desktop/` or `clients/mobile/` require rebuilding or running Vite/Expo against a Helyx client shell checkout (`@helyx/desktop-shell/*` and `@helyx/mobile-shell/*`).
+> **Important:** `product` `reload` only compiles and hot-reloads Elixir server code. Changes to `clients/desktop/` or `clients/mobile/` require rebuilding or running Vite/Expo against a Helyx client shell checkout (`@helyx/desktop-shell/*` and `@helyx/mobile-shell/*`). Put JSX screen components in `.tsx` files and import them from `index.ts`.
 
-## 1. Desktop screen (`clients/desktop/index.ts`)
+## 1. Desktop screen (`clients/desktop/PeopleScreen.tsx` + `index.ts`)
 
 Start with `workspace: "canvas"` and add `ScreenContribution` entries to `screens`. When a product contributes 2+ screens, the shell automatically renders progressive navigation while keeping Settings and recovery intact.
 
+`clients/desktop/PeopleScreen.tsx`:
+
 ```tsx
-import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
+import type { ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
 
 function PeopleScreen({ api }: { api: ShellApi }) {
   const connected = api.state.server.kind === "connected";
@@ -21,11 +23,18 @@ function PeopleScreen({ api }: { api: ShellApi }) {
   );
 }
 
-const peopleScreen: ScreenContribution = {
+export const peopleScreen: ScreenContribution = {
   id: "people",
   title: "People",
   component: PeopleScreen,
 };
+```
+
+`clients/desktop/index.ts`:
+
+```ts
+import type { Product } from "@helyx/desktop-shell/shell/regions";
+import { peopleScreen } from "./PeopleScreen";
 
 export const product: Product = {
   id: "fieldnotes",
@@ -44,13 +53,15 @@ HELYX_DATA_DIR=~/.helyx/products/<app> \
   npm run tauri dev
 ```
 
-## 2. Mobile screen (`clients/mobile/index.ts`)
+## 2. Mobile screen (`clients/mobile/PeopleScreen.tsx` + `index.ts`)
 
 Keep the product import lazy inside `clients/mobile/App.tsx`'s `ProductLoader` so OTA safe mode stays intact if a screen throws during evaluation.
 
+`clients/mobile/PeopleScreen.tsx`:
+
 ```tsx
 import { Text, View } from "react-native";
-import type { Product, ScreenContribution, ShellContext } from "@helyx/mobile-shell/shell/contributions";
+import type { ScreenContribution, ShellContext } from "@helyx/mobile-shell/shell/contributions";
 
 function PeopleScreen({ ctx }: { ctx: ShellContext }) {
   return (
@@ -60,11 +71,18 @@ function PeopleScreen({ ctx }: { ctx: ShellContext }) {
   );
 }
 
-const peopleScreen: ScreenContribution = {
+export const peopleScreen: ScreenContribution = {
   id: "people",
   title: "People",
   component: PeopleScreen,
 };
+```
+
+`clients/mobile/index.ts`:
+
+```ts
+import type { Product } from "@helyx/mobile-shell/shell/contributions";
+import { peopleScreen } from "./PeopleScreen";
 
 export const product: Product = {
   id: "fieldnotes",
@@ -85,7 +103,7 @@ HELYX_APP_ENTRY=/path/to/<app>/clients/mobile/App.tsx npx expo export
 
 ## 3. Calling product ops from screens
 
-- **Desktop:** `api.bridge.invokeOp("op_name", params)`
-- **Mobile:** `ctx.store.invokeOp("op_name", params)`
+- **Desktop:** `const res = await api.bridge.invoke<MyResult>("op_name", params);` (resolves with the parsed server reply; rejects with `InvokeError`).
+- **Mobile:** `const send = await ctx.store.bridge.invokeOp("op_name", JSON.stringify(params));` (returns a send ID; read replies via `ctx.store.onReplies(...)` or `ctx.state.snapshot.replies`).
 
 Keep durable state on the Elixir server; screens should stay thin projections over server ops.

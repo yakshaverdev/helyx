@@ -505,7 +505,7 @@ defmodule HelyxCLI.Scaffold do
           start_product_tree(
             data_dir: Application.fetch_env!(:#{spec.app}, :data_dir),
             source_dir: Application.get_env(:#{spec.app}, :source_dir),
-            strict_boundary: Application.get_env(:#{spec.app}, :strict_boundary, false),
+            strict_boundary: Application.get_env(:#{spec.app}, :strict_boundary, true),
             ip: Application.get_env(:#{spec.app}, :ip, {127, 0, 0, 1}),
             port: Application.get_env(:#{spec.app}, :port, 0),
             model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
@@ -542,7 +542,7 @@ defmodule HelyxCLI.Scaffold do
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
         source_dir = Keyword.get(opts, :source_dir)
-        strict_boundary = Keyword.get(opts, :strict_boundary, false)
+        strict_boundary = Keyword.get(opts, :strict_boundary, true)
         token = make_token()
 
         path_boundary_cfg =
