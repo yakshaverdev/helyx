@@ -250,11 +250,14 @@ defmodule HelyxCLI.MCP do
   end
 
   defp call_tool("helyx_discover", args, opts) do
+    explicit_target? = Map.has_key?(args, "product") or Map.has_key?(args, "data_dir")
+
     with :ok <- check_allowed_keys(args, @discover_allowed_keys),
          {:ok, query} <- extract_optional_string(args, "query"),
-         {:ok, target_opts} <- resolve_call_target_opts(opts, args) do
-      products = ControlClient.discover_products(target_opts)
-      {ops_target, product_ops, ops_error} = fetch_live_ops(target_opts)
+         {:ok, target_opts} <- resolve_call_target_opts(opts, args),
+         products = ControlClient.discover_products(target_opts),
+         {:ok, {ops_target, product_ops, ops_error}} <-
+           fetch_live_ops(target_opts, explicit_target?, products != []) do
       actions = filter_items(action_catalog(), query, ["name", "description"])
       filtered_ops = filter_items(product_ops, query, ["name", "access"])
 
@@ -425,19 +428,25 @@ defmodule HelyxCLI.MCP do
     end
   end
 
-  defp fetch_live_ops(target_opts) do
+  defp fetch_live_ops(target_opts, explicit_target?, has_products?) do
     case ControlClient.resolve_target(target_opts) do
       {:ok, target} ->
         call_opts = Keyword.put(target_opts, :timeout_ms, 2_000)
 
         case ControlClient.call_target(target, "ops", %{}, call_opts) do
-          {:ok, %{"ops" => ops}} when is_list(ops) -> {target.app, ops, nil}
-          {:ok, _other} -> {target.app, [], nil}
-          {:error, msg} -> {target.app, [], msg}
+          {:ok, %{"ops" => ops}} when is_list(ops) -> {:ok, {target.app, ops, nil}}
+          {:ok, _other} -> {:ok, {target.app, [], nil}}
+          {:error, msg} -> {:ok, {target.app, [], msg}}
         end
 
+      {:error, msg} when explicit_target? ->
+        {:error, msg}
+
+      {:error, msg} when has_products? ->
+        {:ok, {nil, [], msg}}
+
       {:error, _reason} ->
-        {nil, [], nil}
+        {:ok, {nil, [], nil}}
     end
   end
 

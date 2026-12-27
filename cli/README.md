@@ -22,7 +22,7 @@ mix test
 mix run --no-halt
 ```
 
-Generated products include `.tool-versions` (`erlang 28.5.0.6` / `elixir 1.20.5-otp-28`) and pull `:helyx` / `:helyx_plugins` from `yakshaverdev/helyx` on GitHub (`--helyx-ref <ref>` pins a tag/branch/SHA, or `--helyx-path <dir>` uses a local checkout).
+Generated products include `.tool-versions` (`erlang 28.5.0.6` / `elixir 1.20.5-otp-28`) and pull `:helyx` / `:helyx_plugins` from `yakshaverdev/helyx` on GitHub (`--helyx-ref <ref>` pins a tag or commit SHA, or `--helyx-path <dir>` uses a local checkout).
 
 ## Inspect, reload, and invoke product ops
 

@@ -703,6 +703,16 @@ defmodule HelyxCLITest do
             "arguments" => %{"action" => "reload", "params" => %{"prodcut" => "crm"}}
           }
         }),
+        # Invalid explicit target in `helyx_discover` MUST return an error instead of empty ops.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 17,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_discover",
+            "arguments" => %{"product" => "my-app"}
+          }
+        }),
         # JSON-RPC response frame must produce no reply.
         JSON.encode!(%{"jsonrpc" => "2.0", "id" => 12, "result" => %{}}),
         "{not json"
@@ -730,8 +740,8 @@ defmodule HelyxCLITest do
                )
 
       replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
-      # Notification + response frame produced no replies -> 16 replies for 18 inputs.
-      assert length(replies) == 16
+      # Notification + response frame produced no replies -> 17 replies for 19 inputs.
+      assert length(replies) == 17
       assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
       assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
       assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
@@ -778,7 +788,8 @@ defmodule HelyxCLITest do
       assert %{"id" => 11, "result" => %{"isError" => true}} = Enum.at(replies, 12)
       assert %{"id" => 15, "result" => %{"isError" => true}} = Enum.at(replies, 13)
       assert %{"id" => 16, "result" => %{"isError" => true}} = Enum.at(replies, 14)
-      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 15)
+      assert %{"id" => 17, "result" => %{"isError" => true}} = Enum.at(replies, 15)
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 16)
     end
   end
 

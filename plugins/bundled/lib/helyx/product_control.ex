@@ -252,7 +252,7 @@ defmodule Helyx.ProductControl do
         send(parent, {:product_op_result, self(), result})
       end)
 
-    # Guardian ensures the worker is killed on spec.deadline OR if the HTTP handler exits early.
+    # Guardian ensures the worker is killed on spec.deadline OR if the handler process terminates.
     guardian = spawn_op_guardian(parent, pid, spec.deadline)
 
     try do
