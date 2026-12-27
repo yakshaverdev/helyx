@@ -167,8 +167,8 @@ defmodule Mix.Tasks.Helyx.Install do
 
     cond do
       is_binary(external_cli) ->
-        # A standalone helyx_cli already exists on PATH or in MIX_HOME/escripts;
-        # never shadow it, and clean up any old Code launcher/shim we owned.
+        # A standalone helyx_cli already exists on PATH; never shadow it, and
+        # clean up any old Code launcher/shim we owned.
         if legacy_code_file?(compat), do: _ = File.rm(compat)
 
         Mix.shell().info(
@@ -198,16 +198,34 @@ defmodule Mix.Tasks.Helyx.Install do
   end
 
   defp find_standalone_cli(compat_path, opts) do
-    expanded_compat = Path.expand(compat_path)
+    expanded_compat = resolve_path(compat_path)
     path_env = Keyword.get_lazy(opts, :path_env, fn -> System.get_env("PATH") || "" end)
 
     path_env
     |> String.split(":", trim: true)
     |> Enum.map(&Path.expand(Path.join(&1, "helyx")))
     |> Enum.find(fn candidate ->
-      candidate != expanded_compat and File.regular?(candidate) and
-        not legacy_code_file?(candidate)
+      resolved = resolve_path(candidate)
+
+      resolved != expanded_compat and executable_regular_file?(resolved) and
+        not legacy_code_file?(resolved)
     end)
+  end
+
+  defp resolve_path(path) do
+    expanded = Path.expand(path)
+
+    case File.read_link(expanded) do
+      {:ok, target} -> Path.expand(target, Path.dirname(expanded))
+      _ -> expanded
+    end
+  end
+
+  defp executable_regular_file?(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{type: :regular, mode: mode}} -> Bitwise.band(mode, 0o111) != 0
+      _ -> false
+    end
   end
 
   defp legacy_code_file?(path) do

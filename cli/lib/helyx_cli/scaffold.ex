@@ -668,9 +668,6 @@ defmodule HelyxCLI.Scaffold do
 
       @impl true
       def terminate(_reason, state) do
-        remove_owned_server_file(state.server_file, state.token)
-        release_lock(state.lock_conn)
-
         if is_pid(state.transport) and Process.alive?(state.transport) do
           try do
             Supervisor.stop(state.transport, :shutdown, 5_000)
@@ -679,6 +676,8 @@ defmodule HelyxCLI.Scaffold do
           end
         end
 
+        remove_owned_server_file(state.server_file, state.token)
+        release_lock(state.lock_conn)
         :ok
       end
 
