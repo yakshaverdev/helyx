@@ -147,7 +147,8 @@ defmodule Helyx.Changes do
 
     receive do
       :helyx_changed ->
-        drain_coalesce(min(coalesce_ms, remaining))
+        left = max(deadline - System.monotonic_time(:millisecond), 0)
+        drain_coalesce(min(coalesce_ms, left))
         snap = snapshot(core)
 
         if changed?(cursor, snap) or System.monotonic_time(:millisecond) >= deadline do

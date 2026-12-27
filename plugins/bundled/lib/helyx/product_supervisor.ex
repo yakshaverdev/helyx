@@ -353,6 +353,9 @@ defmodule Helyx.ProductSupervisor do
         loaded_modules: module_hashes |> Map.keys() |> Enum.sort(),
         active_plugins: [],
         active_wire_extensions: [],
+        indexed_wire_extensions: nil,
+        ext_store_ref: nil,
+        ext_store_timer: nil,
         plugin_generation: nil,
         reloading: nil,
         state_file: state_file,
@@ -367,7 +370,7 @@ defmodule Helyx.ProductSupervisor do
       }
 
       register_with_core(state.core)
-      {:ok, boot_product(state, opts)}
+      {:ok, state |> watch_product_extensions() |> boot_product(opts)}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -443,11 +446,15 @@ defmodule Helyx.ProductSupervisor do
       ])
 
     {pid, ref} =
-      spawn_monitor(fn ->
-        send(parent, {:reload_compiled, self(), Reloader.compile_and_plan(compile_cfg)})
-      end)
+      :erlang.spawn_opt(
+        fn ->
+          send(parent, {:reload_compiled, self(), Reloader.compile_and_plan(compile_cfg)})
+        end,
+        [:link, :monitor]
+      )
 
     reloading = %{from: from, pid: pid, ref: ref, was_full?: state.mode == :full}
+    touch_product_change(state.core)
     {:noreply, %{state | reloading: reloading}}
   end
 
@@ -458,6 +465,16 @@ defmodule Helyx.ProductSupervisor do
   end
 
   def handle_info({:reload_compiled, _stale_pid, _result}, state), do: {:noreply, state}
+
+  def handle_info(:rebind_product_extensions, %{ext_store_ref: nil} = state) do
+    {:noreply, watch_product_extensions(%{state | ext_store_timer: nil})}
+  end
+
+  def handle_info(:rebind_product_extensions, state), do: {:noreply, state}
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{ext_store_ref: ref} = state) do
+    {:noreply, watch_product_extensions(%{state | ext_store_ref: nil})}
+  end
 
   def handle_info(
         {:DOWN, ref, :process, pid, reason},
@@ -518,7 +535,9 @@ defmodule Helyx.ProductSupervisor do
   # Lifecycle helpers
 
   defp finish_async_reload(state, rel, {:error, reason}) do
-    # Compile/deps/namespace failure leaves running product completely untouched.
+    # Compile/deps/namespace failure leaves running product completely untouched;
+    # still bump "helyx.product" so clients observing reloading: true see it clear.
+    touch_product_change(state.core)
     GenServer.reply(rel.from, {:error, reason})
     state
   end
@@ -654,7 +673,7 @@ defmodule Helyx.ProductSupervisor do
          {:ok, wire_mods, indexed_wire} <- resolve_wire_extensions(state),
          {:ok, sup} <- start_isolated(children, state.max_restarts, state.max_seconds),
          {:ok, gen} <- set_core_plugins_or_stop(state.core, plugins, sup) do
-      ProductExtensions.put_indexed(state.core, indexed_wire)
+      ProductExtensions.put_indexed(state.core, self(), indexed_wire)
       touch_product_change(state.core)
 
       next = %{
@@ -665,6 +684,7 @@ defmodule Helyx.ProductSupervisor do
           last_error: nil,
           active_plugins: plugins,
           active_wire_extensions: wire_mods,
+          indexed_wire_extensions: indexed_wire,
           plugin_generation: gen
       }
 
@@ -717,7 +737,36 @@ defmodule Helyx.ProductSupervisor do
   defp stop_and_disable(state) do
     ProductExtensions.clear(state.core)
     disable_core_plugins(state.core)
-    %{clear_sup(state) | active_plugins: [], active_wire_extensions: [], plugin_generation: nil}
+
+    %{
+      clear_sup(state)
+      | active_plugins: [],
+        active_wire_extensions: [],
+        indexed_wire_extensions: nil,
+        plugin_generation: nil
+    }
+  end
+
+  defp watch_product_extensions(%{core: nil} = state), do: state
+
+  defp watch_product_extensions(state) do
+    if state.ext_store_timer, do: Process.cancel_timer(state.ext_store_timer)
+    if state.ext_store_ref, do: Process.demonitor(state.ext_store_ref, [:flush])
+
+    case Process.whereis(ProductExtensions) do
+      pid when is_pid(pid) ->
+        ref = Process.monitor(pid)
+
+        if state.mode == :full and state.indexed_wire_extensions != nil do
+          ProductExtensions.put_indexed(state.core, self(), state.indexed_wire_extensions)
+        end
+
+        %{state | ext_store_ref: ref, ext_store_timer: nil}
+
+      nil ->
+        timer = Process.send_after(self(), :rebind_product_extensions, 50)
+        %{state | ext_store_ref: nil, ext_store_timer: timer}
+    end
   end
 
   defp touch_product_change(nil), do: :ok

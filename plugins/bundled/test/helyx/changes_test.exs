@@ -50,12 +50,28 @@ defmodule Helyx.ChangesTest do
     assert res.changed == true
     assert res.revs == %{"app.people" => 5}
 
+    # Coalescing clamps to the remaining deadline after receiving the wake signal.
+    t0 = System.monotonic_time(:millisecond)
+
+    clamped =
+      Task.async(fn ->
+        Changes.wait(core, %{boot: first.boot, revs: res.revs}, wait_ms: 120, coalesce_ms: 500)
+      end)
+
+    Process.sleep(80)
+    assert :ok = Changes.touch(core, "app.people")
+    clamped_res = Task.await(clamped, 500)
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert clamped_res.changed == true
+    assert clamped_res.revs["app.people"] == 6
+    assert elapsed < 250
+
     # Stale revision cursor returns immediately without waiting.
     stale_rev =
       Changes.wait(core, %{boot: first.boot, revs: %{"app.people" => 4}}, wait_ms: 5_000)
 
     assert stale_rev.changed == true
-    assert stale_rev.revs == %{"app.people" => 5}
+    assert stale_rev.revs == %{"app.people" => 6}
 
     # Enforces per-Core max topic cap (128) while existing topics still bump.
     for i <- 2..Store.max_topics_per_core() do
@@ -64,7 +80,7 @@ defmodule Helyx.ChangesTest do
 
     assert {:error, :too_many_topics} = Changes.touch(core, "app.overflow_topic")
     assert :ok = Changes.touch(core, "app.people")
-    assert Changes.snapshot(core).revs["app.people"] == 6
+    assert Changes.snapshot(core).revs["app.people"] == 7
   end
 
   test "changes.wait extension serves cursors over WebSocket and rejects invalid params" do

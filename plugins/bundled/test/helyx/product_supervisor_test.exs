@@ -1219,7 +1219,15 @@ defmodule Helyx.ProductSupervisorTest do
         "items.list" => %{access: :credential, params: %{}},
         "items.bad_cast" => %{
           access: :credential,
-          params: %{"v" => {:required, fn _ -> raise "boom" end}}
+          params: %{
+            "v" =>
+              {:required,
+               fn
+                 1 -> raise "boom"
+                 2 -> throw(:nope)
+                 3 -> exit(:noproc)
+               end}
+          }
         }
       }
     end
@@ -1310,9 +1318,23 @@ defmodule Helyx.ProductSupervisorTest do
       assert %{"ok" => true, "result" => %{"items" => ["a", "b"]}} =
                Helyx.Test.WireClient.request(client, "c1b", "items.list", %{})
 
-      # A raising custom caster in a product extension returns bad_params without dropping the connection.
-      assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
-               Helyx.Test.WireClient.request(client, "c1c", "items.bad_cast", %{"v" => 1})
+      # Raising, throwing, or exiting custom casters return bad_params without dropping the connection.
+      for v <- [1, 2, 3] do
+        assert %{"ok" => false, "error" => %{"code" => "bad_params"}} =
+                 Helyx.Test.WireClient.request(client, "c1c_#{v}", "items.bad_cast", %{"v" => v})
+      end
+
+      # Bind a dynamic op BEFORE safe mode; executing the stale binding after safe mode MUST fail.
+      {:ok, bound_before_safe} =
+        Helyx.Transport.WebSocket.Ops.bind(
+          %{
+            core: core,
+            push: nil,
+            extensions: %{ops: %{}, start_params: %{}, hooks: [], names: []}
+          },
+          "items.list",
+          %{}
+        )
 
       assert %{"ok" => true, "result" => %{"boot" => boot, "revs" => revs}} =
                Helyx.Test.WireClient.request(client, "c1d", "changes.wait", %{})
@@ -1329,6 +1351,8 @@ defmodule Helyx.ProductSupervisorTest do
                Helyx.Test.WireClient.request(client, "c3", "product.enter_safe_mode", %{})
 
       # Safe mode clears dynamic product wire ops on open connections and advances "helyx.product".
+      assert {:error, "unavailable", _} = bound_before_safe.call.()
+
       assert %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
                Helyx.Test.WireClient.request(client, "c3b", "items.list", %{})
 
@@ -1442,6 +1466,74 @@ defmodule Helyx.ProductSupervisorTest do
       after_safe = ProductSupervisor.status(sup, 500)
       assert after_safe.mode == :safe
       assert after_safe.reloading == false
+
+      # A failed compile still bumps "helyx.product" on start and on completion so clients clear reloading.
+      fail_mix = Path.join(dir, "fail_mix")
+      File.write!(fail_mix, "#!/bin/sh\nexit 1\n")
+      File.chmod!(fail_mix, 0o755)
+      fail_sup = :"fail_rel_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: fail_sup,
+         core: core,
+         product_plugins: [DemoTool],
+         wire_extensions: [DemoWireExtension],
+         project_dir: dir,
+         app: :demo_fail,
+         compiler: fail_mix},
+        id: :fail_sup
+      )
+
+      rev_before_fail = Helyx.Changes.snapshot(core).revs["helyx.product"] || 0
+      assert {:error, {:compile_failed, 1, _}} = ProductSupervisor.reload(fail_sup)
+      assert Helyx.Changes.snapshot(core).revs["helyx.product"] >= rev_before_fail + 2
+
+      # Brutally killing ProductSupervisor (no terminate/2) clears dynamic wire extensions via monitor.
+      assert {_, %{ops: %{"items.list" => _}}} =
+               Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      stop_supervised!(:fail_sup)
+      assert nil == Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      {:ok, brutal_pid} =
+        GenServer.start(ProductSupervisor,
+          core: core,
+          product_plugins: [DemoTool],
+          wire_extensions: [DemoWireExtension]
+        )
+
+      assert {_, %{ops: %{"items.list" => _}}} =
+               Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      brutal_ref = Process.monitor(brutal_pid)
+      Process.exit(brutal_pid, :kill)
+      assert_receive {:DOWN, ^brutal_ref, :process, ^brutal_pid, :killed}, 1_000
+      # Synchronize through ProductExtensions mailbox via public call so :DOWN is processed.
+      :ok = Helyx.Transport.WebSocket.ProductExtensions.clear(:__sync_noop__)
+      assert nil == Helyx.Transport.WebSocket.ProductExtensions.get(core)
+
+      # Static welcome.extensions IDs are reserved before dynamic product IDs are truncated.
+      many_dyn = %{
+        ops: %{},
+        extra_start_params: %{},
+        hooks: [],
+        names: for(i <- 1..64, do: "aaa_dyn_#{String.pad_leading(Integer.to_string(i), 2, "0")}")
+      }
+
+      Helyx.Transport.WebSocket.ProductExtensions.put_indexed(core, self(), many_dyn)
+
+      advertised =
+        Helyx.Transport.WebSocket.Extension.advertised(%{
+          core: core,
+          push: :fake_push,
+          extensions: %{names: ["zzz_static"]}
+        })
+
+      assert length(advertised) == 64
+      assert "push" in advertised
+      assert "zzz_static" in advertised
+      Helyx.Transport.WebSocket.ProductExtensions.clear(core)
 
       # Product wire extension attempting to claim reserved "product.*" prefix enters safe mode.
       bad_sup = :"reserved_ext_sup_#{uid}"

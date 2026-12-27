@@ -2,7 +2,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
   @moduledoc false
 
   alias Helyx.Session
-  alias Helyx.Transport.WebSocket.{Bounds, Extension, Outbound, Wire}
+  alias Helyx.Transport.WebSocket.{Bounds, Extension, Outbound, ProductExtensions, Wire}
 
   @default_tail 200
   @max_effort_bytes Bounds.get("effort_bytes")
@@ -223,22 +223,29 @@ defmodule Helyx.Transport.WebSocket.Ops do
           {:ok, %{call: call, access: nil, slot?: slot?(op), deadline: deadline(op)}}
         end
 
-      spec ->
-        bind_extension(state.core, op, params, spec)
+      {:static, spec} ->
+        bind_extension(state.core, op, params, spec, nil)
+
+      {:dynamic, gen, spec} ->
+        bind_extension(state.core, op, params, spec, gen)
     end
   end
 
-  defp bind_extension(core, op, params, spec) do
+  defp bind_extension(core, op, params, spec, dynamic_gen) do
     with {:ok, values} <- typed(core, spec.params, params) do
-      call = fn -> extension_call(spec, op, values, core) end
+      call = fn -> extension_call(spec, op, values, core, dynamic_gen) end
       {:ok, %{call: call, access: spec.access, slot?: spec.slot?, deadline: spec.deadline}}
     end
   end
 
-  defp extension_call(spec, op, values, core) do
-    case spec.module.run(op, values, %{core: core}, spec.opts) do
-      {:error, code} when is_atom(code) -> error(op, Atom.to_string(code))
-      other -> other
+  defp extension_call(spec, op, values, core, dynamic_gen) do
+    if dynamic_gen == nil or ProductExtensions.current?(core, dynamic_gen) do
+      case spec.module.run(op, values, %{core: core}, spec.opts) do
+        {:error, code} when is_atom(code) -> error(op, Atom.to_string(code))
+        other -> other
+      end
+    else
+      {:error, "unavailable", "product reloaded or entered safe mode"}
     end
   end
 
@@ -480,6 +487,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   rescue
     _ -> :bad_params
+  catch
+    _kind, _reason -> :bad_params
   end
 
   defp cast(_core, :string, value) when is_binary(value), do: {:ok, value}

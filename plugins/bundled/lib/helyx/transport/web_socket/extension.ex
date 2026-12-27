@@ -110,29 +110,42 @@ defmodule Helyx.Transport.WebSocket.Extension do
   def advertised(%{core: core, extensions: %{names: names}} = state) do
     dynamic =
       case ProductExtensions.get(core) do
-        %{names: dyn_names} -> dyn_names
+        {_gen, %{names: dyn_names}} -> dyn_names
         nil -> []
       end
 
-    base = if state.push != nil, do: ["push" | names], else: names
+    base =
+      if(state.push != nil, do: ["push" | names], else: names)
+      |> Enum.uniq()
+      |> Enum.sort()
 
-    (base ++ dynamic)
-    |> Enum.uniq()
-    |> Enum.sort()
-    |> Enum.take(@max_advertised)
+    # Reserve welcome.extensions capacity for static capabilities first so
+    # dynamic product extensions can never displace server/static IDs.
+    budget = max(@max_advertised - length(base), 0)
+
+    extra =
+      (dynamic -- base)
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.take(budget)
+
+    Enum.sort(base ++ extra)
   end
 
   @doc false
   def resolve_op(%{core: core, extensions: %{ops: static_ops}}, op) do
     case Map.get(static_ops, op) do
-      nil ->
-        case ProductExtensions.get(core) do
-          %{ops: dyn_ops} -> Map.get(dyn_ops, op)
-          nil -> nil
-        end
+      nil -> resolve_dynamic_op(core, op)
+      spec -> {:static, spec}
+    end
+  end
 
-      spec ->
-        spec
+  defp resolve_dynamic_op(core, op) do
+    with {gen, %{ops: dyn_ops}} <- ProductExtensions.get(core),
+         {:ok, spec} <- Map.fetch(dyn_ops, op) do
+      {:dynamic, gen, spec}
+    else
+      _ -> nil
     end
   end
 
@@ -142,7 +155,7 @@ defmodule Helyx.Transport.WebSocket.Extension do
       nil ->
         static
 
-      dynamic ->
+      {_gen, dynamic} ->
         # Static start_params win on key collisions so products cannot shadow built-in/static params.
         %{
           static
