@@ -9,7 +9,7 @@ defmodule Helyx.Transport.WireBoundsTest do
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.Bounds
 
-  @doc_path Path.expand("../../../../../docs/features/wire-protocol.md", __DIR__)
+  @doc_path Path.expand("../../../../../docs/wire-protocol.md", __DIR__)
   @fixture_path Path.expand("../../../../../test/fixtures/wire/bounds.json", __DIR__)
   @packaged_path Path.expand("../../../priv/wire/bounds.json", __DIR__)
 

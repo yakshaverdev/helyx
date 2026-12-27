@@ -11,7 +11,7 @@ defmodule CodingAgent.Hub.RefusalTest do
 
   @moduletag :tmp_dir
 
-  @doc_path Path.expand("../../../../../docs/features/wire-protocol.md", __DIR__)
+  @doc_path Path.expand("../../../../../docs/wire-protocol.md", __DIR__)
   @server_token "the server token"
   @missing "AAAAAAAAAAAA"
 

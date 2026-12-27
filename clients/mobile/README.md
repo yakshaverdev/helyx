@@ -1,6 +1,6 @@
 # Helyx mobile companion
 
-The phone client of Helyx: React Native (New Architecture) and Expo SDK 58, in TypeScript. It draws The Quiet Board of `DESIGN.md` and `docs/features/helyx-ios-design.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the thin UniFFI transport `Tunnel` of `clients/rust/ffi`, while `clients/shared/wire/` (`WireClient`) owns protocol state and operations (ADR 0019). The server owns all thread state.
+The phone client of Helyx: React Native (New Architecture) and Expo SDK 58, in TypeScript. It uses the tokens in `DESIGN.md` on iOS and Android. One local Expo native module, `modules/helyx-ffi`, wraps the thin UniFFI transport `Tunnel` in `clients/rust/ffi`, while `clients/shared/wire/` (`WireClient`) owns protocol state and operations. The server owns all thread state.
 
 ## Layout
 
@@ -35,7 +35,7 @@ npm test               # vitest run
 npx expo start         # Expo Go, or a dev build
 ```
 
-The app talks to the Helyx server over the thin native `HelyxFfi` UniFFI transport tunnel (`clients/rust/ffi`, `modules/helyx-ffi/`) and the shared TypeScript wire protocol client in `clients/shared/wire/` (ADR 0019). Running in Expo Go or web without a native build shows a native-build-required screen; unit tests drive `createWireMobileBridge` over an in-memory protocol-1 transport in `src/__tests__/fakeTransport.ts`.
+The app talks to the Helyx server over the thin native `HelyxFfi` UniFFI transport tunnel (`clients/rust/ffi`, `modules/helyx-ffi/`) and the shared TypeScript wire client in `clients/shared/wire/`. Running in Expo Go or web without a native build shows a native-build-required screen; unit tests drive `createWireMobileBridge` over an in-memory protocol-1 transport in `src/__tests__/fakeTransport.ts`.
 
 ## Build the Rust library and the bindings
 

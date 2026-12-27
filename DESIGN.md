@@ -222,8 +222,7 @@ Don't:
 - Don't use monospace or uppercase tracking as a style for labels.
 - Don't animate a thing that did not change state.
 - Don't copy the look of another product.
-Map: CONTEXT.md
-Map: docs/features/helyx-design-comp.html
+Map: docs/architecture.md
 Map: clients/desktop/
 Map: clients/desktop/src-tauri/icons/icon.svg
 Map: clients/desktop/src/shell/BrandMark.tsx

@@ -13,7 +13,7 @@ defmodule Helyx.Transport.WebSocketTest do
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.{Connection, Frame, Gate, Ops, Outbound}
 
-  @doc_path Path.expand("../../../../../docs/features/wire-protocol.md", __DIR__)
+  @doc_path Path.expand("../../../../../docs/wire-protocol.md", __DIR__)
   # Margins for idle checks, deadline timers, and shutdown timings under load.
   @load_ms 1_000
   @load_stop_ms 5_000

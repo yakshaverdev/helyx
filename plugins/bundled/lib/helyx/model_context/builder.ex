@@ -59,8 +59,7 @@ defmodule Helyx.ModelContext.Builder do
       paths = """
       #{line(label, root)}
       #{line("README", Path.join(root, "README.md"))}
-      #{line("Feature docs", Path.join(root, "docs/features") <> "/")}
-      #{line("Decisions", Path.join(root, "docs/adr") <> "/")}\
+      #{line("Docs", Path.join(root, "docs") <> "/")}\
       """
 
       entries =

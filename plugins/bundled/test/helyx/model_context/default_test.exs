@@ -160,8 +160,7 @@ defmodule Helyx.ModelContext.DefaultTest do
 
       for line <- [
             "README: #{root}/README.md\n",
-            "Feature docs: #{root}/docs/features/\n",
-            "Decisions: #{root}/docs/adr/\n"
+            "Docs: #{root}/docs/\n"
           ] do
         assert full =~ line, line
       end

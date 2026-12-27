@@ -126,7 +126,7 @@ defmodule HelyxCLI.Catalog do
     %{
       id: "path_boundary",
       modules: ["Helyx.Hook.PathBoundary"],
-      description: "Restrict file tools to allowed directories (ADR 0015)",
+      description: "Restrict file tools to allowed directories",
       default: true
     },
     %{
