@@ -1,6 +1,6 @@
 defmodule Helyx.ModelContext.Product do
   @moduledoc """
-  Model context wrapper for Helyx products (#1169, #1009).
+  Model context wrapper for Helyx products.
 
   Delegates base prompt construction to `Helyx.ModelContext.Builder` and reads
   static product metadata from Core's `:product_tool` plugin config:

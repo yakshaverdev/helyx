@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.RenderHTMLTest do
   # The render_html tool: inline HTML or an .html file becomes one `html` UI block
-  # within the size and JSON-encoded block bounds (docs/features/ui-blocks.md).
+  # within the size and JSON-encoded block bounds.
   use ExUnit.Case, async: true
 
   alias Helyx.Tool.RenderHTML

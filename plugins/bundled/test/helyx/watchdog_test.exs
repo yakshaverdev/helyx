@@ -369,7 +369,7 @@ defmodule Helyx.WatchdogTest do
     end
   end
 
-  describe "the deadline of a start (docs/features/mcp-client.md, slice 9)" do
+  describe "start deadline" do
     @late "the watchdog gave no marker before the deadline"
     # 2 s load margin so the marker read finishes before the deadline in full runs.
     @load_marker_ms 2_000

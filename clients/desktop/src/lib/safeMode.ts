@@ -1,7 +1,7 @@
 // Safe mode: the app starts in the bare shell, with no product, after 2
 // launches that crash before the shell is healthy, or whenever the user
 // requests recovery manually (holding Shift at launch, `#safe=1`, or the
-// native `Restore / Safe Mode…` menu item, #1175).
+// native `Restore / Safe Mode…` menu item).
 
 const KEY = "helyx:launches";
 const MANUAL_KEY = "helyx:safe_mode_manual";

@@ -4,15 +4,13 @@ defmodule Helyx.Compaction.Summary do
   @max_result_bytes 2_000
 
   @moduledoc """
-  A compaction plugin that summarizes the older part of the transcript
-  (`docs/features/summary-compaction.md`).
+  Compaction plugin that summarizes older transcript messages.
 
-  Every build puts the stored summary (`opts[:summary]`) in front of the
-  messages from its first kept message on, or of all messages when the
-  ModelContext removed that message. With trigger `:auto` it asks for a
-  summary when the estimate is over the window minus #{@reserve_tokens}
-  tokens, clamped to the window; with `:manual` it asks at once. The
-  estimate, the keep, and the input of the summary call are in the doc.
+  Each build prepends the stored summary (`opts[:summary]`) before the first
+  kept message (or all messages if ModelContext dropped that message). With
+  `:auto`, triggers when estimated tokens exceed the context window minus
+  #{@reserve_tokens} (clamped to the window); with `:manual`, summarizes
+  immediately.
   """
 
   @behaviour Helyx.Compaction

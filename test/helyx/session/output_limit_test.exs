@@ -1,7 +1,7 @@
 defmodule Helyx.Session.OutputLimitTest do
   # The start option `:max_output_tokens`: checked at start, kept across turns,
   # unaffected by `provider_opts`, cleared on resume, and refused for providers
-  # that cannot apply it at start or model switch (docs/features/output-limit.md).
+  # that cannot apply it at start or model switch.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

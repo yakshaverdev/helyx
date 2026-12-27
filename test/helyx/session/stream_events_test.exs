@@ -119,7 +119,7 @@ defmodule Helyx.Session.StreamEventsTest do
     refute_receive {:helyx_event, _}, 100
   end
 
-  test "failed turn error text respects ADR 0006 §2 byte, UTF-8, inspect, and crash bounds",
+  test "failed turn error text respects byte, UTF-8, inspect, and crash bounds",
        %{core: core} do
     for {model, expected} <- [
           {"error_bytes.3999", String.duplicate("a", 3999)},

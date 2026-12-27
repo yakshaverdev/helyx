@@ -1,5 +1,4 @@
-//! Thin tunnel manager for the desktop shell (ADR 0019).
-//!
+//! Thin tunnel manager for the desktop shell.
 //! Runs one `helyx_client_net::tunnel` thread at a time, translates per-tunnel
 //! epochs onto a strictly monotonic epoch sequence across server switches, and
 //! serializes attach-replay with live event delivery under a single mutex so
@@ -78,7 +77,7 @@ struct HubState {
     /// True once any attached sink has observed `Connected` on the current tunnel.
     /// A subsequent `attach` (e.g. webview reload) must restart on a fresh epoch so
     /// the new `WireClient` never shares an authenticated connection with an older
-    /// client's server-side subscriptions (ADR 0019 §2).
+    /// client's server-side subscriptions.
     ever_connected: bool,
     sink: Option<EventSink>,
 }
@@ -114,7 +113,7 @@ impl Network {
     }
 
     /// Attaches a new ordered event sink and atomically replays the latest
-    /// `(epoch, status)` under the same lock as live event delivery (ADR 0019 §2).
+    /// `(epoch, status)` under the same lock as live event delivery.
     /// If a prior sink already observed `Connected` (e.g., webview page reload),
     /// restarts the active tunnel onto a fresh epoch so the new `WireClient` starts
     /// with clean server-side subscriptions.

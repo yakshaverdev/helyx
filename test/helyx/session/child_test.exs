@@ -1,7 +1,5 @@
 defmodule Helyx.Session.ChildTest do
-  # The start options of a child session: `:tools` and `:parent`,
-  # its link in the header, which keeps it out of the session list
-  # (docs/features/agent-tool.md).
+  # Child session start options (`:tools`, `:parent`) and parent linkage.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]
@@ -77,7 +75,7 @@ defmodule Helyx.Session.ChildTest do
 
     store = Core.store(core)
     assert child_id == Sessions.child_id(top_id, "c1")
-    # The rule of the codec note in docs/features/wire-protocol.md.
+    # Deterministic child id derivation (`docs/wire-protocol.md`).
     assert Sessions.child_id("parent000000", "call_1") == "cq72viQEpSGW"
     assert {:ok, %{id: ^child_id, parent: ^link}} = Store.find(store, child_id)
     assert {:ok, [%{id: ^top_id}], nil} = Store.list_saved(store, :all, 50)

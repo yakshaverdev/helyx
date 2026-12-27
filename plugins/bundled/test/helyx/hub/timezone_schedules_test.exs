@@ -1,5 +1,5 @@
 defmodule Helyx.Hub.TimezoneSchedulesTest do
-  # Local wall-clock schedules in an IANA zone (#915).
+  # Local wall-clock schedules in an IANA zone.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

@@ -292,7 +292,7 @@ defmodule Helyx.Transport.WebSocketSubscribeTest do
 
     # Unsubscribe handled before subscribe reply gets %{} when sub ends normally after reply.
     {c3, p3, sub3, conn3} = pending_sub(core, port, start(socket, "gated/x"))
-    # Monitor before any step that can end sub so :DOWN carries the real reason (#805).
+    # Monitor before any step that can end sub so :DOWN carries the real reason.
     ref = Process.monitor(sub3)
     :erlang.suspend_process(conn3)
     Client.send_request(c3, "u", "unsubscribe", %{"sub" => "0"})
@@ -334,7 +334,7 @@ defmodule Helyx.Transport.WebSocketSubscribeTest do
     # 17th in-flight request gets busy; slots free after replies.
     s2 = start(socket, "gated/x")
     p2 = session_pid(core, s2)
-    # Fresh connection: start's worker counts toward in-flight until it exits (#769).
+    # Fresh connection: start's worker counts toward in-flight until it exits.
     c2 = Client.open(port)
     :erlang.suspend_process(p2)
 

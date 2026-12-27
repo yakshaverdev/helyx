@@ -1,5 +1,5 @@
 defmodule Helyx.WorktreeTest do
-  # `Helyx.Worktree.create/4` (`docs/features/worktree-sessions.md`).
+  # `Helyx.Worktree.create/4`.
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir

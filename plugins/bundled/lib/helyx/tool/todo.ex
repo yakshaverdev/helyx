@@ -1,16 +1,10 @@
 defmodule Helyx.Tool.Todo do
   @moduledoc """
-  Writes the plan of the current task as a checklist, for the user and for
-  the model (`docs/features/todo-tool.md`).
+  Writes the current task plan as a checklist for the user and model.
 
-  The result text is one line for each item, `[x]` for done, `[>]` for in
-  progress, and `[ ]` for pending, then a line with the count of the done
-  items. The result carries the items in a `todo` UI block, which a
-  client shows under the call (`docs/features/ui-blocks.md`, "The
-  vocabulary").
-
-  The tool holds no state: each call sends the whole list and replaces the
-  list before, so a client that joins later reads the newest `todo` result.
+  Returns one line per item (`[x]` done, `[>]` in progress, `[ ]` pending)
+  followed by a done count, plus a `todo` UI block. Stateless: each call
+  replaces the previous list so late-joining clients see the latest plan.
   """
 
   @behaviour Helyx.Tool

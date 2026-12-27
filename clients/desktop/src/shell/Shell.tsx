@@ -182,7 +182,7 @@ interface FrameProps extends ShellProps {
 export function Frame({ bridge, products, state, receivedAt, menu, onState, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: FrameProps) {
   const registry = useMemo(() => createRegistry(products), [products]);
   const boot = useMemo(() => (bridge.preview ? bootParams(window.location.hash) : {}), [bridge]);
-  // Safe Mode always keeps the built-in thread workspace so the user can repair the app (ADR 0015).
+  // Safe Mode always keeps the built-in thread workspace so the user can repair the app.
   const isThreads = safeMode || registry.workspace === "threads";
 
   const [selected, setSelected] = useState<string | null>(boot.thread ?? null);

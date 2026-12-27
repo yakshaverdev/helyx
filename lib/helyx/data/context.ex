@@ -1,9 +1,8 @@
 defmodule Helyx.Context do
   @moduledoc """
-  What a provider sees on one call: a system prompt, the messages, and the
-  tools the hands can run. `system` and `tools` are what a model provider
-  sends on this call. Every provider gives the model this `system` and the
-  session's tools, within the named limits of ADR 0002 (`Helyx.Provider`).
+  What a provider sees on one call: a system prompt, the conversation messages,
+  and the tool specs available to run. Every provider passes `system` and
+  `tools` to the model within its protocol limits (`Helyx.Provider`).
   """
 
   defstruct system: nil, messages: [], tools: []

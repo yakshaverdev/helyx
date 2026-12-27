@@ -1,4 +1,4 @@
-// Over-the-wire updates and safe mode (ADR 0015, section 8). The JS bundle
+// Over-the-wire updates and safe mode. The JS bundle
 // of the app comes from the Helyx server that the phone pairs with. A bundle
 // that crashes must not lock the person out: each launch counts itself before
 // it runs, and a launch that stays up for 30 seconds clears the count. After

@@ -1,6 +1,6 @@
 defmodule Helyx.Session.EndSignalTest do
-  # Calls to a session that is not running (#188), the end signal (#189),
-  # and the subscriber map of the session (#297).
+  # Calls to a session that is not running, the end signal,
+  # and the subscriber map of the session.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

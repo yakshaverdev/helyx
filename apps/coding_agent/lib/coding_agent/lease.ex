@@ -5,7 +5,7 @@ defmodule CodingAgent.Lease do
   A release VM takes a marker in its build folder, `<build>/.helyx-lease-<os
   pid>`, at its start, and removes it at a clean end. `mix helyx.install` keeps
   a build that has the marker of a live pid, so the modules of a running
-  session stay in place (ADR 0014, invariant 4; `docs/features/local-release.md`).
+  session stay in place.
 
   Only a release takes a lease: its release script sets `RELEASE_ROOT` and
   `RELEASE_VSN`, and `mix helyx` sets neither.

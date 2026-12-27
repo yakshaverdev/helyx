@@ -1,5 +1,5 @@
 defmodule Helyx.Transport.WebSocket.TLSTest do
-  # The public listener and its pin (ADR 0012).
+  # The public listener and its pin.
   use ExUnit.Case, async: true
 
   import Bitwise

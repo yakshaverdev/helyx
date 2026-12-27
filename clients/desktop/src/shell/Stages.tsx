@@ -29,7 +29,7 @@ export function Hero({ heading, composer, links, onRun }: { heading: string; com
   );
 }
 
-/** The calm blank canvas for a fresh app with zero screens: app identity + Settings, no forced thread chrome (#1175). */
+/** The calm blank canvas for a fresh app with zero screens: app identity + Settings, no forced thread chrome. */
 export function BlankCanvas({ name, onSettings }: { name: string; onSettings: () => void }) {
   return (
     <div className="canvas-empty">

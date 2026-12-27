@@ -1,4 +1,4 @@
-// Post-welcome wire protocol 1 frame parsers (`docs/features/wire-protocol.md`).
+// Post-welcome wire protocol 1 frame parsers.
 // Any schema violation throws `ProtocolBreakError`.
 
 import {

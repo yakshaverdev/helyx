@@ -1,17 +1,15 @@
 defmodule Helyx.ModelContext.Default do
   @moduledoc """
-  Builds the base prompt, optional docs, session, skills, and context files
-  in that order. Each build reads the files again.
+  Builds the system prompt from the base prompt, optional docs map, session
+  metadata, available skills, and project context files in order, re-reading
+  files on each build.
 
-  Set `:base_prompt` to replace the assistant prompt. To include docs, pass
-  `:docs_root` with a regular README.md and `:docs_map` with ordered
-  `{topic, paths}` pairs. The options `:docs_heading`, `:docs_root_label`,
-  and `:docs_rule` customize the section.
-
-  The skills section and the skills carried after a summary
-  (`opts[:summary]`): `docs/features/skills.md`. The context files and
-  their caps: `docs/features/context-files.md`. `user_text/2` expands the
-  user command of a skill: `docs/features/skills.md`.
+  Set `:base_prompt` to replace the default assistant prompt. Pass
+  `:docs_root` (with a regular `README.md`) and `:docs_map` (ordered
+  `{topic, paths}` pairs) to include a docs index; `:docs_heading`,
+  `:docs_root_label`, and `:docs_rule` customize that section. `user_text/2`
+  expands `/skill` user commands and `opts[:summary]` carries loaded skills
+  across compaction.
   """
 
   @behaviour Helyx.ModelContext

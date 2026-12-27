@@ -22,9 +22,8 @@ defmodule Helyx.Provider.OpenAI do
         use Helyx.Provider.OpenAI, id: "local", base_url: "http://localhost:11434/v1"
       end
 
-  The endpoint options, the key, the mask, and the retries are in
-  `docs/features/openai-compatible.md`. A bad endpoint raises, and every
-  request sends `User-Agent: helyx/<version>`.
+  Invalid endpoints raise `ArgumentError`, and every request sends
+  `User-Agent: helyx/<version>`.
   """
 
   use Helyx.Provider.Loop

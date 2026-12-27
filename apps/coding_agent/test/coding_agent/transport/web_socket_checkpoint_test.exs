@@ -1,6 +1,6 @@
 defmodule CodingAgent.WebSocketCheckpointTest do
   # The `checkpoints.*` ops over the wire: the checkpoints of a session in
-  # the git repository of its folder (`docs/features/wire-protocol.md`).
+  # the git repository of its folder.
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir

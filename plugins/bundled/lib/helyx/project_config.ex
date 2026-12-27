@@ -1,10 +1,9 @@
 defmodule Helyx.ProjectConfig do
   @moduledoc """
-  The project config of a repository, `<root>/.helyx/project.json`: a list
-  of named shell scripts with lifecycle flags. A script with
-  `runOnWorktreeCreate` runs in a new worktree in place of
-  `.helyx/worktree-setup` (`Helyx.Worktree.create/4`). See
-  `docs/features/worktree-sessions.md`.
+  Reads repository project configuration from `<root>/.helyx/project.json`: a
+  list of named shell scripts with lifecycle flags. Scripts with
+  `runOnWorktreeCreate` run in new worktrees instead of
+  `.helyx/worktree-setup` (`Helyx.Worktree.create/4`).
   """
 
   defmodule Script do

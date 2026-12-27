@@ -836,7 +836,7 @@ defmodule CodingAgent.PrintTest do
       srv = server(dir)
       test = self()
 
-      # 1. Waits for background run and prints the follow-up turn's answer (#591).
+      # 1. Waits for background run and prints the follow-up turn's answer.
       %{session: s1, gate: g1} = bg_session(srv, dir, "bg1", [["finished"]], "gate1")
 
       assert {0, "finished\n", stderr1} =

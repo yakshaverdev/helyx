@@ -1,6 +1,6 @@
 defmodule HelyxCLI.Scaffold do
   @moduledoc """
-  Generates a standalone, self-contained Helyx product repository (#933).
+  Generates a standalone, self-contained Helyx product repository.
 
   All input validation (app name, module collisions, platforms, plugins, target
   directory) runs before any file is written. Generated products use versioned
@@ -984,7 +984,7 @@ defmodule HelyxCLI.Scaffold do
   defp render_desktop_product(spec) do
     """
     // Desktop product contribution for #{spec.display_name}.
-    // Boots in the neutral blank-canvas bare shell (#1175); add screens to
+    // Boots in the neutral blank-canvas bare shell; add screens to
     // `screens` to earn progressive navigation automatically.
 
     import type { Product } from "@helyx/desktop-shell/shell/regions";
@@ -1025,7 +1025,7 @@ defmodule HelyxCLI.Scaffold do
   defp render_mobile_product(spec) do
     """
     // Mobile product contribution for #{spec.display_name}.
-    // Boots in the neutral blank-canvas bare shell (#1175).
+    // Boots in the neutral blank-canvas bare shell.
 
     import type { Product } from "@helyx/mobile-shell/shell/contributions";
 

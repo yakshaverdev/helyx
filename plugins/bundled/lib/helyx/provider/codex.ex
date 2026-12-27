@@ -1,21 +1,13 @@
 defmodule Helyx.Provider.Codex do
   @moduledoc """
-  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
-  the unmodified Codex program via JSON-RPC lines of `codex app-server` on
-  stdio. The model ref is `codex/<model>`, where `<model>` is a model id of
-  `codex`.
+  Harness control-plane provider that drives the unmodified `codex app-server`
+  over JSON-RPC stdio. Model refs use `codex/<model>`.
 
-  One program serves the session's provider process, running Codex's own
-  native tools, settings, and compaction.
-
-  The session's permission mode picks the `approvalPolicy`, `sandbox`, and
-  `approvalsReviewer` of every `thread/start` and `thread/resume`, plan mode
-  sends `collaborationMode` on each `turn/start`, the session's `:effort` is
-  the `effort` of each `turn/start`, and a running transport
-  gives the program the `/mcp` server of the Helyx tools
-  (`docs/features/harness-modes.md`).
-
-  The protocol facts are in `docs/research/codex-app-server.md`.
+  One process serves the session with Codex's own native tools, settings, and
+  compaction. Permission mode sets `approvalPolicy`, `sandbox`, and
+  `approvalsReviewer` on `thread/start` and `thread/resume`; plan mode sends
+  `collaborationMode` on `turn/start`; `:effort` sets `effort` on
+  `turn/start`; and a running transport exposes Helyx tools over `/mcp`.
   """
 
   @behaviour Helyx.Provider

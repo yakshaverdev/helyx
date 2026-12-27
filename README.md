@@ -1,45 +1,51 @@
 # Helyx
 
+> Experimental — APIs change without notice.
+
+Helyx is an Elixir framework for building stateful, agent-driven desktop and mobile apps. One Elixir server owns agent sessions, tools, and SQLite state; thin Tauri desktop and Expo mobile shells connect over WebSocket. Users can extend and reload a running app from inside the app itself.
+
+## Quickstart
+
+Install the standalone CLI (`cli/`) and scaffold a product:
+
+```bash
+cd cli && MIX_ENV=prod mix escript.install --force
+export PATH="$HOME/.mix/escripts:$PATH"
+
+helyx new fieldnotes --helyx-path "$PWD/.."
+cd fieldnotes
+mix deps.get && mix test && mix run --no-halt
 ```
- ! Highly experimental, use at your own risk !
+
+## Layout
+
+```text
+lib/helyx/         Core: plugin registry, OTP supervision, sessions, SQLite store
+plugins/bundled/   Bundled plugins, Hub, WebSocket server, ProductSupervisor, priv/guides/
+cli/               Standalone `helyx` CLI (`helyx new`)
+apps/coding_agent/ Helyx Code (`helyx-code-cli`)
+clients/rust/      Shared Rust transport tunnel (`core`, `net`, `ffi`)
+clients/shared/    Shared TypeScript wire client (`wire/`) and UI helpers
+clients/desktop/   Tauri v2 desktop shell
+clients/mobile/    Expo / React Native mobile shell
+docs/              Architecture and protocol reference
 ```
-
-**A BEAM-native substrate for malleable software.**
-
-Helyx is an Elixir framework for building agent-native, stateful products. A product adds Helyx as a dependency, selects plugins, and adds its own domain code. Users can talk to a product and change how it works.
-
-## Shape
-
-Helyx has four kinds of components.
-
-| Component | Elixir form | Role |
-|---|---|---|
-| Core | `Helyx.Core` | Registers, resolves, and supervises plugins. |
-| Interface | `Helyx.<Interface>` | Defines a public API and the callbacks a plugin must implement. |
-| Plugin | `<Root>.<Interface>.<Name>` | Implements an interface or adds behaviour through an extension point. Bundled plugins use the `Helyx` root, for example `Helyx.Provider.OpenAI`. External plugins use their own root, for example `Acme.Provider.Bedrock`. |
-| Product | `<ProductName>` | Uses Helyx, selects plugins, and owns domain code. |
-
-Core stays small. It contains plugin registration, OTP supervision, clean session/turn/event execution, durable storage (`Helyx.Store`, SQLite WAL in `helyx.db`), and interface dispatch.
-Everything else, including providers, tools, model context, compaction, and hooks, is a plugin.
-The five interfaces are `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook` (`docs/adr/0013-hooks.md`, `docs/features/hooks.md`).
-Bundled server modules beside Core — `Helyx.Transport.WebSocket` (`docs/adr/0008-client-server-wire.md`) and `Helyx.Hub` (identity, projects, records, schedules, webhooks; `docs/adr/0010-hub.md`) — are started in a product's supervision tree and use the public session API rather than registering as Core plugins.
-A user interface — such as the Tauri v2 desktop app or Expo/React Native mobile app — is a client host: it attaches over the WebSocket wire and is not registered as a Core plugin.
-
-The plugins that ship with Helyx live in one Mix project, `plugins/bundled` (app `helyx_plugins`). A product depends on it and registers the modules it wants. The project also holds bundled server code that is not a Core plugin, including `Helyx.Transport.WebSocket` and `Helyx.Hub` (`docs/adr/0005-one-project-for-bundled-plugins.md`). Building `helyx_plugins` and `coding_agent` requires a POSIX C compiler (`cc`, override via `CC`) to compile their native helpers (`helyx_watchdog`, `helyx_lock`, `helyx_serve`), with zero runtime Perl dependency. External plugins are separate packages under their own module root.
 
 ## Architecture
 
-One server owns agent/session processes and durable state in `Helyx.Store` (SQLite WAL). Every client holds only a rendered copy of session state built from snapshots and the event stream over the WebSocket wire (JSON frames, protocol 1; `docs/features/wire-protocol.md`). Shipped clients include the Tauri v2 desktop app (`clients/desktop`) and the Expo/React Native mobile app (`clients/mobile`), sharing the thin Rust transport tunnel (`clients/rust/core` + `net`, plus `ffi` on mobile) and shared TypeScript wire client (`clients/shared/wire/`, ADR 0019), plus the `helyx` CLI (`apps/coding_agent`).
+Core stays small and exposes five plugin interfaces: `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook`. Bundled server components (`Helyx.Transport.WebSocket`, `Helyx.Hub`, `Helyx.ProductSupervisor`) live in `plugins/bundled` (`helyx_plugins`) and run in the product's supervision tree.
 
 ```text
-Clients (Tauri v2 desktop, Expo/RN mobile, helyx CLI)
-  ↕ the wire: WebSocket, JSON frames (protocol 1)
-Server (Helyx.Transport.WebSocket, optional Helyx.Hub)
-  ├── Session processes (OTP supervised)
-  ├── Helyx.Store (SQLite WAL)
-  ├── Plugins (provider, tools, model context, compaction, hooks)
-  └── Event stream (every client renders from snapshots & events)
+Clients (Tauri desktop, Expo mobile, CLI)
+  ↕ WebSocket JSON frames (protocol 1)
+Server (Helyx.Transport.WebSocket, Helyx.Hub, Helyx.ProductSupervisor)
+  ├── Supervised sessions + Helyx.Store (SQLite WAL)
+  └── Plugins (providers, tools, model context, compaction, hooks)
 ```
+
+Building `helyx_plugins` and `coding_agent` requires a POSIX C compiler (`cc`, override with `CC`) for their native helpers (`helyx_watchdog`, `helyx_lock`, `helyx_serve`).
+
+See [docs/architecture.md](docs/architecture.md) for invariants and [docs/wire-protocol.md](docs/wire-protocol.md) for the client/server wire contract.
 
 ## License
 

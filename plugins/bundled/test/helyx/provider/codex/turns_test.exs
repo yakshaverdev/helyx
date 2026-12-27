@@ -265,9 +265,8 @@ defmodule Helyx.Provider.Codex.TurnsTest do
            ] = rpc_answers(bin, 1)
   end
 
-  # ADR 0013 §4; docs/research/codex-app-server.md, "An `apply_patch`
-  # approval under `untrusted` and `read-only`". A request of another thread,
-  # turn, or item type must not reach Core or receive an open call's decision.
+  # Approval requests for another thread, turn, or item type must not reach Core
+  # or receive an open call's decision.
   test "only matching active-item approvals reach Core; integer and string ids stay distinct",
        %{bin: bin, work: work} do
     child = "019a0000-0000-7000-8000-00000000000f"

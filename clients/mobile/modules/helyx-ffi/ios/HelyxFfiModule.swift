@@ -2,10 +2,10 @@ import ExpoModulesCore
 import Foundation
 import Security
 
-/// Thin Expo module over the UniFFI `Tunnel` of `clients/rust/ffi` (ADR 0018,
-/// ADR 0019): one transport tunnel at a time, raw JSON-encoded `TunnelEvent`s
-/// delivered via `onEvent`, and paired credentials stored in the iOS Keychain.
-/// Wire protocol state, operations, and UI blocks live in `clients/shared/wire/`.
+/// Thin Expo module over the UniFFI `Tunnel` in `clients/rust/ffi`: owns one
+/// transport tunnel at a time, forwards JSON-encoded `TunnelEvent`s via
+/// `onEvent`, and stores paired credentials in the iOS Keychain. Wire protocol
+/// state, operations, and UI blocks live in `clients/shared/wire/`.
 public final class HelyxFfiModule: Module {
   private var currentId: Int = 0
   private var tunnel: Tunnel?

@@ -1,6 +1,6 @@
 defmodule Helyx.Transport.WebSocket.PairingClientTest do
   # The kind `client` of a link, of the pairing `hello`, and of the handshake
-  # of a paired client, which acts as the default owner of the Hub (ADR 0012).
+  # of a paired client, which acts as the default owner of the Hub.
   use ExUnit.Case, async: true
 
   alias Helyx.Hub

@@ -1,6 +1,6 @@
 defmodule Helyx.ProductSupervisor do
   @moduledoc """
-  Single-server live product reload and in-process safe mode (#1169).
+  Single-server live product reload and in-process safe mode.
 
   Supervises a product's own children under an isolated supervisor separate from
   the bare `Helyx.Core` / `Hub` / `WebSocket` tree, and manages the product's

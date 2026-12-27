@@ -1,11 +1,10 @@
 defmodule Helyx.Tool.RequestSecret do
   @moduledoc """
-  Asks the user for one secret value, such as a token or a password, and
-  waits for it (`Helyx.Tool.ask/1`). The request is a `secret` UI block
-  (`docs/features/ui-blocks.md`). With `delivery` `"file"`, the default, the
-  tool writes the value to a new temporary file of mode 0600 and returns only
-  its path, so the value never enters the transcript. With `delivery`
-  `"inline"`, the value is the result.
+  Asks the user for a secret value (such as a token or password) via
+  `Helyx.Tool.ask/1` using a `secret` UI block. With `delivery: "file"` (the
+  default), writes the value to a mode-0600 temporary file and returns only
+  its path so the secret never enters the transcript; with `delivery: "inline"`,
+  returns the value directly.
   """
 
   @behaviour Helyx.Tool

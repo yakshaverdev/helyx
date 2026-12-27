@@ -1,17 +1,12 @@
 defmodule Helyx.Tool.SessionCreate do
   @moduledoc """
-  The coordinator tool `session_create`: starts an independent session
-  that Hub owns, for the user of the calling session, in a folder with a
-  mode of the product, and sends it a first prompt. The session is not a
-  child: it has no parent link in Core, and its record names the calling
-  session as a thread (`docs/features/coordinator.md`). It outlives the
-  call. The start goes through `Helyx.Hub.start_session/2`, so the session
-  record and thread link are written before returning. See `docs/features/coordinator.md`.
-  the user hold.
+  Coordinator tool `session_create`: starts a detached, Hub-owned session for
+  the calling user in a folder with a product mode and sends it an initial
+  prompt. Starts via `Helyx.Hub.start_session/2` so the session record and
+  thread link to the calling session are persisted before returning.
 
-  The optional `worktree` argument starts the session in a new git worktree
-  on its own branch, and a checked-in setup script runs there first. See
-  `docs/features/coordinator.md` and `docs/features/worktree-sessions.md`.
+  With `worktree`, creates a new git worktree on `helyx/<branch>` and runs
+  any checked-in worktree setup script first.
   """
 
   @behaviour Helyx.Tool

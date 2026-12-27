@@ -1,7 +1,6 @@
 defmodule Helyx.Session.UserTextTest do
-  # The optional ModelContext callback `user_text/2`: the session asks the
-  # plugin for the text of a user message before the text checks
-  # (docs/features/skills.md, docs/features/session-model-context.md).
+  # Optional `ModelContext.user_text/2` rewriting of user message text before
+  # text validation.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1]

@@ -1,5 +1,5 @@
 // Session event fold, usage/context estimation, ack cadence, and transcript
-// row pairing (`test/fixtures/wire/folds.json`, `docs/features/usage-and-limits.md`).
+// row pairing (`test/fixtures/wire/folds.json`).
 
 import { ACK_EVERY, MAX_MESSAGES, MAX_NOTICES, utf8ByteLength } from "./bounds";
 import { broken } from "./check";

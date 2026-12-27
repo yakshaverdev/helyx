@@ -1,5 +1,5 @@
 defmodule Helyx.Session.InstanceTest do
-  # The session instance (#204), and two Cores on one session file (#266).
+  # The session instance, and two Cores on one session file.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -17,7 +17,7 @@ defmodule Helyx.Session.InstanceTest do
   end
 
   # The review of #188, round 4, spec item 1. The session process holds
-  # its subscribers (#297), so the entry of the old subscription ends with
+  # its subscribers, so the entry of the old subscription ends with
   # the old process. The new instance starts `seq` at 0 again.
   test "each start gets a new instance and resume resets seq", %{core: core, tmp_dir: dir} do
     {:ok, session} = Session.start(core, model: "test/ok", sessions_dir: dir)

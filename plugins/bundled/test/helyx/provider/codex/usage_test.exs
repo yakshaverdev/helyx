@@ -1,6 +1,5 @@
 defmodule Helyx.Provider.Codex.UsageTest do
-  # The usage of a Codex `done` (`docs/features/usage-and-limits.md`, "Per
-  # provider"): the sum of `tokenUsage.last` since the last `done`.
+  # Codex `done` usage sums `tokenUsage.last` notifications since the previous `done`.
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake
@@ -68,7 +67,7 @@ defmodule Helyx.Provider.Codex.UsageTest do
     assert %Usage{cost_kind: :list, cost: cost} = priced1 |> notify(@call2) |> done_usage()
     assert_in_delta cost, call_cost(@call1) + call_cost(@call2), 1.0e-12
 
-    # docs/features/harness-compaction.md: the compaction call goes into the next `done`, once.
+    # Compaction usage rolls into the next `done` once.
     assert done_usage(priced1, true) == nil
     rolled = notify(Items.next({:done, %{}}, priced1, true), @call2)
     assert %Usage{cost_kind: :list, cost: cost} = done_usage(rolled)

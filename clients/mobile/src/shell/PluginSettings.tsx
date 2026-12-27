@@ -1,7 +1,7 @@
 // Declarative Plugin Settings for Mobile: installed plugins (toggle, typed
 // `config_schema` form across all 8 field types, masked write-only secrets,
 // inline test proof, blast-radius warning on remove) plus registry/tap search
-// and install (#1175).
+// and install.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Switch, TextInput, View } from "react-native";

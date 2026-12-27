@@ -1,4 +1,4 @@
-// Reactive protocol 1 wire client over a thin native `Tunnel` (ADR 0019).
+// Reactive protocol 1 wire client over a thin native `Tunnel`.
 // Owns request tracking, deadlines, subscription reconciliation, session fold
 // state, and live records feed state. Pure TypeScript, zero external imports.
 
@@ -486,7 +486,7 @@ export class WireClient {
   }
 
   // -------------------------------------------------------------------------
-  // Single ordered tunnel event handler (ADR 0019 §2)
+  // Single ordered tunnel event handler
   // -------------------------------------------------------------------------
 
   private handleTunnelEvent(event: TunnelEvent): void {
@@ -1010,7 +1010,7 @@ export class WireClient {
     this.recordsHeldStated = null;
     this.nextId = 0;
 
-    // Reject in-flight host requests with unknown outcome (ADR 0006 §4), never retrying them.
+    // Reject in-flight host requests with unknown outcome, never retrying them.
     for (const req of pendingHost) {
       req.reject?.(new WireError("unknown", reason, req.sent.op, true));
     }

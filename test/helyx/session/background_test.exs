@@ -44,8 +44,7 @@ defmodule Helyx.Session.BackgroundTest do
       Background.end_message(@id, {:ok, "done"})
     ]
 
-    # An `after_tool` hook can give a start answer the error status
-    # (docs/features/hooks.md).
+    # An `after_tool` hook can rewrite a start answer to an error status.
     assert [%Message{origin: %{kind: :background, id: ^other}} = lost, third_lost] =
              Background.lost(transcript)
 

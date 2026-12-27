@@ -1,7 +1,6 @@
 // Declarative Plugin Settings: installed plugins (toggle, auto-generated typed
 // config form, inline test proof, remove with blast-radius warning) plus
-// outcome-led search/install over configured registries and taps (#1175).
-//
+// outcome-led search/install over configured registries and taps.
 // Secret fields render exclusively as masked inputs and write only through the
 // dedicated `plugins.set_secret` op — never into plain-text prefs or chat.
 

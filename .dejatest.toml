@@ -6,17 +6,14 @@
 env = ["HELYX_*", "OPENAI_API_KEY", "OPENCODE_*"]
 
 # No test reads these paths. Do not add:
-# - docs/features/ or docs/adr/: tests read wire-protocol.md and check that
-#   the files of the docs map exist.
-# - AGENTS.md, CLAUDE.md or README.md: the model context code reads context
-#   files from each parent folder of a test tmp_dir.
+# - docs/*.md: tests read docs/wire-protocol.md and check that files in
+#   HelyxDocs exist.
+# - AGENTS.md, CLAUDE.md, or README.md: model context code reads context files
+#   from parent folders of a test tmp_dir.
 ignore = [
-  "docs/research/",
   "docs/agents/",
-  "docs/launch.md",
   ".impeccable/",
   ".github/",
-  "CONTEXT.md",
   "DESIGN.md",
   "PRODUCT.md",
 ]

@@ -1,6 +1,6 @@
 defmodule Helyx.Session.TailSnapshotTest do
-  # A tail snapshot with the full state, and the history pages of the live
-  # transcript (docs/features/session-snapshot.md, "Tail", "History", #658).
+  # Tail snapshots with full usage/context totals and live transcript history
+  # pagination.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

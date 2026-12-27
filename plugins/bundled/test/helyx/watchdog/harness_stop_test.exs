@@ -1,5 +1,5 @@
 defmodule Helyx.Watchdog.HarnessStopTest do
-  # End-to-end provider stop paths under the watchdog, session, and hands (#199).
+  # End-to-end provider stop paths under the watchdog, session, and hands.
   use ExUnit.Case, async: true
 
   import Helyx.Test.OSHelpers
@@ -14,7 +14,7 @@ defmodule Helyx.Watchdog.HarnessStopTest do
     core
   end
 
-  # Default 60 s reply bound exceeds Events.wait_ms/0 so unrelated tests do not time out (#228).
+  # Default 60 s reply bound exceeds Events.wait_ms/0 so unrelated tests do not time out.
   defp start_turn(core, model, opts \\ []) do
     {:ok, session} = Session.start(core, model: "wdh/#{model}", cwd: File.cwd!())
     on_exit(fn -> File.rm(WatchdogHarness.pid_path(session.id)) end)
@@ -35,14 +35,14 @@ defmodule Helyx.Watchdog.HarnessStopTest do
     assert turn_end().data.error == ":provider_timeout"
     assert group_gone_within?(group)
 
-    # Watchdog exits with status or port hits :epipe if a write is still queued (#390).
+    # Watchdog exits with status or port hits :epipe if a write is still queued.
     {_session, group} = start_turn(core, "flood")
     error = turn_end().data.error
     assert error =~ ~r/^{:provider_stop, {:exit_status, \d+}}$/ or error == "{:task_exit, :epipe}"
     assert group_gone_within?(group)
   end
 
-  # Session stops its hands with :shutdown before Core stop returns (#219).
+  # Session stops its hands with :shutdown before Core stop returns.
   test "Core stop shuts down hands and kills the program group when idle or mid-turn" do
     Process.flag(:trap_exit, true)
 

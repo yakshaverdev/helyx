@@ -1,6 +1,6 @@
 defmodule Helyx.Provider.ClaudeCode.ModesTest do
   # The permission and interaction modes, and the `can_use_tool` requests
-  # that every mode but full access sends (docs/features/harness-modes.md).
+  # that every mode but full access sends.
   use ExUnit.Case, async: true
 
   import Helyx.Test.ClaudeCodeFake

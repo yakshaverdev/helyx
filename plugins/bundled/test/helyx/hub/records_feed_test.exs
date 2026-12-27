@@ -1,5 +1,5 @@
 defmodule Helyx.Hub.RecordsFeedTest do
-  # The records feed over the wire (`docs/features/live-records.md`):
+  # The records feed over the wire:
   # initial reply, live changes, waiting asks, subscription lifecycle,
   # feed drop repair, and Hub restarts.
   use ExUnit.Case, async: true

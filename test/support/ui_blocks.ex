@@ -1,4 +1,4 @@
-# Test tools of UI blocks (docs/features/ui-blocks.md), for the session
+# Test tools of UI blocks, for the session
 # tests of UI blocks and of the hooks with UI blocks.
 
 defmodule Helyx.Test.UIBlocks.Result do

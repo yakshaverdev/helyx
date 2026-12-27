@@ -24,7 +24,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 
 # The test support of this crate and of the bindings, which no host build
 # holds: the stub server on the loopback, and the small send buffer that a
-# test gives its socket (docs/features/client-kit.md, "The network layer").
+# test gives its socket.
 [features]
 stub = ["dep:socket2"]
 

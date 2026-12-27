@@ -76,7 +76,7 @@ defmodule Helyx.Watchdog.GroupTest do
     assert Enum.all?(Enum.drop(probes, -1), fn {_, at} -> at < first + ms end)
   end
 
-  # Load headroom above parallel precommit jitter (524 ms, #295) and below the 5 s KILL wait.
+  # Load headroom above parallel precommit jitter (524 ms) and below the 5 s KILL wait.
   @load_ms 2_000
 
   @tag :slow
@@ -183,7 +183,7 @@ defmodule Helyx.Watchdog.GroupTest do
     assert System.monotonic_time(:millisecond) - until < @load_ms
   end
 
-  describe "the release record (docs/features/tool-resource-release.md)" do
+  describe "release records" do
     test "confirmed records prevent re-signaling recycled PGIDs across callers and tasks" do
       # Single command (timeout then delivery), shared call/server handles, and Task cleanup.
       assert_no_resignal([100], [handle(:command, 100)], :cancel, :deliver, [{"-TERM", ["-100"]}])

@@ -2,7 +2,7 @@ defmodule Helyx.Usage do
   @moduledoc """
   The token usage of one assistant message, with its cost and the context
   of its last model call. Every provider maps its own wire fields into this
-  one struct at its boundary (`docs/features/usage-and-limits.md`).
+  one struct at its boundary.
 
   The token fields are sums over the model calls of the message; a field
   that the wire does not report is 0. `cost` is in USD and nil when

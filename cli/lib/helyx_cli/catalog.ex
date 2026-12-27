@@ -1,7 +1,7 @@
 defmodule HelyxCLI.Catalog do
   @moduledoc """
   Single source of truth for supported platforms, starter bundled plugins,
-  framework dependency requirements, and local provider auto-detection (#933).
+  framework dependency requirements, and local provider auto-detection.
   """
 
   @generator_version Mix.Project.config()[:version] || "0.1.0"
@@ -126,7 +126,7 @@ defmodule HelyxCLI.Catalog do
     %{
       id: "path_boundary",
       modules: ["Helyx.Hook.PathBoundary"],
-      description: "Restrict file tools to allowed directories (ADR 0015)",
+      description: "Restrict file tools to allowed directories",
       default: true
     },
     %{

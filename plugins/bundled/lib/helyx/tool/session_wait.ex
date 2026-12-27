@@ -1,12 +1,9 @@
 defmodule Helyx.Tool.SessionWait do
   @moduledoc """
-  The coordinator tool `session_wait`: waits for the first turn end or
-  session end among running sessions that the user of the calling session
-  may read, each after the check of the wire `subscribe`
-  Checks session existence through `Helyx.Hub.exists?/2`. A session with no running turn counts as
-  ended at once. The `deadline` of the call, not Core, bounds the wait;
-  past it the result is an error that tells the model to wait again. See
-  `docs/features/coordinator.md` for the bounds.
+  Coordinator tool `session_wait`: waits for the first turn end or session end
+  among sessions the calling user may read. Checks unloaded sessions via
+  `Helyx.Hub.exists?/2`; an idle session completes immediately. Bounded by the
+  call's `deadline`, returning an error past it so the model can wait again.
   """
 
   @behaviour Helyx.Tool

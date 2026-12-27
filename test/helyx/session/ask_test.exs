@@ -1,7 +1,6 @@
 defmodule Helyx.Session.AskTest do
-  # A tool call asks the clients and waits for the first answer
-  # (`Helyx.Tool.ask/1`, `Helyx.Session.answer/3`,
-  # docs/features/question-tool.md).
+  # Tool asks to clients and answer delivery (`Helyx.Tool.ask/1`,
+  # `Helyx.Session.answer/3`).
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events, only: [collect_until: 1, of_type: 2, snapshot: 1, wait_until: 1]

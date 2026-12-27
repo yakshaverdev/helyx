@@ -1,7 +1,6 @@
 defmodule Helyx.SendTest do
-  # The one sender of a text to a session that a stop may unload
-  # (docs/features/idle-unload.md): it sends again only when the first send
-  # proves that the session took nothing.
+  # Retries sending to an idle-unloaded session only when the first send proves
+  # nothing was accepted.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Idle
@@ -36,7 +35,7 @@ defmodule Helyx.SendTest do
           # Session took nothing: reload and send again.
           {noproc, {:ok, 2, 1}},
           {{:error, {:stopped, {:shutdown, :idle}}}, {:ok, 2, 1}},
-          # Session may have taken the text (docs/features/hub.md, decision 12): no second send.
+          # Session may have taken the text: no second send.
           {{:error, {:stopped, :killed}}, {not_found, 1, 0}},
           {{:error, {:stopped, :normal}}, {not_found, 1, 0}},
           {{:error, {:stopped, {:shutdown, :boom}}}, {not_found, 1, 0}},
@@ -53,7 +52,7 @@ defmodule Helyx.SendTest do
   end
 
   # The exact exit reason that the idle stop gives a caller that waits: the
-  # sender matches this value, not a guess (docs/features/idle-unload.md).
+  # sender matches this value, not a guess.
   @tag :tmp_dir
   test "the exit reason of the idle stop is {:shutdown, :idle}", %{tmp_dir: dir} do
     core = :"core_#{System.unique_integer([:positive])}"
@@ -67,7 +66,7 @@ defmodule Helyx.SendTest do
     pid = Session.pid(session)
     ref = Process.monitor(pid)
 
-    # Suspend first so the armed timer cannot fire before the prompt is queued (#193).
+    # Suspend first so the armed timer cannot fire before the prompt is queued.
     :sys.suspend(pid)
     arm_timer(session)
     Helyx.Test.Events.wait_until(fn -> mailbox(pid) == 1 end)

@@ -14,9 +14,8 @@ defmodule Helyx.Plugins.MixProject do
       compilers: Mix.compilers() ++ [:helyx_watchdog],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
-      # The test helpers in test/support call ExUnit.Assertions, and the
-      # beams of the root that Dialyzer analyzes here hold a Mix task;
-      # neither :ex_unit nor :mix is in the default PLT.
+      # Test helpers in test/support call ExUnit.Assertions, and root beams
+      # analyzed here include a Mix task; neither :ex_unit nor :mix is in the default PLT.
       dialyzer: [plt_add_apps: [:mix, :ex_unit]] ++ dialyzer_paths(:helyx_plugins)
     ]
   end
@@ -67,9 +66,9 @@ defmodule Helyx.Plugins.MixProject do
       {:websock, "~> 0.5.3"},
       {:thousand_island, "~> 1.6.0"},
       {:plug, "~> 1.16"},
-      # Provider attempt events (docs/features/provider-telemetry.md).
+      # Provider attempt events.
       {:telemetry, "~> 1.0"},
-      # The SQLite store of Helyx.Hub (docs/features/hub.md, decision 9).
+      # The SQLite store of Helyx.Hub.
       {:exqlite, "~> 0.42"},
       {:yaml_elixir, "~> 2.12"},
       # The IANA time zones of local wall-clock schedules (Helyx.Hub.Schedules).

@@ -24,14 +24,13 @@ defmodule Helyx.Worktree do
   def setup_output_bytes, do: @output_bytes
 
   @doc """
-  Creates the worktree at `<root>/<repo>-<hash>/<branch>`, on the new branch
-  `helyx/<branch>` at `base` (`HEAD` when nil), and runs the setup script
-  when the base commit has one: the `runOnWorktreeCreate` scripts of
-  `.helyx/project.json` (`Helyx.ProjectConfig`), else
-  `.helyx/worktree-setup`. The result holds the worktree `path`, its
-  `branch`, the `setup` output (`nil` when no script ran), and `rel`, the
-  folder of `folder` inside the worktree. The caller owns the worktree: a
-  failure after the add keeps it. See `docs/features/worktree-sessions.md`.
+  Creates a worktree at `<root>/<repo>-<hash>/<branch>` on new branch
+  `helyx/<branch>` from `base` (`HEAD` when nil), and runs the setup script
+  if present in the base commit (`runOnWorktreeCreate` scripts from
+  `.helyx/project.json` via `Helyx.ProjectConfig`, otherwise
+  `.helyx/worktree-setup`). Returns `path`, `branch`, `setup` output (`nil`
+  when no script ran), and `rel` (the relative path of `folder`). The caller
+  owns the worktree, so failures after `git worktree add` leave it in place.
 
   With `start_from_origin: true` and no `base`, the worktree starts at the
   remote default branch `origin/HEAD` names, after one fetch of that branch;
@@ -39,7 +38,7 @@ defmodule Helyx.Worktree do
   starts at `HEAD`. A `base` wins over it.
 
   With `hold: false`, the caller is not a tool call: each git process group
-  is released when its command ends, as the hands would (ADR 0004). The
+  is released when its command ends, as the hands would. The
   options `:root`, `:setup_ms`, and `:add_ms` replace the worktree root and
   the deadlines of the setup and of the add, for tests only.
   """

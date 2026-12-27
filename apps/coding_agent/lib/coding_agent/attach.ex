@@ -1,9 +1,8 @@
 defmodule CodingAgent.Attach do
   @moduledoc """
-  The client side of `helyx serve`: finds the server of a data folder by its
-  server file and its lock, or waits for one that the launcher or this VM
-  starts, and connects to it over the wire (`CodingAgent.Wire`). The rules
-  are in `docs/features/serve.md`.
+  Client-side discovery and auto-start for `helyx serve`. Locates the server
+  for a data directory via `server.lock` and `server.json`, or starts one via
+  the release launcher or in-VM, then connects over `CodingAgent.Wire`.
   """
 
   import Bitwise
@@ -35,14 +34,11 @@ defmodule CodingAgent.Attach do
   end
 
   @doc """
-  Starts `helyx serve` for the data folder `dir` in the background with
-  the launcher at the path `launcher`, then connects to it as
-  `connect/1` does while a server starts; until the server takes the lock,
-  a free lock means that it is starting too (`docs/features/serve.md`,
-  "Client discovery and auto-start"). The server runs in a
-  session of its own, so no signal of the terminal reaches it, with stdin
-  on `/dev/null` and its output added to `<dir>/server.log`, which must be
-  a regular file or not there. Returns `{:ok, client}` or `{:error, text}`.
+  Starts `helyx serve` for `dir` in the background using `launcher`, then
+  connects as `connect/1` does while treating a free lock as still starting
+  until the server acquires it. Detaches the server into its own session with
+  stdin from `/dev/null` and output appended to `<dir>/server.log`. Returns
+  `{:ok, client}` or `{:error, text}`.
   """
   @spec start(Path.t(), Path.t()) :: {:ok, Wire.t()} | {:error, String.t()}
   def start(dir, launcher) do
@@ -58,7 +54,7 @@ defmodule CodingAgent.Attach do
   Starts `helyx serve` for the data folder `dir` in this VM, with the
   default model `model` and a port of the loopback that the OS picks
   (`CodingAgent.Serve.start/2`), when no launcher is set, as for `mix
-  helyx` (`docs/features/serve.md`, "Client discovery and auto-start"). It
+  helyx`. It
   connects to it as `start/2` does, then calls `fun` with `{:ok, client}`
   or `{:error, text}`, and stops the server when `fun` returns. Returns the
   result of `fun`.

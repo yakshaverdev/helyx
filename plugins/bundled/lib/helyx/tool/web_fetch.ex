@@ -25,7 +25,7 @@ defmodule Helyx.Tool.WebFetch do
   @empty %{chunks: [], size: 0, cut?: false}
 
   @moduledoc """
-  Fetches a URL and returns the page as text (`docs/features/web-fetch.md`).
+  Fetches a URL and returns the page as text.
   The arguments are `url`, an http or https URL, and `max_bytes`, the most
   bytes of text to return.
 

@@ -1,11 +1,10 @@
-//! The handshake of protocol 1 (rule O1 of `docs/features/wire-protocol.md`):
-//! the server sends `challenge`, the client sends `hello`, the server sends
-//! `welcome` or `refused`. Any other frame is a break.
+//! Wire protocol v1 handshake (`docs/wire-protocol.md`): the server sends
+//! `challenge`, the client sends `hello`, and the server replies with `welcome`
+//! or `refused`. Any other frame breaks the connection.
 //!
-//! The `hello` has one of three forms, by the credential of the connection: the
-//! proof of the server token of a local server, the proof of a pairing link
-//! with the Ed25519 signature of the signature text, or the signature alone of
-//! a paired client (ADR 0012).
+//! `hello` takes one of three forms depending on the credential: a local server
+//! token proof, a pairing link token proof plus Ed25519 signature, or an
+//! Ed25519 signature alone for an already-paired client.
 
 use crate::check::{Broken, Checked, int_key, object, one_of, optional, string};
 use crate::json::Json;

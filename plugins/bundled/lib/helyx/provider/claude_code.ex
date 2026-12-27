@@ -1,21 +1,17 @@
 defmodule Helyx.Provider.ClaudeCode do
   @moduledoc """
-  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
-  the unmodified Claude Code program, `claude`, with stream-json input and
-  output. The model ref is `claude-code/<model>`, where `<model>` is what
-  `claude --model` takes.
+  Harness control-plane provider that drives the unmodified `claude` CLI over
+  stream-json stdio. Model refs use `claude-code/<model>`, passing `<model>`
+  to `claude --model`.
 
-  One `claude` at a time serves the session, running its own native tools,
-  settings, and compaction. A turn is one user line with a `uuid`, and a steer
-  is one more user line.
+  One `claude` process serves the session with its own native tools,
+  settings, and compaction. Each turn writes a user line with a `uuid`; a
+  steer writes an additional user line.
 
-  The session's permission and interaction modes pick `--permission-mode`;
-  every mode but full access answers `can_use_tool` requests as approvals,
-  and a running transport gives the program the `/mcp` server of the Helyx
-  tools (`docs/features/harness-modes.md`). The session's `:effort` is
-  `--effort`; a change of it starts a new program that resumes the session.
-
-  The protocol facts are in `docs/research/claude-code-stream-json.md`.
+  Permission and interaction modes map to `--permission-mode` (every mode
+  except full access routes `can_use_tool` through approvals), a running
+  transport exposes Helyx tools over `/mcp`, and `:effort` maps to `--effort`
+  (restarting and resuming the session when changed).
   """
 
   @behaviour Helyx.Provider

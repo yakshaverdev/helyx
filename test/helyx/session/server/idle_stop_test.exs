@@ -1,9 +1,8 @@
 defmodule Helyx.Session.Server.IdleStopTest do
-  # The idle stop of a session (docs/features/idle-unload.md): a session
+  # The idle stop of a session: a session
   # that no one watches and that has no work stops with `{:shutdown, :idle}`
   # and resumes from its file; subscribers, open asks, queued work, live
   # background runs, missing files, and `nil` hold it.
-  #
   # Tests that need the session live start Core without `:idle_stop_ms` and
   # arm the timer only when ready (`Helyx.Test.Idle`).
   use ExUnit.Case, async: true

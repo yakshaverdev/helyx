@@ -1,7 +1,7 @@
 defmodule Helyx.Test.BusyAuthority do
   @moduledoc false
   # An authority for the pairing tests whose `paired/4` answers `busy`, as a
-  # Hub at its admission bound does (`docs/features/hub.md`, decision 5).
+  # Hub at its admission bound does.
 
   @behaviour Helyx.Transport.WebSocket.Authority
 

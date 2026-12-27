@@ -1,5 +1,5 @@
 defmodule Helyx.Store.UIBlocksCodecTest do
-  # Stored UI blocks on read (docs/features/ui-blocks.md).
+  # Stored UI blocks on read.
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog

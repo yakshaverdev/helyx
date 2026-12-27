@@ -13,7 +13,7 @@ defmodule Helyx.Transport.WebSocketTest do
   alias Helyx.Transport.WebSocket
   alias Helyx.Transport.WebSocket.{Connection, Frame, Gate, Ops, Outbound}
 
-  @doc_path Path.expand("../../../../../docs/features/wire-protocol.md", __DIR__)
+  @doc_path Path.expand("../../../../../docs/wire-protocol.md", __DIR__)
   # Margins for idle checks, deadline timers, and shutdown timings under load.
   @load_ms 1_000
   @load_stop_ms 5_000
@@ -420,7 +420,7 @@ defmodule Helyx.Transport.WebSocketTest do
       end
 
       socket = Client.open(port)
-      # Wire has no field for ModelContext on start (#854).
+      # Wire has no field for ModelContext on start.
       bad_start = %{"cwd" => File.cwd!(), "model" => "fake/echo", "model_context" => "x"}
 
       for {op, params} <- [{"abort", %{}}, {"start", bad_start}],
@@ -445,7 +445,7 @@ defmodule Helyx.Transport.WebSocketTest do
       assert %{"ok" => false, "error" => %{"code" => "session_not_found"}} =
                req(socket, "abort", %{"session" => id})
 
-      # The wire omits the stop report even when a handle is unreleased (#752).
+      # The wire omits the stop report even when a handle is unreleased.
       id2 = start_session(socket)
       pid2 = Session.pid(%Session{id: id2, core: core})
       :sys.replace_state(pid2, &put_in(&1.runs.unconfirmed, [:held]))
@@ -616,7 +616,7 @@ defmodule Helyx.Transport.WebSocketTest do
     assert Session.pid(s2) == nil
   end
 
-  # A prompt reloads an idle-unloaded session; subscribe does not (docs/features/idle-unload.md).
+  # A prompt reloads an idle-unloaded session; subscribe does not.
   @tag :tmp_dir
   test "a prompt to a session that stopped for idleness loads it, and a subscribe does not",
        %{tmp_dir: dir} = context do

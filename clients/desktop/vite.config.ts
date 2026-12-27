@@ -41,7 +41,7 @@ export default defineConfig({
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
     watch: { ignored: ["**/src-tauri/**"] },
     // `../shared` holds pure TypeScript shared across clients; `../../apps` holds in-repo products;
-    // `resolvedEntry` allows standalone products generated outside this repository (#933).
+    // `resolvedEntry` allows standalone products generated outside this repository.
     fs: { allow: [".", "../shared", "../../apps", ...(resolvedEntry ? [dirname(resolvedEntry)] : [])] },
   },
   envPrefix: ["VITE_", "TAURI_ENV_"],

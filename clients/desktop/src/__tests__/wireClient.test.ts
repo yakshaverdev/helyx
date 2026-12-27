@@ -93,7 +93,7 @@ describe("WireClient", () => {
     const promptPromise = client.request("prompt", { session: "s1", text: "hi" });
     expect(tunnel.drainSentJson()).toEqual([{ type: "req", id: "2", op: "prompt", params: { session: "s1", text: "hi" } }]);
 
-    // Reconnect on epoch 2: prompt MUST reject with unknownOutcome=true (ADR 0006 §4) and NEVER retry.
+    // Reconnect on epoch 2: prompt MUST reject with unknownOutcome=true and NEVER retry.
     const epoch2 = tunnel.connect(["coding"], "127.0.0.1:4000");
     expect(epoch2).toBeGreaterThan(epoch1);
     await expect(promptPromise).rejects.toSatisfy((err: unknown) => {

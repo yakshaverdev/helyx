@@ -1,7 +1,6 @@
 defmodule Helyx.Session.ProviderProcessTest do
-  # The provider process of a connected provider (ADR 0007), driven through
-  # the session with the fake connected provider, against the rules of
-  # `docs/features/session-lifecycle.md`.
+  # Connected provider process lifecycle, steers, context requests, aborts,
+  # idle close, and resume ids, driven through `Helyx.Test.Connected`.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -410,7 +409,7 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert_receive {:DOWN, ^ref, :process, _, _}
       assert_receive {:release, :deliver, [{:report, _}]}
       # The session's `:DOWN` has no order with the context of the Task:
-      # before it, the turn would go to the ended process (#620).
+      # before it, the turn would go to the ended process.
       wait_until(fn ->
         not match?(%{phase: %{provider: %Flow.Provider{status: :up, pid: ^old}}}, state(pid))
       end)
@@ -858,7 +857,7 @@ defmodule Helyx.Session.ProviderProcessTest do
     end
 
     # The context holds the messages that the plugins saw, not the transcript
-    # at the reply (#728).
+    # at the reply.
     test "steer joining during context build is not in context plugins kept", %{core: core} do
       {session, pid, _h, proc, turn_id} = prompt_turn(core, "context")
       send(proc, {:need_context, turn_id, "hold_prepare"})
@@ -875,7 +874,7 @@ defmodule Helyx.Session.ProviderProcessTest do
     end
 
     # The session is suspended, so the reply of the old build comes after the
-    # context request of a new turn with the same id (#728).
+    # context request of a new turn with the same id.
     test "late reply of ended turn's build is dropped by new turn with same id", %{core: core} do
       {_s, pid, _h, proc, turn_id} = prompt_turn(core, "context_hold")
       send(proc, {:need_context, turn_id, "hold_prepare"})
@@ -908,7 +907,7 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert_receive {:conn, :turn, ^proc, {:turn, next_id, _}}
       send(proc, {:need_context, next_id, "fresh"})
       assert outcome(collect_until(:turn_end)) == :done
-      # A context of the first turn from `proc` would come before the one of the next (#592).
+      # A context of the first turn from `proc` would come before the one of the next.
       assert_receive {:conn, :context, ^proc, {:context, ^next_id, {:ok, _}}}
       refute_received {:conn, :context, _, {:context, ^turn_id, _}}
     end
@@ -925,7 +924,7 @@ defmodule Helyx.Session.ProviderProcessTest do
     @load_reply_ms 30_000
 
     # The suspends put the second request after the session sent the context of
-    # the first, and before the provider got it (#811).
+    # the first, and before the provider got it.
     test "a second need_context before the reply to the context is a bad action", %{core: core} do
       {_s, pid, _h, proc, turn_id} = prompt_turn(core, "context", reply: @load_reply_ms)
       ref = Process.monitor(proc)
@@ -995,8 +994,8 @@ defmodule Helyx.Session.ProviderProcessTest do
     end
   end
 
-  # L1 in `docs/features/one-provider-path.md`: the provider process never ends
-  # with `:normal`, so a process linked to it ends with it.
+  # The provider process never exits with `:normal`, so any linked process
+  # exits with it.
   describe "lifetime (#299)" do
     test "a close ends the provider process and the process linked to it", %{core: core} do
       {_session, pid, _hands, proc} = after_turn(core, "echo")

@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.ToolSearchTest do
   # tool_search: ranking, argument bounds, cap/sanitization, empty queries,
-  # and waiting for changes (docs/features/mcp-client.md, slice 5).
+  # and waiting for changes.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

@@ -1,9 +1,7 @@
 defmodule Helyx.Test.TlsClient do
   @moduledoc false
-  # A WebSocket client over TLS for the tests of the public listener
-  # (ADR 0012): the
-  # upgrade, masked text frames, and the frames of the server. It accepts
-  # only a certificate with the pin that `connect/3` gets, as a peer does.
+  # TLS WebSocket client for public listener tests: handles upgrade, masked
+  # text frames, server frames, and pinned-certificate verification.
 
   alias Helyx.Test.Events
   alias Helyx.Test.WireClient

@@ -7,7 +7,7 @@ Core invariants worth checking on real changes. Focus on real bugs, races, resou
 - **Single-owner personal/workspace server (+ paired devices):** normal scale is tens to a few thousand sessions — not hostile multi-tenant public cloud infrastructure. Do **not** invent 100k-row skewed benchmarks, 1-byte-per-packet TCP trickle fuzzers, `0444` WAL permission races, or crafted corrupt foreign SQLite views.
 - **Simplicity & deletion first:** if a diff grows net `lib/` LOC or adds a new layer, state machine, or boundary workaround, challenge it first and look for what can be deleted.
 - **Blocking bar (P1/P2):** block only on real bugs — data loss/corruption, crashes, OS process/FD leaks, broken build/clean/packaging, wire contract mismatches, real auth/secret/path-traversal holes, or real normal-use concurrency bugs. Do **not** block on micro-optimizations, synthetic worst-case inputs, or speculative future callers; when a fix adds more complexity than a rare edge case is worth, recommend accepting it as-is.
-- **Question stale ADRs and docs:** if a change cleanly diverges from an old ADR or feature doc, flag the doc/ADR as stale instead of bending the code back to match it.
+- **Question stale docs:** if a change cleanly diverges from an old doc, flag the doc as stale instead of bending the code back to match it.
 
 ## Design & simplicity
 - Keep essential complexity; cut accidental complexity. Prefer collapsing modules and deleting dead code over adding layers.

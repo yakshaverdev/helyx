@@ -1,9 +1,8 @@
 defmodule Helyx.Tool.ScheduleList do
   @moduledoc """
-  The coordinator tool `schedule_list`: the schedules of the user of the
-  calling session, all of them or those of one session (`Helyx.Hub.schedules/2`,
-  `docs/features/hub.md`, decisions 11 and 12). A session that the user may
-  not read gives the text of a missing one. See `docs/features/coordinator.md`.
+  Coordinator tool `schedule_list`: lists schedules owned by the calling user
+  (all or for one session) via `Helyx.Hub.schedules/2`. Unreadable sessions
+  return the same error as missing ones.
   """
 
   @behaviour Helyx.Tool

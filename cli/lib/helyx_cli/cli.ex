@@ -1,6 +1,6 @@
 defmodule HelyxCLI.CLI do
   @moduledoc """
-  Entrypoint for the standalone `helyx` escript (#933).
+  Entrypoint for the standalone `helyx` escript.
 
   Supports `helyx new`, `--version`, and `--help` with zero runtime dependencies
   on Helyx Code, while preserving Helyx Code invocations through `helyx-code-cli`

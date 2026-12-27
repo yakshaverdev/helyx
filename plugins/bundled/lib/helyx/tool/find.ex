@@ -1,13 +1,12 @@
 defmodule Helyx.Tool.Find do
   @moduledoc """
-  Finds the files under a folder whose path matches a glob
-  (`docs/features/search-tools.md`).
+  Finds files under a directory matching a glob.
 
-  The result holds the paths relative to the session folder, sorted, at most
-  `limit` of them, and a count line when the walk or the limit leaves paths
-  out. A search ends at #{Helyx.Search.max_entries(:find)} entries or
-  #{Helyx.Search.deadline_ms(:find)} ms, and the result says so. A link to a
-  folder is not entered, and a link to a file is a file.
+  Returns sorted paths relative to the session directory up to `limit`, with
+  a count line when results are truncated. Stops at
+  #{Helyx.Search.max_entries(:find)} entries or
+  #{Helyx.Search.deadline_ms(:find)} ms. Does not follow directory symlinks;
+  file symlinks are treated as files.
   """
 
   @behaviour Helyx.Tool

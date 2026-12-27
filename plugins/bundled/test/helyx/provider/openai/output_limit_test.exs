@@ -1,9 +1,6 @@
 defmodule Helyx.Provider.OpenAI.OutputLimitTest do
-  # The session's `:max_output_tokens` in the body of the OpenAI wire
-  # format, in the field that the endpoint names
-  # (docs/features/output-limit.md). Req's plug adapter stands in for the
-  # server; nothing here touches the network. Not async: the tests set the
-  # :openai_req_options app env.
+  # Verifies `:max_output_tokens` serialization using Req's plug adapter (no network).
+  # Not async: mutates `:openai_req_options` app env.
   use ExUnit.Case, async: false
 
   import Helyx.Test.Events, only: [collect_until: 1, messages: 1, of_type: 2]

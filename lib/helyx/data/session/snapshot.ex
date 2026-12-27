@@ -1,43 +1,29 @@
 defmodule Helyx.Session.Snapshot do
   @moduledoc """
-  The state of a session at one event, as `Helyx.Session.subscribe/2`
-  returns it (`docs/features/session-snapshot.md`).
+  Session state at a single event, returned by `Helyx.Session.subscribe/2`.
 
-    * `instance_id` – the id of the session instance. A client that
-      reconnects drops each event with another `instance_id`
-      (`docs/features/session-instance.md`).
-    * `seq` – the seq of the last event sent before the snapshot, 0 if none.
-      A client that reconnects drops each later event with a `seq` at or
-      below it.
-    * `messages` – the transcript, oldest first, or with `tail` its
-      newest messages, cut before a user or an assistant message.
-    * `older` – the count of the older messages that `messages` leaves out,
-      0 when none; their pages come from `Helyx.Session.history/4`, the
-      first with the id of the first message of `messages`.
-    * `turn` – nil, or the running turn: its `id`, the assistant message
-      so far as `partial` (nil before the first stream event), and
-      `elapsed_ms`, the milliseconds since the turn started, by the clock
-      of the session.
-    * `model` – the session's `provider/model` ref.
-    * `permission_mode` and `interaction_mode` – the modes for the next turn.
-    * `queue` – the counts of the queued steers and follow-ups, the
-      running background runs, and the held and waiting background ends, as
-      in `queue_update` (`Helyx.Event`).
-    * `persisting` – true while the session appends to its file. It is
-      false for a session with no file, and after a failed write stopped the
-      saving (`docs/features/session-lock.md`).
-    * `usage` and `context` – the totals and the context state of every
-      message of the transcript, also of those that a tail leaves out
-      (`Helyx.Session.Totals`).
-    * `asks` – the open asks of tool calls of the turn, oldest first, each
-      as the data of its `:ask` event (`Helyx.Event`); a client that can
-      answer shows them (`docs/features/question-tool.md`).
-    * `activated` – the activated deferred tool names, in drop order, as
-      in `:tools_change` (`docs/features/mcp-client.md`).
+    * `instance_id` – session instance id; reconnecting clients drop events
+      with a different `instance_id`.
+    * `seq` – sequence number of the last event sent before the snapshot (`0`
+      if none); reconnecting clients drop later events at or below `seq`.
+    * `messages` – transcript oldest first, or the newest messages when `tail`
+      is requested (cut before a user or assistant message).
+    * `older` – count of older messages omitted from `messages` (`0` when
+      complete); fetch them with `Helyx.Session.history/4`.
+    * `turn` – `nil`, or the running turn (`id`, partial assistant message or
+      `nil`, and `elapsed_ms` by the session's clock).
+    * `model` – current `provider/model` ref.
+    * `permission_mode` and `interaction_mode` – modes for the next turn.
+    * `queue` – counts of queued steers, follow-ups, running background runs,
+      and held/waiting background ends (`Helyx.Event` `:queue_update`).
+    * `persisting` – `true` while the session persists to `Helyx.Store`;
+      `false` for in-memory sessions or after a write failure stops saving.
+    * `usage` and `context` – totals and context state across the full
+      transcript, including messages omitted by `tail` (`Helyx.Session.Totals`).
+    * `asks` – open tool/hook asks for the turn, oldest first (`Helyx.Event`).
+    * `activated` – activated deferred tool names in drop order.
 
-  A client works with one Helyx version and is a tolerant reader within it:
-  it ignores an unknown event type and an unknown field (ADR 0006, revision
-  of 2026-10-03, `docs/adr/0006-client-contract.md`).
+  Clients act as tolerant readers and ignore unknown event types and fields.
   """
 
   @enforce_keys [

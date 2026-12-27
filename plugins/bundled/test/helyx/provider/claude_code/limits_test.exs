@@ -107,13 +107,10 @@ defmodule Helyx.Provider.ClaudeCode.LimitsTest do
     end
   end
 
-  # The line cap bounds each line, not the number of lines in the mailbox
-  # (#167). The program writes 1,000 JSON lines of 64 KB while the harness
-  # process is suspended, so they are all queued before the shutdown. Their
-  # decode, 1.5 ms a line, takes longer than the 1,000 ms wait for the
-  # `:DOWN` (the test fails on code that traps exits), and load only makes
-  # it longer. The right code ends at once, so the 1,000 ms are the margin
-  # for load.
+  # The line cap bounds each line, not queued mailbox lines. The program writes
+  # 1,000 64 KB JSON lines while the harness process is suspended so they queue
+  # before shutdown. Decoding them (~1.5 ms/line) would exceed 1,000 ms if exits
+  # were trapped; terminating immediately finishes well within the load margin.
   @load_down_ms 1_000
 
   test "a shutdown behind queued stdout ends the provider process at once",

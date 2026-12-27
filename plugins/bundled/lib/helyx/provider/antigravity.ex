@@ -1,8 +1,8 @@
 defmodule Helyx.Provider.Antigravity do
   @moduledoc """
-  A connected harness control-plane adapter (ADR 0007, ADR 0016) that drives
+  A connected harness control-plane adapter that drives
   the Antigravity CLI (`agy acp`) over the Agent Client Protocol (ACP v1):
-  JSON-RPC lines on stdio (`docs/research/agent-client-protocols.md`). The model
+  JSON-RPC lines on stdio. The model
   ref is `antigravity/<model>`; the `:program` option overrides the executable
   (default `agy`).
 

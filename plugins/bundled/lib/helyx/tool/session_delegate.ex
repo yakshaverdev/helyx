@@ -1,19 +1,15 @@
 defmodule Helyx.Tool.SessionDelegate do
   @moduledoc """
-  The coordinator tool `session_delegate`: starts a session that Hub owns,
-  for the user of the calling session, sends it a task, and returns at once.
-  Like `session_create`, the session is a thread of the calling session,
-  Starts a detached session through `Helyx.Hub.start_session/2`, and `worktree`
-  starts it in a new git worktree.
+  Coordinator tool `session_delegate`: starts a detached, Hub-owned session
+  for the calling user via `Helyx.Hub.start_session/2`, sends it a task, and
+  returns immediately. Like `session_create`, the new session is linked as a
+  thread of the calling session and supports `worktree`.
 
-  Unlike `session_create`, the folder defaults to the folder of the calling
-  session, the mode is optional, `model` can name a `provider/model`, and
-  with `notify_parent` (the default) a watcher
-  (`Helyx.Coordinator.DelegateWatcher`) wakes the calling session with the
-  outcome of the task when its turn ends, when it waits on an ask, or when
-  it stops. The parent gets the outcome as a follow-up: a new turn when it
-  is idle, a queued turn after the running one when it is busy. See
-  `docs/features/coordinator.md`.
+  Defaults `folder` to the calling session's working directory, makes `mode`
+  optional, and accepts a `provider/model` override. When `notify_parent` is
+  true (the default), `Helyx.Coordinator.DelegateWatcher` wakes the calling
+  session with the outcome when the child turn ends, waits on an ask, or
+  stops (starting a new turn if idle, or queuing a follow-up if busy).
   """
 
   @behaviour Helyx.Tool

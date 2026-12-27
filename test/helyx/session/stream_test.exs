@@ -15,8 +15,7 @@ defmodule Helyx.Session.StreamTest do
   defp assert_send(event), do: assert_check(event, {:send, event})
   defp assert_bad(event), do: assert_check(event, bad(event))
 
-  # The struct bound of `Helyx.Usage` (`docs/features/usage-and-limits.md`,
-  # "Value bounds"): at the bound, one under, and one over.
+  # `Helyx.Usage` value bounds: at the bound and one under.
   @good_usages [
     nil,
     %Usage{},
@@ -27,7 +26,7 @@ defmodule Helyx.Session.StreamTest do
   ]
 
   test "tool calls/requests redact raw args (#636), reject empty ids, and count JSON bytes" do
-    # Non-map args are malformed (raw text redacted to %{}, #636); empty ids can never match.
+    # Non-map args are malformed (raw text redacted to %{}); empty ids can never match.
     raw_call = %ToolCall{id: "c1", name: "read", arguments: ~s({"path": )}
     empty_call = %ToolCall{id: "", name: "read", arguments: %{}}
 

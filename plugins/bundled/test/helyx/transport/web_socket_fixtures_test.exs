@@ -64,9 +64,7 @@ defmodule Helyx.Transport.WebSocketFixturesTest do
     end
   end
 
-  # Open in the doc (`docs/features/wire-protocol.md`, "Conformance
-  # fixtures"), so not a fixture: the id of a resume is not checked as a
-  # session id at the wire.
+  # Not a conformance fixture: the wire does not validate the resume id format.
   test "a resume of an id that is not 12 URL-safe characters gets start_failed", %{ports: ports} do
     socket = Client.open(ports[nil])
 

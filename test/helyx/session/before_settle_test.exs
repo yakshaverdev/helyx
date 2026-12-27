@@ -1,6 +1,5 @@
 defmodule Helyx.Session.BeforeSettleTest do
-  # The `before_settle` chain and the continue turn (ADR 0013,
-  # docs/features/before-settle.md).
+  # The `before_settle` hook chain and continue turns (`docs/hooks.md`).
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events,
@@ -325,9 +324,8 @@ defmodule Helyx.Session.BeforeSettleTest do
       idle(session)
     end
 
-    # The limit counts the wait of the hook for its go (hooks.md): a hook
-    # that must hold before its kill has the 2,000 ms limit of SettleA, the
-    # margin for load, and waiting for that kill makes the test slow.
+    # The hook limit includes startup wait, so testing timeout kill requires
+    # SettleA's 2,000 ms limit for load margin.
     @tag :slow
     test "a hook past its limit fails, its handles are released, and the session settles" do
       core = core([Hook.SettleA])

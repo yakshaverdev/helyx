@@ -1,5 +1,5 @@
 // Reusable agent UI building blocks for products that opt into conversations,
-// composers, or thread lists inside their own screens (#1175).
+// composers, or thread lists inside their own screens.
 
 export { AskCard } from "../shell/AskCard";
 export { Composer, type ComposerHandle } from "../shell/Composer";

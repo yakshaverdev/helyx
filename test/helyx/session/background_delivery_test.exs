@@ -1,7 +1,7 @@
 defmodule Helyx.Session.BackgroundDeliveryTest do
   # The end of a background run reaches the session as a user message: a
   # turn of its own while idle, a steer in a turn, held after an abort,
-  # lost at a resume (docs/features/background-bash.md).
+  # lost at a resume.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events
@@ -186,7 +186,7 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
     assert queue_counts(events) == [counts(0, 0, 1), counts(0, 0, 0)]
     assert user_texts(events) == [done(id)]
     assert final_text(events) == "hello|" <> done(id)
-    # The end is marked by its origin, not by its text (#649).
+    # The end is marked by its origin, not by its text.
     assert [%{kind: :background, id: ^id}] = user_origins(events)
     close_session(s, ref)
 
@@ -195,8 +195,8 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
     assert queue_counts(collect_until(:turn_end)) == [counts(0, 0, 1), counts(0, 0, 0)]
   end
 
-  # #595, ADR 0014 invariant 4: an abort revokes the lease of the turn's
-  # background runs. The run ends, and its end joins no later turn.
+  # An abort revokes the lease of the turn's background runs so they stop
+  # immediately and never deliver into later turns.
   test "abort revokes the turn's background run and leaves no end for later turns",
        %{core: core, gate: gate} do
     {:ok, s} = Session.start(core, model: "conn/tools")

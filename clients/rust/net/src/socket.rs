@@ -1,6 +1,4 @@
-//! The guards of one socket of the network layer (`docs/features/
-//! client-kit.md`, "The network layer"): the waits, the watchdog that holds
-//! the deadlines of the socket, and the plain/TLS transport stream.
+//! Socket timeouts, deadline watchdog, and plain/TLS transport stream.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -14,7 +12,7 @@ pub struct Waits {
     /// The TCP connect.
     pub connect: Duration,
     /// The upgrade and the wait for `welcome`, in all: the auth wait of the
-    /// server (`docs/features/wire-protocol.md`, "Bounds").
+    /// server.
     pub welcome: Duration,
     /// A server that is gone: no inbound bytes or frame for this long after the
     /// welcome. The server pings every 15,000 ms and ends a silent client

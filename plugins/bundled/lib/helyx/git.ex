@@ -1,9 +1,9 @@
 defmodule Helyx.Git do
   @moduledoc false
   # The git of the diff drawer: the ops `git.diff`, `git.commit`, and
-  # `git.push` (`docs/features/wire-protocol.md`). Each command runs through
+  # `git.push`. Each command runs through
   # `Helyx.Watchdog.run/4`; with `hold: false` it releases its process group
-  # at its end (ADR 0004).
+  # at its end.
 
   @git_ms 15_000
   # A commit runs its hooks, and a push its network: both get longer.
@@ -222,7 +222,7 @@ defmodule Helyx.Git do
   @doc false
   # The bounded git runner shared with `Helyx.Worktree` and product git modules:
   # the output is kept by `:keep` (`{:head, bytes}` or `{:tail, bytes}`), and
-  # `hold: false` releases each group at its end (ADR 0004).
+  # `hold: false` releases each group at its end.
   @spec git([String.t()], Path.t(), pos_integer(), keyword()) ::
           {:ok, binary(), non_neg_integer()} | {:timeout, binary()} | {:error, String.t()}
   def git(args, cwd, limit, opts) do

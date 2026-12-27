@@ -46,15 +46,13 @@ defmodule Helyx.Tool.Bash do
   Runs a shell command in the working directory with `bash -c`. The arguments
   are `command`, `timeout`, `workdir`, and `background`.
 
-  `timeout` is in seconds from 1 to #{@max_timeout_s}, #{@default_timeout_s} by
-  default; at the limit the tool releases the command group as an abort does
-  (TERM, a grace, KILL), and the result is an error with the output so far
-  (`docs/features/bash-timeout.md`).
+  `timeout` is in seconds from 1 to #{@max_timeout_s} (default #{@default_timeout_s});
+  on expiry the tool releases the process group (TERM, grace, KILL) and
+  returns an error with any output captured so far.
 
-  `workdir` is expanded against the session folder with `Path.expand/2`
-  (`docs/features/bash-workdir.md`). `background: true` returns at once with
-  the process group and the output file, and the end of the run arrives as a
-  message (`docs/features/background-bash.md`).
+  `workdir` expands against the session directory via `Path.expand/2`.
+  `background: true` returns immediately with the process group and output
+  file, delivering completion later as a message.
 
   stdout and stderr are merged, only the last #{@keep_bytes} bytes are kept,
   a non-zero exit code goes in the text, and the result is an error only when

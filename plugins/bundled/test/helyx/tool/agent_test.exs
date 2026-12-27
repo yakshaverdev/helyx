@@ -1,6 +1,6 @@
 defmodule Helyx.Tool.AgentTest do
   # The agent tool: child sessions, tool/context inheritance, errors, and the
-  # ways a child ends (docs/features/agent-tool.md).
+  # ways a child ends.
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog, only: [with_log: 1]
@@ -413,7 +413,7 @@ defmodule Helyx.Tool.AgentTest do
     new_pid = Session.pid(replacement)
 
     true = :erlang.resume_process(owner)
-    # A killed child has no stop report, so it stays held (#752).
+    # A killed child has no stop report, so it stays held.
     assert one_result() == {true, "a resource of the call could not be released"}
     assert Process.alive?(new_pid)
     assert [%{status: :running}] = for(i <- Sessions.list_live(core), i.id == id, do: i)

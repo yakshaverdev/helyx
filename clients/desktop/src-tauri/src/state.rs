@@ -1,4 +1,4 @@
-//! Pure host-side helpers for the Tauri desktop shell (ADR 0019): data/client
+//! Pure host-side helpers for the Tauri desktop shell: data/client
 //! paths, local server file reading, saved paired servers, pairing link
 //! parsing, and private large-paste files. Holds no Tauri type and no wire
 //! domain state (which lives in `clients/shared/wire/`).

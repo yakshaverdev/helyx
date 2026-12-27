@@ -1,5 +1,5 @@
 defmodule Helyx.ProjectConfigTest do
-  # `Helyx.ProjectConfig` (`docs/features/worktree-sessions.md`).
+  # `Helyx.ProjectConfig`.
   use ExUnit.Case, async: true
 
   @moduletag :tmp_dir

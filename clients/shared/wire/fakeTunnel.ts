@@ -16,7 +16,7 @@ export interface BrokenConnection {
 /**
  * In-memory `Tunnel` that records outbound frames & protocol breaks and lets
  * tests or local preview modes emit ordered `TunnelEvent`s with explicit epochs.
- * Replays the active epoch's current status on `onEvent` attach (ADR 0019 §2).
+ * Replays the active epoch's current status on `onEvent` attach.
  */
 export class FakeTunnel implements Tunnel {
   private readonly listeners = new Set<(event: TunnelEvent) => void>();

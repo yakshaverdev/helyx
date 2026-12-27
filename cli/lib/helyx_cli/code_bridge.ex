@@ -1,7 +1,7 @@
 defmodule HelyxCLI.CodeBridge do
   @moduledoc """
   Migration bridge between standalone `helyx_cli` (owner of `helyx`) and Helyx
-  Code's dedicated launcher `helyx-code-cli` (#933).
+  Code's dedicated launcher `helyx-code-cli`.
 
   Preserves existing Code invocations (`helyx code`, `helyx --app code`,
   `serve`, `pair`, `-p`, `--list`, `--new`, directory arguments, and bare

@@ -1,6 +1,6 @@
 defmodule HelyxCLI.Wizard do
   @moduledoc """
-  Three-step interactive wizard for `helyx new` (#933):
+  Three-step interactive wizard for `helyx new`:
   1. App name (skipped if supplied as a positional argument)
   2. Platforms (`desktop,mobile` default)
   3. Optional one-sentence intent (Enter to skip)

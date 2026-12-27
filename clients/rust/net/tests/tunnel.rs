@@ -1,4 +1,4 @@
-//! Unit and integration tests for `helyx_client_net::tunnel` (ADR 0019).
+//! Unit and integration tests for `helyx_client_net::tunnel`.
 
 use helyx_client_core::json::REQUEST_BYTES;
 use helyx_client_net::socket::Waits;

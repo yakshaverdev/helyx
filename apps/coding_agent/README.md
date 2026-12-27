@@ -1,48 +1,46 @@
-# Coding agent
+# Helyx Code (`apps/coding_agent`)
 
-The Helyx coding agent product: the `helyx` headless server (`helyx serve`), desktop app launcher (`helyx code`), remote pairing (`helyx pair`), one-shot print mode (`helyx -p`), and direct session listing (`helyx --list`). The design is in `docs/features/coding-agent.md`, `docs/features/serve.md`, and `docs/features/print-mode.md`.
+The Helyx coding agent product: headless WebSocket server (`helyx serve`), desktop app launcher (`helyx code`), remote pairing (`helyx pair`), one-shot print mode (`helyx -p`), and direct session listing (`helyx --list`).
 
 ## Install
 
-Install the current checkout once, from the repository root:
+Build and install from the repository root:
 
 ```sh
 (cd apps/coding_agent && mix deps.get && mix helyx.install)
 ```
 
-The install builds a release into `~/.helyx/releases/<commit>`, points `~/.helyx/current` at it, and writes the launcher `~/.local/bin/helyx`. It keeps the build `current` pointed at before and every build held by a live VM lease (`.helyx-lease-<pid>`), deleting older unheld builds. A running server or session keeps its build on disk for as long as its VM is alive. Edits to the source do not change the installed build until you install again. `--prefix DIR` and `--bin-dir DIR` change the two folders.
-
-If `~/.local/bin` is not on your `PATH`, add it, for example with `export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`. Without it, the shell does not find `helyx`.
+This builds a release into `~/.helyx/releases/<commit>`, points `~/.helyx/current` at it, and installs `~/.local/bin/helyx-code-cli` (plus a `~/.local/bin/helyx` compatibility shim if standalone `helyx_cli` is not on `PATH`). Active VM leases (`.helyx-lease-<pid>`) keep running builds on disk while older unheld releases are pruned. Pass `--prefix DIR` or `--bin-dir DIR` to override paths.
 
 ## Run
 
 ```sh
-helyx code [directory]                    # open Helyx Code (desktop app) on the server
+helyx code [directory]                    # open Helyx Code desktop app on the server
 helyx --list [--all] [directory]          # list saved sessions directly from helyx.db
-helyx --version                           # the version and the commit of the build
-helyx --help                              # the usage, the switches, and the exit statuses
+helyx --version                           # version and commit of the installed build
+helyx --help                              # usage, flags, and exit codes
 ```
 
-`directory` defaults to the current folder. `--list` reads saved sessions directly from `~/.helyx/sessions/helyx.db` newest first (`--all` lists every folder) without starting a server. `mix helyx` in `apps/coding_agent` takes the same arguments and runs the source tree. The design is in `docs/features/local-release.md`.
+`mix helyx` inside `apps/coding_agent` runs the same commands directly from source.
 
 ## Print mode
 
 ```sh
-helyx -p "fix the failing test"           # the answer on stdout
-helyx --session <id> -p "follow up"       # one more prompt in an existing session
-helyx --resume -p "continue"              # continue the newest session of the folder
-cat log | helyx -p "why does this fail"   # piped input joins the prompt, at most 1 MiB
+helyx -p "fix the failing test"           # answer on stdout
+helyx --session <id> -p "follow up"       # prompt an existing session
+helyx --resume -p "continue"              # continue the newest session in this folder
+cat log | helyx -p "why does this fail"   # piped stdin joins the prompt (up to 1 MiB)
 ```
 
-`-p` attaches to the server over WebSocket (starting `helyx serve` in the background when installed, or in this VM under `mix helyx`) and runs one prompt, in a new session, or with `--resume` or `--session <id>` in the session they pick. stdout holds only the answer. The session id, notices, and errors go to stderr. The status is 0 for a normal end, 1 for a failed or aborted turn or an answer cut at the token limit, 143 on SIGTERM, and 129 on SIGHUP. Helyx has no timeout of its own; use `timeout`. The design is in `docs/features/print-mode.md`.
+`-p` connects to the server over WebSocket (starting `helyx serve` automatically when installed), writes only the answer to stdout, and sends session id, notices, and errors to stderr. Exit codes: `0` success, `1` error/abort/token-limit, `143` SIGTERM, `129` SIGHUP.
 
-## Server
+## Server & remote pairing
 
 ```sh
-helyx serve                               # 127.0.0.1 and a port that the OS picks
-helyx serve --host 0.0.0.0 --port 4040    # another address needs the explicit --host
+helyx serve                               # 127.0.0.1 on an OS-assigned port
+helyx serve --host 0.0.0.0 --port 4040    # bind another address explicitly
 helyx serve --public host:port            # second listener with built-in TLS for paired clients
-helyx pair --client name                  # mint a one-time pairing link for a remote client app
+helyx pair --client name                  # mint a one-time pairing link
 ```
 
-`helyx serve` runs the agent as a WebSocket server (`docs/features/wire-protocol.md`) until SIGINT, SIGTERM, or SIGHUP (a signal that was ignored at its start, as under `nohup`, stays ignored), then stops Core, and the sessions stay saved. `mix helyx serve`, with no launcher, stops in order only at SIGTERM. One server runs for each data folder (`~/.helyx/sessions`): a second `helyx serve` exits 1 and names the address of the first. When it is ready, the server prints its address and writes `server.json`, mode 0600, with its address, port, token, protocol number, and pid. Each start makes a new token. For remote access, pass `--public host:port` to start a second listener with built-in TLS and pair remote clients or peers with one-time links from `helyx pair`. The design is in `docs/features/serve.md`.
+`helyx serve` runs the WebSocket server (see `docs/wire-protocol.md` and `docs/pairing.md`), locks the data directory (`~/.helyx/sessions`), and writes `server.json` (`0600`) with address, port, fresh token, protocol version, and pid.

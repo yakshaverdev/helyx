@@ -1,6 +1,6 @@
 defmodule Helyx.MCPServer do
   @moduledoc false
-  # The `/mcp` endpoint of the loopback listener (ADR 0016 §3, `docs/features/harness-modes.md`):
+  # The `/mcp` endpoint of the loopback listener:
   # Streamable HTTP with JSON answers only (no SSE), serving `initialize`, `ping`,
   # `tools/list`, and `tools/call` to the harness of one provider process. A grant ties
   # a random bearer token, of which only its SHA-256 is kept, to the provider process

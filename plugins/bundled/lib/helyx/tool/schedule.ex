@@ -1,10 +1,8 @@
 defmodule Helyx.Tool.Schedule do
   @moduledoc """
-  The coordinator tool `schedule`: a Hub wake-up that sends a prompt to a
-  session that the user of the calling session owns, at a time, once or
-  each period (`Helyx.Hub.schedule/2`, `docs/features/hub.md`, decisions
-  11 and 12). The Hub caps hold: 16 schedules of a session, 256 of a user.
-  See `docs/features/coordinator.md`.
+  Coordinator tool `schedule`: creates a one-shot or recurring Hub wake-up
+  prompt for a session owned by the calling user via `Helyx.Hub.schedule/2`.
+  Subject to Hub caps (16 schedules per session, 256 per user).
   """
 
   @behaviour Helyx.Tool

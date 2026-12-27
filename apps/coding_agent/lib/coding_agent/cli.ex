@@ -13,24 +13,17 @@ defmodule CodingAgent.CLI do
   """
 
   @moduledoc """
-  The command line of the coding agent, for the `helyx` release and for
-  `mix helyx`:
+  Command-line interface for the coding agent (`helyx` release and `mix helyx`):
 
   #{String.replace(@usage, ~r/^/m, "    ")}
-  `directory` is the session's working directory and defaults to the current
-  one. `--model` names the model of a new session, and a new session with no
-  `--model` takes the default model of the server, `#{@default_model}` unless a
-  `helyx serve` sets another; `fake/echo` runs without a key. `--resume` and
-  `--session` keep the saved model, so they do not combine with `--model`.
-  `-p` (`--print`) runs one prompt over the wire against the server of the data
-  folder (starting `helyx serve` in the background when installed, or in this VM
-  under `mix helyx`). `--list` reads saved sessions directly from `helyx.db`.
-  `serve` runs the headless server, `pair` mints a one-time pairing link, and
-  `code` (or `--app code`) opens Helyx Code, the desktop app, on the server of
-  the data folder (`CodingAgent.AppLauncher`). The design is in
-  `docs/features/local-release.md`, `docs/features/session-list.md`,
-  `docs/features/print-mode.md`, `docs/features/serve.md`, and
-  `docs/features/pairing.md`.
+  `directory` defaults to the current working directory. `--model` selects the
+  model for a new session (default `#{@default_model}` unless `helyx serve`
+  overrides it; `fake/echo` runs without credentials) and cannot combine with
+  `--resume` or `--session`. `-p` (`--print`) runs a single prompt over the
+  wire, auto-starting `helyx serve` when needed. `--list` reads saved sessions
+  from `helyx.db`, `serve` runs the headless server, `pair` mints a one-time
+  pairing link, and `code` (`--app code`) launches Helyx Code via
+  `CodingAgent.AppLauncher`.
   """
 
   alias CodingAgent.AppLauncher

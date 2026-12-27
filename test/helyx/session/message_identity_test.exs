@@ -1,6 +1,5 @@
 defmodule Helyx.Session.MessageIdentityTest do
-  # A stable id on every message and an origin on every user message
-  # (docs/features/message-identity.md, #649).
+  # Stable message ids and user message origins.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

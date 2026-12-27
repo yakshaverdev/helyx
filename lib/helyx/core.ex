@@ -6,55 +6,39 @@ defmodule Helyx.Core do
 
       children = [{Helyx.Core, plugins: [Helyx.Provider.Fake]}]
 
-  Core checks that the plugins value is a proper list of atoms that name
-  loadable Elixir modules, listed once, then groups the plugins by interface
-  and checks each interface's mode. It calls `ids/1`, `ids/0`, or `id/0` of
-  each provider once, the optional `max_output_tokens?/0` once, `limit/2` or
-  `limit/1` of each hook plugin once for each point that the plugin exports,
-  and checks each Tool plugin.
-  Any check that fails refuses the start with its error tuple:
-  `{:invalid_plugins, value}`, `{:invalid_plugin, entry}`,
+  Core validates that `:plugins` is a proper list of distinct, loadable plugin
+  modules, groups them by interface, and checks each interface's mode. At start
+  it calls `ids/1`, `ids/0`, or `id/0` and optional `max_output_tokens?/0` on
+  each provider, `limit/2` or `limit/1` for each point exported by a hook, and
+  validates each tool plugin. Validation failures refuse start with an error
+  tuple (`{:invalid_plugins, value}`, `{:invalid_plugin, entry}`,
   `{:duplicate_plugin, module}`, `{:not_a_plugin, module}`,
-  `{:mode_violation, interface, plugins}`, `{:missing_plugin,
-  Helyx.Provider}`, `{:invalid_provider_id, plugin}`,
-  `{:duplicate_provider_id, id, [first, second]}`,
+  `{:mode_violation, interface, plugins}`, `{:missing_plugin, Helyx.Provider}`,
+  `{:invalid_provider_id, plugin}`, `{:duplicate_provider_id, id, [first, second]}`,
   `{:invalid_max_output_tokens, plugin}`, `{:no_hook_point, plugin}`,
-  `{:invalid_hook_limit, plugin}`, `{:invalid_hook_name, plugin}`, and
-  `{:invalid_tool_plugin, plugin}`. The bounds behind them are in
-  `docs/features/coding-agent.md`, "Bounds", `docs/features/hooks.md`,
-  `docs/features/before-settle.md`, and `docs/features/mcp-client.md`. A plugin callback that raises, throws, or
-  exits at start is not contained: the error goes to the caller.
+  `{:invalid_hook_limit, plugin}`, `{:invalid_hook_name, plugin}`, or
+  `{:invalid_tool_plugin, plugin}`). Plugin callbacks that raise, throw, or
+  exit at start propagate to the caller.
 
-  A plugin that exports `child_spec/1` gets its process tree started under
-  Core, with `[core: name]` as the argument.
+  Plugins exporting `child_spec/1` are supervised under Core with `[core: name]`.
 
-  The server configuration of `Helyx.Sessions` adds `:sessions_dir`, the data folder for
-  `Helyx.Store` (`<sessions_dir>/helyx.db`), and `:model`, the default model
-  ref; a path that is not
-  absolute and valid, or a model that does not parse, refuses the start with
-  `{:invalid_option, key}`. `:idle_stop_ms` is the time with no work after
-  which a session of the Core stops, a positive integer or nil, default nil;
-  any other value refuses the start with `{:invalid_option, :idle_stop_ms}`
-  (`docs/features/idle-unload.md`). `:turn_inactivity_ms` is the time with no
-  activity after which an unattended live turn or summary call (no live
-  subscribers, no pending asks, approvals, or tool runs) stops its provider and
-  fails, a positive integer or nil, default `900_000`; any other value refuses
-  the start with `{:invalid_option, :turn_inactivity_ms}`. Core runs at most 64
-  sessions
-  (`docs/features/server-management.md`).
+  Server options:
 
-  `:plugin_config` is an immutable map of atom keys to plugin configuration
-  values scoped to this Core instance (default `%{}`); any other value refuses
-  the start with `{:invalid_option, :plugin_config}`. Plugins read their
-  per-Core entries with `fetch_plugin_config/2` or `plugin_config/3`. Several
-  Core instances can run in one node under different names without sharing
-  global application env. Sessions and their subscribers are scoped to the Core
-  that started them.
+    * `:sessions_dir` – absolute data folder for `Helyx.Store`
+      (`<sessions_dir>/helyx.db` in SQLite WAL mode). Start failures from the
+      store are returned from `start_link/1`.
+    * `:model` – default `provider/model` ref.
+    * `:idle_stop_ms` – idle stop timeout in ms (positive integer or `nil`,
+      default `nil`).
+    * `:turn_inactivity_ms` – inactivity timeout in ms for unattended turns or
+      summary calls with no live subscribers, asks, approvals, or tool runs
+      (positive integer or `nil`, default `900_000`).
+    * `:plugin_config` – immutable map of atom keys to per-Core plugin config
+      (default `%{}`), read via `fetch_plugin_config/2` or `plugin_config/3`.
 
-  With `:sessions_dir`, Core creates the folder and supervises a `Helyx.Store`
-  backed by `<sessions_dir>/helyx.db` in SQLite WAL mode. Start failures of
-  the store (such as `{:error, {:create_failed, reason}}` or
-  `{:error, {:unknown_version, v}}`) are returned from `start_link/1`.
+  Invalid options refuse start with `{:invalid_option, key}`. Each Core runs at
+  most 64 sessions, scoped to that Core instance so multiple Cores can coexist
+  in one node without shared global env.
   """
 
   use Supervisor

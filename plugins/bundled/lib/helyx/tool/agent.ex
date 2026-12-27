@@ -1,16 +1,13 @@
 defmodule Helyx.Tool.Agent do
   @moduledoc """
-  Runs a task in a child session and gives its final text back: a subagent.
-  The child is a normal session of the same Core, with the model of the
-  parent's turn, its working folder, its `:provider_opts`, its ModelContext
-  plugin, its tools but this one, `question`, and `tool_search`, and a fresh
-  context. Its id
-  derives from its link to the parent call, so it is out of the session list.
+  Runs a task in a child session (subagent) and returns its final assistant
+  text. Inherits the parent turn's Core, model, working directory,
+  `:provider_opts`, ModelContext plugin, and tools (excluding coordinator,
+  `agent`, `question`, and `tool_search`) with a fresh context. Its id
+  derives from the parent call so it stays out of the session list.
 
-  The result is the text of the child's last assistant message; a failed or
-  ended child turn gives an error result. `release/3` takes the stop report of
-  the child, and a child whose report is not `:ok` stays held. The design and
-  the bounds are in `docs/features/agent-tool.md`.
+  Returns an error if the child turn fails or stops abnormally. `release/3`
+  propagates the child stop report so an unconfirmed child stays held.
   """
 
   @behaviour Helyx.Tool

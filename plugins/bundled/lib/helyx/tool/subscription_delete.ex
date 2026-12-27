@@ -1,9 +1,8 @@
 defmodule Helyx.Tool.SubscriptionDelete do
   @moduledoc """
-  The coordinator tool `subscription_delete`: deletes an event subscription
-  of the Hub (`Helyx.Hub.unsubscribe/2`,
-  `docs/features/hub.md`, decision 17). A missing subscription gives
-  the answer of a missing one. See `docs/features/coordinator.md`.
+  Coordinator tool `subscription_delete`: deletes a Hub event subscription
+  via `Helyx.Hub.unsubscribe/2`. Unknown or unowned subscriptions return the
+  same missing-subscription error.
   """
 
   @behaviour Helyx.Tool

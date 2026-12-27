@@ -84,7 +84,7 @@ defmodule Helyx.Provider.Codex.CommandsTest do
       assert runs(bin) == "1"
     end)
 
-    # 2. Running command: stops the program group and resumes the thread on a new program (#385).
+    # 2. Running command: stops the program group and resumes the thread on a new program.
     setup_cmd = fn bin ->
       fresh(bin, 1, tid(), [running()], ~s{sleep 30 &\necho $! > "$d/pid"\n})
       on(bin, 1, "turn/interrupt", interrupt_ok)
@@ -114,7 +114,7 @@ defmodule Helyx.Provider.Codex.CommandsTest do
     done_turn = turn_end(tid(), "completed")
     # 1. An inProgress completion stops the provider before the turn's end.
     fresh(bin, 1, tid(), [running(), completed(tid(), command("exec-1", @not_ended)), done_turn])
-    # 2. One write, so one read holds both lines (#457).
+    # 2. One write, so one read holds both lines.
     lines_file(bin, "failed", [running(), turn_end(tid(), "failed", "usage limit")])
     fresh(bin, 2, tid(), [], ~s(out "$d/failed"\n))
 
@@ -174,7 +174,7 @@ defmodule Helyx.Provider.Codex.CommandsTest do
 
     with_own_group(ctx, "failed", wait_go, failed, fn bin, session, pidfile ->
       # The failure kept the message with the command and its `aborted`
-      # result (#385), so the next program resumes the thread.
+      # result, so the next program resumes the thread.
       resume_turn(bin, 2, "Back.")
       :ok = Session.prompt(session, "go")
       collect_until(:message_update)

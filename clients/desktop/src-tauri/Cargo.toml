@@ -1,4 +1,4 @@
-# The Tauri v2 desktop shell of Helyx (ADR 0017). It is its own package, out of
+# The Tauri v2 desktop shell of Helyx. It is its own package, out of
 # the workspace of `clients/rust`, so that workspace builds on a headless
 # Linux host with no GTK or WebKit.
 [package]

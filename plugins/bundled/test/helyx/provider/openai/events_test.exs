@@ -123,7 +123,6 @@ defmodule Helyx.Provider.OpenAI.EventsTest do
 
     assert parse(split) == [{:text_delta, "Hi"}, @end_done]
 
-    # The wire values: docs/research/stop-reasons.md.
     for {finish, stop} <- [{"length", :max_tokens}, {"content_filter", :refused}] do
       got = parse_sse([delta(%{content: "Hi"}), delta(%{}, finish), "[DONE]"])
       assert got == [{:text_delta, "Hi"}, {:done, %{stop_reason: stop, usage: %Usage{}}}], finish
@@ -194,8 +193,6 @@ defmodule Helyx.Provider.OpenAI.EventsTest do
            ]
   end
 
-  # `docs/features/usage-and-limits.md`, "Per provider": the usage chunk of
-  # one model call.
   test "maps usage counts, pricing, unpriced or missing counts, and the 10^9 wire bound" do
     usage = %{
       prompt_tokens: 120,

@@ -1,5 +1,5 @@
 defmodule Helyx.HookTest do
-  # Hook plugin checks at Core start (docs/features/hooks.md, docs/features/before-settle.md).
+  # Hook plugin checks at Core start.
   # Not async: `Helyx.Test.Hook.Limit` reads its limit from a shared persistent term.
   use ExUnit.Case, async: false
 

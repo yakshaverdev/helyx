@@ -27,16 +27,12 @@ defmodule CodingAgent.ModelContextTest do
     paths = Regex.scan(~r/(?:README|docs\/[\w\/.-]+)\.md/, section) |> List.flatten()
 
     assert paths != []
-    assert "docs/adr/0016-simplification-reset.md" in paths
+    assert "docs/architecture.md" in paths
     for path <- paths, do: assert(File.regular?(Path.join(root, path)), path)
   end
 
-  # `Helyx.Store` stores the prompt up to its entry cap
-  # (docs/features/turn-record.md, "Bounds"): the coding prompt must stay
-  # under it. The prompt with no context file and no skills section holds
-  # the fixed text and the value lines as they are here; each of its 8
-  # value lines is counted again at its cap of 4,096 bytes, and the two
-  # capped parts are added with 64 bytes of separators.
+  # The coding prompt must stay under Helyx.Store's system-prompt byte cap even
+  # when all value lines and context/skills sections hit their maximum bounds.
   test "the largest prompt stays under the cap of the store entry", %{tmp_dir: dir} do
     fixed = byte_size(system(dir))
 

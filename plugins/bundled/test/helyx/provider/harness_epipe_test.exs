@@ -1,5 +1,5 @@
 defmodule Helyx.Provider.HarnessEpipeTest do
-  # A write to a dead watchdog after the go-ahead (#167, #390). The fake codex
+  # A write to a dead watchdog after the go-ahead. The fake codex
   # holds the port's stdout open (but not its stdin, which is the watchdog's),
   # so the port stays open after the watchdog dies. PATH is global, so not async.
   use ExUnit.Case, async: false
@@ -44,11 +44,11 @@ defmodule Helyx.Provider.HarnessEpipeTest do
       match?({:queue_size, n} when n > 0, Port.info(port, :queue_size))
   end
 
-  # The generic failure path (#390): the fake codex stops its watchdog, then
+  # The generic failure path: the fake codex stops its watchdog, then
   # answers `initialize`, and `thread/start` repeatedly (early answers are
   # dropped), so `turn/start` waits in the port's queue. Killing only the
   # watchdog triggers EPIPE, ending the provider process; the session fails
-  # the turn and lives on, and release kills the program group (ADR 0004).
+  # the turn and lives on, and release kills the program group.
   test "a write to a dead watchdog ends the provider process and fails the turn",
        %{bin: bin, dir: dir} do
     init = j(%{id: 1, result: %{userAgent: "fake", platformOs: "macos"}})

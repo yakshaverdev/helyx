@@ -1,5 +1,5 @@
 defmodule Helyx.Session.Server.FeedTest do
-  # The session feed of a Core (docs/features/session-feed.md).
+  # The session feed of a Core.
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events

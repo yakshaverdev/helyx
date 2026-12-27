@@ -2,25 +2,21 @@ defmodule Helyx.Hook do
   @max_limit_ms 600_000
 
   @moduledoc """
-  A check before and after each Helyx tool call, and before a session
-  settles (ADR 0013, `docs/features/hooks.md`,
-  `docs/features/before-settle.md`).
+  Checks before and after each Helyx tool call, and before a session settles
+  (`docs/hooks.md`).
 
-  A hook plugin implements the points that it handles, each optional, and
-  `limit/1`. Core refuses a hook plugin with no point
-  (`{:no_hook_point, module}`). A reason and a text are strings of valid
-  UTF-8. The hooks of a point run in the order of the plugin list. A raise,
-  a throw, an exit, a hook past its limit, and a return that is not an
-  answer of its point is a failed hook.
+  A hook plugin implements one or more optional hook points plus `limit/1` or
+  `limit/2`. Core refuses a hook plugin with no point (`{:no_hook_point,
+  module}`). Hooks at a point run in plugin registration order. Raises, throws,
+  exits, timeouts past `limit`, or out-of-contract returns fail the hook.
 
-  Each hook runs in a Task of the hands of its own, with the call's
-  context (`Helyx.Tool.context/0`). It holds an OS resource with
-  `Helyx.Tool.hold/1` and implements the optional `release/3`, with the
-  rules of `Helyx.Tool`. A `before_settle` hook gets the context of a
-  call of the ended turn with `tool` and `call_id` nil. Each answer of a
-  `before_tool` hook, and each replace, continue, or failure of the other
-  points, is recorded as a `hook` entry in `Helyx.Store`; a keep and a settle
-  change nothing and are not written.
+  Each hook runs in its own Task with the call context (`Helyx.Tool.context/0`),
+  may hold OS resources via `Helyx.Tool.hold/1` and optional `release/3`, and
+  (for `before_tool` and `after_tool`) may ask clients via `ask/1`. For
+  `before_settle`, `tool` and `call_id` are `nil` and `ask/1` returns
+  `{:error, :not_running}`. Every `before_tool` answer and every `after_tool`/`before_settle`
+  replace, continue, or failure is persisted as a `hook` entry in `Helyx.Store`;
+  `:keep` and `:settle` are not written.
   """
 
   @type point :: :before_tool | :after_tool | :before_settle

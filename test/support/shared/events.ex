@@ -29,7 +29,7 @@ defmodule Helyx.Test.Events do
   end
 
   # True when the term holds a pid, a reference, a port, or a function,
-  # which no contract value may hold (ADR 0006 §2).
+  # which no contract value may hold.
   def handle?(term)
       when is_pid(term) or is_reference(term) or is_port(term) or is_function(term),
       do: true

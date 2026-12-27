@@ -1,4 +1,4 @@
-//! The Ed25519 key of a pairing (ADR 0012).
+//! The Ed25519 key of a pairing.
 //! A pairing makes a key with the system random source, and the private key
 //! signs the signature text of each `hello`. The seed and the key pair are in
 //! no `Debug` form, log, or error text: `Key` shows no byte of them.

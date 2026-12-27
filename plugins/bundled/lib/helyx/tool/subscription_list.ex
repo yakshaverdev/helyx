@@ -1,10 +1,8 @@
 defmodule Helyx.Tool.SubscriptionList do
   @moduledoc """
-  The coordinator tool `subscription_list`: the event subscriptions of a
-  session, or of every session of the user of the calling session
-  (`Helyx.Hub.subscriptions/2`, `docs/features/hub.md`, decision 17). An
-  item never holds the secret of the webhook. See
-  `docs/features/coordinator.md`.
+  Coordinator tool `subscription_list`: lists Hub event subscriptions for one
+  session or all sessions owned by the calling user
+  (`Helyx.Hub.subscriptions/2`). Never includes webhook secrets.
   """
 
   @behaviour Helyx.Tool

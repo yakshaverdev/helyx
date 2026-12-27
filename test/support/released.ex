@@ -4,7 +4,7 @@ defmodule Helyx.Test.Released do
   # writes its row, then sends `{:release, mode, handles}` to `pid`. The
   # message comes from a release Task and has no order with the reply of
   # another process, so a test that checks a release at the return of a
-  # call reads the row with `take/0` (#592). The table is made in
+  # call reads the row with `take/0`. The table is made in
   # `test_helper.exs`. A row that no test takes stays until the run ends:
   # one small row per release of a `{:report, pid}` handle.
 

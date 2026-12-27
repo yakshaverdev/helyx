@@ -1,10 +1,9 @@
 defmodule Helyx.Summary do
   @moduledoc """
-  The summary of the older part of a transcript: its text, the id of the
-  first message that the model context keeps after it, and the token
-  estimate of the context before it. The session stores the last one and
-  passes it to the Compaction plugin in `opts[:summary]`
-  (`docs/features/summary-compaction.md`).
+  Summary of the older part of a transcript: its text, the id of the first
+  message kept after it, and the token estimate before compaction. The session
+  stores the latest summary and passes it to `Helyx.Compaction` in
+  `opts[:summary]`.
   """
 
   @max_bytes 65_536
@@ -39,10 +38,9 @@ defmodule Helyx.Summary do
 
   defmodule Plan do
     @moduledoc """
-    The summary that a Compaction plugin asks for: the context of the
-    summary call, the id of the first message to keep, and the token
-    estimate of the context now. Core checks it at the boundary
-    (`docs/features/summary-compaction.md`).
+    Summary plan requested by a Compaction plugin: the context for the summary
+    call, the id of the first message to keep, and the current token estimate.
+    Core validates it at the boundary.
     """
 
     @enforce_keys [:context, :first_kept_id, :tokens_before]

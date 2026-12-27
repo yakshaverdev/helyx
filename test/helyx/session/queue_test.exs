@@ -144,7 +144,7 @@ defmodule Helyx.Session.QueueTest do
     assert {q, []} = ans(q, next, :ok)
     assert {_, [{:take, "again"}]} = Queue.take(q, "s2")
 
-    # The next turn does not wait for the answers of an ended turn (#361).
+    # The next turn does not wait for the answers of an ended turn.
     {q, from} = sent_one()
     {q, []} = Queue.end_turn(q, "t1", true)
     q = Queue.sent(q, make_ref(), "s2", "again")

@@ -1,6 +1,5 @@
 defmodule Helyx.Provider.Codex.SandboxTest do
-  # The options `codex_sandbox` and `codex_approval_policy`
-  # (docs/features/long-lived-harness.md, "Sandbox and approvals").
+  # Tests `codex_sandbox` and `codex_approval_policy` options.
   use ExUnit.Case, async: true
 
   import Helyx.Test.CodexFake

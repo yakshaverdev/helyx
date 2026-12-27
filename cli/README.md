@@ -1,6 +1,6 @@
 # `helyx_cli`
 
-Standalone, zero-dependency CLI for scaffolding new Helyx products (`helyx new`) independently of Helyx Code (#933).
+Standalone, zero-dependency CLI for scaffolding new Helyx products (`helyx new`) independently of Helyx Code.
 
 ## Build and install locally
 

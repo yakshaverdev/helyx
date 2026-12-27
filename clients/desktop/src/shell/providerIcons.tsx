@@ -1,9 +1,5 @@
-// The logos of the providers: the official mark of each vendor, inline, so
-// that no icon pack is a dependency. The paths come from the brand files of
-// the vendors, as @lobehub/icons-static-svg 1.107.0 (MIT) ships them. A logo
-// shows in the model popover (its rail and its rows), in the Model chip, in a
-// thread row, and in Settings > Providers
-// (`docs/features/helyx-desktop-v2-design.md`).
+// Inline vendor brand marks (from @lobehub/icons-static-svg 1.107.0, MIT)
+// used in the model popover, Model chip, thread rows, and Settings > Providers.
 
 import { useId, type ReactNode } from "react";
 

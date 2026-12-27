@@ -1,5 +1,4 @@
-//! Thin authenticated WebSocket transport tunnel (ADR 0019).
-//!
+//! Thin authenticated WebSocket transport tunnel.
 //! Owns TCP/TLS 1.3 + SPKI certificate pinning, Ed25519/token handshake
 //! (`challenge` -> `hello` -> `welcome`/`refused`), pairing state persistence,
 //! route failover, reconnect loop, watchdog deadlines, and bounded inbound
@@ -36,7 +35,6 @@ pub type TunnelSource = dyn Fn() -> Result<Server, String> + Send;
 
 /// Transport connection status emitted by the tunnel (mirrors `TunnelStatus` in
 /// `clients/shared/wire/types.ts`).
-///
 /// Note: `Error` is terminal for protocol breaks, `4401` auth refusals, failed
 /// pairing saves, and initial connect failures, but is **retryable** when
 /// emitted for a failing `source()` before the first `welcome` (e.g., while a
@@ -61,7 +59,7 @@ pub enum TunnelStatus {
     },
 }
 
-/// Single ordered event stream from the tunnel (ADR 0019 §2).
+/// Single ordered event stream from the tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelEvent {
     Status { epoch: u64, status: TunnelStatus },
@@ -84,10 +82,9 @@ pub enum TunnelCommand {
 }
 
 /// Latest status readout held by `TunnelHandle`.
-///
 /// This is a convenience snapshot; bridges that need atomic replay-on-attach
 /// with zero gap against live events must hold their own lock across both the
-/// replay and the `on_event` delivery callback (ADR 0019 §2).
+/// replay and the `on_event` delivery callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelSnapshot {
     pub epoch: u64,
@@ -616,8 +613,7 @@ fn run_connection(
                     return (NextAction::Stop, "stopped".into());
                 }
                 Ok(TunnelCommand::BecameActive) => {
-                    // Per `docs/features/client-kit.md`, drop a wake-up before the
-                    // current connection's `welcome` so initial connect/pairing is
+                    // Ignore wake-ups before `welcome` so initial connect/pairing is
                     // never torn down. After `welcome`, drop the socket without
                     // sending a close frame (a dead NAT socket may block writes).
                     if welcomed {
