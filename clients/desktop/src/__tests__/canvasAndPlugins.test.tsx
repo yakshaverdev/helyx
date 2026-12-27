@@ -413,7 +413,7 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     ).toEqual({ region: "us" });
 
     let resolveAccount!: (v: { account: string }) => void;
-    let rejectSchedule!: (e: Error) => void;
+    const rejectSchedules: ((e: Error) => void)[] = [];
     const ops: { op: string; params: Record<string, unknown> }[] = [];
     const base = createMockBridge();
     const bridge: Bridge = {
@@ -423,8 +423,9 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
         if (op === "plugins.list") return Promise.resolve({});
         if (op === "plugins.connect_account") return new Promise((r) => { resolveAccount = r; });
         if (op === "plugins.test") return Promise.resolve({ ok: false });
-        if (op === "plugins.configure" && (params.values as Record<string, unknown> | undefined)?.sync_at === "BAD") {
-          return new Promise((_, rej) => { rejectSchedule = rej; });
+        const sched = (params.values as Record<string, unknown> | undefined)?.sync_at;
+        if (op === "plugins.configure" && (sched === "BAD-1" || sched === "BAD-2")) {
+          return new Promise((_, rej) => { rejectSchedules.push(rej); });
         }
         return Promise.resolve({ ok: true });
       }) as Bridge["invoke"],
@@ -457,15 +458,23 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(host.querySelector<HTMLInputElement>("#plg-calendar-export_dir")!.value).toBe("/new-folder");
     expect(host.querySelector<HTMLButtonElement>("#plg-calendar-account")!.textContent).toBe("Connected (ada@example.com)");
 
-    // 2. Rejected schedule save must still roll back even after an independent enable toggle runs.
+    // 2. Two overlapping invalid schedule saves + an independent toggle must roll back to the last confirmed value.
     const schedInput = host.querySelector<HTMLInputElement>("#plg-calendar-sync_at")!;
     await act(async () => {
-      setVal.call(schedInput, "BAD");
+      setVal.call(schedInput, "BAD-1");
+      schedInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => schedInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    await act(async () => {
+      setVal.call(schedInput, "BAD-2");
       schedInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => schedInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Enable Google Calendar"]')!.click());
-    await act(async () => rejectSchedule(new Error("invalid schedule")));
+    await act(async () => {
+      rejectSchedules[0](new Error("invalid 1"));
+      rejectSchedules[1](new Error("invalid 2"));
+    });
     expect(host.querySelector<HTMLInputElement>("#plg-calendar-sync_at")!.value).toBe("Weekdays 08:00");
 
     // 3. `{ ok: false }` test with no proof shows "Connection failed", never "Connected".
@@ -482,5 +491,33 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(
       ops.some((c) => c.op === "plugins.configure" && (c.params.values as Record<string, unknown> | undefined)?.sync_at === "Daily 10:00"),
     ).toBe(true);
+  });
+
+  it("recovers from a single unguarded product crash into Safe Mode instead of stopping at the dead-end gate", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const base = createMockBridge();
+    const bridge: Bridge = {
+      ...base,
+      getSnapshot: vi.fn(async () => state()),
+      onState: vi.fn(async () => () => {}),
+      onMenu: vi.fn(async () => () => {}),
+    };
+    const crashingProduct: Product = {
+      id: "bad",
+      name: "Broken",
+      get screens(): Product["screens"] {
+        throw new Error("product exploded outside region guard");
+      },
+    };
+    try {
+      await act(async () => {
+        root.render(<App bridge={bridge} products={[crashingProduct]} />);
+      });
+      expect(host.querySelector(".safe-bar")).not.toBeNull();
+      expect(host.querySelector(".gate-title")).toBeNull();
+      expect(host.querySelector('[data-workspace="threads"]')).not.toBeNull();
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

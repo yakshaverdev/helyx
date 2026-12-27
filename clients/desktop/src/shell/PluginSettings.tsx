@@ -50,6 +50,11 @@ export function PluginSettings({
   initialPluginsRef.current = initialPlugins ?? [];
   const removedIdsRef = useRef(new Set<string>());
   const writeSeqRef = useRef(new Map<string, number>());
+  const confirmedValuesRef = useRef(
+    new Map<string, Record<string, string | boolean>>(
+      (initialPlugins ?? []).map((p) => [p.id, { ...(p.values ?? {}) }]),
+    ),
+  );
 
   const [plugins, setPlugins] = useState<PluginDescriptor[]>(() => initialPlugins ?? []);
   const [registry, setRegistry] = useState<RegistryPlugin[]>(() => initialRegistry ?? []);
@@ -132,7 +137,10 @@ export function PluginSettings({
               .filter((p) => !removedIdsRef.current.has(p.id))
               .map((p) => [p.id, p]),
           );
-          for (const p of remote) byId.set(p.id, p);
+          for (const p of remote) {
+            byId.set(p.id, p);
+            confirmedValuesRef.current.set(p.id, { ...(p.values ?? {}) });
+          }
           setPlugins([...byId.values()]);
         }
         if (Array.isArray(res?.registry)) {
@@ -204,8 +212,9 @@ export function PluginSettings({
     const compoundKey = `${plugin.id}:${field.key}`;
     clearDraft(compoundKey);
     const latest = pluginsRef.current.find((p) => p.id === plugin.id) ?? plugin;
-    const hadPrevious = !!latest.values && field.key in latest.values;
-    const previousValue = latest.values?.[field.key];
+    if (!confirmedValuesRef.current.has(plugin.id)) {
+      confirmedValuesRef.current.set(plugin.id, { ...(latest.values ?? {}) });
+    }
     const seqKey = `${plugin.id}:field:${field.key}`;
     const seq = nextWriteSeq(seqKey);
     const nextValues = stripSecrets(latest.configSchema, { ...(latest.values ?? {}), [field.key]: value });
@@ -215,11 +224,17 @@ export function PluginSettings({
     }));
     try {
       await bridge.invoke("plugins.configure", { id: plugin.id, values: nextValues });
+      const confirmed = { ...(confirmedValuesRef.current.get(plugin.id) ?? {}) };
+      confirmed[field.key] = value;
+      confirmedValuesRef.current.set(plugin.id, confirmed);
     } catch (e) {
       if (writeSeqRef.current.get(seqKey) === seq) {
+        const confirmed = confirmedValuesRef.current.get(plugin.id) ?? {};
+        const hasConfirmed = field.key in confirmed;
+        const confirmedValue = confirmed[field.key];
         updatePlugin(plugin.id, (p) => {
           const restored = { ...(p.values ?? {}) };
-          if (hadPrevious && previousValue !== undefined) restored[field.key] = previousValue;
+          if (hasConfirmed && confirmedValue !== undefined) restored[field.key] = confirmedValue;
           else delete restored[field.key];
           return { ...p, values: restored };
         });
@@ -247,6 +262,9 @@ export function PluginSettings({
         return;
       }
       // Merge into current `p.values` so concurrent edits to other fields are preserved.
+      const confirmed = { ...(confirmedValuesRef.current.get(plugin.id) ?? {}) };
+      confirmed[field.key] = account;
+      confirmedValuesRef.current.set(plugin.id, confirmed);
       updatePlugin(plugin.id, (p) => ({
         ...p,
         values: stripSecrets(p.configSchema, { ...(p.values ?? {}), [field.key]: account }),
@@ -315,7 +333,13 @@ export function PluginSettings({
     try {
       await bridge.invoke("plugins.remove", { id: plugin.id });
       removedIdsRef.current.add(plugin.id);
+      confirmedValuesRef.current.delete(plugin.id);
       setPlugins((list) => list.filter((p) => p.id !== plugin.id));
+      setExpanded((e) => {
+        const next = { ...e };
+        delete next[plugin.id];
+        return next;
+      });
       setRegistry((list) => list.map((r) => (r.id === plugin.id ? { ...r, installed: false } : r)));
       setConfirmRemove(null);
       toast(`Removed ${plugin.name}`);

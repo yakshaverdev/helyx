@@ -514,7 +514,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
   const hero = <Hero heading={registry.heading ?? HEADING} composer={composerEl(true)} links={quickLinks} onRun={run} />;
   const gate = <ServerGate server={state.server} onRetry={() => bridge.getSnapshot().then(onState, fail)} onShowLog={(path) => bridge.openInFinder(path).catch(fail)} />;
 
-  const sections = sidebarSections(state.threads, state.projects, nowSeconds);
+  const sections = isThreads ? sidebarSections(state.threads, state.projects, nowSeconds) : null;
   const project = thread ? state.projects.find((p) => p.id === thread.project)?.name ?? null : null;
   const appName = products[0]?.name ?? SHELL_NAME;
   const title = !isThreads
@@ -560,7 +560,7 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
         </div>
       )}
       <div className="body">
-        {isThreads && sidebarMode !== "0" && (
+        {isThreads && sidebarMode !== "0" && sections && (
           <Sidebar
             sections={sections}
             selected={selected}

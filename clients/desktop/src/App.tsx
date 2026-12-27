@@ -33,12 +33,12 @@ class SafeMode extends Component<
 
   componentDidCatch(error: unknown) {
     console.error("The shell failed:", error);
-    this.setState((s) => ({ failures: s.failures + 1, tripped: true }));
+    this.setState((s) => ({ failures: s.failures + 1, tripped: false }));
   }
 
   render() {
-    const { failures, tripped } = this.state;
-    if (failures >= 2 || (tripped && (this.props.safe || failures >= 1))) {
+    const failures = this.state.failures + (this.state.tripped ? 1 : 0);
+    if (failures >= (this.props.safe ? 1 : 2)) {
       return (
         <div className="gate">
           <p className="gate-title">Helyx is resting. Your data is safe.</p>
@@ -46,7 +46,7 @@ class SafeMode extends Component<
         </div>
       );
     }
-    return this.props.children(this.props.safe || tripped || failures > 0);
+    return this.props.children(this.props.safe || failures > 0);
   }
 }
 
