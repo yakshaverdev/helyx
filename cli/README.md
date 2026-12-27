@@ -2,7 +2,23 @@
 
 Standalone, zero-dependency CLI for creating and controlling Helyx products (`helyx new`, `helyx status`, `helyx reload`, `helyx safe-mode`, `helyx guide`, `helyx ops`, `helyx op`, `helyx mcp`) independently of Helyx Code.
 
-## Build and install locally
+## Install
+
+### Homebrew (macOS & Linux — zero Elixir/Erlang prerequisite)
+
+```bash
+brew install yakshaverdev/tap/helyx
+```
+
+### Shell installer (macOS & Linux, SHA256-verified)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yakshaverdev/helyx/master/install.sh | sh
+```
+
+### Build from source (escript or Burrito single-file binary)
+
+Escript (requires local Elixir 1.20.5 / OTP 28, zero dependencies fetched in `MIX_ENV=prod`):
 
 ```bash
 cd cli
@@ -10,9 +26,20 @@ MIX_ENV=prod mix escript.build
 MIX_ENV=prod mix escript.install --force
 ```
 
-*(Using `MIX_ENV=prod` builds with zero dependencies fetched.)*
+Self-contained Burrito binary (requires `zig` 0.15.2 and `xz`; bundles OTP 28 ERTS):
 
-Ensure your escripts directory (or a symlink in `~/.local/bin/helyx`) is on `PATH`, then scaffold and run a product:
+```bash
+cd cli
+HELYX_BURRITO=1 MIX_ENV=prod mix deps.get --check-locked
+HELYX_BURRITO=1 MIX_ENV=prod BURRITO_TARGET=macos_arm64 mix release helyx --overwrite
+# Output: cli/burrito_out/helyx_macos_arm64
+```
+
+Valid `BURRITO_TARGET` values: `macos_arm64`, `macos_x86_64`, `linux_x86_64`, `linux_arm64`.
+
+*(Note: on Linux, Burrito extracts its musl loader into `/tmp/libc-musl-<hash>.so`; on untrusted multi-user shared Linux hosts, prefer building the escript from source.)*
+
+## Scaffold and run a product
 
 ```bash
 helyx new fieldnotes

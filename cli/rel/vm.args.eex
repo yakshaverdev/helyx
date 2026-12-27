@@ -1,0 +1,3 @@
+## Force UTF-8 native filename encoding even when invoked under minimal/C locales
+## (such as MCP clients launched without LANG/LC_ALL).
++fnu

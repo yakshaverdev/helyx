@@ -27,8 +27,11 @@ precommit.log
 plugins/bundled/priv/helyx_watchdog
 plugins/bundled/priv/.helyx_watchdog.*
 
-# Built helyx_cli escript
+# Built helyx_cli escript and Burrito release outputs
 cli/helyx
+cli/burrito_out/
+cli/deps_burrito/
+cli/_build_burrito/
 
 # Cargo (clients/rust)
 target/

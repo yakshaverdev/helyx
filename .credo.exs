@@ -7,7 +7,7 @@
       strict: true,
       files: %{
         included: ["lib/", "test/", "plugins/", "cli/", "apps/"],
-        excluded: [~r"/_build/", ~r"/deps/", ~r"/tmp/"]
+        excluded: [~r"/_build/", ~r"/_build_burrito/", ~r"/deps/", ~r"/deps_burrito/", ~r"/tmp/"]
       },
       checks: %{
         extra: [
