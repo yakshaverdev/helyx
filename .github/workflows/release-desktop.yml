@@ -3,14 +3,26 @@ name: Release Desktop
 on:
   push:
     tags:
-      - "v*"
       - "desktop-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag label for dry-run artifacts (default: v<desktop version>)"
+        description: "Release tag label for dry-run artifacts (default: desktop-v<desktop version>)"
         required: false
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag from caller workflow (e.g. v0.2.0)"
+        required: true
+        type: string
+    outputs:
+      tag:
+        description: "Validated Desktop release tag"
+        value: ${{ jobs.meta.outputs.tag }}
+      version:
+        description: "Validated Desktop release version"
+        value: ${{ jobs.meta.outputs.version }}
 
 permissions:
   contents: read
@@ -56,16 +68,20 @@ jobs:
           PY
           )"
 
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_call" ]; then
+            TAG="${INPUT_TAG}"
+            if [ "$TAG" != "v${PKG_VER}" ] && [ "$TAG" != "desktop-v${PKG_VER}" ]; then
+              echo "Tag ($TAG) does not match Desktop version ($PKG_VER); expected v${PKG_VER} or desktop-v${PKG_VER}" >&2
+              exit 1
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
-            TAG_VER="${TAG#desktop-v}"
-            TAG_VER="${TAG_VER#v}"
-            if [ "$TAG_VER" != "$PKG_VER" ]; then
-              echo "Tag version ($TAG_VER) does not match Desktop version ($PKG_VER)" >&2
+            if [ "$TAG" != "desktop-v${PKG_VER}" ]; then
+              echo "Tag ($TAG) does not match Desktop version ($PKG_VER); expected desktop-v${PKG_VER}" >&2
               exit 1
             fi
           else
-            TAG="${INPUT_TAG:-v${PKG_VER}}"
+            TAG="${INPUT_TAG:-desktop-v${PKG_VER}}"
           fi
 
           if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -84,9 +100,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { triple: aarch64-apple-darwin, os: macos-latest, kind: macos, file_arch: arm64 }
-          - { triple: x86_64-apple-darwin, os: macos-15-intel, kind: macos, file_arch: x86_64 }
-          - { triple: x86_64-unknown-linux-gnu, os: ubuntu-latest, kind: linux, file_arch: x86-64 }
+          - { triple: aarch64-apple-darwin, os: macos-latest, kind: macos, arch: arm64 }
+          - { triple: x86_64-apple-darwin, os: macos-15-intel, kind: macos, arch: x86_64 }
+          - { triple: x86_64-unknown-linux-gnu, os: ubuntu-latest, kind: linux, arch: x86-64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -121,26 +137,24 @@ jobs:
           workspaces: clients/desktop/src-tauri
           key: desktop-release-${{ matrix.triple }}
 
-      - name: Build bare Desktop frontend
+      - name: Install Desktop JS dependencies
         working-directory: clients/desktop
         shell: bash
-        run: |
-          npm ci
-          npm run build
+        run: npm ci
 
+      # `npx tauri build` runs `beforeBuildCommand` (`npm run build`) and enables
+      # `tauri/custom-protocol` so the production frontend is embedded into the binary.
       - name: Build macOS Helyx.app bundle
         if: matrix.kind == 'macos'
         working-directory: clients/desktop
         shell: bash
-        env:
-          TAURI_SKIP_DEVTOOLS_WARNING: "1"
         run: npx tauri build --bundles app --target "${{ matrix.triple }}" -- --locked
 
-      - name: Build Linux Desktop binary
+      - name: Build Linux Desktop binary (custom-protocol embedded)
         if: matrix.kind == 'linux'
-        working-directory: clients/desktop/src-tauri
+        working-directory: clients/desktop
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.triple }}"
+        run: npx tauri build --no-bundle --target "${{ matrix.triple }}" -- --locked
 
       - name: Package and verify macOS tarball
         if: matrix.kind == 'macos'
@@ -148,7 +162,7 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           TRIPLE: ${{ matrix.triple }}
-          FILE_ARCH: ${{ matrix.file_arch }}
+          ARCH: ${{ matrix.arch }}
           COPYFILE_DISABLE: "1"
         run: |
           APP_SRC="clients/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos/Helyx.app"
@@ -166,7 +180,14 @@ jobs:
 
           BIN="${STAGE}/Helyx.app/Contents/MacOS/helyx-desktop"
           test -x "$BIN"
-          file "$BIN" | grep -q "$FILE_ARCH"
+          lipo -verify_arch "$ARCH" "$BIN"
+
+          # Verify the production frontend was embedded (`tauri/custom-protocol`).
+          python3 - "$BIN" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert b"/theme-init.js" in data, "embedded frontend asset /theme-init.js not found in binary"
+          PY
 
           # Verify CLI argument parsing fails cleanly before GUI initialization.
           set +e
@@ -184,7 +205,7 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           TRIPLE: ${{ matrix.triple }}
-          FILE_ARCH: ${{ matrix.file_arch }}
+          ARCH: ${{ matrix.arch }}
         run: |
           BIN_SRC="clients/desktop/src-tauri/target/${TRIPLE}/release/helyx-desktop"
           test -x "$BIN_SRC"
@@ -196,11 +217,19 @@ jobs:
           chmod 0755 "${STAGE}/helyx-desktop"
           cp LICENSE "${STAGE}/LICENSE"
 
-          file "${STAGE}/helyx-desktop" | grep -q "$FILE_ARCH"
+          BIN="${STAGE}/helyx-desktop"
+          file -b "$BIN" | grep -q "$ARCH"
+
+          # Verify the production frontend was embedded (`tauri/custom-protocol`).
+          python3 - "$BIN" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert b"/theme-init.js" in data, "embedded frontend asset /theme-init.js not found in binary"
+          PY
 
           # Verify CLI argument parsing fails cleanly headless before GUI initialization.
           set +e
-          ERR="$("${STAGE}/helyx-desktop" --data-dir 2>&1)"
+          ERR="$("$BIN" --data-dir 2>&1)"
           CODE=$?
           set -e
           test "$CODE" -eq 2
@@ -214,11 +243,18 @@ jobs:
           path: helyx-desktop-${{ needs.meta.outputs.tag }}-${{ matrix.triple }}.tar.gz
           if-no-files-found: error
 
+  # Runs for standalone `desktop-v*` tags and `workflow_dispatch` dry-runs.
+  # When called via `workflow_call` from `release-cli.yml` on shared `v*` tags,
+  # the caller's single atomic `publish` job publishes CLI + Desktop together.
   publish:
     name: publish
+    if: github.event_name != 'workflow_call'
     needs: [meta, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: github-release-${{ github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -255,7 +291,7 @@ jobs:
           path: dist/DESKTOP-SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish Desktop assets to GitHub Release
+      - name: Publish standalone Desktop GitHub Release
         if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         env:
@@ -269,60 +305,46 @@ jobs:
             PRERELEASE_FLAG+=(--prerelease)
           fi
 
-          ASSETS=(
+          ARCHIVES=(
             "dist/helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
             "dist/helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
             "dist/helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
-            "dist/DESKTOP-SHA256SUMS.txt"
           )
+          CHECKSUM="dist/DESKTOP-SHA256SUMS.txt"
 
-          create_or_upload() {
-            if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-              if gh release create "$TAG" "${ASSETS[@]}" \
-                --repo "$REPO" \
-                --verify-tag \
-                --draft \
-                --title "Helyx ${TAG}" \
-                --generate-notes \
-                "${PRERELEASE_FLAG[@]}"; then
-                gh release edit "$TAG" --repo "$REPO" --draft=false
-                return 0
-              fi
-              # If another workflow (e.g. release-cli.yml) created the release concurrently,
-              # fall through to the existing-release path below.
-              if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-                return 1
-              fi
-            fi
-
-            # Wait briefly if a sibling release workflow is finishing its initial draft.
-            for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
-              EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
-              if [ "$IS_DRAFT" != "true" ] || echo "$EXISTING" | grep -q "^DESKTOP-SHA256SUMS.txt$"; then
-                break
-              fi
-              sleep 5
-            done
-
+          if VIEW_ERR="$(gh release view "$TAG" --repo "$REPO" 2>&1 >/dev/null)"; then
             IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
-            EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
-
-            if [ "$IS_DRAFT" = "true" ]; then
-              gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
-              gh release edit "$TAG" --repo "$REPO" --draft=false
-              return 0
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Release $TAG is already published; refusing to overwrite assets" >&2
+              exit 1
             fi
+          elif echo "$VIEW_ERR" | grep -qi "release not found"; then
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --verify-tag \
+              --draft \
+              --latest=false \
+              --title "Helyx Desktop ${TAG}" \
+              --generate-notes \
+              "${PRERELEASE_FLAG[@]}"
+          else
+            echo "Unexpected error checking release $TAG: $VIEW_ERR" >&2
+            exit 1
+          fi
 
-            for asset in "${ASSETS[@]}"; do
-              base="$(basename "$asset")"
-              if echo "$EXISTING" | grep -Fxq "$base"; then
-                echo "Desktop asset $base is already published on $TAG; refusing to overwrite" >&2
-                return 1
-              fi
-            done
+          # Upload archives first and checksum last so interrupted draft uploads can be retried cleanly.
+          gh release upload "$TAG" "${ARCHIVES[@]}" --repo "$REPO" --clobber
+          gh release upload "$TAG" "$CHECKSUM" --repo "$REPO" --clobber
 
-            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO"
-          }
+          EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+          for asset in "${ARCHIVES[@]}" "$CHECKSUM"; do
+            base="$(basename "$asset")"
+            if ! echo "$EXISTING" | grep -Fxq "$base"; then
+              echo "Expected asset $base missing from draft release $TAG" >&2
+              exit 1
+            fi
+          done
 
-          create_or_upload
+          # Always `--latest=false` for standalone `desktop-v*` releases so `install.sh`
+          # (`/releases/latest`) continues resolving CLI releases cleanly.
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest=false
