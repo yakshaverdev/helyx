@@ -8,7 +8,7 @@ export type Delivery = "prompt" | "steer" | "follow_up" | "aside" | "handoff";
 
 export type ServerStatus =
   | { kind: "starting" }
-  | { kind: "connected"; remote: string | null }
+  | { kind: "connected"; remote: string | null; pin?: string | null }
   | { kind: "reconnecting" }
   | { kind: "error"; reason: string; log_path: string | null };
 

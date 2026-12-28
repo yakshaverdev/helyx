@@ -1210,7 +1210,7 @@ defmodule HelyxCLI.Scaffold do
 
     - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
     - Run `mix test` to verify changes.
-    - `product` (`action: "reload"`) compiles and reloads Elixir product code only; `mix.exs`/`mix.lock` changes require a restart, and Desktop/Mobile client edits require rebuilding the client shell.
+    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code and Desktop UI (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart, and Mobile (`clients/mobile/`) edits require rebuilding/reloading Expo.
     """
   end
 

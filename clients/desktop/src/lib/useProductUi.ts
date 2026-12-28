@@ -107,15 +107,16 @@ function resolveConnectedTarget(state: DesktopState): ConnectedTarget | null {
   }
 
   if (state.active_server.kind !== "paired") return null;
-  const pin = state.active_server.pin?.trim() ?? "";
-  if (!pin) return null;
+  const hostPin = state.active_server.pin?.trim() ?? "";
+  const tunnelPin = state.server.pin?.trim() ?? "";
+  if (!hostPin || !tunnelPin || tunnelPin !== hostPin) return null;
   if (normalizeRemoteAddr(state.server.remote) !== normalizeRemoteAddr(state.active_server.address)) {
     return null;
   }
 
   return {
     server: state.active_server,
-    scopeKey: `paired:${state.active_server.name}:${pin}`,
+    scopeKey: `paired:${state.active_server.name}:${tunnelPin}`,
     epoch,
   };
 }
@@ -136,6 +137,9 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   // Tracks an active launch attempt not yet marked healthy so clean unmounts
   // release it instead of counting disconnects as crashes.
   const pendingAttemptRef = useRef<{ scopeKey: string; sha: string; crashed: boolean } | null>(null);
+  // Tracks bundles that tripped SafeMode during this session so a reconnect while
+  // bare cannot erase the persisted crash record via the healthy timer.
+  const crashedShasRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!enabled) {
@@ -191,6 +195,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   const retryBlockedBundle = useCallback(() => {
     const target = activeTargetRef.current;
     if (!target || !blockedSha) return;
+    crashedShasRef.current.delete(`${target.scopeKey}::${blockedSha}`);
     clearBundleFailures(safeStorage(), target.scopeKey, blockedSha);
     setBlockedSha(null);
     setError(null);
@@ -200,6 +205,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   const markBundleCrashed = useCallback((sha: string | null) => {
     const target = activeTargetRef.current;
     if (!target || !sha) return;
+    crashedShasRef.current.add(`${target.scopeKey}::${sha}`);
     const pending = pendingAttemptRef.current;
     if (pending && pending.scopeKey === target.scopeKey && pending.sha === sha) {
       pending.crashed = true;
@@ -220,14 +226,14 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     if (!enabled || !conn || !bundleSha) return;
     const scope = conn.scopeKey;
     const sha = bundleSha;
+    const key = `${scope}::${sha}`;
     const timer = setTimeout(() => {
       const pending = pendingAttemptRef.current;
+      const crashed = crashedShasRef.current.has(key) || (pending?.scopeKey === scope && pending?.sha === sha && pending.crashed);
       if (pending && pending.scopeKey === scope && pending.sha === sha) {
-        if (!pending.crashed) {
-          clearBundleFailures(safeStorage(), scope, sha);
-        }
         pendingAttemptRef.current = null;
-      } else {
+      }
+      if (!crashed) {
         clearBundleFailures(safeStorage(), scope, sha);
       }
     }, HEALTHY_DELAY_MS);
@@ -235,7 +241,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
       clearTimeout(timer);
       const pending = pendingAttemptRef.current;
       if (pending && pending.scopeKey === scope && pending.sha === sha) {
-        if (!pending.crashed) {
+        if (!pending.crashed && !crashedShasRef.current.has(key)) {
           releaseBundleAttempt(safeStorage(), scope, sha);
         }
         pendingAttemptRef.current = null;
@@ -359,7 +365,22 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
             return "ok";
           }
           const css = typeof res.css === "string" ? res.css : null;
-          pendingAttemptRef.current = { scopeKey, sha, crashed: false };
+          // Release any previous un-crashed in-flight attempt before overwriting so
+          // rapid hot swaps (A -> B -> A) never leak attempts and falsely block A.
+          const prevPending = pendingAttemptRef.current;
+          if (
+            prevPending &&
+            !prevPending.crashed &&
+            !crashedShasRef.current.has(`${prevPending.scopeKey}::${prevPending.sha}`) &&
+            (prevPending.scopeKey !== scopeKey || prevPending.sha !== sha)
+          ) {
+            releaseBundleAttempt(store, prevPending.scopeKey, prevPending.sha);
+          }
+          pendingAttemptRef.current = {
+            scopeKey,
+            sha,
+            crashed: crashedShasRef.current.has(`${scopeKey}::${sha}`),
+          };
           loadedShaRef.current = sha;
           setBlockedSha(null);
           setBundleCss(css);
@@ -408,37 +429,53 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     const runLoop = async () => {
       let boot: string | undefined;
       let revs: Record<string, number> | undefined;
-      let changesSupported = false;
+      let changesUnsupported = false;
 
       // Capture the initial `changes.wait` cursor (empty params = immediate snapshot)
       // BEFORE pulling `product.ui` so a reload landing between fetch and long-poll
-      // is never missed.
+      // is never missed. Transient errors are retried in the loop below.
       try {
         const snap = await bridge.invoke<ChangesWaitReply>("changes.wait", {}, { timeoutMs: 10_000 });
         if (cancelled) return;
         if (snap && typeof snap.boot === "string" && snap.revs && typeof snap.revs === "object") {
           boot = snap.boot;
           revs = snap.revs;
-          changesSupported = true;
         }
       } catch (err) {
         if (cancelled) return;
         if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "bad_params")) {
-          await fetchUntilDone();
-          return;
+          changesUnsupported = true;
         }
       }
 
       const initial = await fetchUntilDone();
-      if (cancelled || initial !== "ok" || !changesSupported) return;
+      if (cancelled || initial !== "ok" || changesUnsupported) return;
 
       let waitRetryMs = INITIAL_RETRY_MS;
       while (!cancelled) {
         try {
-          const waitParams: Record<string, unknown> = { wait_ms: WAIT_TIMEOUT_MS };
-          if (boot !== undefined && revs !== undefined) {
-            waitParams.after = { boot, revs };
+          if (boot === undefined || revs === undefined) {
+            // Retry the initial snapshot with backoff after a transient boot timeout,
+            // then catch up with `product.ui` once the cursor is established.
+            const snap = await bridge.invoke<ChangesWaitReply>("changes.wait", {}, { timeoutMs: 10_000 });
+            if (cancelled) return;
+            if (!snap || typeof snap.boot !== "string" || !snap.revs || typeof snap.revs !== "object") {
+              await sleep(waitRetryMs);
+              waitRetryMs = Math.min(waitRetryMs * 2, MAX_RETRY_MS);
+              continue;
+            }
+            waitRetryMs = INITIAL_RETRY_MS;
+            const catchup = await fetchUntilDone();
+            if (catchup !== "ok") return;
+            boot = snap.boot;
+            revs = snap.revs;
+            continue;
           }
+
+          const waitParams: Record<string, unknown> = {
+            after: { boot, revs },
+            wait_ms: WAIT_TIMEOUT_MS,
+          };
 
           const waitRes = await bridge.invoke<ChangesWaitReply>("changes.wait", waitParams, {
             timeoutMs: WAIT_TIMEOUT_MS + 10_000,
@@ -449,8 +486,8 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
           }
           waitRetryMs = INITIAL_RETRY_MS;
 
-          const bootChanged = boot !== undefined && waitRes.boot !== boot;
-          const prevRev = revs?.[PRODUCT_TOPIC];
+          const bootChanged = waitRes.boot !== boot;
+          const prevRev = revs[PRODUCT_TOPIC];
           const nextRev = waitRes.revs[PRODUCT_TOPIC];
           const productChanged = bootChanged || nextRev !== prevRev;
 

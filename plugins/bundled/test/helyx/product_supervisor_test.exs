@@ -1707,7 +1707,7 @@ defmodule Helyx.ProductSupervisorTest do
               }} =
                Helyx.ProductControl.ui(core, sha1)
 
-      # Invalid scope is rejected cleanly.
+      # Invalid scope is rejected cleanly; embedded `product` tool accepts valid `scope: "ui"`.
       assert {:error, "bad_params", _} =
                Helyx.ProductControl.Extension.run(
                  "product.reload",
@@ -1715,6 +1715,18 @@ defmodule Helyx.ProductSupervisorTest do
                  %{core: core},
                  []
                )
+
+      File.write!(entry, "export const product = { id: 'demo', name: 'Demo v2', screens: [] };\n")
+
+      Process.put(:helyx_call, %{core: core})
+
+      try do
+        assert {:ok, tool_json} = ProductTool.run(%{"action" => "reload", "scope" => "ui"}, dir)
+        assert %{"ui" => %{"status" => "ready"}} = JSON.decode!(tool_json)
+        assert {:error, _} = ProductTool.run(%{"action" => "reload", "scope" => "bogus"}, dir)
+      after
+        Process.delete(:helyx_call)
+      end
 
       # Safe mode suppresses UI bundle delivery.
       assert :ok = ProductSupervisor.enter_safe_mode(sup)
@@ -1821,6 +1833,44 @@ defmodule Helyx.ProductSupervisorTest do
                ProductSupervisor.reload(offline_sup, scope: :all)
 
       assert offline_ui_err =~ "esbuild"
+
+      # Server-only reload does NOT start a new UI build when none existed at boot.
+      no_ui_dir = Path.join(dir, "no_ui_proj")
+      File.mkdir_p!(no_ui_dir)
+      File.write!(Path.join(no_ui_dir, "mix.exs"), "defmodule NoUiMix do end\n")
+      no_ui_mix = Path.join(dir, "ok_mix_no_ui")
+
+      File.write!(
+        no_ui_mix,
+        "#!/bin/sh\nmkdir -p \"$MIX_BUILD_PATH/lib/demo_no_ui/ebin\"\nexit 0\n"
+      )
+
+      File.chmod!(no_ui_mix, 0o755)
+      no_ui_sup = :"no_ui_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: no_ui_sup,
+         core: core,
+         project_dir: no_ui_dir,
+         app: :demo_no_ui,
+         compiler: no_ui_mix,
+         esbuild: stub_esbuild,
+         install_esbuild: false},
+        id: :no_ui_sup
+      )
+
+      File.mkdir_p!(Path.join(no_ui_dir, "clients/desktop"))
+
+      File.write!(
+        Path.join(no_ui_dir, "clients/desktop/index.tsx"),
+        "export const product = { id: 'late', name: 'Late', screens: [] };\n"
+      )
+
+      assert {:ok, %{ui: %{status: :none, sha: nil}}} =
+               ProductSupervisor.reload(no_ui_sup, scope: :server)
+
+      assert ProductSupervisor.status(no_ui_sup).ui.status == :none
 
       # "reload_scoped" control dispatch and real Helyx.Changes.Extension contract (exact Desktop params).
       assert {:error, :bad_params, _} =

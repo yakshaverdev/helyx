@@ -32,8 +32,8 @@ defmodule Helyx.Tool.Product do
   def description do
     ~s|Inspect, learn, and manage the running Helyx product: | <>
       ~s|read versioned Helyx guides BEFORE editing product code ("guide" with topic: "extend", "ui_screens", or "reload_and_safety"), | <>
-      ~s|inspect live status, plugins, reload capability, and versions ("status"), | <>
-      ~s|compile and atomically reload Elixir product code/plugins/children ("reload"), | <>
+      ~s|inspect live status, plugins, UI bundle status, reload capability, and versions ("status"), | <>
+      ~s|compile and atomically reload Elixir product code and/or Desktop UI bundles ("reload", optional scope: "all", "server", or "ui"), | <>
       ~s|enter safe mode ("enter_safe_mode"), or restart in full mode ("restart_full").|
   end
 
@@ -51,6 +51,11 @@ defmodule Helyx.Tool.Product do
           "type" => "string",
           "enum" => ProductControl.guide_topics(),
           "description" => "Guide topic (required when action is \"guide\")"
+        },
+        "scope" => %{
+          "type" => "string",
+          "enum" => ["all", "server", "ui"],
+          "description" => "Reload scope (optional when action is \"reload\"; default \"all\")"
         }
       },
       "required" => ["action"],
@@ -74,8 +79,14 @@ defmodule Helyx.Tool.Product do
     end
   end
 
-  defp dispatch_action(%{"action" => "reload"}) do
-    with {:ok, payload} <- ProductControl.reload(Helyx.PluginConfig.current_core()) do
+  defp dispatch_action(%{"action" => "reload"} = args) do
+    opts =
+      case Map.get(args, "scope") do
+        nil -> []
+        scope -> [scope: scope]
+      end
+
+    with {:ok, payload} <- ProductControl.reload(Helyx.PluginConfig.current_core(), opts) do
       {:ok, JSON.encode!(payload)}
     end
   end

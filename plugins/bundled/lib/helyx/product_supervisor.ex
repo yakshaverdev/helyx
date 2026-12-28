@@ -558,6 +558,7 @@ defmodule Helyx.ProductSupervisor do
   end
 
   def handle_call({:reload, scope}, from, state) do
+    had_ui_boot_worker? = scope in [:all, :ui] and state.ui_boot_worker != nil
     state = if scope in [:all, :ui], do: cancel_ui_boot_worker(state), else: state
     parent = self()
 
@@ -597,6 +598,7 @@ defmodule Helyx.ProductSupervisor do
       ref: ref,
       scope: scope,
       stage_dir: ui_stage_dir,
+      had_ui_boot_worker?: had_ui_boot_worker?,
       was_full?: state.mode == :full
     }
 
@@ -797,16 +799,22 @@ defmodule Helyx.ProductSupervisor do
 
   defp finish_async_reload(state, rel, {:error, reason}) do
     # Compile/deps/namespace failure leaves running product completely untouched;
-    # restart initial UI boot if this reload canceled it while UI had no bundle yet,
+    # restart initial UI boot ONLY if this reload canceled an active boot worker,
     # and bump "helyx.product" so clients observing reloading: true see it clear.
-    next = if state.mode == :full, do: maybe_start_ui_boot_worker(state), else: state
+    next =
+      if state.mode == :full and rel.had_ui_boot_worker?,
+        do: maybe_start_ui_boot_worker(state),
+        else: state
+
     touch_product_change(next.core)
     GenServer.reply(rel.from, {:error, reason})
     next
   end
 
   defp finish_async_reload(state, rel, {:server, plan, ui_result}) do
-    {:reply, reply, next} = apply_reload_plan(state, plan, rel.was_full?, ui_result)
+    {:reply, reply, next} =
+      apply_reload_plan(state, plan, rel.was_full?, rel.had_ui_boot_worker?, ui_result)
+
     GenServer.reply(rel.from, reply)
     next
   end
@@ -931,7 +939,7 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp apply_reload_plan(state, plan, was_full?, ui_result) do
+  defp apply_reload_plan(state, plan, was_full?, had_ui_boot_worker?, ui_result) do
     # Disable product plugins and stop product children BEFORE loading new code
     # so no live session can dispatch newly loaded product tools without their
     # matching hooks while children are restarting.
@@ -962,7 +970,7 @@ defmodule Helyx.ProductSupervisor do
         {:reply, {:error, reason}, enter_safe(updated, reason)}
 
       {:error, reason} ->
-        restored = maybe_restore_after_abort(stopped, was_full?)
+        restored = maybe_restore_after_abort(stopped, was_full?, had_ui_boot_worker?)
         {:reply, {:error, reason}, restored}
     end
   end
@@ -970,7 +978,6 @@ defmodule Helyx.ProductSupervisor do
   defp finish_reload_start(updated, loaded, unloaded) do
     case start_full(updated) do
       {:ok, next} ->
-        next = maybe_start_ui_boot_worker(next)
         reply_reload_started(next, loaded, unloaded)
 
       {:error, reason, next} ->
@@ -995,16 +1002,19 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp maybe_restore_after_abort(state, false) do
+  defp maybe_restore_after_abort(state, false, _had_ui_boot_worker?) do
     # Still bump "helyx.product" so clients observing reloading: true see it clear.
     touch_product_change(state.core)
     state
   end
 
-  defp maybe_restore_after_abort(state, true) do
+  defp maybe_restore_after_abort(state, true, had_ui_boot_worker?) do
     case start_full(state) do
-      {:ok, restored} -> restored
-      {:error, restore_err, next} -> enter_safe(next, restore_err)
+      {:ok, restored} ->
+        if had_ui_boot_worker?, do: maybe_start_ui_boot_worker(restored), else: restored
+
+      {:error, restore_err, next} ->
+        enter_safe(next, restore_err)
     end
   end
 

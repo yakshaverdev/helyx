@@ -187,18 +187,30 @@ pub fn read_local_server(dir: &Path) -> Result<Server, String> {
     if text.len() as u64 > MAX_SERVER_FILE_BYTES {
         return Err(invalid());
     }
-    parse_server(&text).ok_or_else(invalid)
+    parse_server(&text)
 }
 
-fn parse_server(text: &str) -> Option<Server> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let raw_addr: std::net::IpAddr = value.get("address")?.as_str()?.parse().ok()?;
-    let address = normalize_loopback(raw_addr)?;
-    let port = u16::try_from(value.get("port")?.as_u64()?)
-        .ok()
-        .filter(|port| *port != 0)?;
-    let token = value.get("token")?.as_str()?;
-    Some(Server::local(address, port, token))
+fn parse_server(text: &str) -> Result<Server, String> {
+    let invalid = || "the server file is not valid".to_owned();
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    let raw_addr: std::net::IpAddr = value
+        .get("address")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
+    let address = normalize_loopback(raw_addr)
+        .ok_or_else(|| "the server address must be a local loopback address".to_owned())?;
+    let port = value
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(invalid)?;
+    let token = value
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(invalid)?;
+    Ok(Server::local(address, port, token))
 }
 
 /// Only local loopback (or wildcard bind normalized to loopback) is accepted for
@@ -730,9 +742,6 @@ mod tests {
         let oversized = " ".repeat(5_000);
         for text in [
             r#"{"address":"x","port":4000,"token":"t"}"#,
-            r#"{"address":"10.0.0.5","port":4000,"token":"t"}"#,
-            r#"{"address":"203.0.113.10","port":4000,"token":"t"}"#,
-            r#"{"address":"2001:db8::1","port":4000,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":0,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":70000,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":4000}"#,
@@ -743,6 +752,18 @@ mod tests {
             assert_eq!(
                 read_local_server(&dir).unwrap_err(),
                 "the server file is not valid"
+            );
+        }
+
+        for text in [
+            r#"{"address":"10.0.0.5","port":4000,"token":"t"}"#,
+            r#"{"address":"203.0.113.10","port":4000,"token":"t"}"#,
+            r#"{"address":"2001:db8::1","port":4000,"token":"t"}"#,
+        ] {
+            std::fs::write(dir.join("server.json"), text).unwrap();
+            assert_eq!(
+                read_local_server(&dir).unwrap_err(),
+                "the server address must be a local loopback address"
             );
         }
 

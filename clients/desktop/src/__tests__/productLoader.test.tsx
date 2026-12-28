@@ -231,6 +231,7 @@ describe("Runtime Desktop product UI loader", () => {
   it("hot-swaps local UI using the real changes.wait contract, resets crashed Guards, and retries transient fetch errors", async () => {
     let waitResolver: ((val: Record<string, unknown>) => void) | null = null;
     let rev = 1;
+    let failFirstChangesSnap = true;
     let failNextUiFetch = false;
     let currentUi: Record<string, unknown> = {
       mode: "full",
@@ -260,6 +261,10 @@ describe("Runtime Desktop product UI loader", () => {
           if (op === "changes.wait") {
             assertValidChangesWaitParams(params);
             if (!params || !("after" in params)) {
+              if (failFirstChangesSnap) {
+                failFirstChangesSnap = false;
+                throw new InvokeError("timeout", "initial changes timeout");
+              }
               return { boot: "b1", revs: { "helyx.product": rev }, changed: false };
             }
             return new Promise<Record<string, unknown>>((resolve) => {
@@ -277,21 +282,28 @@ describe("Runtime Desktop product UI loader", () => {
 
       expect(host.textContent).toContain("Home stopped working");
 
-      // Push fixed bundle; first product.ui fetch times out transiently, then retry succeeds.
-      currentUi = {
-        mode: "full",
-        status: "ready",
-        sha: "sha_fixed",
-        unchanged: false,
-        js: sampleBundle("FixedApp"),
-        css: ".demo-label { font-weight: 600; }",
-        error: null,
-      };
-      rev = 2;
-      failNextUiFetch = true;
-
+      // Advance fake timers so the retried initial `changes.wait({})` establishes the cursor.
       vi.useFakeTimers();
       try {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
+        });
+        await flush();
+        expect(waitResolver).not.toBeNull();
+
+        // Push fixed bundle; first product.ui fetch times out transiently, then retry succeeds.
+        currentUi = {
+          mode: "full",
+          status: "ready",
+          sha: "sha_fixed",
+          unchanged: false,
+          js: sampleBundle("FixedApp"),
+          css: ".demo-label { font-weight: 600; }",
+          error: null,
+        };
+        rev = 2;
+        failNextUiFetch = true;
+
         await act(async () => {
           waitResolver?.({ boot: "b1", revs: { "helyx.product": rev }, changed: true });
         });
@@ -326,7 +338,7 @@ describe("Runtime Desktop product UI loader", () => {
 
     // Simulate race: remote tunnel connected BEFORE HostInfo switched away from `local`.
     let currentSnap: DesktopState = state({
-      server: { kind: "connected", remote: "10.0.0.9:4443" },
+      server: { kind: "connected", remote: "10.0.0.9:4443", pin: "pin-vps-1" },
       server_epoch: 2,
       active_server: { kind: "local" },
       paired_servers: [{ name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" }],
@@ -368,11 +380,25 @@ describe("Runtime Desktop product UI loader", () => {
       expect(executed).not.toHaveBeenCalled();
       expect(host.textContent).not.toContain("VpsApp:1");
 
-      // Now HostInfo catches up with the matching paired server + SPKI pin.
+      // A mismatched authenticated tunnel pin vs cached HostInfo pin MUST NOT auto-trust or load.
       await act(async () => {
         emit(
           state({
-            server: { kind: "connected", remote: "10.0.0.9:4443" },
+            server: { kind: "connected", remote: "10.0.0.9:4443", pin: "pin-vps-rotated" },
+            server_epoch: 2,
+            active_server: { kind: "paired", name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" },
+            paired_servers: [{ name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" }],
+          }),
+        );
+      });
+      await flush();
+      expect(executed).not.toHaveBeenCalled();
+
+      // Now HostInfo catches up with the matching paired server + authenticated SPKI pin.
+      await act(async () => {
+        emit(
+          state({
+            server: { kind: "connected", remote: "10.0.0.9:4443", pin: "pin-vps-1" },
             server_epoch: 2,
             active_server: { kind: "paired", name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" },
             paired_servers: [{ name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" }],
@@ -471,6 +497,31 @@ describe("Runtime Desktop product UI loader", () => {
         });
         await flush();
         expect(host.textContent).toContain("GoodApp:1");
+      }
+
+      // Rapid hot swaps A -> B -> A -> B -> A within < 5s must NOT leak attempts or block A.
+      let swapRev = 10;
+      for (const [sha, label] of [
+        ["sha_swap_b", "SwapB"],
+        ["sha_good", "GoodApp"],
+        ["sha_swap_b", "SwapB"],
+        ["sha_good", "GoodApp"],
+      ] as const) {
+        currentUi = {
+          mode: "full",
+          status: "ready",
+          sha,
+          unchanged: false,
+          js: sampleBundle(label),
+          css: "",
+          error: null,
+        };
+        swapRev += 1;
+        await act(async () => {
+          waitResolver?.({ boot: "b1", revs: { "helyx.product": swapRev }, changed: true });
+        });
+        await flush();
+        expect(host.textContent).toContain(`${label}:1`);
       }
 
       // Outer SafeMode crash holds in bare safe mode (no infinite reload loop) and recovers on new fixed sha.

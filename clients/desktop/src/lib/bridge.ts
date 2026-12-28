@@ -233,7 +233,9 @@ function mapTunnelStatus(status: TunnelStatus, dataDir: string, isRemote: boolea
     case "starting":
       return { kind: "starting" };
     case "connected":
-      return { kind: "connected", remote: status.remote };
+      return status.pin
+        ? { kind: "connected", remote: status.remote, pin: status.pin }
+        : { kind: "connected", remote: status.remote };
     case "reconnecting":
       return { kind: "reconnecting" };
     case "refused":
