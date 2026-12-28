@@ -955,7 +955,7 @@ defmodule Helyx.ProductSupervisor do
         }
         |> apply_ui_result(ui_result)
 
-      finish_reload_start(updated, loaded, unloaded)
+      finish_reload_start(updated, loaded, unloaded, was_full?)
     else
       {:error, {:publish_after_load_failed, _} = reason} ->
         still_loaded_removed = Map.take(stopped.module_hashes, plan.removed)
@@ -975,9 +975,13 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp finish_reload_start(updated, loaded, unloaded) do
+  defp finish_reload_start(updated, loaded, unloaded, was_full?) do
     case start_full(updated) do
       {:ok, next} ->
+        # A `:server` reload recovering from `:safe` mode (where boot skipped UI)
+        # starts the initial UI build; a `:server` reload already in `:full` mode
+        # leaves UI untouched.
+        next = if was_full?, do: next, else: maybe_start_ui_boot_worker(next)
         reply_reload_started(next, loaded, unloaded)
 
       {:error, reason, next} ->

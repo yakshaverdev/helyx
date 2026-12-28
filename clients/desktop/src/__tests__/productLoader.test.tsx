@@ -380,19 +380,23 @@ describe("Runtime Desktop product UI loader", () => {
       expect(executed).not.toHaveBeenCalled();
       expect(host.textContent).not.toContain("VpsApp:1");
 
-      // A mismatched authenticated tunnel pin vs cached HostInfo pin MUST NOT auto-trust or load.
+      // Even when the original cached pin is trusted, a rotated/mismatched tunnel pin
+      // MUST NOT inherit trust or evaluate remote JS.
+      const cachedServer = { kind: "paired" as const, name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" };
+      trustServerUi(localStorage, cachedServer);
       await act(async () => {
         emit(
           state({
             server: { kind: "connected", remote: "10.0.0.9:4443", pin: "pin-vps-rotated" },
             server_epoch: 2,
-            active_server: { kind: "paired", name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" },
+            active_server: cachedServer,
             paired_servers: [{ name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" }],
           }),
         );
       });
       await flush();
       expect(executed).not.toHaveBeenCalled();
+      revokeServerUiTrust(localStorage, cachedServer);
 
       // Now HostInfo catches up with the matching paired server + authenticated SPKI pin.
       await act(async () => {

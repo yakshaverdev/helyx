@@ -2,7 +2,7 @@ import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } 
 import { bootParams } from "./lib/boot";
 import { createBridge, type Bridge } from "./lib/bridge";
 import { applyProductCss } from "./lib/productLoader";
-import { beginLaunch, enterSafeMode, leaveSafeMode } from "./lib/safeMode";
+import { beginLaunch, enterSafeMode, HEALTHY_DELAY_MS, leaveSafeMode } from "./lib/safeMode";
 import { useProductUi, type DynamicProductUiState } from "./lib/useProductUi";
 import type { Product } from "./shell/regions";
 import { Shell, type ShellUiBanner } from "./shell/Shell";
@@ -119,6 +119,15 @@ function DynamicShell({
       applyProductCss(dynamic.bundleCss);
     }
   }, [bare, dynamic.serverSafeMode, dynamic.bundleCss, staticProducts]);
+
+  // Mark the active bundle healthy ONLY when the non-bare shell stays mounted
+  // cleanly for HEALTHY_DELAY_MS (never while SafeMode is holding bare).
+  useEffect(() => {
+    if (bare || dynamic.serverSafeMode || staticProducts !== undefined || !dynamic.bundleSha) return;
+    const sha = dynamic.bundleSha;
+    const timer = setTimeout(() => dynamic.markBundleHealthy(sha), HEALTHY_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [bare, dynamic.serverSafeMode, staticProducts, dynamic.bundleSha, dynamic.markBundleHealthy]);
 
   const activeProducts = bare ? NO_PRODUCTS : staticProducts ?? dynamic.products;
   const uiBanner: ShellUiBanner | null = useMemo(() => {

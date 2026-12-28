@@ -21,7 +21,6 @@ import {
   remoteTrustKey,
   trustServerUi,
 } from "./productLoader";
-import { HEALTHY_DELAY_MS } from "./safeMode";
 import type { ActiveServer, DesktopState } from "./types";
 
 const PRODUCT_TOPIC = "helyx.product";
@@ -70,6 +69,7 @@ export interface DynamicProductUiState {
   trustCurrentServer: () => void;
   retryBlockedBundle: () => void;
   markBundleCrashed: (sha: string | null) => void;
+  markBundleHealthy: (sha: string | null) => void;
   refresh: () => void;
 }
 
@@ -137,9 +137,6 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   // Tracks an active launch attempt not yet marked healthy so clean unmounts
   // release it instead of counting disconnects as crashes.
   const pendingAttemptRef = useRef<{ scopeKey: string; sha: string; crashed: boolean } | null>(null);
-  // Tracks bundles that tripped SafeMode during this session so a reconnect while
-  // bare cannot erase the persisted crash record via the healthy timer.
-  const crashedShasRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!enabled) {
@@ -195,7 +192,6 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   const retryBlockedBundle = useCallback(() => {
     const target = activeTargetRef.current;
     if (!target || !blockedSha) return;
-    crashedShasRef.current.delete(`${target.scopeKey}::${blockedSha}`);
     clearBundleFailures(safeStorage(), target.scopeKey, blockedSha);
     setBlockedSha(null);
     setError(null);
@@ -205,7 +201,6 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   const markBundleCrashed = useCallback((sha: string | null) => {
     const target = activeTargetRef.current;
     if (!target || !sha) return;
-    crashedShasRef.current.add(`${target.scopeKey}::${sha}`);
     const pending = pendingAttemptRef.current;
     if (pending && pending.scopeKey === target.scopeKey && pending.sha === sha) {
       pending.crashed = true;
@@ -215,33 +210,32 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     }
   }, []);
 
+  const markBundleHealthy = useCallback((sha: string | null) => {
+    const target = activeTargetRef.current;
+    if (!target || !sha) return;
+    const pending = pendingAttemptRef.current;
+    if (pending && pending.scopeKey === target.scopeKey && pending.sha === sha) {
+      if (pending.crashed) return;
+      pendingAttemptRef.current = null;
+    }
+    clearBundleFailures(safeStorage(), target.scopeKey, sha);
+  }, []);
+
   const refresh = useCallback(() => {
     setReloadTick((n) => n + 1);
   }, []);
 
-  // Mark the active bundle healthy after it stays mounted cleanly for HEALTHY_DELAY_MS.
-  // If we unmount/disconnect cleanly before HEALTHY_DELAY_MS without crashing, release
-  // the in-flight attempt so rapid reconnects never permanently block a healthy bundle.
+  // Release an un-crashed in-flight attempt on clean unmount/disconnect/swap so
+  // rapid reconnects never block a healthy bundle. (Marking a bundle healthy is
+  // driven by `DynamicShell` once the non-bare shell stays mounted for HEALTHY_DELAY_MS.)
   useEffect(() => {
     if (!enabled || !conn || !bundleSha) return;
     const scope = conn.scopeKey;
     const sha = bundleSha;
-    const key = `${scope}::${sha}`;
-    const timer = setTimeout(() => {
-      const pending = pendingAttemptRef.current;
-      const crashed = crashedShasRef.current.has(key) || (pending?.scopeKey === scope && pending?.sha === sha && pending.crashed);
-      if (pending && pending.scopeKey === scope && pending.sha === sha) {
-        pendingAttemptRef.current = null;
-      }
-      if (!crashed) {
-        clearBundleFailures(safeStorage(), scope, sha);
-      }
-    }, HEALTHY_DELAY_MS);
     return () => {
-      clearTimeout(timer);
       const pending = pendingAttemptRef.current;
       if (pending && pending.scopeKey === scope && pending.sha === sha) {
-        if (!pending.crashed && !crashedShasRef.current.has(key)) {
+        if (!pending.crashed) {
           releaseBundleAttempt(safeStorage(), scope, sha);
         }
         pendingAttemptRef.current = null;
@@ -371,16 +365,11 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
           if (
             prevPending &&
             !prevPending.crashed &&
-            !crashedShasRef.current.has(`${prevPending.scopeKey}::${prevPending.sha}`) &&
             (prevPending.scopeKey !== scopeKey || prevPending.sha !== sha)
           ) {
             releaseBundleAttempt(store, prevPending.scopeKey, prevPending.sha);
           }
-          pendingAttemptRef.current = {
-            scopeKey,
-            sha,
-            crashed: crashedShasRef.current.has(`${scopeKey}::${sha}`),
-          };
+          pendingAttemptRef.current = { scopeKey, sha, crashed: false };
           loadedShaRef.current = sha;
           setBlockedSha(null);
           setBundleCss(css);
@@ -527,6 +516,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     trustCurrentServer,
     retryBlockedBundle,
     markBundleCrashed,
+    markBundleHealthy,
     refresh,
   };
 }

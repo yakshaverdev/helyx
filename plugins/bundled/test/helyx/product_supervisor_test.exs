@@ -1834,11 +1834,24 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert offline_ui_err =~ "esbuild"
 
-      # Server-only reload does NOT start a new UI build when none existed at boot.
+      # Server-only reload in full mode does NOT start a new UI build when none existed at boot.
       no_ui_dir = Path.join(dir, "no_ui_proj")
       File.mkdir_p!(no_ui_dir)
       File.write!(Path.join(no_ui_dir, "mix.exs"), "defmodule NoUiMix do end\n")
       no_ui_mix = Path.join(dir, "ok_mix_no_ui")
+      no_ui_marker = Path.join(dir, "no_ui_esbuild_invoked")
+      recording_esbuild = Path.join(dir, "recording-esbuild")
+
+      File.write!(
+        recording_esbuild,
+        """
+        #!/bin/sh
+        echo invoked >> "#{no_ui_marker}"
+        exec "#{stub_esbuild}" "$@"
+        """
+      )
+
+      File.chmod!(recording_esbuild, 0o755)
 
       File.write!(
         no_ui_mix,
@@ -1855,7 +1868,7 @@ defmodule Helyx.ProductSupervisorTest do
          project_dir: no_ui_dir,
          app: :demo_no_ui,
          compiler: no_ui_mix,
-         esbuild: stub_esbuild,
+         esbuild: recording_esbuild,
          install_esbuild: false},
         id: :no_ui_sup
       )
@@ -1870,7 +1883,40 @@ defmodule Helyx.ProductSupervisorTest do
       assert {:ok, %{ui: %{status: :none, sha: nil}}} =
                ProductSupervisor.reload(no_ui_sup, scope: :server)
 
+      Process.sleep(100)
+      refute File.exists?(no_ui_marker)
       assert ProductSupervisor.status(no_ui_sup).ui.status == :none
+
+      # Server-only reload recovering FROM safe mode DOES boot the UI build.
+      safe_rec_sup = :"safe_rec_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: safe_rec_sup,
+         core: core,
+         safe_mode: true,
+         project_dir: no_ui_dir,
+         app: :demo_no_ui,
+         compiler: no_ui_mix,
+         esbuild: stub_esbuild,
+         install_esbuild: false},
+        id: :safe_rec_sup
+      )
+
+      assert ProductSupervisor.status(safe_rec_sup).mode == :safe
+      assert {:ok, _} = ProductSupervisor.reload(safe_rec_sup, scope: :server)
+
+      assert :ready ==
+               Enum.reduce_while(1..40, nil, fn _, _ ->
+                 case ProductSupervisor.status(safe_rec_sup).ui.status do
+                   :ready ->
+                     {:halt, :ready}
+
+                   other ->
+                     Process.sleep(25)
+                     {:cont, other}
+                 end
+               end)
 
       # "reload_scoped" control dispatch and real Helyx.Changes.Extension contract (exact Desktop params).
       assert {:error, :bad_params, _} =
