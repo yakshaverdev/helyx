@@ -616,11 +616,16 @@ defmodule HelyxCLITest do
                "result" => %{"topic" => "extend", "content" => "# Extending Helyx"}
              })}
 
-          %{"action" => "reload"} ->
+          %{"action" => "reload"} = req ->
             {:ok, 200,
              JSON.encode!(%{
                "ok" => true,
-               "result" => %{"loaded" => [], "unloaded" => [], "plugins" => []}
+               "result" => %{
+                 "loaded" => [],
+                 "unloaded" => [],
+                 "plugins" => [],
+                 "scope" => Map.get(req, "scope", "all")
+               }
              })}
 
           %{"action" => "ops"} ->
@@ -659,6 +664,16 @@ defmodule HelyxCLITest do
         run_cli(["op", "items.list", ~s({"limit":1}), "--data-dir", fn_dir], http_post: http_post)
 
       assert %{"items" => ["a"], "echo" => %{"limit" => 1}} = JSON.decode!(op_out)
+
+      {rel_out, "", 0} =
+        run_cli(["reload", "--scope", "ui", "--data-dir", fn_dir, "--json"], http_post: http_post)
+
+      assert %{"scope" => "ui"} = JSON.decode!(rel_out)
+
+      {"", bad_scope_err, 1} =
+        run_cli(["reload", "--scope", "bogus", "--data-dir", fn_dir], http_post: http_post)
+
+      assert bad_scope_err =~ "invalid `--scope`"
 
       # 2-tool progressive MCP stdio server (`helyx_discover` + `helyx_run`).
       new_mcp_dir = Path.join(dir, "mcp_created_app")
@@ -793,6 +808,25 @@ defmodule HelyxCLITest do
             "arguments" => %{"product" => "my-app"}
           }
         }),
+        # Scoped UI reload works and invalid scope is rejected before hitting the server.
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 18,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "reload", "params" => %{"scope" => "ui"}}
+          }
+        }),
+        JSON.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 19,
+          "method" => "tools/call",
+          "params" => %{
+            "name" => "helyx_run",
+            "arguments" => %{"action" => "reload", "params" => %{"scope" => "bogus"}}
+          }
+        }),
         # JSON-RPC response frame must produce no reply.
         JSON.encode!(%{"jsonrpc" => "2.0", "id" => 12, "result" => %{}}),
         "{not json"
@@ -820,8 +854,8 @@ defmodule HelyxCLITest do
                )
 
       replies = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.map(&JSON.decode!/1)
-      # Notification + response frame produced no replies -> 17 replies for 19 inputs.
-      assert length(replies) == 17
+      # Notification + response frame produced no replies -> 19 replies for 21 inputs.
+      assert length(replies) == 19
       assert %{"id" => 1, "result" => %{"protocolVersion" => "2025-06-18"}} = Enum.at(replies, 0)
       assert %{"id" => 2, "result" => %{}} = Enum.at(replies, 1)
       assert %{"id" => 3, "result" => %{"tools" => tools}} = Enum.at(replies, 2)
@@ -869,7 +903,15 @@ defmodule HelyxCLITest do
       assert %{"id" => 15, "result" => %{"isError" => true}} = Enum.at(replies, 13)
       assert %{"id" => 16, "result" => %{"isError" => true}} = Enum.at(replies, 14)
       assert %{"id" => 17, "result" => %{"isError" => true}} = Enum.at(replies, 15)
-      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 16)
+
+      assert %{
+               "id" => 18,
+               "result" => %{"isError" => false, "content" => [%{"text" => scoped_rel_text}]}
+             } = Enum.at(replies, 16)
+
+      assert %{"scope" => "ui"} = JSON.decode!(scoped_rel_text)
+      assert %{"id" => 19, "result" => %{"isError" => true}} = Enum.at(replies, 17)
+      assert %{"error" => %{"code" => -32_700}} = Enum.at(replies, 18)
     end
   end
 

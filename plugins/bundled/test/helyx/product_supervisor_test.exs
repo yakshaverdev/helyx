@@ -1585,5 +1585,170 @@ defmodule Helyx.ProductSupervisorTest do
       assert bad_status.mode == :safe
       assert bad_status.last_error =~ "reserved extension"
     end
+
+    test "UiBuilder, scope: :ui reload, and product.ui preserve children and last-good bundle on failure",
+         %{tmp_dir: dir} do
+      uid = System.unique_integer([:positive])
+      core = :"ui_core_#{uid}"
+      sup = :"ui_sup_#{uid}"
+      child_name = :"ui_child_#{uid}"
+
+      ui_dir = Path.join(dir, "clients/desktop")
+      File.mkdir_p!(ui_dir)
+      entry = Path.join(ui_dir, "index.tsx")
+      File.write!(entry, "export const product = { id: 'demo', name: 'Demo v1', screens: [] };\n")
+
+      # Deterministic stub esbuild that honors --outfile=... and fails when source contains SYNTAX_ERR.
+      stub_esbuild = Path.join(dir, "fake-esbuild")
+
+      File.write!(stub_esbuild, """
+      #!/bin/sh
+      set -eu
+      entry="$1"
+      outfile=""
+      for arg in "$@"; do
+        case "$arg" in
+          --outfile=*) outfile="${arg#--outfile=}" ;;
+        esac
+      done
+      if grep -q "SYNTAX_ERR" "$entry"; then
+        echo "$entry:1:1: ERROR: Expected identifier" >&2
+        exit 1
+      fi
+      cat "$entry" > "$outfile"
+      printf '.demo{color:red;}\\n' > "${outfile%.js}.css"
+      """)
+
+      File.chmod!(stub_esbuild, 0o755)
+
+      start_supervised!(
+        {Core,
+         name: core,
+         plugins: [Fake],
+         sessions_dir: Path.join(dir, "sessions"),
+         plugin_config: %{product_tool: [supervisor: sup, app: :demo_ui, source_dir: dir]}}
+      )
+
+      child_spec = %{
+        id: :keep_alive_child,
+        start: {Agent, :start_link, [fn -> :alive end, [name: child_name]]}
+      }
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: sup,
+         core: core,
+         children: [child_spec],
+         project_dir: dir,
+         app: :demo_ui,
+         esbuild: stub_esbuild,
+         install_esbuild: false},
+        id: :ui_sup
+      )
+
+      pid_before = Process.whereis(child_name)
+      assert is_pid(pid_before)
+
+      # Initial UI reload builds bundle without restarting the Elixir child.
+      rev_before = Helyx.Changes.snapshot(core).revs["helyx.product"] || 0
+
+      assert {:ok, %{loaded: [], ui: %{status: :ready, sha: sha1, error: nil}}} =
+               ProductSupervisor.reload(sup, scope: :ui)
+
+      assert is_binary(sha1)
+      assert Process.whereis(child_name) == pid_before
+      assert Helyx.Changes.snapshot(core).revs["helyx.product"] > rev_before
+
+      # product.ui returns full JS+CSS on miss, and unchanged: true when `have` matches.
+      assert {:ok,
+              %{
+                "mode" => "full",
+                "status" => "ready",
+                "sha" => ^sha1,
+                "unchanged" => false,
+                "js" => js1,
+                "css" => css1
+              }} =
+               Helyx.ProductControl.Extension.run("product.ui", %{}, %{core: core}, [])
+
+      assert js1 =~ "Demo v1"
+      assert css1 =~ ".demo"
+
+      assert {:ok,
+              %{"mode" => "full", "status" => "ready", "sha" => ^sha1, "unchanged" => true} =
+                same_reply} =
+               Helyx.ProductControl.Extension.run(
+                 "product.ui",
+                 %{"have" => sha1},
+                 %{core: core},
+                 []
+               )
+
+      refute Map.has_key?(same_reply, "js")
+
+      # Failed UI rebuild keeps last-known-good sha/js and reports sanitized diagnostics.
+      File.write!(entry, "SYNTAX_ERR\n")
+      assert {:error, {:ui_build_failed, 1, err_out}} = ProductSupervisor.reload(sup, scope: :ui)
+      assert err_out =~ "Expected identifier"
+      assert Process.whereis(child_name) == pid_before
+
+      assert {:ok, %{"ui" => %{"status" => "error", "sha" => ^sha1, "error" => ui_err}}} =
+               Helyx.ProductControl.status(core)
+
+      assert ui_err =~ "Expected identifier"
+
+      assert {:ok,
+              %{
+                "mode" => "full",
+                "status" => "error",
+                "sha" => ^sha1,
+                "unchanged" => true,
+                "error" => ^ui_err
+              }} =
+               Helyx.ProductControl.ui(core, sha1)
+
+      # Invalid scope is rejected cleanly.
+      assert {:error, "bad_params", _} =
+               Helyx.ProductControl.Extension.run(
+                 "product.reload",
+                 %{"scope" => "bogus"},
+                 %{core: core},
+                 []
+               )
+
+      # Safe mode suppresses UI bundle delivery.
+      assert :ok = ProductSupervisor.enter_safe_mode(sup)
+
+      assert {:ok, %{"mode" => "safe", "status" => "safe", "sha" => nil} = safe_ui} =
+               Helyx.ProductControl.ui(core, nil)
+
+      refute Map.has_key?(safe_ui, "js")
+
+      # If real esbuild is installed in clients/desktop/node_modules, verify real CJS + externalization.
+      real_esbuild = Path.expand("../../../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
+
+      if File.regular?(real_esbuild) do
+        File.write!(entry, """
+        import { useState } from "react";
+        import { Icon } from "@helyx/desktop-shell/shell/icons";
+        import type { Product } from "@helyx/desktop-shell/shell/regions";
+        function Home() { const [n] = useState(1); return <div><Icon name="check" />{n}</div>; }
+        export const product: Product = { id: "real_demo", name: "Real Demo", screens: [{ id: "home", title: "Home", component: Home }] };
+        """)
+
+        assert {:ok, %{js: real_js, sha: real_sha}} =
+                 Helyx.ProductSupervisor.UiBuilder.build(%{
+                   project_dir: dir,
+                   build_dir: Path.join(dir, "_ui_out"),
+                   esbuild: real_esbuild,
+                   install_esbuild: false
+                 })
+
+        assert is_binary(real_sha)
+        assert real_js =~ ~s|require("react")|
+        assert real_js =~ ~s|require("react/jsx-runtime")|
+        assert real_js =~ ~s|require("@helyx/desktop-shell/shell/icons")|
+      end
+    end
   end
 end

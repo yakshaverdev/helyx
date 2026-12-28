@@ -29,6 +29,41 @@ pub struct HostInfo {
 // Host paths
 // ---------------------------------------------------------------------------
 
+/// Parses an optional data directory from process argv:
+/// - `--data-dir <dir>` or `--data-dir=<dir>`
+/// - or a first positional argument not starting with `-` (ignoring macOS `-psn_*` flags).
+pub fn parse_data_dir_arg<I>(args: I) -> Result<Option<OsString>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let mut positional: Option<OsString> = None;
+
+    while let Some(arg) = iter.next() {
+        let lossy = arg.to_string_lossy();
+        if lossy == "--data-dir" {
+            let Some(val) = iter.next() else {
+                return Err("missing value for --data-dir".to_owned());
+            };
+            if val.is_empty() {
+                return Err("--data-dir must not be empty".to_owned());
+            }
+            return Ok(Some(val));
+        }
+        if let Some(rest) = lossy.strip_prefix("--data-dir=") {
+            if rest.is_empty() {
+                return Err("--data-dir must not be empty".to_owned());
+            }
+            return Ok(Some(OsString::from(rest)));
+        }
+        if positional.is_none() && !lossy.starts_with('-') {
+            positional = Some(arg);
+        }
+    }
+
+    Ok(positional)
+}
+
 /// The data folder of the server: the first argument (as a CLI launcher gives
 /// it), else `$HELYX_DATA_DIR`, else `~/.helyx/sessions`.
 pub fn resolve_data_dir(
@@ -176,13 +211,18 @@ impl ServerTarget {
 pub struct PairedServerView {
     pub name: String,
     pub address: String,
+    pub pin: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ActiveServerView {
     Local,
-    Paired { name: String, address: String },
+    Paired {
+        name: String,
+        address: String,
+        pin: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +236,7 @@ pub enum Connect {
 pub struct Servers {
     dir: PathBuf,
     target: ServerTarget,
+    persist_target: bool,
     next_pairing_id: u64,
     pairing: Option<(u64, PairedServerView)>,
     paired: Vec<PairedServerView>,
@@ -206,6 +247,7 @@ impl Servers {
         Servers {
             dir,
             target: ServerTarget::Local,
+            persist_target: true,
             next_pairing_id: 0,
             pairing: None,
             paired: vec![],
@@ -220,6 +262,16 @@ impl Servers {
         {
             servers.target = ServerTarget::Local;
         }
+        servers
+    }
+
+    /// Opens in explicit local-target mode (used when `--data-dir` or
+    /// `HELYX_DATA_DIR` was passed): always starts on `Local` and never reads
+    /// or overwrites the global saved target file.
+    pub fn open_local(dir: PathBuf) -> Servers {
+        let mut servers = Servers::new(dir);
+        servers.persist_target = false;
+        servers.refresh();
         servers
     }
 
@@ -253,7 +305,9 @@ impl Servers {
         }
         self.pairing = None;
         self.refresh();
-        write_target(&self.dir, &self.target)?;
+        if self.persist_target {
+            write_target(&self.dir, &self.target)?;
+        }
         Ok(true)
     }
 
@@ -261,16 +315,15 @@ impl Servers {
         match &self.target {
             ServerTarget::Local => ActiveServerView::Local,
             ServerTarget::Paired { name } => {
-                let address = (self
+                let found = (self
                     .paired
                     .iter()
                     .chain(self.pairing.as_ref().map(|(_, view)| view)))
-                .find(|server| &server.name == name)
-                .map(|server| server.address.clone())
-                .unwrap_or_default();
+                .find(|server| &server.name == name);
                 ActiveServerView::Paired {
                     name: name.clone(),
-                    address,
+                    address: found.map(|s| s.address.clone()).unwrap_or_default(),
+                    pin: found.map(|s| s.pin.clone()).unwrap_or_default(),
                 }
             }
         }
@@ -296,7 +349,9 @@ impl Servers {
         if target == self.target && self.pairing.is_none() {
             return Ok(false);
         }
-        write_target(&self.dir, &target)?;
+        if self.persist_target {
+            write_target(&self.dir, &target)?;
+        }
         self.target = target;
         self.pairing = None;
         Ok(true)
@@ -308,6 +363,7 @@ impl Servers {
         let view = PairedServerView {
             name: link.name.clone(),
             address: address(&link.host, link.port),
+            pin: link.pin.clone(),
         };
         self.target = ServerTarget::Paired {
             name: link.name.clone(),
@@ -340,7 +396,9 @@ impl Servers {
             };
         if active {
             self.target = ServerTarget::Local;
-            write_target(&self.dir, &self.target)?;
+            if self.persist_target {
+                write_target(&self.dir, &self.target)?;
+            }
         }
         Ok(active)
     }
@@ -386,6 +444,7 @@ fn list_paired(store: &FileStore, folder: &Path) -> Vec<PairedServerView> {
             Some(PairedServerView {
                 name: state.name.clone(),
                 address: address(&state.host, state.port),
+                pin: state.pin.clone(),
             })
         })
         .collect();
@@ -735,7 +794,8 @@ mod tests {
             servers.active(),
             ActiveServerView::Paired {
                 name: "vps".into(),
-                address: "[fd7a::1]:4443".into()
+                address: "[fd7a::1]:4443".into(),
+                pin: PIN.into(),
             }
         );
         let names: Vec<&str> = servers.paired().iter().map(|s| s.name.as_str()).collect();
@@ -753,6 +813,14 @@ mod tests {
         let reopened = Servers::open(dir.clone());
         assert_eq!(reopened.target(), &vps);
         assert_eq!(reopened.paired().len(), 2);
+
+        // Explicit local mode ignores persisted remote target and does not overwrite it.
+        let mut local_only = Servers::open_local(dir.clone());
+        assert_eq!(local_only.target(), &ServerTarget::Local);
+        assert_eq!(local_only.paired().len(), 2);
+        assert_eq!(local_only.select(vps.clone()), Ok(true));
+        assert_eq!(local_only.select(ServerTarget::Local), Ok(true));
+        assert_eq!(Servers::open(dir.clone()).target(), &vps);
 
         assert_eq!(servers.remove("box"), Ok(false));
         assert_eq!(servers.target(), &vps);
@@ -773,7 +841,8 @@ mod tests {
             view,
             PairedServerView {
                 name: "macbook".into(),
-                address: "100.64.0.2:4443".into()
+                address: "100.64.0.2:4443".into(),
+                pin: PIN.into(),
             }
         );
         // A newer pairing supersedes an older callback so the old one cannot persist the new target.
@@ -820,5 +889,32 @@ mod tests {
             paired_server(&missing.store(), "vps").unwrap_err(),
             "the pairing vps is not saved; pair this computer again"
         );
+    }
+
+    #[test]
+    fn parse_data_dir_arg_handles_flags_and_positional_paths() {
+        let parse = |args: &[&str]| parse_data_dir_arg(args.iter().map(OsString::from));
+
+        assert_eq!(parse(&["helyx-desktop"]), Ok(None));
+        assert_eq!(parse(&["helyx-desktop", "-psn_0_12345"]), Ok(None));
+        assert_eq!(
+            parse(&["helyx-desktop", "/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "--data-dir", "/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "--data-dir=/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "-psn_0_12345", "--data-dir", "/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert!(parse(&["helyx-desktop", "--data-dir"]).is_err());
+        assert!(parse(&["helyx-desktop", "--data-dir="]).is_err());
+        assert!(parse(&["helyx-desktop", "--data-dir", ""]).is_err());
     }
 }

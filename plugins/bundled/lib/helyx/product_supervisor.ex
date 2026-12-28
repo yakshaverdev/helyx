@@ -75,7 +75,7 @@ defmodule Helyx.ProductSupervisor do
   require Logger
 
   alias Helyx.Changes
-  alias Helyx.ProductSupervisor.Reloader
+  alias Helyx.ProductSupervisor.{Reloader, UiBuilder}
   alias Helyx.Transport.WebSocket.{Extension, ProductExtensions}
 
   @default_compile_timeout_ms 120_000
@@ -109,6 +109,21 @@ defmodule Helyx.ProductSupervisor do
   ]
 
   @type mode :: :full | :safe
+  @type reload_scope :: :all | :server | :ui
+  @type ui_status :: %{
+          status: :none | :ready | :error,
+          sha: String.t() | nil,
+          error: String.t() | nil
+        }
+  @type ui_bundle :: %{
+          mode: mode(),
+          status: :none | :ready | :error | :safe,
+          sha: String.t() | nil,
+          unchanged: boolean(),
+          js: binary() | nil,
+          css: binary() | nil,
+          error: String.t() | nil
+        }
   @type status :: %{
           mode: mode(),
           running: boolean(),
@@ -119,6 +134,7 @@ defmodule Helyx.ProductSupervisor do
           loaded_modules: [module()],
           project_dir: Path.t() | nil,
           can_reload: boolean(),
+          ui: ui_status(),
           last_error: term()
         }
 
@@ -129,15 +145,51 @@ defmodule Helyx.ProductSupervisor do
     GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
   end
 
-  @doc "Returns the current mode, running state, child ids, active product plugins, loaded modules, and last error."
+  @doc "Returns the current mode, running state, child ids, active product plugins, loaded modules, UI status, and last error."
   @spec status(GenServer.server(), timeout()) :: status()
   def status(server, timeout \\ 5_000), do: GenServer.call(server, :status, timeout)
 
-  @doc "Compiles the configured product project and atomically reloads changed modules, plugins, and children."
-  @spec reload(GenServer.server(), timeout()) ::
-          {:ok, %{loaded: [module()], unloaded: [module()], plugins: [module()]}}
+  @doc "Returns the compiled Desktop UI bundle (or unchanged/safe status when `have: sha` matches or safe mode is active)."
+  @spec ui_bundle(GenServer.server(), keyword()) :: ui_bundle()
+  def ui_bundle(server, opts \\ []) do
+    have = Keyword.get(opts, :have)
+    timeout = Keyword.get(opts, :timeout, 5_000)
+    GenServer.call(server, {:ui_bundle, have}, timeout)
+  end
+
+  @doc """
+  Compiles the configured product project and atomically reloads changed modules,
+  plugins, children, and/or Desktop UI.
+
+  Accepts either a timeout (`timeout()`) for a full reload (`scope: :all`), or a
+  keyword list with `:scope` (`:all | :server | :ui`, default `:all`) and
+  `:timeout` (default `:infinity`).
+  """
+  @spec reload(GenServer.server(), timeout() | keyword()) ::
+          {:ok,
+           %{
+             loaded: [module()],
+             unloaded: [module()],
+             plugins: [module()],
+             ui: ui_status()
+           }}
           | {:error, term()}
-  def reload(server, timeout \\ :infinity), do: GenServer.call(server, :reload, timeout)
+  def reload(server, timeout_or_opts \\ :infinity)
+
+  def reload(server, opts) when is_list(opts) do
+    scope = Keyword.get(opts, :scope, :all)
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    if scope in [:all, :server, :ui] do
+      GenServer.call(server, {:reload, scope}, timeout)
+    else
+      {:error, {:invalid_reload_scope, scope}}
+    end
+  end
+
+  def reload(server, timeout) do
+    GenServer.call(server, {:reload, :all}, timeout)
+  end
 
   @doc "Disables product plugins in Core, stops product children, and enters `:safe` mode."
   @spec enter_safe_mode(GenServer.server()) :: :ok | {:error, term()}
@@ -156,6 +208,12 @@ defmodule Helyx.ProductSupervisor do
 
       {:compile_timeout, output} ->
         format_compile_error("mix compile timed out", output)
+
+      {:ui_build_failed, status, output} ->
+        format_compile_error("esbuild exited with status #{status}", output)
+
+      {:ui_build_timeout, output} ->
+        format_compile_error("esbuild timed out", output)
 
       other ->
         other
@@ -176,6 +234,14 @@ defmodule Helyx.ProductSupervisor do
   defp sanitize_error(nil), do: ""
   defp sanitize_error(text) when is_binary(text), do: text
   defp sanitize_error(:deps_changed), do: "restart required (mix.exs or mix.lock changed)"
+  defp sanitize_error(:ui_bundle_too_large), do: "desktop UI bundle exceeds 4 MiB limit"
+  defp sanitize_error(:esbuild_unavailable), do: "esbuild compiler is not available"
+
+  defp sanitize_error({:invalid_reload_scope, scope}),
+    do: "invalid reload scope #{inspect(scope)}; expected all, server, or ui"
+
+  defp sanitize_error({:ui_build_failed, reason}),
+    do: "desktop UI build failed: #{safe_tag(reason)}"
 
   defp sanitize_error(:sources_changed),
     do: "source files changed during compilation; retry reload"
@@ -348,6 +414,11 @@ defmodule Helyx.ProductSupervisor do
         namespace: namespace,
         compile_timeout_ms: Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms),
         compiler: Keyword.get(opts, :compiler, :auto),
+        esbuild: Keyword.get(opts, :esbuild, :auto),
+        ui_timeout_ms: Keyword.get(opts, :ui_timeout_ms, UiBuilder.default_timeout_ms()),
+        install_esbuild: Keyword.get(opts, :install_esbuild, true),
+        ui: initial_ui_state(),
+        ui_boot_worker: nil,
         deps_fingerprint: Reloader.deps_fingerprint(project_dir),
         module_hashes: module_hashes,
         loaded_modules: module_hashes |> Map.keys() |> Enum.sort(),
@@ -390,14 +461,69 @@ defmodule Helyx.ProductSupervisor do
       loaded_modules: state.loaded_modules,
       project_dir: state.project_dir,
       can_reload: can_reload?(state),
+      ui: ui_summary(state.ui),
       last_error: state.last_error
     }
 
     {:reply, reply, state}
   end
 
+  def handle_call({:ui_bundle, _have}, _from, %{mode: :safe} = state) do
+    reply = %{
+      mode: :safe,
+      status: :safe,
+      sha: nil,
+      unchanged: false,
+      js: nil,
+      css: nil,
+      error: format_optional_error(state.last_error)
+    }
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:ui_bundle, have}, _from, %{mode: :full, ui: ui} = state) do
+    reply =
+      cond do
+        ui.status == :none and is_nil(ui.sha) ->
+          %{
+            mode: :full,
+            status: :none,
+            sha: nil,
+            unchanged: false,
+            js: nil,
+            css: nil,
+            error: nil
+          }
+
+        is_binary(have) and have != "" and have == ui.sha ->
+          %{
+            mode: :full,
+            status: ui.status,
+            sha: ui.sha,
+            unchanged: true,
+            js: nil,
+            css: nil,
+            error: format_optional_error(ui.error)
+          }
+
+        true ->
+          %{
+            mode: :full,
+            status: ui.status,
+            sha: ui.sha,
+            unchanged: false,
+            js: ui.js,
+            css: ui.css,
+            error: format_optional_error(ui.error)
+          }
+      end
+
+    {:reply, reply, state}
+  end
+
   def handle_call(:enter_safe_mode, _from, state) do
-    state = cancel_reload(state, {:error, :reload_canceled})
+    state = state |> cancel_ui_boot_worker() |> cancel_reload({:error, :reload_canceled})
     state = stop_and_disable(state)
     state = %{state | mode: :safe, last_error: "manual"}
     touch_product_change(state.core)
@@ -415,6 +541,8 @@ defmodule Helyx.ProductSupervisor do
   def handle_call(:restart_full, _from, state) do
     case start_full(state) do
       {:ok, next} ->
+        next = maybe_start_ui_boot_worker(next)
+
         case remove_state_file(next.state_file) do
           :ok -> {:reply, :ok, next}
           {:error, reason} -> {:reply, {:error, {:state_file, reason}}, next}
@@ -425,12 +553,16 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  def handle_call(:reload, _from, %{reloading: %{}} = state) do
+  def handle_call({:reload, _scope}, _from, %{reloading: %{}} = state) do
     {:reply, {:error, :reload_in_progress}, state}
   end
 
-  def handle_call(:reload, from, state) do
+  def handle_call({:reload, scope}, from, state) do
+    state = cancel_ui_boot_worker(state)
     parent = self()
+
+    ui_cfg =
+      Map.take(state, [:project_dir, :build_dir, :esbuild, :ui_timeout_ms, :install_esbuild])
 
     compile_cfg =
       Map.take(state, [
@@ -448,17 +580,55 @@ defmodule Helyx.ProductSupervisor do
     {pid, ref} =
       :erlang.spawn_opt(
         fn ->
-          send(parent, {:reload_compiled, self(), Reloader.compile_and_plan(compile_cfg)})
+          res = run_reload_worker(scope, compile_cfg, ui_cfg)
+          send(parent, {:reload_compiled, self(), res})
         end,
         [:link, :monitor]
       )
 
-    reloading = %{from: from, pid: pid, ref: ref, was_full?: state.mode == :full}
+    reloading = %{from: from, pid: pid, ref: ref, scope: scope, was_full?: state.mode == :full}
     touch_product_change(state.core)
     {:noreply, %{state | reloading: reloading}}
   end
 
   @impl true
+  def handle_info({:ui_boot_built, pid, result}, %{ui_boot_worker: %{pid: pid} = worker} = state) do
+    Process.demonitor(worker.ref, [:flush])
+    state = %{state | ui_boot_worker: nil}
+
+    if state.mode == :full do
+      next = apply_ui_result(state, result)
+      touch_product_change(next.core)
+      {:noreply, next}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:ui_boot_built, _stale_pid, _result}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:DOWN, ref, :process, pid, reason},
+        %{ui_boot_worker: %{ref: ref, pid: pid}} = state
+      ) do
+    result =
+      receive do
+        {:ui_boot_built, ^pid, res} -> res
+      after
+        0 -> {:error, {:ui_build_failed, reason}}
+      end
+
+    state = %{state | ui_boot_worker: nil}
+
+    if state.mode == :full do
+      next = apply_ui_result(state, result)
+      touch_product_change(next.core)
+      {:noreply, next}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:reload_compiled, pid, result}, %{reloading: %{pid: pid} = rel} = state) do
     Process.demonitor(rel.ref, [:flush])
     {:noreply, finish_async_reload(%{state | reloading: nil}, rel, result)}
@@ -525,6 +695,7 @@ defmodule Helyx.ProductSupervisor do
 
   @impl true
   def terminate(_reason, state) do
+    stop_reload_worker(state.ui_boot_worker)
     stop_reload_worker(state.reloading)
     ProductExtensions.clear(state.core)
     disable_core_plugins(state.core)
@@ -534,6 +705,75 @@ defmodule Helyx.ProductSupervisor do
 
   # Lifecycle helpers
 
+  defp initial_ui_state do
+    %{status: :none, sha: nil, js: nil, css: nil, entry: nil, error: nil}
+  end
+
+  defp ui_summary(ui) do
+    %{
+      status: ui.status,
+      sha: ui.sha,
+      error: format_optional_error(ui.error)
+    }
+  end
+
+  defp format_optional_error(nil), do: nil
+  defp format_optional_error(reason), do: format_error(reason)
+
+  defp run_reload_worker(:ui, _compile_cfg, ui_cfg) do
+    {:ui_only, UiBuilder.build(ui_cfg)}
+  end
+
+  defp run_reload_worker(:server, compile_cfg, _ui_cfg) do
+    case Reloader.compile_and_plan(compile_cfg) do
+      {:ok, plan} -> {:server, plan, :keep_ui}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp run_reload_worker(:all, compile_cfg, ui_cfg) do
+    case UiBuilder.build(ui_cfg) do
+      {:error, reason} ->
+        {:ui_error, reason}
+
+      ui_result ->
+        case Reloader.compile_and_plan(compile_cfg) do
+          {:ok, plan} -> {:server, plan, ui_result}
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
+
+  defp finish_async_reload(state, rel, {:ui_only, ui_result}) do
+    next = apply_ui_result(state, ui_result)
+    touch_product_change(next.core)
+
+    reply =
+      case ui_result do
+        {:error, reason} ->
+          {:error, reason}
+
+        _ok_or_none ->
+          {:ok,
+           %{
+             loaded: [],
+             unloaded: [],
+             plugins: next.active_plugins,
+             ui: ui_summary(next.ui)
+           }}
+      end
+
+    GenServer.reply(rel.from, reply)
+    next
+  end
+
+  defp finish_async_reload(state, rel, {:ui_error, reason}) do
+    next = apply_ui_result(state, {:error, reason})
+    touch_product_change(next.core)
+    GenServer.reply(rel.from, {:error, reason})
+    next
+  end
+
   defp finish_async_reload(state, rel, {:error, reason}) do
     # Compile/deps/namespace failure leaves running product completely untouched;
     # still bump "helyx.product" so clients observing reloading: true see it clear.
@@ -542,10 +782,63 @@ defmodule Helyx.ProductSupervisor do
     state
   end
 
-  defp finish_async_reload(state, rel, {:ok, plan}) do
-    {:reply, reply, next} = apply_reload_plan(state, plan, rel.was_full?)
+  defp finish_async_reload(state, rel, {:server, plan, ui_result}) do
+    {:reply, reply, next} = apply_reload_plan(state, plan, rel.was_full?, ui_result)
     GenServer.reply(rel.from, reply)
     next
+  end
+
+  defp apply_ui_result(state, :keep_ui), do: state
+  defp apply_ui_result(state, :none), do: %{state | ui: initial_ui_state()}
+
+  defp apply_ui_result(state, {:ok, %{sha: sha, js: js, css: css, entry: entry}}) do
+    %{
+      state
+      | ui: %{status: :ready, sha: sha, js: js, css: css, entry: entry, error: nil}
+    }
+  end
+
+  defp apply_ui_result(state, {:error, reason}) do
+    # Preserve last-known-good bundle so Desktop keeps rendering while displaying diagnostics.
+    %{state | ui: %{state.ui | status: :error, error: reason}}
+  end
+
+  defp maybe_start_ui_boot_worker(%{mode: :full, ui: %{sha: nil}, ui_boot_worker: nil} = state) do
+    case UiBuilder.find_entry(state.project_dir) do
+      :none ->
+        state
+
+      {:ok, _entry, _rel} ->
+        parent = self()
+
+        ui_cfg =
+          Map.take(state, [:project_dir, :build_dir, :esbuild, :ui_timeout_ms, :install_esbuild])
+
+        {pid, ref} =
+          :erlang.spawn_opt(
+            fn -> send(parent, {:ui_boot_built, self(), UiBuilder.build(ui_cfg)}) end,
+            [:link, :monitor]
+          )
+
+        %{state | ui_boot_worker: %{pid: pid, ref: ref}}
+    end
+  end
+
+  defp maybe_start_ui_boot_worker(state), do: state
+
+  defp cancel_ui_boot_worker(%{ui_boot_worker: nil} = state), do: state
+
+  defp cancel_ui_boot_worker(%{ui_boot_worker: %{pid: pid, ref: ref}} = state) do
+    Process.exit(pid, :kill)
+    Process.demonitor(ref, [:flush])
+
+    receive do
+      {:ui_boot_built, ^pid, _} -> :ok
+    after
+      0 -> :ok
+    end
+
+    %{state | ui_boot_worker: nil}
   end
 
   defp cancel_reload(%{reloading: nil} = state, _reply), do: state
@@ -582,7 +875,7 @@ defmodule Helyx.ProductSupervisor do
 
       :full ->
         case start_full(state) do
-          {:ok, next} -> next
+          {:ok, next} -> maybe_start_ui_boot_worker(next)
           {:error, reason, next} -> enter_safe(next, reason)
         end
     end
@@ -601,7 +894,7 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp apply_reload_plan(state, plan, was_full?) do
+  defp apply_reload_plan(state, plan, was_full?, ui_result) do
     # Disable product plugins and stop product children BEFORE loading new code
     # so no live session can dispatch newly loaded product tools without their
     # matching hooks while children are restarting.
@@ -609,11 +902,13 @@ defmodule Helyx.ProductSupervisor do
 
     with :ok <- Reloader.check_soft_purge(plan, stopped.core),
          {:ok, loaded, unloaded} <- Reloader.apply_plan(plan) do
-      updated = %{
-        stopped
-        | module_hashes: plan.all_hashes,
-          loaded_modules: plan.all_hashes |> Map.keys() |> Enum.sort()
-      }
+      updated =
+        %{
+          stopped
+          | module_hashes: plan.all_hashes,
+            loaded_modules: plan.all_hashes |> Map.keys() |> Enum.sort()
+        }
+        |> apply_ui_result(ui_result)
 
       finish_reload_start(updated, loaded, unloaded)
     else
@@ -648,7 +943,14 @@ defmodule Helyx.ProductSupervisor do
   defp reply_reload_started(next, loaded, unloaded) do
     case remove_state_file(next.state_file) do
       :ok ->
-        {:reply, {:ok, %{loaded: loaded, unloaded: unloaded, plugins: next.active_plugins}}, next}
+        {:reply,
+         {:ok,
+          %{
+            loaded: loaded,
+            unloaded: unloaded,
+            plugins: next.active_plugins,
+            ui: ui_summary(next.ui)
+          }}, next}
 
       {:error, reason} ->
         {:reply, {:error, {:state_file, reason}}, next}

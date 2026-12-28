@@ -15,7 +15,7 @@ defmodule HelyxCLI.CLI do
   Usage:
     helyx new [name] [options]
     helyx status [--product NAME | --data-dir DIR] [--json]
-    helyx reload [--product NAME | --data-dir DIR] [--json]
+    helyx reload [--scope all|server|ui] [--product NAME | --data-dir DIR] [--json]
     helyx safe-mode <enter|exit> [--product NAME | --data-dir DIR] [--json]
     helyx guide <extend|ui_screens|reload_and_safety> [--product NAME | --data-dir DIR]
     helyx ops [--product NAME | --data-dir DIR] [--json]
@@ -82,7 +82,7 @@ defmodule HelyxCLI.CLI do
   end
 
   defp dispatch(["reload" | rest], opts, write, write_err) do
-    run_control("reload", rest, opts, write, write_err)
+    run_reload(rest, opts, write, write_err)
   end
 
   defp dispatch(["safe-mode" | rest], opts, write, write_err) do
@@ -242,6 +242,31 @@ defmodule HelyxCLI.CLI do
     }
   end
 
+  defp run_reload(argv, opts, write, write_err) do
+    with {:ok, flags, []} <- parse_control_args(argv, allow_json: true, allow_scope: true),
+         {:ok, params} <- build_reload_params(Keyword.get(flags, :scope)),
+         {:ok, result} <- ControlClient.call("reload", params, merge_control_opts(opts, flags)) do
+      format_control_output("reload", result, Keyword.get(flags, :json, false), write)
+      0
+    else
+      {:ok, _flags, extra} ->
+        write_err.("error: unexpected arguments: #{Enum.join(extra, " ")}")
+        1
+
+      {:error, reason} ->
+        write_err.("error: #{reason}")
+        1
+    end
+  end
+
+  defp build_reload_params(nil), do: {:ok, %{}}
+
+  defp build_reload_params(scope) when scope in ["all", "server", "ui"],
+    do: {:ok, %{"scope" => scope}}
+
+  defp build_reload_params(other),
+    do: {:error, "invalid `--scope` #{inspect(other)}; expected one of: all, server, ui"}
+
   defp run_control(action, argv, opts, write, write_err) do
     with {:ok, flags, []} <- parse_control_args(argv, allow_json: true),
          {:ok, result} <- ControlClient.call(action, %{}, merge_control_opts(opts, flags)) do
@@ -378,7 +403,8 @@ defmodule HelyxCLI.CLI do
   defp parse_control_args(argv, opts) do
     strict =
       [product: :string, data_dir: :string] ++
-        if(Keyword.get(opts, :allow_json, false), do: [json: :boolean], else: [])
+        if(Keyword.get(opts, :allow_json, false), do: [json: :boolean], else: []) ++
+        if(Keyword.get(opts, :allow_scope, false), do: [scope: :string], else: [])
 
     case OptionParser.parse(argv, strict: strict) do
       {flags, pos, []} ->

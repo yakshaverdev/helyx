@@ -187,8 +187,8 @@ defmodule HelyxCLI.MCP do
       %{
         "name" => "reload",
         "description" =>
-          "Compile and atomically hot-reload Elixir product modules, plugins, children, and wire_extensions.",
-        "params" => target_doc
+          "Compile and atomically hot-reload Elixir product modules, plugins, children, wire_extensions, and/or Desktop UI.",
+        "params" => Map.put(target_doc, "scope", "optional: all (default) | server | ui")
       },
       %{
         "name" => "safe_mode",
@@ -325,8 +325,10 @@ defmodule HelyxCLI.MCP do
   end
 
   defp run_action("reload", params, opts) do
-    case check_allowed_keys(params, @target_allowed_keys) do
-      :ok -> with_target_opts(opts, params, &call_control("reload", %{}, &1))
+    with :ok <- check_allowed_keys(params, ["scope" | @target_allowed_keys]),
+         {:ok, reload_params} <- extract_reload_params(params) do
+      with_target_opts(opts, params, &call_control("reload", reload_params, &1))
+    else
       {:error, msg} -> tool_error(msg)
     end
   end
@@ -365,6 +367,19 @@ defmodule HelyxCLI.MCP do
       {:ok, %{"content" => content}} -> tool_ok(content)
       {:ok, other} -> tool_ok(JSON.encode!(other))
       {:error, msg} -> tool_error(msg)
+    end
+  end
+
+  defp extract_reload_params(params) do
+    case Map.fetch(params, "scope") do
+      :error ->
+        {:ok, %{}}
+
+      {:ok, scope} when scope in ["all", "server", "ui"] ->
+        {:ok, %{"scope" => scope}}
+
+      {:ok, other} ->
+        {:error, "invalid \"scope\" #{inspect(other)}; expected one of: all, server, ui"}
     end
   end
 

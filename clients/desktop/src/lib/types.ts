@@ -182,6 +182,8 @@ export interface PairedServer {
   name: string;
   /** `host:port`. */
   address: string;
+  /** Base64url SHA-256 of the server's DER SubjectPublicKeyInfo. */
+  pin?: string;
 }
 
 /** The server that the app connects to now. */
@@ -191,6 +193,8 @@ export interface DesktopState {
   server: ServerStatus;
   active_server: ActiveServer;
   paired_servers: PairedServer[];
+  /** Local product data directory when running against a local server. */
+  data_dir?: string;
   providers: Provider[];
   projects: Project[];
   threads: Thread[];

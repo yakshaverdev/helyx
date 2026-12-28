@@ -2,8 +2,9 @@ import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } 
 import { bootParams } from "./lib/boot";
 import { createBridge, type Bridge } from "./lib/bridge";
 import { beginLaunch, enterSafeMode, leaveSafeMode } from "./lib/safeMode";
+import { useProductUi } from "./lib/useProductUi";
 import type { Product } from "./shell/regions";
-import { Shell } from "./shell/Shell";
+import { Shell, type ShellUiBanner } from "./shell/Shell";
 
 const NO_PRODUCTS: Product[] = [];
 /** Early launch window during which holding Shift enters offline Safe Mode. */
@@ -22,10 +23,21 @@ function defaultBridge(): Bridge {
  * the frame as the bare shell, with no product. A second failure stops.
  */
 class SafeMode extends Component<
-  { children: (safe: boolean) => ReactNode; safe: boolean },
-  { failures: number; tripped: boolean }
+  { children: (safe: boolean) => ReactNode; safe: boolean; resetKey?: string | null },
+  { failures: number; tripped: boolean; lastResetKey: string | null }
 > {
-  state = { failures: 0, tripped: false };
+  state = { failures: 0, tripped: false, lastResetKey: null as string | null };
+
+  static getDerivedStateFromProps(
+    props: { resetKey?: string | null },
+    state: { failures: number; tripped: boolean; lastResetKey: string | null },
+  ) {
+    const nextKey = props.resetKey ?? null;
+    if (nextKey !== state.lastResetKey) {
+      return { failures: 0, tripped: false, lastResetKey: nextKey };
+    }
+    return null;
+  }
 
   static getDerivedStateFromError(): { tripped: boolean } {
     return { tripped: true };
@@ -54,7 +66,66 @@ function isEditableElement(el: Element | null): boolean {
   return !!el && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el as HTMLElement).isContentEditable);
 }
 
-export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge; products?: Product[] } = {}) {
+function DynamicShell({
+  bridge,
+  bare,
+  staticProducts,
+  initialSettings,
+  onEnterSafeMode,
+  onLeaveSafeMode,
+  onBundleSha,
+}: {
+  bridge: Bridge;
+  bare: boolean;
+  staticProducts?: Product[];
+  initialSettings: string | null;
+  onEnterSafeMode: () => void;
+  onLeaveSafeMode: () => void;
+  onBundleSha: (sha: string | null) => void;
+}) {
+  const dynamicEnabled = !bare && staticProducts === undefined;
+  const dynamic = useProductUi(bridge, dynamicEnabled);
+
+  useEffect(() => {
+    onBundleSha(dynamic.bundleSha);
+  }, [dynamic.bundleSha, onBundleSha]);
+
+  const activeProducts = bare ? NO_PRODUCTS : staticProducts ?? dynamic.products;
+  const uiBanner: ShellUiBanner | null = useMemo(() => {
+    if (bare || !dynamicEnabled) return null;
+    if (dynamic.pendingTrust) {
+      return {
+        kind: "trust",
+        message: `Remote server "${dynamic.pendingTrust.name}" provides a custom UI. Trust custom UI from this server?`,
+        actionLabel: "Trust custom UI",
+        onAction: dynamic.trustCurrentServer,
+      };
+    }
+    if (dynamic.error && !dynamic.serverSafeMode) {
+      return {
+        kind: "error",
+        message: dynamic.error,
+      };
+    }
+    return null;
+  }, [bare, dynamicEnabled, dynamic.pendingTrust, dynamic.trustCurrentServer, dynamic.error, dynamic.serverSafeMode]);
+
+  return (
+    <Shell
+      key={bare ? "bare" : "full"}
+      bridge={bridge}
+      products={activeProducts}
+      bundleKey={dynamic.bundleSha}
+      uiBanner={uiBanner}
+      safeMode={bare || dynamic.serverSafeMode}
+      initialSettings={initialSettings}
+      onEnterSafeMode={onEnterSafeMode}
+      onLeaveSafeMode={onLeaveSafeMode}
+    />
+  );
+}
+
+export function App({ bridge: given, products }: { bridge?: Bridge; products?: Product[] } = {}) {
   const bridge = given ?? defaultBridge();
   const initialSafe = useMemo(() => {
     const asked =
@@ -71,6 +142,7 @@ export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge
   const [safe, setSafe] = useState(initialSafe);
   const [openRecovery, setOpenRecovery] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [bundleSha, setBundleSha] = useState<string | null>(null);
 
   const onEnterSafeMode = useCallback((showRecovery = false) => {
     try {
@@ -142,16 +214,16 @@ export function App({ bridge: given, products = NO_PRODUCTS }: { bridge?: Bridge
   }, [safe, onEnterSafeMode]);
 
   return (
-    <SafeMode key={attempt} safe={safe}>
+    <SafeMode key={attempt} safe={safe} resetKey={bundleSha}>
       {(bare) => (
-        <Shell
-          key={bare ? "bare" : "full"}
+        <DynamicShell
           bridge={bridge}
-          products={bare ? NO_PRODUCTS : products}
-          safeMode={bare}
+          bare={bare}
+          staticProducts={products}
           initialSettings={openRecovery ? "recovery" : null}
           onEnterSafeMode={() => onEnterSafeMode(true)}
           onLeaveSafeMode={onLeaveSafeMode}
+          onBundleSha={setBundleSha}
         />
       )}
     </SafeMode>
