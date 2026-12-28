@@ -193,14 +193,16 @@ jobs:
   desktop:
     name: desktop
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    uses: ./.github/workflows/release-desktop.yml
+    uses: ./.github/workflows/build-desktop.yml
     with:
       tag: ${{ github.ref_name }}
+      require_tag_match: true
+      allowed_prefix: "v"
 
   publish:
     name: publish
     needs: [build, smoke-test, desktop]
-    if: ${{ always() && needs.build.result == 'success' && needs.smoke-test.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.smoke-test.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -355,24 +357,46 @@ jobs:
             TITLE="Helyx ${TAG}"
           fi
 
-          if VIEW_ERR="$(gh release view "$TAG" --repo "$REPO" 2>&1 >/dev/null)"; then
-            IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
-            if [ "$IS_DRAFT" != "true" ]; then
+          # Paginated authenticated lookup returns both published and draft releases
+          # and fails loudly on API errors (never misclassifying errors as "not found").
+          RELEASES_FILE="$(mktemp)"
+          trap 'rm -f "$RELEASES_FILE"' EXIT
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" > "$RELEASES_FILE"
+          REL_STATE="$(python3 - "$TAG" "$RELEASES_FILE" <<'PY'
+          import json, sys
+
+          tag, path = sys.argv[1], sys.argv[2]
+          pages = json.load(open(path))
+          releases = [r for page in pages for r in page if r.get("tag_name") == tag]
+          if any(not r.get("draft") for r in releases):
+              print("published")
+          elif len(releases) == 1:
+              print("draft")
+          elif len(releases) > 1:
+              sys.stderr.write(f"Multiple draft releases exist for tag {tag}; clean up manually.\n")
+              sys.exit(1)
+          else:
+              print("missing")
+          PY
+          )"
+
+          case "$REL_STATE" in
+            published)
               echo "Release $TAG is already published; refusing to overwrite assets" >&2
               exit 1
-            fi
-          elif echo "$VIEW_ERR" | grep -qi "release not found"; then
-            gh release create "$TAG" \
-              --repo "$REPO" \
-              --verify-tag \
-              --draft \
-              --title "$TITLE" \
-              --generate-notes \
-              "${PRERELEASE_FLAG[@]}"
-          else
-            echo "Unexpected error checking release $TAG: $VIEW_ERR" >&2
-            exit 1
-          fi
+              ;;
+            missing)
+              gh release create "$TAG" \
+                --repo "$REPO" \
+                --verify-tag \
+                --draft \
+                --title "$TITLE" \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"
+              ;;
+            draft)
+              ;;
+          esac
 
           # Upload archives first and checksum files last so interrupted draft uploads can be retried cleanly.
           gh release upload "$TAG" "${ARCHIVES[@]}" --repo "$REPO" --clobber
@@ -394,7 +418,7 @@ jobs:
   update-homebrew-tap:
     name: update-homebrew-tap
     needs: [build, publish]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(needs.build.outputs.version, '-')
+    if: ${{ !cancelled() && needs.publish.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && !contains(needs.build.outputs.version, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
