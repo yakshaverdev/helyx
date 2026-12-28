@@ -1455,7 +1455,7 @@ defmodule HelyxCLITest do
 
       assert unsupported =~ "--no-desktop"
 
-      # Tar traversal and absolute path entries are rejected.
+      # Tar traversal, absolute path entries, newline/dot tags, and curl HTTP code parsing.
       assert :ok =
                DesktopRuntime.validate_tar_entries(
                  ["helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu/helyx-desktop"],
@@ -1473,6 +1473,83 @@ defmodule HelyxCLITest do
                  ["/etc/passwd"],
                  "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
                )
+
+      for bad_tag <- ["v0.1.0\n", ".", "..", "a/b"] do
+        assert {:error, _} =
+                 DesktopRuntime.ensure_installed(
+                   os_type: {:unix, :linux},
+                   arch: "x86_64",
+                   desktop_tag: bad_tag,
+                   get_env: fn _ -> nil end
+                 )
+      end
+
+      assert "000" ==
+               DesktopRuntime.parse_curl_http_code(
+                 "curl: (28) Operation timed out after 4042 milliseconds\n__HELYX_HTTP__:000\n"
+               )
+
+      assert "404" == DesktopRuntime.parse_curl_http_code("\n__HELYX_HTTP__:404\n")
+
+      # Burrito `clean_cmd_env_opts` produces valid binary/nil env accepted by `System.cmd/3`.
+      burrito_env =
+        CodeBridge.clean_cmd_env_opts([],
+          mix_loaded?: false,
+          code_root: "/tmp/burrito_root",
+          get_env: fn
+            "__BURRITO" -> "1"
+            "RELEASE_ROOT" -> "/tmp/burrito_root"
+            "PATH" -> "/tmp/burrito_root/bin:/usr/bin:/bin"
+            _ -> nil
+          end
+        )
+
+      assert {"", 0} = System.cmd("true", [], burrito_env)
+
+      # Stale stage sweep deletes dead-PID stages and preserves live-PID stages.
+      sweep_dir = Path.join(dir, "sweep_cache")
+      dead_stage = Path.join(sweep_dir, ".stage-dead")
+      live_stage = Path.join(sweep_dir, ".stage-live")
+      File.mkdir_p!(dead_stage)
+      File.mkdir_p!(live_stage)
+      File.write!(Path.join(dead_stage, ".owner_pid"), "99999999")
+      File.write!(Path.join(live_stage, ".owner_pid"), System.pid())
+      DesktopRuntime.sweep_stale_stages(sweep_dir)
+      refute File.exists?(dead_stage)
+      assert File.exists?(live_stage)
+
+      # Archive whose executable is a symlink to an external binary is rejected even with valid SHA.
+      sym_tag = "v9.9.9-sym"
+      sym_root = "helyx-desktop-#{sym_tag}-x86_64-unknown-linux-gnu"
+      sym_src = Path.join(dir, sym_root)
+      File.mkdir_p!(sym_src)
+      File.ln_s!("/bin/sh", Path.join(sym_src, "helyx-desktop"))
+      sym_tar = Path.join(dir, "#{sym_root}.tar.gz")
+      {_, 0} = System.cmd("tar", ["-czf", sym_tar, "-C", dir, sym_root])
+      {:ok, sym_sha} = DesktopRuntime.sha256_file(sym_tar)
+
+      sym_dl = fn url, dest ->
+        if String.ends_with?(url, "DESKTOP-SHA256SUMS.txt") do
+          File.write!(dest, "#{sym_sha}  #{sym_root}.tar.gz\n")
+        else
+          File.cp!(sym_tar, dest)
+        end
+
+        :ok
+      end
+
+      assert {:error, sym_err} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 desktop_tag: sym_tag,
+                 cache_dir: Path.join(dir, "sym_cache"),
+                 download: sym_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert sym_err =~ "missing safe executable"
 
       # Build a real release tarball; verify download, desktop-v fallback on 404,
       # SHA-256 mismatch rejection, and cache hit.
@@ -1620,10 +1697,39 @@ defmodule HelyxCLITest do
 
       assert :deps_changed == Dev.classify_changes(s0, Map.put(s0, "mix.exs", {101, 31}))
 
-      # Live attached watcher: detects UI save -> reload_scoped("ui"),
-      # Elixir save -> reload_scoped("server"), exits cleanly on signal.
+      # UTF-8 multi-byte characters split across port chunks reconstruct cleanly.
+      <<part1::binary-size(2), part2::binary>> = "✓ ok\nnext"
+      assert {[], ^part1} = Dev.consume_lines("", part1)
+      assert {["✓ ok"], "next"} = Dev.consume_lines(part1, part2)
+
+      # Long 5,000-char intent encodes as valid JSON string in TSX (no Elixir inspect truncation).
+      long_dir = Path.join(dir, "long_intent_app")
+      long_intent = String.duplicate("a", 5_000)
+
+      assert {:ok, _} =
+               Scaffold.generate("long_intent_app",
+                 dir: long_dir,
+                 platforms: "server,desktop",
+                 intent: long_intent
+               )
+
+      long_tsx = File.read!(Path.join(long_dir, "clients/desktop/index.tsx"))
+      assert long_tsx =~ long_intent
+      refute long_tsx =~ " <> "
+
+      # Same-second equal-size edits are detected via content hash; directory symlinks do not loop.
       proj_dir = Path.join(dir, "watch_app")
       assert {:ok, _} = Scaffold.generate("watch_app", dir: proj_dir, platforms: "server,desktop")
+      File.ln_s!(proj_dir, Path.join(proj_dir, "clients/desktop/loop_link"))
+      snap_a = Dev.snapshot_files(proj_dir)
+      refute Enum.any?(Map.keys(snap_a), &String.contains?(&1, "loop_link"))
+      eq_file = Path.join(proj_dir, "clients/desktop/eq.ts")
+      File.write!(eq_file, "export const x = 1;\n")
+      snap_eq1 = Dev.snapshot_files(proj_dir)
+      File.write!(eq_file, "export const x = 2;\n")
+      snap_eq2 = Dev.snapshot_files(proj_dir)
+      assert :ui == Dev.classify_changes(snap_eq1, snap_eq2)
+
       data_dir = Path.join(dir, "watch_data")
       File.mkdir_p!(data_dir)
 
@@ -1631,6 +1737,30 @@ defmodule HelyxCLITest do
         Path.join(data_dir, "server.json"),
         JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_999, "token" => "watch-tok"})
       )
+
+      # Refuses attaching when an existing server on data_dir belongs to another checkout or app.
+      mismatch_post = fn _url, _headers, _body, _timeout ->
+        {:ok, 200,
+         JSON.encode!(%{
+           "ok" => true,
+           "result" => %{
+             "app" => "watch_app",
+             "source_dir" => "/tmp/some_other_checkout",
+             "mode" => "full",
+             "running" => true
+           }
+         })}
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", data_dir, "--no-desktop"],
+                 http_post: mismatch_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(self(), {:mismatch_err, msg}) end
+               )
+
+      assert_receive {:mismatch_err, mismatch_msg}
+      assert mismatch_msg =~ "another checkout"
 
       test_pid = self()
 
@@ -1640,7 +1770,15 @@ defmodule HelyxCLITest do
         case req do
           %{"action" => "status"} ->
             {:ok, 200,
-             JSON.encode!(%{"ok" => true, "result" => %{"mode" => "full", "running" => true}})}
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "app" => "watch_app",
+                 "source_dir" => proj_dir,
+                 "mode" => "full",
+                 "running" => true
+               }
+             })}
 
           %{"action" => "reload_scoped", "scope" => scope} ->
             send(test_pid, {:watched_reload, scope})
@@ -1674,7 +1812,7 @@ defmodule HelyxCLITest do
       File.write!(ex_file, File.read!(ex_file) <> "\n# edited server\n")
       assert_receive {:watched_reload, "server"}, 2_000
 
-      send(dev_task.pid, {:dev_signal, :sigint})
+      send(dev_task.pid, {:dev_signal, :sigterm})
       assert 0 == Task.await(dev_task, 2_000)
     end
   end

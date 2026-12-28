@@ -1045,7 +1045,7 @@ defmodule HelyxCLI.Scaffold do
       if spec.intent == "" do
         ""
       else
-        "\n          <p>{#{inspect(spec.intent)}}</p>"
+        "\n          <p>{#{JSON.encode!(spec.intent)}}</p>"
       end
 
     """

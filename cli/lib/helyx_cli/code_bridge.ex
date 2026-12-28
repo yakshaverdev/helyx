@@ -289,14 +289,45 @@ defmodule HelyxCLI.CodeBridge do
   @doc false
   @spec clean_env_opts([{String.t(), String.t() | false}], keyword()) :: keyword()
   def clean_env_opts(extra_env \\ [], opts \\ []) do
+    entries =
+      clean_env_pairs(extra_env, opts)
+      |> Enum.map(fn
+        {k, nil} -> {String.to_charlist(k), false}
+        {k, false} -> {String.to_charlist(k), false}
+        {k, v} -> {String.to_charlist(k), String.to_charlist(v)}
+      end)
+
+    case entries do
+      [] -> []
+      list -> [env: list]
+    end
+  end
+
+  @doc false
+  @spec clean_cmd_env_opts([{String.t(), String.t() | nil}], keyword()) :: keyword()
+  def clean_cmd_env_opts(extra_env \\ [], opts \\ []) do
+    entries =
+      clean_env_pairs(extra_env, opts)
+      |> Enum.map(fn
+        {k, false} -> {k, nil}
+        {k, v} -> {k, v}
+      end)
+
+    case entries do
+      [] -> []
+      list -> [env: list]
+    end
+  end
+
+  defp clean_env_pairs(extra_env, opts) do
     base =
       if HelyxCLI.Application.standalone_burrito?(opts) do
         get_env = Keyword.get(opts, :get_env, &System.get_env/1)
-        unset = Enum.map(@burrito_env_vars, &{String.to_charlist(&1), false})
+        unset = Enum.map(@burrito_env_vars, &{&1, nil})
 
         path_entry =
           case scrub_burrito_path(get_env.("PATH"), get_env.("RELEASE_ROOT")) do
-            cleaned when is_binary(cleaned) -> [{~c"PATH", String.to_charlist(cleaned)}]
+            cleaned when is_binary(cleaned) -> [{"PATH", cleaned}]
             nil -> []
           end
 
@@ -305,16 +336,7 @@ defmodule HelyxCLI.CodeBridge do
         []
       end
 
-    extra =
-      Enum.map(extra_env, fn
-        {k, false} -> {String.to_charlist(k), false}
-        {k, v} -> {String.to_charlist(k), String.to_charlist(v)}
-      end)
-
-    case base ++ extra do
-      [] -> []
-      entries -> [env: entries]
-    end
+    base ++ extra_env
   end
 
   defp burrito_clean_env_opts, do: clean_env_opts()

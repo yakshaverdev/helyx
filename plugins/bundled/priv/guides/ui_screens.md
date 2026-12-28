@@ -4,7 +4,7 @@ Helyx ships a neutral blank-canvas bare shell for both Desktop (Tauri + React/Ty
 
 > **Important:** Changes to `clients/desktop/index.{tsx,ts}` (and imported files) are bundled on the server via `esbuild` and hot-reloaded in Helyx Desktop when you call `product` `reload` (or `scope: "ui"` for UI-only reloads without restarting Elixir children). Changes to `clients/mobile/` still require running Expo against the Helyx mobile shell (`@helyx/mobile-shell/*`). Put JSX screen components in `.tsx` files and import them from `index.tsx` or `index.ts`.
 
-## 1. Desktop screen (`clients/desktop/PeopleScreen.tsx` + `index.ts`)
+## 1. Desktop screen (`clients/desktop/PeopleScreen.tsx` + `index.tsx`)
 
 Start with `workspace: "canvas"` and add `ScreenContribution` entries to `screens`. When a product contributes 2+ screens, the shell automatically renders progressive navigation while keeping Settings and recovery intact.
 
@@ -30,9 +30,9 @@ export const peopleScreen: ScreenContribution = {
 };
 ```
 
-`clients/desktop/index.ts`:
+`clients/desktop/index.tsx`:
 
-```ts
+```tsx
 import type { Product } from "@helyx/desktop-shell/shell/regions";
 import { peopleScreen } from "./PeopleScreen";
 

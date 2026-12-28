@@ -4,41 +4,58 @@ defmodule HelyxCLI.Dev do
   #
   #   1. Verifies the current directory is a Helyx product and checks `mix`
   #      (with actionable `mise` / Elixir install hints).
-  #   2. Runs `mix deps.get` automatically on first boot when `deps/` is missing.
-  #   3. Starts `mix run --no-halt` (or attaches to an already-running server)
-  #      with Burrito env/PATH scrubbing, `+Bi`, and parent-PID lifetime guard.
-  #   4. Downloads/caches the version-matched bare Helyx Desktop shell in
-  #      parallel with compilation and launches it targeting `--data-dir <dir>`.
+  #   2. Checks dependency readiness (`mix deps.check --no-compile`) and runs
+  #      `mix deps.get` automatically when dependencies are missing or stale.
+  #   3. Starts `mix run --no-halt` (or attaches to an already-running server
+  #      after verifying matching `app` and `source_dir`) with Burrito env/PATH
+  #      scrubbing, `+Bi`, and a process-group parent-PID lifetime guard.
+  #   4. Downloads/caches the version-matched bare Helyx Desktop shell
+  #      asynchronously without blocking signals or the file watcher, then
+  #      launches it targeting `--data-dir <dir>`.
   #   5. Runs a zero-dependency polling file watcher (`lib/**/*.ex` -> server,
-  #      `clients/desktop/**` -> ui, both -> all) with clean Ctrl-C teardown.
+  #      `clients/desktop/**` -> ui, both -> all) with clean teardown.
 
   alias HelyxCLI.{CodeBridge, ControlClient, DesktopRuntime}
 
   @default_poll_ms 500
   @default_debounce_ms 150
-  @default_boot_timeout_ms 120_000
+  @default_boot_inactivity_ms 180_000
+  @liveness_poll_every 10
+  @max_hashed_file_bytes 2 * 1024 * 1024
   @ui_extensions MapSet.new(~w(.ts .tsx .js .jsx .css .svg .png .woff2))
 
-  # Pure POSIX sh child supervisor:
-  # - Runs the child in its own process group (or tracks its PID) and forwards TERM/INT/HUP.
-  # - Watches the parent BEAM PID so SIGKILL / abrupt exit of `helyx dev` never leaves an
-  #   orphan `mix` or `beam.smp` process holding the server port or lockfile.
+  # Pure POSIX sh process-group supervisor:
+  # - `set -m` places `"$@"` into its own process group (`pgid == $child`) so
+  #   signaling `-$child` terminates the entire process tree (mix + beam.smp +
+  #   child tools) with bounded TERM -> KILL escalation.
+  # - Watches the parent BEAM PID so abrupt exit from Ctrl-C (SIGINT) or SIGKILL
+  #   never leaves orphan processes holding ports, locks, or downloads.
   @child_wrapper ~S"""
+  set -m
   ppid="$1"
   shift
   "$@" &
   child=$!
+  kill_group() {
+    sig="$1"
+    kill "-$sig" -- -"$child" 2>/dev/null || kill "-$sig" -"$child" 2>/dev/null || kill "-$sig" "$child" 2>/dev/null
+  }
+  stop_tree() {
+    kill_group TERM
+    i=0
+    while [ "$i" -lt 20 ] && kill -0 "$child" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    kill_group KILL
+  }
   trapped=0
-  trap 'trapped=1; kill -TERM "$child" 2>/dev/null' TERM
-  trap 'trapped=1; kill -HUP "$child" 2>/dev/null' HUP
-  trap 'trapped=1; kill -INT "$child" 2>/dev/null' INT
+  trap 'trapped=1; stop_tree' TERM HUP INT
   (
     while kill -0 "$ppid" 2>/dev/null; do
       sleep 0.2
     done
-    kill -INT "$child" 2>/dev/null
-    sleep 0.3
-    kill -TERM "$child" 2>/dev/null
+    stop_tree
   ) </dev/null >/dev/null 2>&1 &
   watcher=$!
   while :; do
@@ -127,8 +144,8 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  @doc "Takes a snapshot of watched source files under `project_dir` (`%{rel_path => {mtime, size}}`)."
-  @spec snapshot_files(Path.t()) :: %{String.t() => {term(), non_neg_integer()}}
+  @doc "Takes a snapshot of watched source files under `project_dir` (`%{rel_path => fingerprint}`)."
+  @spec snapshot_files(Path.t()) :: %{String.t() => term()}
   def snapshot_files(project_dir) do
     lib_files = walk_files(Path.join(project_dir, "lib"), "lib", &elixir_file?/1)
 
@@ -138,9 +155,9 @@ defmodule HelyxCLI.Dev do
     dep_files =
       for name <- ["mix.exs", "mix.lock"],
           full = Path.join(project_dir, name),
-          stat = safe_stat(full),
+          fp = file_fingerprint(full),
           into: %{} do
-        {name, stat}
+        {name, fp}
       end
 
     lib_files |> Map.merge(ui_files) |> Map.merge(dep_files)
@@ -173,6 +190,28 @@ defmodule HelyxCLI.Dev do
     end
   end
 
+  @doc false
+  @spec consume_lines(binary(), binary()) :: {[String.t()], binary()}
+  def consume_lines(buf, chunk) when is_binary(buf) and is_binary(chunk) do
+    combined = buf <> chunk
+    parts = String.split(combined, "\n")
+
+    case Enum.reverse(parts) do
+      [trailing | rev_lines] ->
+        lines =
+          rev_lines
+          |> Enum.reverse()
+          |> Enum.map(fn line ->
+            line |> String.trim_trailing("\r") |> String.replace_invalid()
+          end)
+
+        {lines, trailing}
+
+      [] ->
+        {[], ""}
+    end
+  end
+
   # Main orchestration
 
   defp execute(flags, opts, write, write_err) do
@@ -181,12 +220,14 @@ defmodule HelyxCLI.Dev do
 
     with {:ok, manifest} <- read_project_manifest(project_dir),
          data_dir <- resolve_data_dir(flags.data_dir, manifest.app, get_env, opts),
-         {:ok, already_running?} <- probe_existing_server(data_dir, opts) do
-      if already_running? do
-        write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
-        run_attached(project_dir, manifest, data_dir, flags, opts, write, write_err)
-      else
-        run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err)
+         {:ok, mode} <- probe_existing_server(data_dir, project_dir, manifest, opts) do
+      case mode do
+        :attached ->
+          write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
+          run_session(project_dir, manifest, data_dir, nil, flags, opts, write, write_err)
+
+        :start ->
+          run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err)
       end
     else
       {:error, reason} ->
@@ -197,55 +238,44 @@ defmodule HelyxCLI.Dev do
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
     with {:ok, mix_exe} <- check_mix_toolchain(opts),
-         :ok <- ensure_deps_fetched(project_dir, mix_exe, opts, write) do
-      # Prepare Desktop binary concurrently with server compilation/boot.
-      desktop_task =
-        if flags.no_desktop do
-          nil
-        else
-          Task.async(fn ->
-            DesktopRuntime.ensure_installed(
-              desktop_tag: flags.desktop_tag,
-              desktop_app: flags.desktop_app,
-              write: write,
-              get_env: Keyword.get(opts, :get_env, &System.get_env/1)
-            )
-          end)
-        end
-
+         :ok <- ensure_deps_ready(project_dir, mix_exe, opts, write) do
+      # Capture baseline snapshot BEFORE booting server so edits saved during
+      # compilation or Desktop download are picked up immediately on first poll.
+      initial_snap = snapshot_files(project_dir)
+      desktop_worker = maybe_start_desktop_worker(flags, opts, write)
       write.("Starting #{manifest.name} server (#{data_dir})...")
       server_port = spawn_server(project_dir, mix_exe, data_dir, opts)
       sig_handle = install_signal_handler(self())
 
       try do
-        case wait_for_server_ready(server_port, data_dir, opts, write) do
-          :ok ->
+        case wait_for_server_ready(server_port, desktop_worker, data_dir, opts, write) do
+          {:ok, desktop_state, line_buf} ->
             write.("#{manifest.name} server is ready.")
 
-            desktop_port =
-              maybe_launch_desktop(desktop_task, project_dir, data_dir, opts, write, write_err)
+            enter_watch_loop(%{
+              project_dir: project_dir,
+              manifest: manifest,
+              data_dir: data_dir,
+              server_port: server_port,
+              desktop_state: desktop_state,
+              initial_snap: initial_snap,
+              line_buf: line_buf,
+              opts: opts,
+              write: write,
+              write_err: write_err
+            })
 
-            watch_loop(
-              project_dir,
-              manifest,
-              data_dir,
-              server_port,
-              desktop_port,
-              opts,
-              write,
-              write_err
-            )
-
-          {:error, :interrupted} ->
+          {:error, :interrupted, desktop_state} ->
             write.("\nStopping #{manifest.name}...")
+            cancel_desktop_worker(desktop_state)
             0
 
-          {:error, reason} ->
+          {:error, reason, desktop_state} ->
+            cancel_desktop_worker(desktop_state)
             write_err.("error: #{reason}")
             1
         end
       after
-        if desktop_task, do: Task.shutdown(desktop_task, :brutal_kill)
         stop_port(server_port)
         remove_signal_handler(sig_handle)
       end
@@ -256,53 +286,66 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  defp run_attached(project_dir, manifest, data_dir, flags, opts, write, write_err) do
+  defp run_session(project_dir, manifest, data_dir, server_port, flags, opts, write, write_err) do
+    initial_snap = snapshot_files(project_dir)
+    desktop_worker = maybe_start_desktop_worker(flags, opts, write)
     sig_handle = install_signal_handler(self())
 
-    desktop_port =
-      if flags.no_desktop do
-        nil
-      else
-        case DesktopRuntime.ensure_installed(
-               desktop_tag: flags.desktop_tag,
-               desktop_app: flags.desktop_app,
-               write: write,
-               get_env: Keyword.get(opts, :get_env, &System.get_env/1)
-             ) do
-          {:ok, %{executable: exe}} ->
-            launch_desktop_port(exe, project_dir, data_dir, opts, write)
-
-          {:error, reason} ->
-            write_err.("warning: could not launch Helyx Desktop: #{reason}")
-            nil
-        end
-      end
-
     try do
-      watch_loop(project_dir, manifest, data_dir, nil, desktop_port, opts, write, write_err)
+      enter_watch_loop(%{
+        project_dir: project_dir,
+        manifest: manifest,
+        data_dir: data_dir,
+        server_port: server_port,
+        desktop_state: desktop_worker,
+        initial_snap: initial_snap,
+        line_buf: "",
+        opts: opts,
+        write: write,
+        write_err: write_err
+      })
     after
-      stop_port(desktop_port)
       remove_signal_handler(sig_handle)
     end
   end
 
-  defp maybe_launch_desktop(nil, _project_dir, _data_dir, _opts, _write, _write_err), do: nil
+  defp maybe_start_desktop_worker(%{no_desktop: true}, _opts, _write), do: :disabled
 
-  defp maybe_launch_desktop(task, project_dir, data_dir, opts, write, write_err) do
-    case Task.yield(task, 300_000) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {:ok, %{executable: exe}}} ->
-        launch_desktop_port(exe, project_dir, data_dir, opts, write)
+  defp maybe_start_desktop_worker(flags, opts, write) do
+    parent = self()
 
-      {:ok, {:error, reason}} ->
-        write_err.("warning: could not launch Helyx Desktop: #{reason}")
-        write_err.("Continuing with server + file watcher (Ctrl-C to stop).")
-        nil
+    worker_opts = [
+      desktop_tag: flags.desktop_tag,
+      desktop_app: flags.desktop_app,
+      write: write,
+      get_env: Keyword.get(opts, :get_env, &System.get_env/1)
+    ]
 
-      _ ->
-        write_err.("warning: timed out preparing Helyx Desktop; continuing with server only.")
-        nil
-    end
+    {pid, ref} =
+      spawn_monitor(fn ->
+        res = DesktopRuntime.ensure_installed(worker_opts)
+        send(parent, {:desktop_resolved, self(), res})
+      end)
+
+    {:loading, pid, ref}
   end
+
+  defp cancel_desktop_worker({:loading, pid, ref}) do
+    send(pid, {:cancel_download, self()})
+
+    receive do
+      {:download_canceled, ^pid} -> :ok
+      {:DOWN, ^ref, :process, ^pid, _} -> :ok
+    after
+      1_000 ->
+        Process.exit(pid, :kill)
+    end
+
+    Process.demonitor(ref, [:flush])
+    :ok
+  end
+
+  defp cancel_desktop_worker(_other), do: :ok
 
   defp launch_desktop_port(exe, project_dir, data_dir, opts, write) do
     write.("Opening Helyx Desktop...")
@@ -335,119 +378,179 @@ defmodule HelyxCLI.Dev do
     )
   end
 
-  defp wait_for_server_ready(server_port, data_dir, opts, write) do
-    timeout_ms = Keyword.get(opts, :boot_timeout_ms, @default_boot_timeout_ms)
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_wait_ready(server_port, data_dir, deadline, opts, write)
+  defp wait_for_server_ready(server_port, desktop_state, data_dir, opts, write) do
+    inactivity_ms = Keyword.get(opts, :boot_timeout_ms, @default_boot_inactivity_ms)
+    deadline = System.monotonic_time(:millisecond) + inactivity_ms
+    do_wait_ready(server_port, desktop_state, data_dir, "", deadline, inactivity_ms, opts, write)
   end
 
-  defp do_wait_ready(server_port, data_dir, deadline, opts, write) do
+  defp do_wait_ready(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write) do
     case ControlClient.call(
            "status",
            %{},
            Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
          ) do
       {:ok, _status} ->
-        :ok
+        {:ok, desktop, buf}
 
       {:error, _} ->
         if System.monotonic_time(:millisecond) >= deadline do
-          {:error, "timed out waiting for product server to become ready"}
+          {:error, "timed out waiting for product server to become ready", desktop}
         else
-          receive do
-            {:dev_signal, _sig} ->
-              {:error, :interrupted}
-
-            {^server_port, {:data, chunk}} ->
-              write_chunk(chunk, write)
-              do_wait_ready(server_port, data_dir, deadline, opts, write)
-
-            {^server_port, {:exit_status, status}} ->
-              {:error, "product server exited during startup (status #{status})"}
-          after
-            250 ->
-              do_wait_ready(server_port, data_dir, deadline, opts, write)
-          end
+          await_boot_event(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write)
         end
     end
   end
 
-  defp watch_loop(
-         project_dir,
-         manifest,
-         data_dir,
-         server_port,
-         desktop_port,
-         opts,
-         write,
-         write_err
-       ) do
-    poll_ms = Keyword.get(opts, :poll_ms, @default_poll_ms)
-    debounce_ms = Keyword.get(opts, :debounce_ms, @default_debounce_ms)
+  defp await_boot_event(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write) do
+    receive do
+      {:dev_signal, _sig} ->
+        {:error, :interrupted, desktop}
 
-    write.("Watching lib/ and clients/desktop/ for changes (press Ctrl-C to stop)...")
+      {:desktop_resolved, pid, res}
+      when elem(desktop, 0) == :loading and elem(desktop, 1) == pid ->
+        Process.demonitor(elem(desktop, 2), [:flush])
+        do_wait_ready(port, {:ready, res}, data_dir, buf, deadline, inactivity_ms, opts, write)
+
+      {:DOWN, ref, :process, pid, reason}
+      when elem(desktop, 0) == :loading and elem(desktop, 1) == pid and elem(desktop, 2) == ref ->
+        res = {:error, "Desktop download crashed: #{inspect(reason)}"}
+        do_wait_ready(port, {:ready, res}, data_dir, buf, deadline, inactivity_ms, opts, write)
+
+      {^port, {:data, chunk}} ->
+        next_buf = emit_buffered_lines(buf, chunk, write)
+        next_deadline = System.monotonic_time(:millisecond) + inactivity_ms
+
+        do_wait_ready(
+          port,
+          desktop,
+          data_dir,
+          next_buf,
+          next_deadline,
+          inactivity_ms,
+          opts,
+          write
+        )
+
+      {^port, {:exit_status, status}} ->
+        flush_line_buf(buf, write)
+        {:error, "product server exited during startup (status #{status})", desktop}
+    after
+      250 ->
+        do_wait_ready(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write)
+    end
+  end
+
+  defp enter_watch_loop(ctx) do
+    poll_ms = Keyword.get(ctx.opts, :poll_ms, @default_poll_ms)
+    debounce_ms = Keyword.get(ctx.opts, :debounce_ms, @default_debounce_ms)
+
+    {desktop_worker, desktop_port} =
+      resolve_initial_desktop(
+        ctx.desktop_state,
+        ctx.project_dir,
+        ctx.data_dir,
+        ctx.opts,
+        ctx.write,
+        ctx.write_err
+      )
+
+    ctx.write.("Watching lib/ and clients/desktop/ for changes (press Ctrl-C to stop)...")
 
     state = %{
-      project_dir: project_dir,
-      manifest: manifest,
-      data_dir: data_dir,
-      server_port: server_port,
+      project_dir: ctx.project_dir,
+      manifest: ctx.manifest,
+      data_dir: ctx.data_dir,
+      server_port: ctx.server_port,
+      server_buf: ctx.line_buf,
+      desktop_worker: desktop_worker,
       desktop_port: desktop_port,
       poll_ms: poll_ms,
       debounce_ms: debounce_ms,
-      snap: snapshot_files(project_dir),
+      poll_count: 0,
+      snap: ctx.initial_snap,
       pending_scope: :none,
       debounce_ref: nil,
-      reload_task: nil,
+      reload_worker: nil,
       queued_scope: :none,
-      opts: opts,
-      write: write,
-      write_err: write_err
+      opts: ctx.opts,
+      write: ctx.write,
+      write_err: ctx.write_err
     }
 
     schedule_poll(poll_ms)
+    loop(state)
+  end
 
-    try do
-      loop(state)
-    after
-      stop_port(desktop_port)
-    end
+  defp resolve_initial_desktop({:ready, res}, project_dir, data_dir, opts, write, write_err) do
+    {nil, apply_desktop_result(res, project_dir, data_dir, opts, write, write_err)}
+  end
+
+  defp resolve_initial_desktop({:loading, _pid, _ref} = worker, _proj, _data, _opts, _w, _we) do
+    {worker, nil}
+  end
+
+  defp resolve_initial_desktop(:disabled, _proj, _data, _opts, _w, _we), do: {nil, nil}
+
+  defp apply_desktop_result({:ok, %{executable: exe}}, project_dir, data_dir, opts, write, _we) do
+    launch_desktop_port(exe, project_dir, data_dir, opts, write)
+  end
+
+  defp apply_desktop_result({:error, reason}, _project_dir, _data_dir, _opts, _write, write_err) do
+    write_err.("warning: could not launch Helyx Desktop: #{reason}")
+    write_err.("Continuing with server + file watcher (Ctrl-C to stop).")
+    nil
   end
 
   defp loop(state) do
     receive do
       {:dev_signal, _sig} ->
         state.write.("\nStopping #{state.manifest.name}...")
-        shutdown_reload_task(state.reload_task)
-        stop_port(state.desktop_port)
+        cleanup_loop(state)
         0
 
       {port, {:data, chunk}} when is_port(port) ->
-        if port == state.server_port, do: write_chunk(chunk, state.write)
-        loop(state)
+        loop(handle_port_data(port, chunk, state))
 
       {port, {:exit_status, status}} when is_port(port) ->
         handle_port_exit(port, status, state)
 
+      {:desktop_resolved, pid, res} ->
+        loop(handle_desktop_resolved(pid, res, state))
+
+      {:reload_done, pid, result} ->
+        loop(handle_reload_done(pid, result, state))
+
+      {:DOWN, ref, :process, pid, reason} ->
+        loop(handle_worker_down(ref, pid, reason, state))
+
       :poll_files ->
-        next = handle_poll(state)
-        schedule_poll(next.poll_ms)
-        loop(next)
+        handle_poll_tick(state)
 
       {:debounce_fire, ref} ->
         loop(handle_debounce(ref, state))
-
-      {ref, result} when is_reference(ref) ->
-        loop(handle_task_reply(ref, result, state))
-
-      {:DOWN, ref, :process, _pid, reason} ->
-        loop(handle_task_down(ref, reason, state))
     end
   end
 
+  defp cleanup_loop(state) do
+    flush_line_buf(state.server_buf, state.write)
+    cancel_desktop_worker(state.desktop_worker)
+    stop_reload_worker(state.reload_worker)
+    stop_port(state.desktop_port)
+  end
+
+  defp handle_port_data(port, chunk, %{server_port: port} = state) do
+    next_buf = emit_buffered_lines(state.server_buf, chunk, state.write)
+    %{state | server_buf: next_buf}
+  end
+
+  defp handle_port_data(_other, _chunk, state), do: state
+
   defp handle_port_exit(port, status, %{server_port: port} = state) do
+    flush_line_buf(state.server_buf, state.write)
     state.write_err.("Server exited (status #{status}).")
-    shutdown_reload_task(state.reload_task)
+    cancel_desktop_worker(state.desktop_worker)
+    stop_reload_worker(state.reload_worker)
     stop_port(state.desktop_port)
     if status == 0, do: 0, else: 1
   end
@@ -459,26 +562,75 @@ defmodule HelyxCLI.Dev do
 
   defp handle_port_exit(_other, _status, state), do: loop(state)
 
+  defp handle_desktop_resolved(pid, res, %{desktop_worker: {:loading, pid, ref}} = state) do
+    Process.demonitor(ref, [:flush])
+
+    port =
+      apply_desktop_result(
+        res,
+        state.project_dir,
+        state.data_dir,
+        state.opts,
+        state.write,
+        state.write_err
+      )
+
+    %{state | desktop_worker: nil, desktop_port: port}
+  end
+
+  defp handle_desktop_resolved(_stale, _res, state), do: state
+
+  defp handle_reload_done(pid, result, %{reload_worker: %{pid: pid, ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    next = report_reload_result(result, %{state | reload_worker: nil})
+    flush_queued_reload(next)
+  end
+
+  defp handle_reload_done(_stale, _result, state), do: state
+
+  defp handle_worker_down(ref, pid, reason, %{desktop_worker: {:loading, pid, ref}} = state) do
+    state.write_err.("warning: Desktop download crashed: #{inspect(reason)}")
+    %{state | desktop_worker: nil}
+  end
+
+  defp handle_worker_down(ref, pid, reason, %{reload_worker: %{pid: pid, ref: ref}} = state) do
+    state.write_err.("Reload worker failed: #{inspect(reason)}")
+    flush_queued_reload(%{state | reload_worker: nil})
+  end
+
+  defp handle_worker_down(_ref, _pid, _reason, state), do: state
+
+  defp handle_poll_tick(state) do
+    next_count = state.poll_count + 1
+
+    if is_nil(state.server_port) and rem(next_count, @liveness_poll_every) == 0 and
+         not server_alive?(state.data_dir, state.opts) do
+      state.write_err.("Attached server is no longer running; exiting.")
+      cleanup_loop(state)
+      0
+    else
+      next = handle_poll(%{state | poll_count: next_count})
+      schedule_poll(next.poll_ms)
+      loop(next)
+    end
+  end
+
+  defp server_alive?(data_dir, opts) do
+    match?(
+      {:ok, _},
+      ControlClient.call(
+        "status",
+        %{},
+        Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
+      )
+    )
+  end
+
   defp handle_debounce(ref, %{debounce_ref: ref, pending_scope: scope} = state) do
     trigger_or_queue_reload(%{state | debounce_ref: nil, pending_scope: :none}, scope)
   end
 
   defp handle_debounce(_stale, state), do: state
-
-  defp handle_task_reply(ref, result, %{reload_task: %Task{ref: ref}} = state) do
-    Process.demonitor(ref, [:flush])
-    report_reload_result(result, state.write, state.write_err)
-    flush_queued_reload(%{state | reload_task: nil})
-  end
-
-  defp handle_task_reply(_other, _result, state), do: state
-
-  defp handle_task_down(ref, reason, %{reload_task: %Task{ref: ref}} = state) do
-    state.write_err.("Reload task failed: #{inspect(reason)}")
-    flush_queued_reload(%{state | reload_task: nil})
-  end
-
-  defp handle_task_down(_other, _reason, state), do: state
 
   defp flush_queued_reload(%{queued_scope: :none} = state), do: state
 
@@ -486,8 +638,13 @@ defmodule HelyxCLI.Dev do
     trigger_or_queue_reload(%{state | queued_scope: :none}, scope)
   end
 
-  defp shutdown_reload_task(nil), do: :ok
-  defp shutdown_reload_task(%Task{} = task), do: Task.shutdown(task, :brutal_kill)
+  defp stop_reload_worker(nil), do: :ok
+
+  defp stop_reload_worker(%{pid: pid, ref: ref}) do
+    Process.exit(pid, :kill)
+    Process.demonitor(ref, [:flush])
+    :ok
+  end
 
   defp handle_poll(state) do
     new_snap = snapshot_files(state.project_dir)
@@ -513,7 +670,7 @@ defmodule HelyxCLI.Dev do
 
   defp trigger_or_queue_reload(state, :none), do: state
 
-  defp trigger_or_queue_reload(%{reload_task: %Task{}} = state, scope) do
+  defp trigger_or_queue_reload(%{reload_worker: %{}} = state, scope) do
     %{state | queued_scope: merge_scopes(state.queued_scope, scope)}
   end
 
@@ -534,30 +691,57 @@ defmodule HelyxCLI.Dev do
         :ui -> {"reload_scoped", %{"scope" => "ui"}}
       end
 
+    parent = self()
     call_opts = Keyword.put(state.opts, :data_dir, state.data_dir)
-    task = Task.async(fn -> {scope, ControlClient.call(action, params, call_opts)} end)
-    %{state | reload_task: task}
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        res = ControlClient.call(action, params, call_opts)
+        send(parent, {:reload_done, self(), {scope, res}})
+      end)
+
+    %{state | reload_worker: %{pid: pid, ref: ref}}
   end
 
-  defp report_reload_result({:ui, {:ok, result}}, write, _write_err) do
-    write.("Reloaded Desktop UI#{short_ui_sha(result, " (", ")")}.")
+  defp report_reload_result({:ui, {:ok, result}}, state) do
+    state.write.("Reloaded Desktop UI#{short_ui_sha(result, " (", ")")}.")
+    state
   end
 
-  defp report_reload_result({:server, {:ok, result}}, write, _write_err) do
-    write.("Reloaded server (loaded: #{length(result["loaded"] || [])}).")
+  defp report_reload_result({:server, {:ok, result}}, state) do
+    state.write.("Reloaded server (loaded: #{length(result["loaded"] || [])}).")
+    state
   end
 
-  defp report_reload_result({:all, {:ok, result}}, write, _write_err) do
+  defp report_reload_result({:all, {:ok, result}}, state) do
     loaded = length(result["loaded"] || [])
-    write.("Reloaded (loaded: #{loaded}#{short_ui_sha(result, ", ui: ", "")}).")
+    state.write.("Reloaded (loaded: #{loaded}#{short_ui_sha(result, ", ui: ", "")}).")
+
+    if get_in(result, ["ui", "status"]) == "error" do
+      err = get_in(result, ["ui", "error"]) || "unknown UI build error"
+      state.write_err.("Desktop UI warning: #{err}")
+    end
+
+    state
   end
 
-  defp report_reload_result({_scope, {:error, msg}}, _write, write_err) do
-    if String.contains?(msg, "busy") do
-      write_err.("Reload skipped (active turn in flight); save again when the turn finishes.")
+  defp report_reload_result({scope, {:error, msg}}, state) do
+    if busy_reload_error?(msg) do
+      state.write_err.(
+        "Reload skipped (active turn in flight); save again when the turn finishes."
+      )
+
+      # Retain the un-applied scope so the next save includes it cleanly.
+      %{state | pending_scope: merge_scopes(state.pending_scope, scope)}
     else
-      write_err.("Reload failed: #{msg}")
+      state.write_err.("Reload failed: #{msg}")
+      state
     end
+  end
+
+  defp busy_reload_error?(msg) when is_binary(msg) do
+    String.starts_with?(msg, "reload failed: busy") or
+      String.starts_with?(msg, "busy:")
   end
 
   defp short_ui_sha(result, prefix, suffix) do
@@ -571,33 +755,90 @@ defmodule HelyxCLI.Dev do
   defp merge_scopes(same, same), do: same
   defp merge_scopes(_, _), do: :all
 
-  defp ensure_deps_fetched(project_dir, mix_exe, opts, write) do
-    deps_dir = Path.join(project_dir, "deps")
+  defp ensure_deps_ready(project_dir, mix_exe, opts, write) do
+    cmd_env = CodeBridge.clean_cmd_env_opts([], opts)
 
-    if File.dir?(deps_dir) do
-      :ok
-    else
-      write.("Fetching dependencies (`mix deps.get`)...")
-      env = CodeBridge.clean_env_opts([], opts)
+    case System.cmd(
+           mix_exe,
+           ["deps.check", "--no-compile"],
+           [cd: project_dir, stderr_to_stdout: true] ++ cmd_env
+         ) do
+      {_out, 0} ->
+        :ok
 
-      case System.cmd(mix_exe, ["deps.get"], [cd: project_dir, stderr_to_stdout: true] ++ env) do
-        {_out, 0} ->
-          :ok
-
-        {out, status} ->
-          {:error, "`mix deps.get` failed (exit #{status}):\n#{String.trim(out)}"}
-      end
+      _needs_fetch ->
+        run_deps_get(project_dir, mix_exe, opts, write)
     end
   end
 
-  defp probe_existing_server(data_dir, opts) do
+  defp run_deps_get(project_dir, mix_exe, opts, write) do
+    write.("Fetching dependencies (`mix deps.get`)...")
+    sh = System.find_executable("sh") || "/bin/sh"
+    args = ["-c", @child_wrapper, "helyx-deps-get", System.pid(), mix_exe, "deps.get"]
+    env = CodeBridge.clean_env_opts([], opts)
+
+    port =
+      Port.open(
+        {:spawn_executable, sh},
+        [:binary, :exit_status, :stderr_to_stdout, {:cd, project_dir}, {:args, args}] ++ env
+      )
+
+    collect_deps_port(port, [])
+  end
+
+  defp collect_deps_port(port, chunks) do
+    receive do
+      {^port, {:data, chunk}} ->
+        collect_deps_port(port, [chunk | chunks])
+
+      {^port, {:exit_status, 0}} ->
+        :ok
+
+      {^port, {:exit_status, status}} ->
+        out = chunks |> Enum.reverse() |> IO.iodata_to_binary() |> String.replace_invalid()
+        {:error, "`mix deps.get` failed (exit #{status}):\n#{String.trim(out)}"}
+    end
+  end
+
+  defp probe_existing_server(data_dir, project_dir, manifest, opts) do
     case ControlClient.call(
            "status",
            %{},
            Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
          ) do
-      {:ok, _} -> {:ok, true}
-      {:error, _} -> {:ok, false}
+      {:ok, status} ->
+        verify_attach_match(status, data_dir, project_dir, manifest)
+
+      {:error, _} ->
+        {:ok, :start}
+    end
+  end
+
+  defp verify_attach_match(status, data_dir, project_dir, manifest) do
+    srv_app = status["app"]
+    srv_dir = status["source_dir"]
+
+    cond do
+      is_binary(srv_app) and srv_app != "" and srv_app != manifest.app ->
+        {:error,
+         "a different product (`#{srv_app}`) is already running on #{data_dir}; stop it or pass --data-dir <other>"}
+
+      is_binary(srv_dir) and srv_dir != "" and
+          canonical_path(srv_dir) != canonical_path(project_dir) ->
+        {:error,
+         "product `#{manifest.app}` is already running from another checkout (#{srv_dir}); stop it or pass --data-dir <other>"}
+
+      true ->
+        {:ok, :attached}
+    end
+  end
+
+  defp canonical_path(path) do
+    expanded = Path.expand(path)
+
+    case :file.read_link_all(String.to_charlist(expanded)) do
+      {:ok, target} -> Path.expand(List.to_string(target), Path.dirname(expanded))
+      _ -> expanded
     end
   end
 
@@ -684,28 +925,43 @@ defmodule HelyxCLI.Dev do
     end
   end
 
+  # Uses `File.lstat` so directory symlinks are never followed (prevents infinite loops).
   defp stat_and_collect(full, rel, entry, pred, acc) do
-    case File.stat(full, time: :posix) do
+    case File.lstat(full, time: :posix) do
       {:ok, %File.Stat{type: :directory}} ->
         Map.merge(acc, walk_files(full, rel, pred))
 
       {:ok, %File.Stat{type: :regular, mtime: mtime, size: size}} ->
-        if pred.(entry), do: Map.put(acc, rel, {mtime, size}), else: acc
+        if pred.(entry),
+          do: Map.put(acc, rel, fingerprint_from_stat(full, mtime, size)),
+          else: acc
 
       _ ->
         acc
     end
   end
 
-  defp ignored_entry?(entry) do
-    String.starts_with?(entry, ".") or entry in ["_build", "deps", "node_modules"]
+  defp file_fingerprint(path) do
+    case File.lstat(path, time: :posix) do
+      {:ok, %File.Stat{type: :regular, mtime: mtime, size: size}} ->
+        fingerprint_from_stat(path, mtime, size)
+
+      _ ->
+        nil
+    end
   end
 
-  defp safe_stat(path) do
-    case File.stat(path, time: :posix) do
-      {:ok, %File.Stat{type: :regular, mtime: mtime, size: size}} -> {mtime, size}
-      _ -> nil
+  defp fingerprint_from_stat(path, mtime, size) when size <= @max_hashed_file_bytes do
+    case File.read(path) do
+      {:ok, bin} -> {size, :crypto.hash(:sha256, bin)}
+      {:error, _} -> {mtime, size}
     end
+  end
+
+  defp fingerprint_from_stat(_path, mtime, size), do: {mtime, size}
+
+  defp ignored_entry?(entry) do
+    String.starts_with?(entry, ".") or entry in ["_build", "deps", "node_modules"]
   end
 
   defp elixir_file?(name), do: String.ends_with?(name, ".ex")
@@ -741,11 +997,14 @@ defmodule HelyxCLI.Dev do
     if String.contains?(existing, flag), do: existing, else: existing <> " " <> flag
   end
 
-  defp write_chunk(chunk, write) do
-    chunk
-    |> String.split(["\r\n", "\n"], trim: true)
-    |> Enum.each(write)
+  defp emit_buffered_lines(buf, chunk, write) do
+    {lines, rest} = consume_lines(buf, chunk)
+    Enum.each(lines, write)
+    rest
   end
+
+  defp flush_line_buf("", _write), do: :ok
+  defp flush_line_buf(buf, write), do: write.(String.replace_invalid(buf))
 
   defp schedule_poll(ms), do: Process.send_after(self(), :poll_files, ms)
 
@@ -753,26 +1012,38 @@ defmodule HelyxCLI.Dev do
 
   defp stop_port(port) when is_port(port) do
     if Port.info(port) != nil do
-      case Port.info(port, :os_pid) do
-        {:os_pid, os_pid} ->
-          _ = System.cmd("kill", ["-TERM", Integer.to_string(os_pid)], stderr_to_stdout: true)
-
-        _ ->
-          :ok
-      end
-
-      receive do
-        {^port, {:exit_status, _}} -> :ok
-      after
-        2_000 ->
-          try do
-            Port.close(port)
-          catch
-            _, _ -> :ok
-          end
-      end
+      os_pid = port_os_pid(port)
+      if os_pid, do: send_signal("-TERM", os_pid)
+      wait_or_kill_port(port, os_pid)
     end
 
+    :ok
+  end
+
+  defp wait_or_kill_port(port, os_pid) do
+    receive do
+      {^port, {:exit_status, _}} -> :ok
+    after
+      2_500 ->
+        if os_pid, do: send_signal("-KILL", os_pid)
+
+        try do
+          Port.close(port)
+        catch
+          _, _ -> :ok
+        end
+    end
+  end
+
+  defp port_os_pid(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, pid} when is_integer(pid) -> pid
+      _ -> nil
+    end
+  end
+
+  defp send_signal(flag, os_pid) do
+    _ = System.cmd("kill", [flag, Integer.to_string(os_pid)], stderr_to_stdout: true)
     :ok
   end
 
@@ -785,7 +1056,7 @@ defmodule HelyxCLI.Dev do
   defp install_signal_handler(owner) do
     handler_id = {HelyxCLI.Dev.SignalHandler, make_ref()}
 
-    Enum.each([:sigint, :sigterm, :sighup], fn sig ->
+    Enum.each([:sigterm, :sighup], fn sig ->
       try do
         :os.set_signal(sig, :handle)
       catch
@@ -835,7 +1106,7 @@ defmodule HelyxCLI.Dev.SignalHandler do
   def init(owner), do: {:ok, owner}
 
   @impl true
-  def handle_event(signal, owner) when signal in [:sigint, :sigterm, :sighup] do
+  def handle_event(signal, owner) when signal in [:sigterm, :sighup] do
     send(owner, {:dev_signal, signal})
     {:ok, owner}
   end
