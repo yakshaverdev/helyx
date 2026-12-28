@@ -8,7 +8,7 @@ export type Delivery = "prompt" | "steer" | "follow_up" | "aside" | "handoff";
 
 export type ServerStatus =
   | { kind: "starting" }
-  | { kind: "connected"; remote: string | null }
+  | { kind: "connected"; remote: string | null; pin?: string | null }
   | { kind: "reconnecting" }
   | { kind: "error"; reason: string; log_path: string | null };
 
@@ -182,6 +182,8 @@ export interface PairedServer {
   name: string;
   /** `host:port`. */
   address: string;
+  /** Base64url SHA-256 of the server's DER SubjectPublicKeyInfo. */
+  pin?: string;
 }
 
 /** The server that the app connects to now. */
@@ -189,8 +191,12 @@ export type ActiveServer = { kind: "local" } | ({ kind: "paired" } & PairedServe
 
 export interface DesktopState {
   server: ServerStatus;
+  /** Strictly monotonic tunnel epoch from the Rust transport, when available. */
+  server_epoch?: number;
   active_server: ActiveServer;
   paired_servers: PairedServer[];
+  /** Local product data directory when running against a local server. */
+  data_dir?: string;
   providers: Provider[];
   projects: Project[];
   threads: Thread[];

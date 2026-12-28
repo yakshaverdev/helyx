@@ -45,7 +45,8 @@ defmodule Helyx.Plugins.MixProject do
   def application do
     [
       mod: {Helyx.Plugins.Application, []},
-      extra_applications: [:logger]
+      extra_applications: [:logger],
+      included_applications: [:esbuild]
     ]
   end
 
@@ -76,6 +77,8 @@ defmodule Helyx.Plugins.MixProject do
       {:yaml_elixir, "~> 2.12"},
       # The IANA time zones of local wall-clock schedules (Helyx.Hub.Schedules).
       {:tz, "~> 0.28"},
+      # Zero-Node native esbuild binary for bundling product Desktop UI screens.
+      {:esbuild, "~> 0.10"},
       {:stream_data, "~> 1.2", only: :test},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
     ]

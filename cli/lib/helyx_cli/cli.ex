@@ -15,7 +15,7 @@ defmodule HelyxCLI.CLI do
   Usage:
     helyx new [name] [options]
     helyx status [--product NAME | --data-dir DIR] [--json]
-    helyx reload [--product NAME | --data-dir DIR] [--json]
+    helyx reload [--scope all|server|ui] [--product NAME | --data-dir DIR] [--json]
     helyx safe-mode <enter|exit> [--product NAME | --data-dir DIR] [--json]
     helyx guide <extend|ui_screens|reload_and_safety> [--product NAME | --data-dir DIR]
     helyx ops [--product NAME | --data-dir DIR] [--json]
@@ -82,7 +82,7 @@ defmodule HelyxCLI.CLI do
   end
 
   defp dispatch(["reload" | rest], opts, write, write_err) do
-    run_control("reload", rest, opts, write, write_err)
+    run_reload(rest, opts, write, write_err)
   end
 
   defp dispatch(["safe-mode" | rest], opts, write, write_err) do
@@ -242,6 +242,35 @@ defmodule HelyxCLI.CLI do
     }
   end
 
+  defp run_reload(argv, opts, write, write_err) do
+    with {:ok, flags, []} <- parse_control_args(argv, allow_json: true, allow_scope: true),
+         {:ok, action, params} <- build_reload_request(Keyword.get(flags, :scope)),
+         {:ok, result} <- ControlClient.call(action, params, merge_control_opts(opts, flags)) do
+      format_control_output("reload", result, Keyword.get(flags, :json, false), write)
+      0
+    else
+      {:ok, _flags, extra} ->
+        write_err.("error: unexpected arguments: #{Enum.join(extra, " ")}")
+        1
+
+      {:error, reason} ->
+        write_err.("error: #{reason}")
+        1
+    end
+  end
+
+  # Use the unscoped `"reload"` action for default/"all" so older servers work
+  # identically, and `"reload_scoped"` for `"server"`/`"ui"` so older servers
+  # reject the request instead of silently performing a full server restart.
+  defp build_reload_request(nil), do: {:ok, "reload", %{}}
+  defp build_reload_request("all"), do: {:ok, "reload", %{}}
+
+  defp build_reload_request(scope) when scope in ["server", "ui"],
+    do: {:ok, "reload_scoped", %{"scope" => scope}}
+
+  defp build_reload_request(other),
+    do: {:error, "invalid `--scope` #{inspect(other)}; expected one of: all, server, ui"}
+
   defp run_control(action, argv, opts, write, write_err) do
     with {:ok, flags, []} <- parse_control_args(argv, allow_json: true),
          {:ok, result} <- ControlClient.call(action, %{}, merge_control_opts(opts, flags)) do
@@ -378,7 +407,8 @@ defmodule HelyxCLI.CLI do
   defp parse_control_args(argv, opts) do
     strict =
       [product: :string, data_dir: :string] ++
-        if(Keyword.get(opts, :allow_json, false), do: [json: :boolean], else: [])
+        if(Keyword.get(opts, :allow_json, false), do: [json: :boolean], else: []) ++
+        if(Keyword.get(opts, :allow_scope, false), do: [scope: :string], else: [])
 
     case OptionParser.parse(argv, strict: strict) do
       {flags, pos, []} ->
@@ -416,10 +446,22 @@ defmodule HelyxCLI.CLI do
   end
 
   defp format_control_output("reload", result, false, write) do
+    ui_suffix =
+      case result["ui"] do
+        %{"status" => status, "sha" => sha} when is_binary(sha) and sha != "" ->
+          ", ui: #{status} (#{String.slice(sha, 0, 8)})"
+
+        %{"status" => status} when is_binary(status) and status != "none" ->
+          ", ui: #{status}"
+
+        _ ->
+          ""
+      end
+
     write.(
       "Reloaded (loaded: #{length(result["loaded"] || [])}, " <>
         "unloaded: #{length(result["unloaded"] || [])}, " <>
-        "plugins: #{format_list(result["plugins"])})"
+        "plugins: #{format_list(result["plugins"])}#{ui_suffix})"
     )
   end
 

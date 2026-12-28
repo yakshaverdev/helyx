@@ -244,22 +244,27 @@ fn main() {
     #[cfg(target_os = "macos")]
     take_login_path();
 
-    let arg = std::env::args_os()
-        .nth(1)
-        .filter(|arg| !arg.to_string_lossy().starts_with('-'));
-    let Some(data_dir) = state::resolve_data_dir(
-        arg,
-        std::env::var_os("HELYX_DATA_DIR"),
-        std::env::var_os("HOME"),
-    ) else {
+    let arg = match state::parse_data_dir_arg(std::env::args_os()) {
+        Ok(arg) => arg,
+        Err(err) => {
+            eprintln!("helyx-desktop: {err}");
+            std::process::exit(2);
+        }
+    };
+    let env_data_dir = std::env::var_os("HELYX_DATA_DIR").filter(|v| !v.is_empty());
+    let explicit_local = arg.is_some() || env_data_dir.is_some();
+    let Some(data_dir) = state::resolve_data_dir(arg, env_data_dir, std::env::var_os("HOME"))
+    else {
         eprintln!("helyx-desktop: no data folder: give one, or set HELYX_DATA_DIR or HOME");
         std::process::exit(2);
     };
     let initial_cwd = state::resolve_initial_cwd();
-    let servers = Arc::new(Mutex::new(Servers::open(state::client_dir(
-        std::env::var_os("HOME"),
-        &data_dir,
-    ))));
+    let client_dir = state::client_dir(std::env::var_os("HOME"), &data_dir);
+    let servers = Arc::new(Mutex::new(if explicit_local {
+        Servers::open_local(client_dir)
+    } else {
+        Servers::open(client_dir)
+    }));
     let initial_connect = servers.lock().unwrap().connect(&data_dir);
     let network = Network::start(initial_connect, Arc::new(|| {}));
 

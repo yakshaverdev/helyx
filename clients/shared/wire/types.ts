@@ -14,7 +14,7 @@ export type JsonObject = { [key: string]: JsonValue };
 /** Transport connection status emitted by the native Rust tunnel. */
 export type TunnelStatus =
   | { kind: "starting" }
-  | { kind: "connected"; extensions: string[]; remote: string | null }
+  | { kind: "connected"; extensions: string[]; remote: string | null; pin?: string | null }
   | { kind: "reconnecting" }
   | { kind: "refused"; server_protocol: number }
   | { kind: "closed"; code: number | null; will_reconnect: boolean }

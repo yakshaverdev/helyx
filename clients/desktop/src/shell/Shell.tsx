@@ -58,12 +58,25 @@ const HEADING = "What should we work on?";
 /** The draft that the Scheduled surface gives to a new thread. */
 const SCHEDULE_DRAFT = "Schedule a recurring task: ";
 
+export interface ShellUiBanner {
+  kind: "trust" | "error";
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
 interface ShellProps {
   bridge: Bridge;
   /** The products that fill the regions. None: the bare shell. */
   products: Product[];
+  /** Changes whenever a dynamically loaded product UI bundle swaps so error guards reset. */
+  bundleKey?: string | null;
+  /** Optional status/action banner (e.g. remote UI trust prompt or UI build error). */
+  uiBanner?: ShellUiBanner | null;
   /** True when booted into Safe Mode (product layer paused, repair chat kept, data safe). */
   safeMode?: boolean;
+  /** Optional diagnostic reason shown in the Safe Mode banner (e.g. server last_error). */
+  safeModeReason?: string | null;
   /** Optional Settings page to open immediately (e.g. `"recovery"` after native Restore). */
   initialSettings?: string | null;
   onEnterSafeMode?: () => void;
@@ -71,7 +84,17 @@ interface ShellProps {
 }
 
 /** Waits for the first snapshot, then draws the frame. */
-export function Shell({ bridge, products, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: ShellProps) {
+export function Shell({
+  bridge,
+  products,
+  bundleKey = null,
+  uiBanner = null,
+  safeMode = false,
+  safeModeReason = null,
+  initialSettings = null,
+  onEnterSafeMode,
+  onLeaveSafeMode,
+}: ShellProps) {
   const [snapshot, setSnapshot] = useState<{ state: DesktopState; at: number } | null>(null);
   const menu = useRef<(id: MenuId) => void>(() => {});
 
@@ -157,11 +180,14 @@ export function Shell({ bridge, products, safeMode = false, initialSettings = nu
       key={JSON.stringify(snapshot.state.active_server)}
       bridge={bridge}
       products={products}
+      bundleKey={bundleKey}
+      uiBanner={uiBanner}
       state={snapshot.state}
       receivedAt={snapshot.at}
       menu={menu}
       onState={(state) => setSnapshot({ state, at: Date.now() })}
       safeMode={safeMode}
+      safeModeReason={safeModeReason}
       initialSettings={initialSettings}
       onEnterSafeMode={onEnterSafeMode}
       onLeaveSafeMode={onLeaveSafeMode}
@@ -179,7 +205,21 @@ interface FrameProps extends ShellProps {
 }
 
 /** The frame of the app for one snapshot. `Shell` draws it. A test draws it to markup. */
-export function Frame({ bridge, products, state, receivedAt, menu, onState, safeMode = false, initialSettings = null, onEnterSafeMode, onLeaveSafeMode }: FrameProps) {
+export function Frame({
+  bridge,
+  products,
+  bundleKey = null,
+  uiBanner = null,
+  state,
+  receivedAt,
+  menu,
+  onState,
+  safeMode = false,
+  safeModeReason = null,
+  initialSettings = null,
+  onEnterSafeMode,
+  onLeaveSafeMode,
+}: FrameProps) {
   const registry = useMemo(() => createRegistry(products), [products]);
   const boot = useMemo(() => (bridge.preview ? bootParams(window.location.hash) : {}), [bridge]);
   // Safe Mode always keeps the built-in thread workspace so the user can repair the app.
@@ -477,8 +517,13 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
   );
 
   const footOf = useCallback(
-    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id} silent><TurnFootPart foot={foot} turn={turn} /></Guard>),
-    [inspector.feet],
+    (turn: TurnView) =>
+      inspector.feet.map(({ id, foot }) => (
+        <Guard key={`${bundleKey ?? "static"}:${id}`} silent>
+          <TurnFootPart foot={foot} turn={turn} />
+        </Guard>
+      )),
+    [inspector.feet, bundleKey],
   );
 
   const threadStage = view ? (
@@ -546,7 +591,10 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
       />
       {safeMode && (
         <div className="safe-bar" role="status">
-          <span>{appName} is resting. Your data is safe.</span>
+          <span>
+            {appName} is resting. Your data is safe.
+            {safeModeReason ? ` (${safeModeReason})` : ""}
+          </span>
           <div className="safe-bar-acts">
             <button type="button" className="btn quiet" onClick={openRecovery}>
               Recovery
@@ -557,6 +605,18 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
               </button>
             )}
           </div>
+        </div>
+      )}
+      {!safeMode && uiBanner && (
+        <div className="safe-bar" role="status">
+          <span>{uiBanner.message}</span>
+          {uiBanner.actionLabel && uiBanner.onAction && (
+            <div className="safe-bar-acts">
+              <button type="button" className="btn ink" onClick={uiBanner.onAction}>
+                {uiBanner.actionLabel}
+              </button>
+            </div>
+          )}
         </div>
       )}
       <div className="body">
@@ -596,14 +656,14 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
             gate
           ) : !isThreads ? (
             ScreenComp && activeScreen ? (
-              <Guard key={activeScreen.id} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+              <Guard key={`${bundleKey ?? "static"}:${activeScreen.id}`} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
                 <ScreenComp api={api} />
               </Guard>
             ) : (
               <BlankCanvas name={appName} onSettings={() => setSettings("appearance")} />
             )
           ) : View ? (
-            <Guard name={openView!.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+            <Guard key={`${bundleKey ?? "static"}:${openView!.id}`} name={openView!.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
               <View api={api} />
             </Guard>
           ) : selected ? (
@@ -621,11 +681,11 @@ export function Frame({ bridge, products, state, receivedAt, menu, onState, safe
             {selected ? threadStage : <><div className="transcript" /><div className="dock"><div className="col">{composerEl(false)}</div></div></>}
           </aside>
         )}
-        {showPane && <InspectorPane contribution={inspector.pane!.contribution} arg={inspector.pane!.arg} summary={inspector.pane!.summary} api={api} onClose={inspector.close} />}
+        {showPane && <InspectorPane contribution={inspector.pane!.contribution} arg={inspector.pane!.arg} summary={inspector.pane!.summary} api={api} bundleKey={bundleKey} onClose={inspector.close} />}
         {showRail && <InspectorRail rows={inspector.rows} server={server} context={context} onOpen={(id) => openInspector(id)} onUsage={() => setSettings("usage")} />}
       </div>
-      {products.map((p) => (p.useSync ? <Guard key={p.id} silent><ProductSync useSync={p.useSync} bridge={bridge} state={state} notify={notifyProduct} /></Guard> : null))}
-      {isThreads && thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
+      {products.map((p) => (p.useSync ? <Guard key={`${bundleKey ?? "static"}:${p.id}`} silent><ProductSync useSync={p.useSync} bridge={bridge} state={state} notify={notifyProduct} /></Guard> : null))}
+      {isThreads && thread && connected && <InspectorProbes contributions={registry.inspector} api={api} bundleKey={bundleKey} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
       {settings && (
         <Settings
           name={appName}

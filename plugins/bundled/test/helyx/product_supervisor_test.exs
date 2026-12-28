@@ -1585,5 +1585,388 @@ defmodule Helyx.ProductSupervisorTest do
       assert bad_status.mode == :safe
       assert bad_status.last_error =~ "reserved extension"
     end
+
+    test "UiBuilder, scope: :ui reload, and product.ui preserve children and last-good bundle on failure",
+         %{tmp_dir: dir} do
+      uid = System.unique_integer([:positive])
+      core = :"ui_core_#{uid}"
+      sup = :"ui_sup_#{uid}"
+      child_name = :"ui_child_#{uid}"
+
+      ui_dir = Path.join(dir, "clients/desktop")
+      File.mkdir_p!(ui_dir)
+      entry = Path.join(ui_dir, "index.tsx")
+      File.write!(entry, "export const product = { id: 'demo', name: 'Demo v1', screens: [] };\n")
+
+      # Deterministic stub esbuild that honors --outfile=... and fails when source contains SYNTAX_ERR.
+      stub_esbuild = Path.join(dir, "fake-esbuild")
+
+      File.write!(stub_esbuild, """
+      #!/bin/sh
+      set -eu
+      entry="$1"
+      outfile=""
+      for arg in "$@"; do
+        case "$arg" in
+          --outfile=*) outfile="${arg#--outfile=}" ;;
+        esac
+      done
+      if grep -q "SYNTAX_ERR" "$entry"; then
+        echo "$entry:1:1: ERROR: Expected identifier" >&2
+        exit 1
+      fi
+      cat "$entry" > "$outfile"
+      printf '.demo{color:red;}\\n' > "${outfile%.js}.css"
+      """)
+
+      File.chmod!(stub_esbuild, 0o755)
+
+      start_supervised!(
+        {Core,
+         name: core,
+         plugins: [Fake],
+         sessions_dir: Path.join(dir, "sessions"),
+         plugin_config: %{product_tool: [supervisor: sup, app: :demo_ui, source_dir: dir]}}
+      )
+
+      child_spec = %{
+        id: :keep_alive_child,
+        start: {Agent, :start_link, [fn -> :alive end, [name: child_name]]}
+      }
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: sup,
+         core: core,
+         children: [child_spec],
+         project_dir: dir,
+         app: :demo_ui,
+         esbuild: stub_esbuild,
+         install_esbuild: false},
+        id: :ui_sup
+      )
+
+      pid_before = Process.whereis(child_name)
+      assert is_pid(pid_before)
+
+      # Initial UI reload builds bundle without restarting the Elixir child.
+      rev_before = Helyx.Changes.snapshot(core).revs["helyx.product"] || 0
+
+      assert {:ok, %{loaded: [], ui: %{status: :ready, sha: sha1, error: nil}}} =
+               ProductSupervisor.reload(sup, scope: :ui)
+
+      assert is_binary(sha1)
+      assert Process.whereis(child_name) == pid_before
+      assert Helyx.Changes.snapshot(core).revs["helyx.product"] > rev_before
+
+      # product.ui returns full JS+CSS on miss, and unchanged: true when `have` matches.
+      assert {:ok,
+              %{
+                "mode" => "full",
+                "status" => "ready",
+                "sha" => ^sha1,
+                "unchanged" => false,
+                "js" => js1,
+                "css" => css1
+              }} =
+               Helyx.ProductControl.Extension.run("product.ui", %{}, %{core: core}, [])
+
+      assert js1 =~ "Demo v1"
+      assert css1 =~ ".demo"
+
+      assert {:ok,
+              %{"mode" => "full", "status" => "ready", "sha" => ^sha1, "unchanged" => true} =
+                same_reply} =
+               Helyx.ProductControl.Extension.run(
+                 "product.ui",
+                 %{"have" => sha1},
+                 %{core: core},
+                 []
+               )
+
+      refute Map.has_key?(same_reply, "js")
+
+      # Failed UI rebuild keeps last-known-good sha/js and reports sanitized diagnostics.
+      File.write!(entry, "SYNTAX_ERR\n")
+      assert {:error, {:ui_build_failed, 1, err_out}} = ProductSupervisor.reload(sup, scope: :ui)
+      assert err_out =~ "Expected identifier"
+      assert Process.whereis(child_name) == pid_before
+
+      assert {:ok, %{"ui" => %{"status" => "error", "sha" => ^sha1, "error" => ui_err}}} =
+               Helyx.ProductControl.status(core)
+
+      assert ui_err =~ "Expected identifier"
+
+      assert {:ok,
+              %{
+                "mode" => "full",
+                "status" => "error",
+                "sha" => ^sha1,
+                "unchanged" => true,
+                "error" => ^ui_err
+              }} =
+               Helyx.ProductControl.ui(core, sha1)
+
+      # Invalid scope is rejected cleanly; embedded `product` tool accepts valid `scope: "ui"`.
+      assert {:error, "bad_params", _} =
+               Helyx.ProductControl.Extension.run(
+                 "product.reload",
+                 %{"scope" => "bogus"},
+                 %{core: core},
+                 []
+               )
+
+      File.write!(entry, "export const product = { id: 'demo', name: 'Demo v2', screens: [] };\n")
+
+      Process.put(:helyx_call, %{core: core})
+
+      try do
+        assert {:ok, tool_json} = ProductTool.run(%{"action" => "reload", "scope" => "ui"}, dir)
+        assert %{"ui" => %{"status" => "ready"}} = JSON.decode!(tool_json)
+        assert {:error, _} = ProductTool.run(%{"action" => "reload", "scope" => "bogus"}, dir)
+      after
+        Process.delete(:helyx_call)
+      end
+
+      # Safe mode suppresses UI bundle delivery.
+      assert :ok = ProductSupervisor.enter_safe_mode(sup)
+
+      assert {:ok, %{"mode" => "safe", "status" => "safe", "sha" => nil} = safe_ui} =
+               Helyx.ProductControl.ui(core, nil)
+
+      refute Map.has_key?(safe_ui, "js")
+
+      # Directory symlink escape in clients/desktop is rejected by UiBuilder.find_entry/1.
+      outside = Path.join(dir, "outside_escape")
+      File.mkdir_p!(outside)
+
+      File.write!(
+        Path.join(outside, "index.tsx"),
+        "export const product = { id: 'x', name: 'X' };\n"
+      )
+
+      symlink_proj = Path.join(dir, "symlink_proj")
+      File.mkdir_p!(Path.join(symlink_proj, "clients"))
+      File.ln_s!(outside, Path.join(symlink_proj, "clients/desktop"))
+      assert :none == Helyx.ProductSupervisor.UiBuilder.find_entry(symlink_proj)
+
+      # Server-only reload preserves initial ui_boot_worker; failed :all reload restarts it and cleans stage dirs.
+      slow_esbuild = Path.join(dir, "slow-esbuild")
+
+      File.write!(slow_esbuild, """
+      #!/bin/sh
+      sleep 0.15
+      entry="$1"
+      outfile=""
+      for arg in "$@"; do
+        case "$arg" in --outfile=*) outfile="${arg#--outfile=}" ;; esac
+      done
+      cat "$entry" > "$outfile"
+      """)
+
+      File.chmod!(slow_esbuild, 0o755)
+      File.write!(entry, "export const product = { id: 'boot', name: 'Booted', screens: [] };\n")
+
+      fail_mix = Path.join(dir, "fail_mix_ui")
+      File.write!(fail_mix, "#!/bin/sh\nexit 1\n")
+      File.chmod!(fail_mix, 0o755)
+      File.write!(Path.join(dir, "mix.exs"), "defmodule FakeMix do end\n")
+
+      boot_build_dir = Path.join(dir, "_boot_ui_build")
+      boot_sup = :"ui_boot_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: boot_sup,
+         core: core,
+         project_dir: dir,
+         build_dir: boot_build_dir,
+         app: :demo_ui_boot,
+         compiler: fail_mix,
+         esbuild: slow_esbuild,
+         install_esbuild: false},
+        id: :ui_boot_sup
+      )
+
+      # Trigger failing server-only reload while initial ui_boot_worker is running -> UI still finishes.
+      assert {:error, {:compile_failed, 1, _}} =
+               ProductSupervisor.reload(boot_sup, scope: :server)
+
+      assert :ready ==
+               Enum.reduce_while(1..40, nil, fn _, _ ->
+                 case ProductSupervisor.status(boot_sup).ui.status do
+                   :ready ->
+                     {:halt, :ready}
+
+                   other ->
+                     Process.sleep(25)
+                     {:cont, other}
+                 end
+               end)
+
+      assert [] == Path.wildcard(Path.join(boot_build_dir, "ui_stage_*"))
+
+      # Offline :all reload with esbuild: nil still compiles Elixir and records :esbuild_unavailable diagnostic.
+      ok_mix = Path.join(dir, "ok_mix_ui")
+
+      File.write!(
+        ok_mix,
+        "#!/bin/sh\nmkdir -p \"$MIX_BUILD_PATH/lib/demo_ui_offline/ebin\"\nexit 0\n"
+      )
+
+      File.chmod!(ok_mix, 0o755)
+      offline_sup = :"ui_offline_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: offline_sup,
+         core: core,
+         project_dir: dir,
+         app: :demo_ui_offline,
+         compiler: ok_mix,
+         esbuild: nil,
+         install_esbuild: false},
+        id: :ui_offline_sup
+      )
+
+      assert {:ok, %{ui: %{status: :error, error: offline_ui_err}}} =
+               ProductSupervisor.reload(offline_sup, scope: :all)
+
+      assert offline_ui_err =~ "esbuild"
+
+      # Server-only reload in full mode does NOT start a new UI build when none existed at boot.
+      no_ui_dir = Path.join(dir, "no_ui_proj")
+      File.mkdir_p!(no_ui_dir)
+      File.write!(Path.join(no_ui_dir, "mix.exs"), "defmodule NoUiMix do end\n")
+      no_ui_mix = Path.join(dir, "ok_mix_no_ui")
+      no_ui_marker = Path.join(dir, "no_ui_esbuild_invoked")
+      recording_esbuild = Path.join(dir, "recording-esbuild")
+
+      File.write!(
+        recording_esbuild,
+        """
+        #!/bin/sh
+        echo invoked >> "#{no_ui_marker}"
+        exec "#{stub_esbuild}" "$@"
+        """
+      )
+
+      File.chmod!(recording_esbuild, 0o755)
+
+      File.write!(
+        no_ui_mix,
+        "#!/bin/sh\nmkdir -p \"$MIX_BUILD_PATH/lib/demo_no_ui/ebin\"\nexit 0\n"
+      )
+
+      File.chmod!(no_ui_mix, 0o755)
+      no_ui_sup = :"no_ui_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: no_ui_sup,
+         core: core,
+         project_dir: no_ui_dir,
+         app: :demo_no_ui,
+         compiler: no_ui_mix,
+         esbuild: recording_esbuild,
+         install_esbuild: false},
+        id: :no_ui_sup
+      )
+
+      File.mkdir_p!(Path.join(no_ui_dir, "clients/desktop"))
+
+      File.write!(
+        Path.join(no_ui_dir, "clients/desktop/index.tsx"),
+        "export const product = { id: 'late', name: 'Late', screens: [] };\n"
+      )
+
+      assert {:ok, %{ui: %{status: :none, sha: nil}}} =
+               ProductSupervisor.reload(no_ui_sup, scope: :server)
+
+      Process.sleep(100)
+      refute File.exists?(no_ui_marker)
+      assert ProductSupervisor.status(no_ui_sup).ui.status == :none
+
+      # Server-only reload recovering FROM safe mode DOES boot the UI build.
+      safe_rec_sup = :"safe_rec_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: safe_rec_sup,
+         core: core,
+         safe_mode: true,
+         project_dir: no_ui_dir,
+         app: :demo_no_ui,
+         compiler: no_ui_mix,
+         esbuild: stub_esbuild,
+         install_esbuild: false},
+        id: :safe_rec_sup
+      )
+
+      assert ProductSupervisor.status(safe_rec_sup).mode == :safe
+      assert {:ok, _} = ProductSupervisor.reload(safe_rec_sup, scope: :server)
+
+      assert :ready ==
+               Enum.reduce_while(1..40, nil, fn _, _ ->
+                 case ProductSupervisor.status(safe_rec_sup).ui.status do
+                   :ready ->
+                     {:halt, :ready}
+
+                   other ->
+                     Process.sleep(25)
+                     {:cont, other}
+                 end
+               end)
+
+      # "reload_scoped" control dispatch and real Helyx.Changes.Extension contract (exact Desktop params).
+      assert {:error, :bad_params, _} =
+               Helyx.ProductControl.dispatch(core, %{
+                 "action" => "reload_scoped",
+                 "scope" => "bogus"
+               })
+
+      assert {:ok, %{"boot" => ch_boot, "revs" => ch_revs, "changed" => true}} =
+               Helyx.Changes.Extension.run("changes.wait", %{}, %{core: core}, [])
+
+      %{"after" => {:optional, cast_cursor}, "wait_ms" => {:optional, cast_wait}} =
+        Helyx.Changes.Extension.ops([])["changes.wait"].params
+
+      assert {:ok, parsed_cursor} = cast_cursor.(%{"boot" => ch_boot, "revs" => ch_revs})
+      assert {:ok, 5} = cast_wait.(5)
+
+      assert {:ok, %{"boot" => ^ch_boot, "revs" => ^ch_revs, "changed" => false}} =
+               Helyx.Changes.Extension.run(
+                 "changes.wait",
+                 %{"after" => parsed_cursor, "wait_ms" => 5},
+                 %{core: core},
+                 []
+               )
+
+      # If real esbuild is installed in clients/desktop/node_modules, verify real CJS + externalization.
+      real_esbuild = Path.expand("../../../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
+
+      if File.regular?(real_esbuild) do
+        File.write!(entry, """
+        import { useState } from "react";
+        import { Icon } from "@helyx/desktop-shell/shell/icons";
+        import type { Product } from "@helyx/desktop-shell/shell/regions";
+        function Home() { const [n] = useState(1); return <div><Icon name="check" />{n}</div>; }
+        export const product: Product = { id: "real_demo", name: "Real Demo", screens: [{ id: "home", title: "Home", component: Home }] };
+        """)
+
+        assert {:ok, %{js: real_js, sha: real_sha}} =
+                 Helyx.ProductSupervisor.UiBuilder.build(%{
+                   project_dir: dir,
+                   build_dir: Path.join(dir, "_ui_out"),
+                   esbuild: real_esbuild,
+                   install_esbuild: false
+                 })
+
+        assert is_binary(real_sha)
+        assert real_js =~ ~s|require("react")|
+        assert real_js =~ ~s|require("react/jsx-runtime")|
+        assert real_js =~ ~s|require("@helyx/desktop-shell/shell/icons")|
+      end
+    end
   end
 end

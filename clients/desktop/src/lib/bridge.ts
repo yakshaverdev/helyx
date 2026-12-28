@@ -182,7 +182,7 @@ function normalizeInteractionMode(mode: string): string {
 function sameActiveServer(a: ActiveServer, b: ActiveServer): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "local") return true;
-  return b.kind === "paired" && a.name === b.name && a.address === b.address;
+  return b.kind === "paired" && a.name === b.name && a.address === b.address && (a.pin ?? "") === (b.pin ?? "");
 }
 
 /** Normalizes `[ipv6]:port` and `ipv6:port` into one canonical string for comparison. */
@@ -233,7 +233,9 @@ function mapTunnelStatus(status: TunnelStatus, dataDir: string, isRemote: boolea
     case "starting":
       return { kind: "starting" };
     case "connected":
-      return { kind: "connected", remote: status.remote };
+      return status.pin
+        ? { kind: "connected", remote: status.remote, pin: status.pin }
+        : { kind: "connected", remote: status.remote };
     case "reconnecting":
       return { kind: "reconnecting" };
     case "refused":
@@ -485,8 +487,10 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
 
   return {
     server: mapTunnelStatus(wire.status, host.dataDir, isRemote),
+    server_epoch: wire.epoch,
     active_server: active,
     paired_servers: host.pairedServers,
+    data_dir: host.dataDir || undefined,
     providers: providers.filter((p) => p.id !== HIDDEN_PROVIDER).map(mapProvider),
     projects,
     threads,

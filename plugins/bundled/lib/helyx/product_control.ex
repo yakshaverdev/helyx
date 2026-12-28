@@ -75,29 +75,76 @@ defmodule Helyx.ProductControl do
          "children" => Enum.map(status.children, &inspect/1),
          "plugins" => Enum.map(status.plugins, &inspect/1),
          "wire_extensions" => Enum.map(status.wire_extensions, &inspect/1),
+         "ui" => format_ui_status(status.ui),
          "last_error" => format_optional_error(status.last_error)
        }}
     end
   end
 
-  @doc "Compiles the product project and atomically reloads changed modules, plugins, and children."
-  @spec reload(Helyx.Core.name() | nil) :: {:ok, map()} | {:error, String.t()}
-  def reload(core) do
+  @doc "Returns the compiled Desktop UI bundle (or unchanged/safe metadata when `have` matches or safe mode is active)."
+  @spec ui(Helyx.Core.name() | nil, String.t() | nil) :: {:ok, map()} | {:error, String.t()}
+  def ui(core, have \\ nil) do
     with {:ok, sup, _cfg} <- supervisor_and_config(core),
-         {:ok, result} <- call_supervisor(fn -> ProductSupervisor.reload(sup) end) do
+         {:ok, bundle} <- call_supervisor(fn -> ProductSupervisor.ui_bundle(sup, have: have) end) do
+      payload =
+        %{
+          "mode" => Atom.to_string(bundle.mode),
+          "status" => Atom.to_string(bundle.status),
+          "sha" => bundle.sha,
+          "unchanged" => bundle.unchanged,
+          "error" => bundle.error
+        }
+        |> maybe_put_binary("js", bundle.js)
+        |> maybe_put_binary("css", bundle.css)
+
+      {:ok, payload}
+    end
+  end
+
+  @doc "Compiles the product project and atomically reloads changed modules, plugins, children, and/or Desktop UI."
+  @spec reload(Helyx.Core.name() | nil, keyword()) :: {:ok, map()} | {:error, String.t()}
+  def reload(core, opts \\ []) do
+    with {:ok, scope} <- parse_reload_scope(Keyword.get(opts, :scope, "all")),
+         {:ok, sup, _cfg} <- supervisor_and_config(core),
+         {:ok, result} <-
+           call_supervisor(fn -> ProductSupervisor.reload(sup, scope: scope) end) do
       case result do
-        {:ok, %{loaded: loaded, unloaded: unloaded, plugins: plugins}} ->
+        {:ok, %{loaded: loaded, unloaded: unloaded, plugins: plugins, ui: ui}} ->
           {:ok,
            %{
              "loaded" => Enum.map(loaded, &inspect/1),
              "unloaded" => Enum.map(unloaded, &inspect/1),
-             "plugins" => Enum.map(plugins, &inspect/1)
+             "plugins" => Enum.map(plugins, &inspect/1),
+             "ui" => format_ui_status(ui)
            }}
 
         {:error, reason} ->
           {:error, "reload failed: #{ProductSupervisor.format_error(reason)}"}
       end
     end
+  end
+
+  defp format_ui_status(%{status: status, sha: sha, error: error}) do
+    %{
+      "status" => Atom.to_string(status),
+      "sha" => sha,
+      "error" => error
+    }
+  end
+
+  defp maybe_put_binary(map, _key, nil), do: map
+  defp maybe_put_binary(map, key, val) when is_binary(val), do: Map.put(map, key, val)
+
+  defp parse_reload_scope(nil), do: {:ok, :all}
+  defp parse_reload_scope(:all), do: {:ok, :all}
+  defp parse_reload_scope(:server), do: {:ok, :server}
+  defp parse_reload_scope(:ui), do: {:ok, :ui}
+  defp parse_reload_scope("all"), do: {:ok, :all}
+  defp parse_reload_scope("server"), do: {:ok, :server}
+  defp parse_reload_scope("ui"), do: {:ok, :ui}
+
+  defp parse_reload_scope(other) do
+    {:error, "invalid reload scope #{inspect(other)}; expected one of: all, server, ui"}
   end
 
   @doc "Stops product children, disables product plugins, and persists safe mode."
@@ -194,7 +241,25 @@ defmodule Helyx.ProductControl do
   end
 
   def dispatch(core, %{"action" => "status"}, _opts), do: wrap_failed(status(core))
-  def dispatch(core, %{"action" => "reload"}, _opts), do: wrap_failed(reload(core))
+
+  def dispatch(core, %{"action" => "reload"} = req, _opts) do
+    case parse_reload_scope(Map.get(req, "scope")) do
+      {:ok, scope} -> wrap_failed(reload(core, scope: scope))
+      {:error, reason} -> {:error, :bad_params, reason}
+    end
+  end
+
+  def dispatch(core, %{"action" => "reload_scoped"} = req, _opts) do
+    case Map.get(req, "scope") do
+      scope when scope in ["all", "server", "ui"] ->
+        {:ok, atom_scope} = parse_reload_scope(scope)
+        wrap_failed(reload(core, scope: atom_scope))
+
+      other ->
+        {:error, :bad_params,
+         "invalid reload scope #{inspect(other)}; expected one of: all, server, ui"}
+    end
+  end
 
   def dispatch(core, %{"action" => "enter_safe_mode"}, _opts),
     do: wrap_failed(enter_safe_mode(core))

@@ -19,6 +19,8 @@ pub enum WireTunnelStatus {
     Connected {
         extensions: Vec<String>,
         remote: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
     },
     Reconnecting,
     Refused {
@@ -33,13 +35,15 @@ pub enum WireTunnelStatus {
     },
 }
 
-impl From<TunnelStatus> for WireTunnelStatus {
-    fn from(status: TunnelStatus) -> Self {
+impl WireTunnelStatus {
+    fn from_tunnel(status: TunnelStatus, pin: Option<String>) -> Self {
         match status {
             TunnelStatus::Starting => Self::Starting,
-            TunnelStatus::Connected { extensions, remote } => {
-                Self::Connected { extensions, remote }
-            }
+            TunnelStatus::Connected { extensions, remote } => Self::Connected {
+                extensions,
+                pin: if remote.is_some() { pin } else { None },
+                remote,
+            },
             TunnelStatus::Reconnecting => Self::Reconnecting,
             TunnelStatus::Refused { server_protocol } => Self::Refused { server_protocol },
             TunnelStatus::Closed {
@@ -226,7 +230,9 @@ fn spawn_active(
     let is_pairing = matches!(connect, Connect::Pairing { .. });
     let muted = Arc::new(AtomicBool::new(false));
     let event_muted = muted.clone();
-    let (source, store): (
+    let active_pin: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let source_pin = active_pin.clone();
+    let (raw_source, store): (
         Box<TunnelSource>,
         Option<Box<dyn helyx_client_net::Store + Send>>,
     ) = match connect {
@@ -242,6 +248,15 @@ fn spawn_active(
             (Box::new(move || Ok(server.clone())), Some(Box::new(store)))
         }
     };
+    let source: Box<TunnelSource> = Box::new(move || {
+        let server = raw_source()?;
+        let pin = match &server {
+            helyx_client_net::Server::Remote { state, .. } => Some(state.pin.clone()),
+            helyx_client_net::Server::Local { .. } => None,
+        };
+        *source_pin.lock().unwrap() = pin;
+        Ok(server)
+    });
 
     let (handle, thread) = spawn_tunnel(source, store, move |event| {
         if event_muted.load(Ordering::SeqCst) {
@@ -251,7 +266,8 @@ fn spawn_active(
             TunnelEvent::Status { epoch, status } => {
                 let notify = is_pairing && matches!(status, TunnelStatus::Connected { .. });
                 let ext_epoch = base_epoch + epoch;
-                let wire_status = WireTunnelStatus::from(status);
+                let pin = active_pin.lock().unwrap().clone();
+                let wire_status = WireTunnelStatus::from_tunnel(status, pin);
                 (
                     WireTunnelEvent::Status {
                         epoch: ext_epoch,
@@ -356,6 +372,7 @@ mod tests {
             guard.last_status = WireTunnelStatus::Connected {
                 extensions: vec![],
                 remote: None,
+                pin: None,
             };
             guard.ever_connected = true;
         }

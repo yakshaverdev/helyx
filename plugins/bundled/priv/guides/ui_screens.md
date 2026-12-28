@@ -2,7 +2,7 @@
 
 Helyx ships a neutral blank-canvas bare shell for both Desktop (Tauri + React/TypeScript) and Mobile (Expo / React Native). Products contribute screens declaratively without editing the framework shells.
 
-> **Important:** `product` `reload` only compiles and hot-reloads Elixir server code. Changes to `clients/desktop/` or `clients/mobile/` require rebuilding or running Vite/Expo against a Helyx client shell checkout (`@helyx/desktop-shell/*` and `@helyx/mobile-shell/*`). Put JSX screen components in `.tsx` files and import them from `index.ts`.
+> **Important:** Changes to `clients/desktop/index.{tsx,ts}` (and imported files) are bundled on the server via `esbuild` and hot-reloaded in Helyx Desktop when you call `product` `reload` (or `scope: "ui"` for UI-only reloads without restarting Elixir children). Changes to `clients/mobile/` still require running Expo against the Helyx mobile shell (`@helyx/mobile-shell/*`). Put JSX screen components in `.tsx` files and import them from `index.tsx` or `index.ts`.
 
 ## 1. Desktop screen (`clients/desktop/PeopleScreen.tsx` + `index.ts`)
 

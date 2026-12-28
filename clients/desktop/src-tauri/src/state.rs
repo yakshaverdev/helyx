@@ -29,6 +29,71 @@ pub struct HostInfo {
 // Host paths
 // ---------------------------------------------------------------------------
 
+/// Parses an optional data directory from process argv:
+/// - `--data-dir <dir>` or `--data-dir=<dir>`
+/// - or a first positional argument not starting with `-` (ignoring macOS
+///   `-psn_*` / `-AppleLanguages "(de)"` flags).
+pub fn parse_data_dir_arg<I>(args: I) -> Result<Option<OsString>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let mut positional: Option<OsString> = None;
+    let mut is_first = true;
+
+    while let Some(arg) = iter.next() {
+        let was_first = is_first;
+        is_first = false;
+
+        if arg == "--data-dir" {
+            let Some(val) = iter.next() else {
+                return Err("missing value for --data-dir".to_owned());
+            };
+            if val.is_empty() {
+                return Err("--data-dir must not be empty".to_owned());
+            }
+            return Ok(Some(val));
+        }
+        if let Some(rest) = strip_data_dir_prefix(&arg) {
+            if rest.is_empty() {
+                return Err("--data-dir must not be empty".to_owned());
+            }
+            return Ok(Some(rest));
+        }
+        if was_first && !starts_with_dash(&arg) {
+            positional = Some(arg);
+        }
+    }
+
+    Ok(positional)
+}
+
+#[cfg(unix)]
+fn strip_data_dir_prefix(arg: &OsString) -> Option<OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    arg.as_bytes()
+        .strip_prefix(b"--data-dir=")
+        .map(|rest| OsString::from_vec(rest.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn strip_data_dir_prefix(arg: &OsString) -> Option<OsString> {
+    arg.to_str()
+        .and_then(|s| s.strip_prefix("--data-dir="))
+        .map(OsString::from)
+}
+
+#[cfg(unix)]
+fn starts_with_dash(arg: &OsString) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    arg.as_bytes().starts_with(b"-")
+}
+
+#[cfg(not(unix))]
+fn starts_with_dash(arg: &OsString) -> bool {
+    arg.to_string_lossy().starts_with('-')
+}
+
 /// The data folder of the server: the first argument (as a CLI launcher gives
 /// it), else `$HELYX_DATA_DIR`, else `~/.helyx/sessions`.
 pub fn resolve_data_dir(
@@ -122,17 +187,47 @@ pub fn read_local_server(dir: &Path) -> Result<Server, String> {
     if text.len() as u64 > MAX_SERVER_FILE_BYTES {
         return Err(invalid());
     }
-    parse_server(&text).ok_or_else(invalid)
+    parse_server(&text)
 }
 
-fn parse_server(text: &str) -> Option<Server> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let address = value.get("address")?.as_str()?.parse().ok()?;
-    let port = u16::try_from(value.get("port")?.as_u64()?)
-        .ok()
-        .filter(|port| *port != 0)?;
-    let token = value.get("token")?.as_str()?;
-    Some(Server::local(address, port, token))
+fn parse_server(text: &str) -> Result<Server, String> {
+    let invalid = || "the server file is not valid".to_owned();
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    let raw_addr: std::net::IpAddr = value
+        .get("address")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
+    let address = normalize_loopback(raw_addr)
+        .ok_or_else(|| "the server address must be a local loopback address".to_owned())?;
+    let port = value
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(invalid)?;
+    let token = value
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(invalid)?;
+    Ok(Server::local(address, port, token))
+}
+
+/// Only local loopback (or wildcard bind normalized to loopback) is accepted for
+/// `server.json` so a local data directory can never silently point at a remote
+/// host and inherit local auto-trust.
+fn normalize_loopback(addr: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    match addr {
+        std::net::IpAddr::V4(v4) if v4.is_loopback() => Some(std::net::IpAddr::V4(v4)),
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        }
+        std::net::IpAddr::V6(v6) if v6.is_loopback() => Some(std::net::IpAddr::V6(v6)),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -176,13 +271,18 @@ impl ServerTarget {
 pub struct PairedServerView {
     pub name: String,
     pub address: String,
+    pub pin: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ActiveServerView {
     Local,
-    Paired { name: String, address: String },
+    Paired {
+        name: String,
+        address: String,
+        pin: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +296,7 @@ pub enum Connect {
 pub struct Servers {
     dir: PathBuf,
     target: ServerTarget,
+    persist_target: bool,
     next_pairing_id: u64,
     pairing: Option<(u64, PairedServerView)>,
     paired: Vec<PairedServerView>,
@@ -206,6 +307,7 @@ impl Servers {
         Servers {
             dir,
             target: ServerTarget::Local,
+            persist_target: true,
             next_pairing_id: 0,
             pairing: None,
             paired: vec![],
@@ -220,6 +322,16 @@ impl Servers {
         {
             servers.target = ServerTarget::Local;
         }
+        servers
+    }
+
+    /// Opens in explicit local-target mode (used when `--data-dir` or
+    /// `HELYX_DATA_DIR` was passed): always starts on `Local` and never reads
+    /// or overwrites the global saved target file.
+    pub fn open_local(dir: PathBuf) -> Servers {
+        let mut servers = Servers::new(dir);
+        servers.persist_target = false;
+        servers.refresh();
         servers
     }
 
@@ -253,7 +365,9 @@ impl Servers {
         }
         self.pairing = None;
         self.refresh();
-        write_target(&self.dir, &self.target)?;
+        if self.persist_target {
+            write_target(&self.dir, &self.target)?;
+        }
         Ok(true)
     }
 
@@ -261,16 +375,15 @@ impl Servers {
         match &self.target {
             ServerTarget::Local => ActiveServerView::Local,
             ServerTarget::Paired { name } => {
-                let address = (self
+                let found = (self
                     .paired
                     .iter()
                     .chain(self.pairing.as_ref().map(|(_, view)| view)))
-                .find(|server| &server.name == name)
-                .map(|server| server.address.clone())
-                .unwrap_or_default();
+                .find(|server| &server.name == name);
                 ActiveServerView::Paired {
                     name: name.clone(),
-                    address,
+                    address: found.map(|s| s.address.clone()).unwrap_or_default(),
+                    pin: found.map(|s| s.pin.clone()).unwrap_or_default(),
                 }
             }
         }
@@ -296,7 +409,9 @@ impl Servers {
         if target == self.target && self.pairing.is_none() {
             return Ok(false);
         }
-        write_target(&self.dir, &target)?;
+        if self.persist_target {
+            write_target(&self.dir, &target)?;
+        }
         self.target = target;
         self.pairing = None;
         Ok(true)
@@ -308,6 +423,7 @@ impl Servers {
         let view = PairedServerView {
             name: link.name.clone(),
             address: address(&link.host, link.port),
+            pin: link.pin.clone(),
         };
         self.target = ServerTarget::Paired {
             name: link.name.clone(),
@@ -340,7 +456,9 @@ impl Servers {
             };
         if active {
             self.target = ServerTarget::Local;
-            write_target(&self.dir, &self.target)?;
+            if self.persist_target {
+                write_target(&self.dir, &self.target)?;
+            }
         }
         Ok(active)
     }
@@ -386,6 +504,7 @@ fn list_paired(store: &FileStore, folder: &Path) -> Vec<PairedServerView> {
             Some(PairedServerView {
                 name: state.name.clone(),
                 address: address(&state.host, state.port),
+                pin: state.pin.clone(),
             })
         })
         .collect();
@@ -635,6 +754,30 @@ mod tests {
                 "the server file is not valid"
             );
         }
+
+        for text in [
+            r#"{"address":"10.0.0.5","port":4000,"token":"t"}"#,
+            r#"{"address":"203.0.113.10","port":4000,"token":"t"}"#,
+            r#"{"address":"2001:db8::1","port":4000,"token":"t"}"#,
+        ] {
+            std::fs::write(dir.join("server.json"), text).unwrap();
+            assert_eq!(
+                read_local_server(&dir).unwrap_err(),
+                "the server address must be a local loopback address"
+            );
+        }
+
+        // Wildcard local binds normalize to loopback.
+        for (raw, want) in [("0.0.0.0", "127.0.0.1"), ("::", "::1"), ("::1", "::1")] {
+            std::fs::write(
+                dir.join("server.json"),
+                format!(r#"{{"address":"{raw}","port":4000,"token":"t"}}"#),
+            )
+            .unwrap();
+            let srv = read_local_server(&dir).expect("loopback server");
+            let (addr, _, _) = srv.local_parts().expect("local parts");
+            assert_eq!(addr.to_string(), want, "{raw}");
+        }
         #[cfg(unix)]
         {
             set_mode(&dir, 0o777);
@@ -735,7 +878,8 @@ mod tests {
             servers.active(),
             ActiveServerView::Paired {
                 name: "vps".into(),
-                address: "[fd7a::1]:4443".into()
+                address: "[fd7a::1]:4443".into(),
+                pin: PIN.into(),
             }
         );
         let names: Vec<&str> = servers.paired().iter().map(|s| s.name.as_str()).collect();
@@ -753,6 +897,14 @@ mod tests {
         let reopened = Servers::open(dir.clone());
         assert_eq!(reopened.target(), &vps);
         assert_eq!(reopened.paired().len(), 2);
+
+        // Explicit local mode ignores persisted remote target and does not overwrite it.
+        let mut local_only = Servers::open_local(dir.clone());
+        assert_eq!(local_only.target(), &ServerTarget::Local);
+        assert_eq!(local_only.paired().len(), 2);
+        assert_eq!(local_only.select(vps.clone()), Ok(true));
+        assert_eq!(local_only.select(ServerTarget::Local), Ok(true));
+        assert_eq!(Servers::open(dir.clone()).target(), &vps);
 
         assert_eq!(servers.remove("box"), Ok(false));
         assert_eq!(servers.target(), &vps);
@@ -773,7 +925,8 @@ mod tests {
             view,
             PairedServerView {
                 name: "macbook".into(),
-                address: "100.64.0.2:4443".into()
+                address: "100.64.0.2:4443".into(),
+                pin: PIN.into(),
             }
         );
         // A newer pairing supersedes an older callback so the old one cannot persist the new target.
@@ -820,5 +973,46 @@ mod tests {
             paired_server(&missing.store(), "vps").unwrap_err(),
             "the pairing vps is not saved; pair this computer again"
         );
+    }
+
+    #[test]
+    fn parse_data_dir_arg_handles_flags_and_positional_paths() {
+        let parse = |args: &[&str]| parse_data_dir_arg(args.iter().map(OsString::from));
+
+        assert_eq!(parse(&["helyx-desktop"]), Ok(None));
+        assert_eq!(parse(&["helyx-desktop", "-psn_0_12345"]), Ok(None));
+        assert_eq!(
+            parse(&["helyx-desktop", "-AppleLanguages", "(de)"]),
+            Ok(None)
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "--data-dir", "/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "--data-dir=/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert_eq!(
+            parse(&["helyx-desktop", "-psn_0_12345", "--data-dir", "/tmp/my-app"]),
+            Ok(Some(OsString::from("/tmp/my-app")))
+        );
+        assert!(parse(&["helyx-desktop", "--data-dir"]).is_err());
+        assert!(parse(&["helyx-desktop", "--data-dir="]).is_err());
+        assert!(parse(&["helyx-desktop", "--data-dir", ""]).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = OsString::from_vec(b"--data-dir=/tmp/\xffdir".to_vec());
+            assert_eq!(
+                parse_data_dir_arg([OsString::from("helyx-desktop"), raw]),
+                Ok(Some(OsString::from_vec(b"/tmp/\xffdir".to_vec())))
+            );
+        }
     }
 }
