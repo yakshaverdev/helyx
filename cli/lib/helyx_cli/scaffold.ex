@@ -237,8 +237,7 @@ defmodule HelyxCLI.Scaffold do
     desktop =
       if "desktop" in spec.platforms do
         [
-          {"clients/desktop/index.ts", render_desktop_product(spec)},
-          {"clients/desktop/main.tsx", render_desktop_entry(spec)}
+          {"clients/desktop/index.tsx", render_desktop_product(spec)}
         ]
       else
         []
@@ -1042,43 +1041,53 @@ defmodule HelyxCLI.Scaffold do
   end
 
   defp render_desktop_product(spec) do
-    """
-    // Desktop product contribution for #{spec.display_name}.
-    // Boots in the neutral blank-canvas bare shell; add screens to
-    // `screens` to earn progressive navigation automatically.
+    intent_jsx =
+      if spec.intent == "" do
+        ""
+      else
+        "\n          <p>{#{inspect(spec.intent)}}</p>"
+      end
 
-    import type { Product } from "@helyx/desktop-shell/shell/regions";
+    """
+    // Desktop product UI for #{spec.display_name}.
+    // Edit this file and save — `helyx dev` hot-reloads it in Helyx Desktop automatically.
+
+    import { useState } from "react";
+    import { Icon } from "@helyx/desktop-shell/shell/icons";
+    import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
+
+    function HomeScreen({ api }: { api: ShellApi }) {
+      const [count, setCount] = useState(0);
+      const connected = api.state.server.kind === "connected";
+
+      return (
+        <section className="screen-pad">
+          <h1>#{spec.display_name}</h1>#{intent_jsx}
+          <p>
+            <Icon name="check" small /> Server: {connected ? "connected" : api.state.server.kind}
+          </p>
+          <p>
+            <button type="button" className="btn ink" onClick={() => setCount((n) => n + 1)}>
+              Clicks: {count}
+            </button>
+          </p>
+          <p>Edit <code>clients/desktop/index.tsx</code> and save to see live hot-reload.</p>
+        </section>
+      );
+    }
+
+    const homeScreen: ScreenContribution = {
+      id: "home",
+      title: "Home",
+      component: HomeScreen,
+    };
 
     export const product: Product = {
       id: #{inspect(spec.app)},
       name: #{inspect(spec.display_name)},
       workspace: "canvas",
-      screens: [],
+      screens: [homeScreen],
     };
-    """
-  end
-
-  defp render_desktop_entry(spec) do
-    """
-    // Desktop entrypoint for #{spec.display_name}.
-    // Run via: HELYX_DATA_DIR=~/.helyx/products/#{spec.app} HELYX_ENTRY=<path-to-this-file> npm run tauri dev
-
-    import "@fontsource/commit-mono/400.css";
-    import "@fontsource/hanken-grotesk/400.css";
-    import "@fontsource/hanken-grotesk/500.css";
-    import "@fontsource/hanken-grotesk/600.css";
-    import { StrictMode } from "react";
-    import { createRoot } from "react-dom/client";
-    import "@helyx/desktop-shell/styles/tokens.css";
-    import "@helyx/desktop-shell/styles/app.css";
-    import { App } from "@helyx/desktop-shell/App";
-    import { product } from "./index";
-
-    createRoot(document.getElementById("root")!).render(
-      <StrictMode>
-        <App products={[product]} />
-      </StrictMode>,
-    );
     """
   end
 
@@ -1134,23 +1143,26 @@ defmodule HelyxCLI.Scaffold do
     ## Run locally
 
     ```bash
-    mix deps.get
-    mix test
-    mix run --no-halt
+    helyx dev
     ```
 
-    `mix run --no-halt` starts `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor`, and writes `#{default_data_dir}/server.json`.
+    `helyx dev` fetches dependencies on first run, boots `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor` (writing `#{default_data_dir}/server.json`), opens the prebuilt Helyx Desktop app showing `clients/desktop/index.tsx`, and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save.
 
-    ## Connect Desktop and Mobile clients
-
-    Point the shared Desktop shell at this product's data directory and client entry:
+    To run headless without opening Desktop:
 
     ```bash
-    cd /path/to/helyx/clients/desktop
-    HELYX_DATA_DIR=#{default_data_dir} HELYX_ENTRY=/path/to/#{spec.app}/clients/desktop/main.tsx npm run tauri dev
+    helyx dev --no-desktop
     ```
 
-    For Mobile, build with `HELYX_APP_ENTRY=/path/to/#{spec.app}/clients/mobile/App.tsx` in `clients/mobile` and connect using the server's address and token (or a TLS pairing listener).
+    Run tests with:
+
+    ```bash
+    mix test
+    ```
+
+    ## Connect Mobile
+
+    For Mobile, build with `HELYX_APP_ENTRY=/path/to/#{spec.app}/clients/mobile/App.tsx` in `clients/mobile` and pair using a TLS pairing link from Desktop Settings → Devices.
 
     ## Configuration (runtime environment variables)
 
@@ -1178,7 +1190,7 @@ defmodule HelyxCLI.Scaffold do
     client_lines =
       [
         if("desktop" in spec.platforms,
-          do: "- `clients/desktop/index.ts` — Desktop product screens & contributions"
+          do: "- `clients/desktop/index.tsx` — Desktop product screens & contributions"
         ),
         if("mobile" in spec.platforms,
           do: "- `clients/mobile/index.ts` — Mobile product screens & contributions"

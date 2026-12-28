@@ -1,7 +1,17 @@
 defmodule HelyxCLITest do
   use ExUnit.Case, async: true
 
-  alias HelyxCLI.{Catalog, CLI, CodeBridge, ControlClient, MCP, Scaffold, Wizard}
+  alias HelyxCLI.{
+    Catalog,
+    CLI,
+    CodeBridge,
+    ControlClient,
+    DesktopRuntime,
+    Dev,
+    MCP,
+    Scaffold,
+    Wizard
+  }
 
   @moduletag :tmp_dir
 
@@ -85,7 +95,7 @@ defmodule HelyxCLITest do
       assert spec.app == "crm"
       assert spec.module == "Crm"
       assert spec.platforms == ["server", "desktop", "mobile"]
-      assert length(files) == 21
+      assert length(files) == 20
 
       # .tool-versions pins Erlang and Elixir so mise picks the right toolchain inside the new repo.
       tool_versions = File.read!(Path.join(target, ".tool-versions"))
@@ -155,11 +165,45 @@ defmodule HelyxCLITest do
 
       assert manifest["intent"] == "Remember people I meet and when to follow up."
 
-      # Desktop imports fonts + neutral canvas; Mobile uses named HelyxApp export + lazy loader.
-      assert File.read!(Path.join(target, "clients/desktop/index.ts")) =~ ~s|workspace: "canvas"|
+      # Desktop generates a live editable starter screen (no main.tsx / HELYX_ENTRY ceremony);
+      # Mobile keeps named HelyxApp export + lazy loader.
+      desktop_ui = File.read!(Path.join(target, "clients/desktop/index.tsx"))
+      assert desktop_ui =~ ~s|workspace: "canvas"|
+      assert desktop_ui =~ "function HomeScreen"
+      assert desktop_ui =~ "screens: [homeScreen]"
+      refute File.exists?(Path.join(target, "clients/desktop/main.tsx"))
 
-      assert File.read!(Path.join(target, "clients/desktop/main.tsx")) =~
-               "@fontsource/hanken-grotesk"
+      # Verify real esbuild compiles the starter screen cleanly when available.
+      real_esbuild = Path.expand("../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
+
+      if File.regular?(real_esbuild) do
+        out_js = Path.join(dir, "starter_bundle.js")
+
+        {eb_out, eb_status} =
+          System.cmd(
+            real_esbuild,
+            [
+              Path.join(target, "clients/desktop/index.tsx"),
+              "--bundle",
+              "--format=cjs",
+              "--jsx=automatic",
+              "--target=safari16",
+              "--tsconfig-raw={}",
+              "--external:react",
+              "--external:react/jsx-runtime",
+              "--external:react-dom",
+              "--external:@helyx/desktop-shell/*",
+              "--outfile=" <> out_js
+            ],
+            stderr_to_stdout: true
+          )
+
+        assert eb_status == 0, eb_out
+        bundled = File.read!(out_js)
+        assert bundled =~ ~s|require("react")|
+        assert bundled =~ ~s|require("react/jsx-runtime")|
+        assert bundled =~ ~s|require("@helyx/desktop-shell/shell/icons")|
+      end
 
       mobile_app = File.read!(Path.join(target, "clients/mobile/App.tsx"))
       assert mobile_app =~ "import { HelyxApp, type ProductLoader }"
@@ -178,7 +222,7 @@ defmodule HelyxCLITest do
                )
 
       assert spec.platforms == ["server"]
-      refute File.exists?(Path.join(server_dir, "clients/desktop/index.ts"))
+      refute File.exists?(Path.join(server_dir, "clients/desktop/index.tsx"))
       refute File.exists?(Path.join(server_dir, "clients/mobile/App.tsx"))
 
       # Non-empty directory rejected before writing.
@@ -1101,20 +1145,34 @@ defmodule HelyxCLITest do
       assert test_status == 0, test_out
       assert test_out =~ "4 passed"
 
-      # 3. Verify generated Desktop & Mobile UI templates type-check and bundle cleanly when node_modules exist.
+      # 3. Verify generated Desktop (esbuild runtime bundle) & Mobile UI templates compile cleanly.
       desktop_dir = Path.join([repo_root, "clients", "desktop"])
+      esbuild_bin = Path.join([desktop_dir, "node_modules", ".bin", "esbuild"])
 
-      if File.dir?(Path.join(desktop_dir, "node_modules")) do
-        dist_out = Path.join(dir, "desktop_dist")
+      if File.regular?(esbuild_bin) do
+        out_bundle = Path.join(dir, "desktop_bundle.js")
 
-        {vite_out, vite_status} =
-          System.cmd("npx", ["vite", "build", "--outDir", dist_out],
-            cd: desktop_dir,
-            env: [{"HELYX_ENTRY", Path.join(product_dir, "clients/desktop/main.tsx")}],
+        {eb_out, eb_status} =
+          System.cmd(
+            esbuild_bin,
+            [
+              Path.join(product_dir, "clients/desktop/index.tsx"),
+              "--bundle",
+              "--format=cjs",
+              "--jsx=automatic",
+              "--target=safari16",
+              "--tsconfig-raw={}",
+              "--external:react",
+              "--external:react/jsx-runtime",
+              "--external:react-dom",
+              "--external:@helyx/desktop-shell/*",
+              "--outfile=" <> out_bundle
+            ],
             stderr_to_stdout: true
           )
 
-        assert vite_status == 0, vite_out
+        assert eb_status == 0, eb_out
+        assert File.read!(out_bundle) =~ ~s|require("react")|
       end
 
       mobile_dir = Path.join([repo_root, "clients", "mobile"])
@@ -1377,6 +1435,247 @@ defmodule HelyxCLITest do
 
       _ ->
         :ok
+    end
+  end
+
+  describe "DesktopRuntime and helyx dev" do
+    test "resolves platform triples, verifies SHA-256 and tar safety, falls back to desktop-v tag, and caches binary",
+         %{tmp_dir: dir} do
+      assert {:ok, %{triple: "aarch64-apple-darwin", kind: :macos}} =
+               DesktopRuntime.target_triple(os_type: {:unix, :darwin}, arch: "aarch64")
+
+      assert {:ok, %{triple: "x86_64-apple-darwin", kind: :macos}} =
+               DesktopRuntime.target_triple(os_type: {:unix, :darwin}, arch: "x86_64")
+
+      assert {:ok, %{triple: "x86_64-unknown-linux-gnu", kind: :linux}} =
+               DesktopRuntime.target_triple(os_type: {:unix, :linux}, arch: "x86_64")
+
+      assert {:error, unsupported} =
+               DesktopRuntime.target_triple(os_type: {:unix, :linux}, arch: "aarch64")
+
+      assert unsupported =~ "--no-desktop"
+
+      # Tar traversal and absolute path entries are rejected.
+      assert :ok =
+               DesktopRuntime.validate_tar_entries(
+                 ["helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu/helyx-desktop"],
+                 "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
+               )
+
+      assert {:error, _} =
+               DesktopRuntime.validate_tar_entries(
+                 ["../evil"],
+                 "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
+               )
+
+      assert {:error, _} =
+               DesktopRuntime.validate_tar_entries(
+                 ["/etc/passwd"],
+                 "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
+               )
+
+      # Build a real release tarball; verify download, desktop-v fallback on 404,
+      # SHA-256 mismatch rejection, and cache hit.
+      ver = Catalog.generator_version()
+      tag = "desktop-v#{ver}"
+      triple = "x86_64-unknown-linux-gnu"
+      root_name = "helyx-desktop-#{tag}-#{triple}"
+      stage_src = Path.join(dir, root_name)
+      File.mkdir_p!(stage_src)
+      fake_bin = Path.join(stage_src, "helyx-desktop")
+      File.write!(fake_bin, "#!/bin/sh\nexit 0\n")
+      File.chmod!(fake_bin, 0o755)
+
+      archive_file = Path.join(dir, "#{root_name}.tar.gz")
+      {_, 0} = System.cmd("tar", ["-czf", archive_file, "-C", dir, root_name])
+      {:ok, good_sha} = DesktopRuntime.sha256_file(archive_file)
+      good_sums = "#{good_sha}  #{root_name}.tar.gz\n"
+      bad_sums = "#{String.duplicate("0", 64)}  #{root_name}.tar.gz\n"
+
+      cache_dir = Path.join(dir, "desktop_cache")
+      {:ok, dl_counter} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(dl_counter), do: Agent.stop(dl_counter) end)
+
+      # Corrupted SHA-256 must be rejected before extraction.
+      bad_dl = fn url, dest ->
+        cond do
+          String.ends_with?(url, "/#{tag}/DESKTOP-SHA256SUMS.txt") ->
+            File.write!(dest, bad_sums)
+            :ok
+
+          String.ends_with?(url, "/#{tag}/#{root_name}.tar.gz") ->
+            File.cp!(archive_file, dest)
+            :ok
+
+          true ->
+            {:error, :not_found, "404"}
+        end
+      end
+
+      assert {:error, sha_err} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 cache_dir: cache_dir,
+                 download: bad_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert sha_err =~ "SHA-256 mismatch"
+      refute File.exists?(Path.join(cache_dir, tag))
+
+      # Valid download: v<ver> returns 404, falls back to desktop-v<ver>, installs atomically, and caches.
+      good_dl = fn url, dest ->
+        Agent.update(dl_counter, &(&1 + 1))
+
+        cond do
+          String.ends_with?(url, "/#{tag}/DESKTOP-SHA256SUMS.txt") ->
+            File.write!(dest, good_sums)
+            :ok
+
+          String.ends_with?(url, "/#{tag}/#{root_name}.tar.gz") ->
+            File.cp!(archive_file, dest)
+            :ok
+
+          true ->
+            {:error, :not_found, "404"}
+        end
+      end
+
+      assert {:ok, %{executable: installed_bin, kind: :linux, tag: ^tag}} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 cache_dir: cache_dir,
+                 download: good_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert File.regular?(installed_bin)
+      calls_after_first = Agent.get(dl_counter, & &1)
+      assert calls_after_first >= 2
+
+      # Second call hits cache with zero downloads.
+      assert {:ok, %{executable: ^installed_bin, tag: ^tag}} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 cache_dir: cache_dir,
+                 download: good_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert Agent.get(dl_counter, & &1) == calls_after_first
+
+      # Explicit --desktop-app override resolves without downloading.
+      assert {:ok, %{executable: ^fake_bin, tag: :custom}} =
+               DesktopRuntime.ensure_installed(desktop_app: fake_bin, get_env: fn _ -> nil end)
+    end
+
+    test "helyx dev checks toolchain hints, classifies file changes, and triggers scoped reloads in watcher",
+         %{tmp_dir: dir} do
+      assert {:error, mise_hint} =
+               Dev.check_mix_toolchain(
+                 find_executable: fn
+                   "mix" -> nil
+                   "mise" -> "/usr/local/bin/mise"
+                 end
+               )
+
+      assert mise_hint =~ "mise install"
+
+      assert {:error, install_hint} =
+               Dev.check_mix_toolchain(find_executable: fn _ -> nil end)
+
+      assert install_hint =~ "brew install elixir"
+
+      # Outside a Helyx product directory -> crisp error exit 1.
+      empty_dir = Path.join(dir, "not_a_product")
+      File.mkdir_p!(empty_dir)
+      {_out, err, code} = run_cli(["dev", "--dir", empty_dir, "--no-desktop"], [])
+      assert code == 1
+      assert err =~ "no Helyx product found"
+
+      # Pure change classification across UI, server, both, and deps.
+      s0 = %{
+        "lib/app.ex" => {100, 10},
+        "clients/desktop/index.tsx" => {100, 20},
+        "mix.exs" => {100, 30}
+      }
+
+      assert :none == Dev.classify_changes(s0, s0)
+      assert :ui == Dev.classify_changes(s0, Map.put(s0, "clients/desktop/index.tsx", {101, 22}))
+      assert :server == Dev.classify_changes(s0, Map.put(s0, "lib/app.ex", {101, 15}))
+
+      assert :all ==
+               Dev.classify_changes(
+                 s0,
+                 s0
+                 |> Map.put("lib/app.ex", {101, 15})
+                 |> Map.put("clients/desktop/index.tsx", {101, 22})
+               )
+
+      assert :deps_changed == Dev.classify_changes(s0, Map.put(s0, "mix.exs", {101, 31}))
+
+      # Live attached watcher: detects UI save -> reload_scoped("ui"),
+      # Elixir save -> reload_scoped("server"), exits cleanly on signal.
+      proj_dir = Path.join(dir, "watch_app")
+      assert {:ok, _} = Scaffold.generate("watch_app", dir: proj_dir, platforms: "server,desktop")
+      data_dir = Path.join(dir, "watch_data")
+      File.mkdir_p!(data_dir)
+
+      File.write!(
+        Path.join(data_dir, "server.json"),
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_999, "token" => "watch-tok"})
+      )
+
+      test_pid = self()
+
+      http_post = fn _url, _headers, body, _timeout ->
+        req = JSON.decode!(body)
+
+        case req do
+          %{"action" => "status"} ->
+            {:ok, 200,
+             JSON.encode!(%{"ok" => true, "result" => %{"mode" => "full", "running" => true}})}
+
+          %{"action" => "reload_scoped", "scope" => scope} ->
+            send(test_pid, {:watched_reload, scope})
+
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"loaded" => [], "unloaded" => [], "ui" => %{"sha" => "12345678abcd"}}
+             })}
+        end
+      end
+
+      dev_task =
+        Task.async(fn ->
+          Dev.run(["--dir", proj_dir, "--data-dir", data_dir, "--no-desktop"],
+            http_post: http_post,
+            poll_ms: 40,
+            debounce_ms: 20,
+            write: fn _ -> :ok end,
+            write_err: fn _ -> :ok end
+          )
+        end)
+
+      # Give watcher a moment to take its initial snapshot, then edit UI and Elixir files.
+      Process.sleep(80)
+      ui_file = Path.join(proj_dir, "clients/desktop/index.tsx")
+      File.write!(ui_file, File.read!(ui_file) <> "\n// edited ui\n")
+      assert_receive {:watched_reload, "ui"}, 2_000
+
+      ex_file = Path.join(proj_dir, "lib/watch_app.ex")
+      File.write!(ex_file, File.read!(ex_file) <> "\n# edited server\n")
+      assert_receive {:watched_reload, "server"}, 2_000
+
+      send(dev_task.pid, {:dev_signal, :sigint})
+      assert 0 == Task.await(dev_task, 2_000)
     end
   end
 

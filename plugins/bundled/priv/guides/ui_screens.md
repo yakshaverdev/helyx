@@ -44,13 +44,10 @@ export const product: Product = {
 };
 ```
 
-Run against the Helyx desktop shell checkout:
+Run locally with zero Node.js setup via `helyx dev` inside your product directory (it boots the server, opens the prebuilt Helyx Desktop app, and hot-reloads `clients/desktop/` automatically on save):
 
 ```bash
-cd /path/to/helyx/clients/desktop
-HELYX_DATA_DIR=~/.helyx/products/<app> \
-  HELYX_ENTRY=/path/to/<app>/clients/desktop/main.tsx \
-  npm run tauri dev
+helyx dev
 ```
 
 ## 2. Mobile screen (`clients/mobile/PeopleScreen.tsx` + `index.ts`)

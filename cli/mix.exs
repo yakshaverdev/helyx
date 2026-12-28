@@ -35,13 +35,14 @@ defmodule HelyxCLI.MixProject do
   end
 
   defp escript do
-    [main_module: HelyxCLI.CLI, name: :helyx]
+    [main_module: HelyxCLI.CLI, name: :helyx, emu_args: "+Bd"]
   end
 
   defp releases do
     [
       helyx: [
         steps: [:assemble, &Burrito.wrap/1],
+        rel_templates_path: "rel",
         quiet: true,
         burrito: [
           targets: [

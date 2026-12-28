@@ -1,3 +1,2 @@
-## Force UTF-8 native filename encoding even when invoked under minimal/C locales
-## (such as MCP clients launched without LANG/LC_ALL).
-+fnu
+## Disable the interactive BREAK menu on Ctrl-C so `helyx dev` handles SIGINT cleanly.
++Bd
