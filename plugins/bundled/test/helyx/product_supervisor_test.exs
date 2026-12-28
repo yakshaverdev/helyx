@@ -1724,6 +1724,128 @@ defmodule Helyx.ProductSupervisorTest do
 
       refute Map.has_key?(safe_ui, "js")
 
+      # Directory symlink escape in clients/desktop is rejected by UiBuilder.find_entry/1.
+      outside = Path.join(dir, "outside_escape")
+      File.mkdir_p!(outside)
+
+      File.write!(
+        Path.join(outside, "index.tsx"),
+        "export const product = { id: 'x', name: 'X' };\n"
+      )
+
+      symlink_proj = Path.join(dir, "symlink_proj")
+      File.mkdir_p!(Path.join(symlink_proj, "clients"))
+      File.ln_s!(outside, Path.join(symlink_proj, "clients/desktop"))
+      assert :none == Helyx.ProductSupervisor.UiBuilder.find_entry(symlink_proj)
+
+      # Server-only reload preserves initial ui_boot_worker; failed :all reload restarts it and cleans stage dirs.
+      slow_esbuild = Path.join(dir, "slow-esbuild")
+
+      File.write!(slow_esbuild, """
+      #!/bin/sh
+      sleep 0.15
+      entry="$1"
+      outfile=""
+      for arg in "$@"; do
+        case "$arg" in --outfile=*) outfile="${arg#--outfile=}" ;; esac
+      done
+      cat "$entry" > "$outfile"
+      """)
+
+      File.chmod!(slow_esbuild, 0o755)
+      File.write!(entry, "export const product = { id: 'boot', name: 'Booted', screens: [] };\n")
+
+      fail_mix = Path.join(dir, "fail_mix_ui")
+      File.write!(fail_mix, "#!/bin/sh\nexit 1\n")
+      File.chmod!(fail_mix, 0o755)
+      File.write!(Path.join(dir, "mix.exs"), "defmodule FakeMix do end\n")
+
+      boot_build_dir = Path.join(dir, "_boot_ui_build")
+      boot_sup = :"ui_boot_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: boot_sup,
+         core: core,
+         project_dir: dir,
+         build_dir: boot_build_dir,
+         app: :demo_ui_boot,
+         compiler: fail_mix,
+         esbuild: slow_esbuild,
+         install_esbuild: false},
+        id: :ui_boot_sup
+      )
+
+      # Trigger failing server-only reload while initial ui_boot_worker is running -> UI still finishes.
+      assert {:error, {:compile_failed, 1, _}} =
+               ProductSupervisor.reload(boot_sup, scope: :server)
+
+      assert :ready ==
+               Enum.reduce_while(1..40, nil, fn _, _ ->
+                 case ProductSupervisor.status(boot_sup).ui.status do
+                   :ready ->
+                     {:halt, :ready}
+
+                   other ->
+                     Process.sleep(25)
+                     {:cont, other}
+                 end
+               end)
+
+      assert [] == Path.wildcard(Path.join(boot_build_dir, "ui_stage_*"))
+
+      # Offline :all reload with esbuild: nil still compiles Elixir and records :esbuild_unavailable diagnostic.
+      ok_mix = Path.join(dir, "ok_mix_ui")
+
+      File.write!(
+        ok_mix,
+        "#!/bin/sh\nmkdir -p \"$MIX_BUILD_PATH/lib/demo_ui_offline/ebin\"\nexit 0\n"
+      )
+
+      File.chmod!(ok_mix, 0o755)
+      offline_sup = :"ui_offline_sup_#{uid}"
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: offline_sup,
+         core: core,
+         project_dir: dir,
+         app: :demo_ui_offline,
+         compiler: ok_mix,
+         esbuild: nil,
+         install_esbuild: false},
+        id: :ui_offline_sup
+      )
+
+      assert {:ok, %{ui: %{status: :error, error: offline_ui_err}}} =
+               ProductSupervisor.reload(offline_sup, scope: :all)
+
+      assert offline_ui_err =~ "esbuild"
+
+      # "reload_scoped" control dispatch and real Helyx.Changes.Extension contract (exact Desktop params).
+      assert {:error, :bad_params, _} =
+               Helyx.ProductControl.dispatch(core, %{
+                 "action" => "reload_scoped",
+                 "scope" => "bogus"
+               })
+
+      assert {:ok, %{"boot" => ch_boot, "revs" => ch_revs, "changed" => true}} =
+               Helyx.Changes.Extension.run("changes.wait", %{}, %{core: core}, [])
+
+      %{"after" => {:optional, cast_cursor}, "wait_ms" => {:optional, cast_wait}} =
+        Helyx.Changes.Extension.ops([])["changes.wait"].params
+
+      assert {:ok, parsed_cursor} = cast_cursor.(%{"boot" => ch_boot, "revs" => ch_revs})
+      assert {:ok, 5} = cast_wait.(5)
+
+      assert {:ok, %{"boot" => ^ch_boot, "revs" => ^ch_revs, "changed" => false}} =
+               Helyx.Changes.Extension.run(
+                 "changes.wait",
+                 %{"after" => parsed_cursor, "wait_ms" => 5},
+                 %{core: core},
+                 []
+               )
+
       # If real esbuild is installed in clients/desktop/node_modules, verify real CJS + externalization.
       real_esbuild = Path.expand("../../../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
 

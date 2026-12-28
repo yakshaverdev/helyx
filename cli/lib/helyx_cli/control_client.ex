@@ -327,9 +327,14 @@ defmodule HelyxCLI.ControlClient do
   defp timeout_for(action, opts) do
     default =
       cond do
-        action in ["reload", "enter_safe_mode", "restart_full"] -> @reload_timeout_ms
-        action == "invoke" -> 305_000
-        true -> @default_timeout_ms
+        action in ["reload", "reload_scoped", "enter_safe_mode", "restart_full"] ->
+          @reload_timeout_ms
+
+        action == "invoke" ->
+          305_000
+
+        true ->
+          @default_timeout_ms
       end
 
     Keyword.get(opts, :timeout_ms, default)

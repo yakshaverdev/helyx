@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
 // Runtime Desktop product UI loader, host React bridge, SPKI-pin remote trust,
-// and hot-swap error-boundary resets.
+// exact `changes.wait` contract, disconnect/crash handling, and SafeMode recovery.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { Bridge } from "../lib/bridge";
+import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 import {
   MAX_BUNDLE_FAILURES,
@@ -16,13 +17,29 @@ import {
   isBundleBlocked,
   isServerUiTrusted,
   recordBundleAttempt,
+  releaseBundleAttempt,
   revokeServerUiTrust,
   trustServerUi,
 } from "../lib/productLoader";
 import type { DesktopState } from "../lib/types";
 import { state } from "./fixtures";
 
-function sampleBundle(label: string, opts: { crash?: boolean } = {}): string {
+function sampleBundle(label: string, opts: { crash?: boolean; outerCrash?: boolean } = {}): string {
+  if (opts.outerCrash) {
+    return `
+      const React = require("react");
+      const jsxRuntime = require("react/jsx-runtime");
+      function Home() { return jsxRuntime.jsx("div", { children: ${JSON.stringify(label)} }); }
+      exports.product = {
+        id: "demo",
+        name: ${JSON.stringify(label)},
+        workspace: "canvas",
+        screens: [{ id: "home", title: "Home", component: Home }],
+        get commands() { throw new Error("outer shell boom"); },
+      };
+    `;
+  }
+
   const body = opts.crash
     ? `throw new Error("screen boom");`
     : `const [count, setCount] = React.useState(1);
@@ -46,9 +63,42 @@ function sampleBundle(label: string, opts: { crash?: boolean } = {}): string {
   `;
 }
 
+/** Validates the exact server `Helyx.Changes.Extension` wire contract. */
+function assertValidChangesWaitParams(params: Record<string, unknown> | undefined): void {
+  const p = params ?? {};
+  for (const key of Object.keys(p)) {
+    if (key !== "after" && key !== "wait_ms") {
+      throw new InvokeError("bad_params", `unexpected changes.wait param: ${key}`);
+    }
+  }
+  if ("wait_ms" in p) {
+    const ms = p.wait_ms;
+    if (typeof ms !== "number" || !Number.isInteger(ms) || ms < 1 || ms > 50_000) {
+      throw new InvokeError("bad_params", `invalid wait_ms: ${String(ms)}`);
+    }
+  }
+  if ("after" in p) {
+    const after = p.after as Record<string, unknown>;
+    if (!after || typeof after !== "object" || typeof after.boot !== "string" || typeof after.revs !== "object") {
+      throw new InvokeError("bad_params", "invalid after cursor");
+    }
+  }
+}
+
+async function flush(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i++) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
 describe("Runtime Desktop product UI loader", () => {
   let host: HTMLDivElement;
   let root: Root;
+  let restoreBlobShim: (() => void) | null = null;
+  let createdBlobUrls: string[] = [];
+  let revokedBlobUrls: string[] = [];
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -57,6 +107,56 @@ describe("Runtime Desktop product UI loader", () => {
       hdom.settings.suppressInsecureJavaScriptEnvironmentWarning = true;
       hdom.settings.enableJavaScriptEvaluation = true;
     }
+
+    // Happy DOM does not support fetching `blob:` URLs in `<script src>`.
+    // Bridge `blob:` script execution in tests while keeping production 100% pure
+    // external `<script src="blob:...">` (required for packaged Tauri CSP).
+    const blobs = new Map<string, Blob>();
+    createdBlobUrls = [];
+    revokedBlobUrls = [];
+    let seq = 0;
+    const origCreate = URL.createObjectURL.bind(URL);
+    const origRevoke = URL.revokeObjectURL.bind(URL);
+    const origAppend = document.head.appendChild.bind(document.head);
+
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
+      if (obj instanceof Blob) {
+        const url = `blob:test-origin/${++seq}`;
+        blobs.set(url, obj);
+        createdBlobUrls.push(url);
+        return url;
+      }
+      return origCreate(obj);
+    });
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation((url) => {
+      revokedBlobUrls.push(url);
+      blobs.delete(url);
+      origRevoke(url);
+    });
+    const appendSpy = vi.spyOn(document.head, "appendChild").mockImplementation(<T extends Node>(node: T): T => {
+      if (node instanceof HTMLScriptElement && node.src.startsWith("blob:test-origin/")) {
+        const blob = blobs.get(node.src);
+        if (!blob) {
+          queueMicrotask(() => node.onerror?.(new Event("error")));
+          return node;
+        }
+        void blob.text().then((code) => {
+          const exec = document.createElement("script");
+          exec.textContent = code;
+          origAppend(exec);
+          exec.remove();
+          node.onload?.(new Event("load"));
+        });
+        return node;
+      }
+      return origAppend(node);
+    });
+    restoreBlobShim = () => {
+      appendSpy.mockRestore();
+      revokeSpy.mockRestore();
+      createSpy.mockRestore();
+    };
+
     localStorage.clear();
     applyProductCss(null);
     document.body.append((host = document.createElement("div")));
@@ -68,22 +168,26 @@ describe("Runtime Desktop product UI loader", () => {
     host.remove();
     applyProductCss(null);
     localStorage.clear();
+    restoreBlobShim?.();
+    restoreBlobShim = null;
     const hdom = (window as unknown as { happyDOM?: { settings: Record<string, unknown> } }).happyDOM;
     if (hdom) hdom.settings.enableJavaScriptEvaluation = false;
   });
 
-  it("evaluates CJS bundles with shared React, validates exports, enforces host module table, and manages CSS", () => {
-    const product = evaluateProductBundle(sampleBundle("Fieldnotes"), "sha123");
+  it("evaluates CJS bundles via blob script with shared React, validates exports, enforces host table, and manages CSS", async () => {
+    const product = await evaluateProductBundle(sampleBundle("Fieldnotes"), "sha123");
     expect(product.id).toBe("demo");
     expect(product.screens).toHaveLength(1);
+    expect(createdBlobUrls.length).toBeGreaterThanOrEqual(1);
+    expect(revokedBlobUrls).toEqual(createdBlobUrls);
 
-    expect(() =>
+    await expect(
       evaluateProductBundle('const x = require("evil-pkg"); exports.product = { id: "a", name: "A" };', "sha_bad"),
-    ).toThrow(/does not provide module "evil-pkg"/);
+    ).rejects.toThrow(/does not provide module "evil-pkg"/);
 
-    expect(() => evaluateProductBundle('exports.product = { id: "", name: "A" };', "sha_empty")).toThrow(
-      /non-empty string `id`/,
-    );
+    await expect(
+      evaluateProductBundle('exports.product = { id: "", name: "A" };', "sha_empty"),
+    ).rejects.toThrow(/non-empty string `id`/);
 
     applyProductCss(".demo { color: red; }");
     expect(document.head.querySelector("style[data-helyx-product-css]")?.textContent).toContain("color: red");
@@ -91,7 +195,7 @@ describe("Runtime Desktop product UI loader", () => {
     expect(document.head.querySelector("style[data-helyx-product-css]")).toBeNull();
   });
 
-  it("binds remote UI trust to server name + SPKI pin and blocks poison bundle hashes after repeated failures", () => {
+  it("binds remote UI trust to SPKI pin and distinguishes clean disconnects from repeated crashes", () => {
     const local = { kind: "local" as const };
     const vpsA = { kind: "paired" as const, name: "vps", address: "10.0.0.1:4443", pin: "pin-aaa" };
     const vpsRotated = { kind: "paired" as const, name: "vps", address: "10.0.0.1:4443", pin: "pin-bbb" };
@@ -107,6 +211,14 @@ describe("Runtime Desktop product UI loader", () => {
     revokeServerUiTrust(localStorage, vpsA);
     expect(isServerUiTrusted(localStorage, vpsA)).toBe(false);
 
+    // Clean attempt release does not accumulate crashes.
+    recordBundleAttempt(localStorage, "local:/d", "goodsha");
+    releaseBundleAttempt(localStorage, "local:/d", "goodsha");
+    recordBundleAttempt(localStorage, "local:/d", "goodsha");
+    releaseBundleAttempt(localStorage, "local:/d", "goodsha");
+    expect(isBundleBlocked(localStorage, "local:/d", "goodsha")).toBe(false);
+
+    // Unreleased failures block after MAX_BUNDLE_FAILURES until cleared.
     for (let i = 0; i < MAX_BUNDLE_FAILURES; i++) {
       expect(isBundleBlocked(localStorage, "local:/d", "badsha")).toBe(false);
       recordBundleAttempt(localStorage, "local:/d", "badsha");
@@ -116,9 +228,10 @@ describe("Runtime Desktop product UI loader", () => {
     expect(isBundleBlocked(localStorage, "local:/d", "badsha")).toBe(false);
   });
 
-  it("hot-swaps local UI on changes.wait and resets a crashed screen Guard when a fixed sha arrives", async () => {
+  it("hot-swaps local UI using the real changes.wait contract, resets crashed Guards, and retries transient fetch errors", async () => {
     let waitResolver: ((val: Record<string, unknown>) => void) | null = null;
     let rev = 1;
+    let failNextUiFetch = false;
     let currentUi: Record<string, unknown> = {
       mode: "full",
       status: "ready",
@@ -131,15 +244,24 @@ describe("Runtime Desktop product UI loader", () => {
 
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const snap = state({ data_dir: "/tmp/demo" });
+      const snap = state({ data_dir: "/tmp/demo", server_epoch: 1 });
       const bridge: Bridge = {
         ...createMockBridge(),
         getSnapshot: vi.fn(async () => snap),
         onState: vi.fn(async () => () => {}),
         invoke: vi.fn(async (op: string, params?: Record<string, unknown>) => {
-          if (op === "product.ui") return currentUi;
+          if (op === "product.ui") {
+            if (failNextUiFetch) {
+              failNextUiFetch = false;
+              throw new InvokeError("timeout", "slow link");
+            }
+            return currentUi;
+          }
           if (op === "changes.wait") {
-            if (params?.timeout_ms === 0) return { boot: "b1", revs: { "helyx.product": rev }, changed: [] };
+            assertValidChangesWaitParams(params);
+            if (!params || !("after" in params)) {
+              return { boot: "b1", revs: { "helyx.product": rev }, changed: false };
+            }
             return new Promise<Record<string, unknown>>((resolve) => {
               waitResolver = resolve;
             });
@@ -151,15 +273,11 @@ describe("Runtime Desktop product UI loader", () => {
       await act(async () => {
         root.render(<App bridge={bridge} />);
       });
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await flush();
 
-      // Broken screen tripped its Guard (not a blank screen crash).
       expect(host.textContent).toContain("Home stopped working");
 
-      // Push fixed bundle and wake changes.wait -> Guard resets and renders working React hooks.
+      // Push fixed bundle; first product.ui fetch times out transiently, then retry succeeds.
       currentUi = {
         mode: "full",
         status: "ready",
@@ -170,13 +288,27 @@ describe("Runtime Desktop product UI loader", () => {
         error: null,
       };
       rev = 2;
-      await act(async () => {
-        waitResolver?.({ boot: "b1", revs: { "helyx.product": rev }, changed: ["helyx.product"] });
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      failNextUiFetch = true;
+
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          waitResolver?.({ boot: "b1", revs: { "helyx.product": rev }, changed: true });
+        });
+        await flush();
+        // Still waiting for retry after transient timeout.
+        expect(host.textContent).not.toContain("FixedApp:1");
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
+        });
+        await flush();
+      } finally {
+        vi.useRealTimers();
+      }
 
       expect(host.textContent).toContain("FixedApp:1");
+      expect(document.head.querySelector("style[data-helyx-product-css]")?.textContent).toContain("font-weight: 600");
       const incBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "inc");
       expect(incBtn).toBeTruthy();
       await act(async () => {
@@ -188,26 +320,38 @@ describe("Runtime Desktop product UI loader", () => {
     }
   });
 
-  it("gates paired remote server UI behind explicit one-time trust bound to the SPKI pin", async () => {
+  it("blocks remote UI until HostInfo matches tunnel remote and gates remote code behind SPKI trust", async () => {
     const executed = vi.fn();
     (globalThis as Record<string, unknown>).__test_remote_ran = executed;
 
-    const remoteSnap: DesktopState = state({
-      active_server: { kind: "paired", name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" },
+    // Simulate race: remote tunnel connected BEFORE HostInfo switched away from `local`.
+    let currentSnap: DesktopState = state({
+      server: { kind: "connected", remote: "10.0.0.9:4443" },
+      server_epoch: 2,
+      active_server: { kind: "local" },
       paired_servers: [{ name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" }],
     });
+    const listeners = new Set<(s: DesktopState) => void>();
+    const emit = (next: DesktopState) => {
+      currentSnap = next;
+      for (const l of listeners) l(next);
+    };
 
     const remoteJs = `globalThis.__test_remote_ran();\n${sampleBundle("VpsApp")}`;
     const bridge: Bridge = {
       ...createMockBridge(),
-      getSnapshot: vi.fn(async () => remoteSnap),
-      onState: vi.fn(async () => () => {}),
+      getSnapshot: vi.fn(async () => currentSnap),
+      onState: vi.fn(async (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      }),
       invoke: vi.fn(async (op: string, params?: Record<string, unknown>) => {
         if (op === "product.ui") {
           return { mode: "full", status: "ready", sha: "sha_vps", unchanged: false, js: remoteJs, css: "", error: null };
         }
         if (op === "changes.wait") {
-          if (params?.timeout_ms === 0) return { boot: "b1", revs: { "helyx.product": 1 }, changed: [] };
+          assertValidChangesWaitParams(params);
+          if (!params || !("after" in params)) return { boot: "b1", revs: { "helyx.product": 1 }, changed: false };
           return new Promise<Record<string, unknown>>(() => {});
         }
         return {};
@@ -218,29 +362,175 @@ describe("Runtime Desktop product UI loader", () => {
       await act(async () => {
         root.render(<App bridge={bridge} />);
       });
-      await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await flush();
 
-      // Untrusted remote JS MUST NOT have executed; trust prompt banner must be shown.
+      // MUST NOT have auto-trusted or evaluated remote JS during HostInfo lag.
+      expect(executed).not.toHaveBeenCalled();
+      expect(host.textContent).not.toContain("VpsApp:1");
+
+      // Now HostInfo catches up with the matching paired server + SPKI pin.
+      await act(async () => {
+        emit(
+          state({
+            server: { kind: "connected", remote: "10.0.0.9:4443" },
+            server_epoch: 2,
+            active_server: { kind: "paired", name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" },
+            paired_servers: [{ name: "vps", address: "10.0.0.9:4443", pin: "pin-vps-1" }],
+          }),
+        );
+      });
+      await flush();
+
       expect(executed).not.toHaveBeenCalled();
       expect(host.textContent).toContain("Trust custom UI");
-      expect(host.textContent).not.toContain("VpsApp:1");
 
       const trustBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Trust custom UI");
       expect(trustBtn).toBeTruthy();
       await act(async () => {
         trustBtn!.click();
-        await Promise.resolve();
-        await Promise.resolve();
       });
+      await flush();
 
       expect(executed).toHaveBeenCalledTimes(1);
       expect(host.textContent).toContain("VpsApp:1");
-      expect(isServerUiTrusted(localStorage, remoteSnap.active_server)).toBe(true);
+      expect(isServerUiTrusted(localStorage, currentSnap.active_server)).toBe(true);
     } finally {
       delete (globalThis as Record<string, unknown>).__test_remote_ran;
+    }
+  });
+
+  it("does not block healthy bundles after quick reconnects, holds SafeMode on outer crash, and resumes server safe mode", async () => {
+    let currentSnap: DesktopState = state({ data_dir: "/tmp/demo", server_epoch: 1 });
+    const listeners = new Set<(s: DesktopState) => void>();
+    const emit = (next: DesktopState) => {
+      currentSnap = next;
+      for (const l of listeners) l(next);
+    };
+
+    let waitResolver: ((val: Record<string, unknown>) => void) | null = null;
+    let currentUi: Record<string, unknown> = {
+      mode: "full",
+      status: "ready",
+      sha: "sha_good",
+      unchanged: false,
+      js: sampleBundle("GoodApp"),
+      css: "",
+      error: null,
+    };
+
+    const restartFullCalled = vi.fn(async () => ({ mode: "full" }));
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      const bridge: Bridge = {
+        ...createMockBridge(),
+        getSnapshot: vi.fn(async () => currentSnap),
+        onState: vi.fn(async (cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        }),
+        invoke: vi.fn(async (op: string, params?: Record<string, unknown>) => {
+          if (op === "product.ui") return currentUi;
+          if (op === "product.restart_full") {
+            currentUi = {
+              mode: "full",
+              status: "ready",
+              sha: "sha_recovered",
+              unchanged: false,
+              js: sampleBundle("RecoveredApp"),
+              css: "",
+              error: null,
+            };
+            return restartFullCalled();
+          }
+          if (op === "changes.wait") {
+            assertValidChangesWaitParams(params);
+            if (!params || !("after" in params)) return { boot: "b1", revs: { "helyx.product": 1 }, changed: false };
+            return new Promise<Record<string, unknown>>((resolve) => {
+              waitResolver = resolve;
+            });
+          }
+          return {};
+        }) as Bridge["invoke"],
+      };
+
+      await act(async () => {
+        root.render(<App bridge={bridge} />);
+      });
+      await flush();
+      expect(host.textContent).toContain("GoodApp:1");
+
+      // Disconnect and reconnect twice quickly (< 5s): healthy bundle must NOT be blocked.
+      for (const epoch of [2, 3]) {
+        await act(async () => {
+          emit(state({ data_dir: "/tmp/demo", server: { kind: "reconnecting" }, server_epoch: epoch }));
+        });
+        await flush();
+        await act(async () => {
+          emit(state({ data_dir: "/tmp/demo", server: { kind: "connected", remote: null }, server_epoch: epoch }));
+        });
+        await flush();
+        expect(host.textContent).toContain("GoodApp:1");
+      }
+
+      // Outer SafeMode crash holds in bare safe mode (no infinite reload loop) and recovers on new fixed sha.
+      currentUi = {
+        mode: "full",
+        status: "ready",
+        sha: "sha_outer_crash",
+        unchanged: false,
+        js: sampleBundle("OuterBoom", { outerCrash: true }),
+        css: "",
+        error: null,
+      };
+      await act(async () => {
+        waitResolver?.({ boot: "b1", revs: { "helyx.product": 2 }, changed: true });
+      });
+      await flush();
+      expect(host.textContent).toContain("is resting. Your data is safe.");
+
+      // Push fixed sha while still in SafeMode -> automatically recovers without user click.
+      currentUi = {
+        mode: "full",
+        status: "ready",
+        sha: "sha_after_outer",
+        unchanged: false,
+        js: sampleBundle("AutoRecovered"),
+        css: "",
+        error: null,
+      };
+      await act(async () => {
+        waitResolver?.({ boot: "b1", revs: { "helyx.product": 3 }, changed: true });
+      });
+      await flush();
+      expect(host.textContent).toContain("AutoRecovered:1");
+
+      // Server enters safe mode -> error reason shown, Resume full app invokes product.restart_full.
+      currentUi = {
+        mode: "safe",
+        status: "safe",
+        sha: null,
+        unchanged: false,
+        js: null,
+        css: null,
+        error: "child crashed: worker_boom",
+      };
+      await act(async () => {
+        waitResolver?.({ boot: "b1", revs: { "helyx.product": 4 }, changed: true });
+      });
+      await flush();
+      expect(host.textContent).toContain("child crashed: worker_boom");
+
+      const resumeBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Resume full app");
+      expect(resumeBtn).toBeTruthy();
+      await act(async () => {
+        resumeBtn!.click();
+      });
+      await flush();
+      expect(restartFullCalled).toHaveBeenCalledTimes(1);
+      expect(host.textContent).toContain("RecoveredApp:1");
+    } finally {
+      errSpy.mockRestore();
     }
   });
 });

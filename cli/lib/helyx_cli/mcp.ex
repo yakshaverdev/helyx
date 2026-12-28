@@ -326,8 +326,8 @@ defmodule HelyxCLI.MCP do
 
   defp run_action("reload", params, opts) do
     with :ok <- check_allowed_keys(params, ["scope" | @target_allowed_keys]),
-         {:ok, reload_params} <- extract_reload_params(params) do
-      with_target_opts(opts, params, &call_control("reload", reload_params, &1))
+         {:ok, action, reload_params} <- extract_reload_request(params) do
+      with_target_opts(opts, params, &call_control(action, reload_params, &1))
     else
       {:error, msg} -> tool_error(msg)
     end
@@ -370,13 +370,16 @@ defmodule HelyxCLI.MCP do
     end
   end
 
-  defp extract_reload_params(params) do
+  defp extract_reload_request(params) do
     case Map.fetch(params, "scope") do
       :error ->
-        {:ok, %{}}
+        {:ok, "reload", %{}}
 
-      {:ok, scope} when scope in ["all", "server", "ui"] ->
-        {:ok, %{"scope" => scope}}
+      {:ok, "all"} ->
+        {:ok, "reload", %{}}
+
+      {:ok, scope} when scope in ["server", "ui"] ->
+        {:ok, "reload_scoped", %{"scope" => scope}}
 
       {:ok, other} ->
         {:error, "invalid \"scope\" #{inspect(other)}; expected one of: all, server, ui"}

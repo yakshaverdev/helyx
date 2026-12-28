@@ -75,6 +75,8 @@ interface ShellProps {
   uiBanner?: ShellUiBanner | null;
   /** True when booted into Safe Mode (product layer paused, repair chat kept, data safe). */
   safeMode?: boolean;
+  /** Optional diagnostic reason shown in the Safe Mode banner (e.g. server last_error). */
+  safeModeReason?: string | null;
   /** Optional Settings page to open immediately (e.g. `"recovery"` after native Restore). */
   initialSettings?: string | null;
   onEnterSafeMode?: () => void;
@@ -88,6 +90,7 @@ export function Shell({
   bundleKey = null,
   uiBanner = null,
   safeMode = false,
+  safeModeReason = null,
   initialSettings = null,
   onEnterSafeMode,
   onLeaveSafeMode,
@@ -184,6 +187,7 @@ export function Shell({
       menu={menu}
       onState={(state) => setSnapshot({ state, at: Date.now() })}
       safeMode={safeMode}
+      safeModeReason={safeModeReason}
       initialSettings={initialSettings}
       onEnterSafeMode={onEnterSafeMode}
       onLeaveSafeMode={onLeaveSafeMode}
@@ -211,6 +215,7 @@ export function Frame({
   menu,
   onState,
   safeMode = false,
+  safeModeReason = null,
   initialSettings = null,
   onEnterSafeMode,
   onLeaveSafeMode,
@@ -512,8 +517,13 @@ export function Frame({
   );
 
   const footOf = useCallback(
-    (turn: TurnView) => inspector.feet.map(({ id, foot }) => <Guard key={id} silent><TurnFootPart foot={foot} turn={turn} /></Guard>),
-    [inspector.feet],
+    (turn: TurnView) =>
+      inspector.feet.map(({ id, foot }) => (
+        <Guard key={`${bundleKey ?? "static"}:${id}`} silent>
+          <TurnFootPart foot={foot} turn={turn} />
+        </Guard>
+      )),
+    [inspector.feet, bundleKey],
   );
 
   const threadStage = view ? (
@@ -581,7 +591,10 @@ export function Frame({
       />
       {safeMode && (
         <div className="safe-bar" role="status">
-          <span>{appName} is resting. Your data is safe.</span>
+          <span>
+            {appName} is resting. Your data is safe.
+            {safeModeReason ? ` (${safeModeReason})` : ""}
+          </span>
           <div className="safe-bar-acts">
             <button type="button" className="btn quiet" onClick={openRecovery}>
               Recovery
@@ -668,11 +681,11 @@ export function Frame({
             {selected ? threadStage : <><div className="transcript" /><div className="dock"><div className="col">{composerEl(false)}</div></div></>}
           </aside>
         )}
-        {showPane && <InspectorPane contribution={inspector.pane!.contribution} arg={inspector.pane!.arg} summary={inspector.pane!.summary} api={api} onClose={inspector.close} />}
+        {showPane && <InspectorPane contribution={inspector.pane!.contribution} arg={inspector.pane!.arg} summary={inspector.pane!.summary} api={api} bundleKey={bundleKey} onClose={inspector.close} />}
         {showRail && <InspectorRail rows={inspector.rows} server={server} context={context} onOpen={(id) => openInspector(id)} onUsage={() => setSettings("usage")} />}
       </div>
       {products.map((p) => (p.useSync ? <Guard key={`${bundleKey ?? "static"}:${p.id}`} silent><ProductSync useSync={p.useSync} bridge={bridge} state={state} notify={notifyProduct} /></Guard> : null))}
-      {isThreads && thread && connected && <InspectorProbes contributions={registry.inspector} api={api} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
+      {isThreads && thread && connected && <InspectorProbes contributions={registry.inspector} api={api} bundleKey={bundleKey} onSummary={inspector.onSummary} onTurnFoot={inspector.onTurnFoot} />}
       {settings && (
         <Settings
           name={appName}

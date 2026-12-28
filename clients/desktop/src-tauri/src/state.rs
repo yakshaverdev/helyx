@@ -31,17 +31,21 @@ pub struct HostInfo {
 
 /// Parses an optional data directory from process argv:
 /// - `--data-dir <dir>` or `--data-dir=<dir>`
-/// - or a first positional argument not starting with `-` (ignoring macOS `-psn_*` flags).
+/// - or a first positional argument not starting with `-` (ignoring macOS
+///   `-psn_*` / `-AppleLanguages "(de)"` flags).
 pub fn parse_data_dir_arg<I>(args: I) -> Result<Option<OsString>, String>
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut iter = args.into_iter().skip(1);
     let mut positional: Option<OsString> = None;
+    let mut is_first = true;
 
     while let Some(arg) = iter.next() {
-        let lossy = arg.to_string_lossy();
-        if lossy == "--data-dir" {
+        let was_first = is_first;
+        is_first = false;
+
+        if arg == "--data-dir" {
             let Some(val) = iter.next() else {
                 return Err("missing value for --data-dir".to_owned());
             };
@@ -50,18 +54,44 @@ where
             }
             return Ok(Some(val));
         }
-        if let Some(rest) = lossy.strip_prefix("--data-dir=") {
+        if let Some(rest) = strip_data_dir_prefix(&arg) {
             if rest.is_empty() {
                 return Err("--data-dir must not be empty".to_owned());
             }
-            return Ok(Some(OsString::from(rest)));
+            return Ok(Some(rest));
         }
-        if positional.is_none() && !lossy.starts_with('-') {
+        if was_first && !starts_with_dash(&arg) {
             positional = Some(arg);
         }
     }
 
     Ok(positional)
+}
+
+#[cfg(unix)]
+fn strip_data_dir_prefix(arg: &OsString) -> Option<OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    arg.as_bytes()
+        .strip_prefix(b"--data-dir=")
+        .map(|rest| OsString::from_vec(rest.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn strip_data_dir_prefix(arg: &OsString) -> Option<OsString> {
+    arg.to_str()
+        .and_then(|s| s.strip_prefix("--data-dir="))
+        .map(OsString::from)
+}
+
+#[cfg(unix)]
+fn starts_with_dash(arg: &OsString) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    arg.as_bytes().starts_with(b"-")
+}
+
+#[cfg(not(unix))]
+fn starts_with_dash(arg: &OsString) -> bool {
+    arg.to_string_lossy().starts_with('-')
 }
 
 /// The data folder of the server: the first argument (as a CLI launcher gives
@@ -162,12 +192,30 @@ pub fn read_local_server(dir: &Path) -> Result<Server, String> {
 
 fn parse_server(text: &str) -> Option<Server> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let address = value.get("address")?.as_str()?.parse().ok()?;
+    let raw_addr: std::net::IpAddr = value.get("address")?.as_str()?.parse().ok()?;
+    let address = normalize_loopback(raw_addr)?;
     let port = u16::try_from(value.get("port")?.as_u64()?)
         .ok()
         .filter(|port| *port != 0)?;
     let token = value.get("token")?.as_str()?;
     Some(Server::local(address, port, token))
+}
+
+/// Only local loopback (or wildcard bind normalized to loopback) is accepted for
+/// `server.json` so a local data directory can never silently point at a remote
+/// host and inherit local auto-trust.
+fn normalize_loopback(addr: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    match addr {
+        std::net::IpAddr::V4(v4) if v4.is_loopback() => Some(std::net::IpAddr::V4(v4)),
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        }
+        std::net::IpAddr::V6(v6) if v6.is_loopback() => Some(std::net::IpAddr::V6(v6)),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -682,6 +730,9 @@ mod tests {
         let oversized = " ".repeat(5_000);
         for text in [
             r#"{"address":"x","port":4000,"token":"t"}"#,
+            r#"{"address":"10.0.0.5","port":4000,"token":"t"}"#,
+            r#"{"address":"203.0.113.10","port":4000,"token":"t"}"#,
+            r#"{"address":"2001:db8::1","port":4000,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":0,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":70000,"token":"t"}"#,
             r#"{"address":"127.0.0.1","port":4000}"#,
@@ -693,6 +744,18 @@ mod tests {
                 read_local_server(&dir).unwrap_err(),
                 "the server file is not valid"
             );
+        }
+
+        // Wildcard local binds normalize to loopback.
+        for (raw, want) in [("0.0.0.0", "127.0.0.1"), ("::", "::1"), ("::1", "::1")] {
+            std::fs::write(
+                dir.join("server.json"),
+                format!(r#"{{"address":"{raw}","port":4000,"token":"t"}}"#),
+            )
+            .unwrap();
+            let srv = read_local_server(&dir).expect("loopback server");
+            let (addr, _, _) = srv.local_parts().expect("local parts");
+            assert_eq!(addr.to_string(), want, "{raw}");
         }
         #[cfg(unix)]
         {
@@ -898,6 +961,10 @@ mod tests {
         assert_eq!(parse(&["helyx-desktop"]), Ok(None));
         assert_eq!(parse(&["helyx-desktop", "-psn_0_12345"]), Ok(None));
         assert_eq!(
+            parse(&["helyx-desktop", "-AppleLanguages", "(de)"]),
+            Ok(None)
+        );
+        assert_eq!(
             parse(&["helyx-desktop", "/tmp/my-app"]),
             Ok(Some(OsString::from("/tmp/my-app")))
         );
@@ -916,5 +983,15 @@ mod tests {
         assert!(parse(&["helyx-desktop", "--data-dir"]).is_err());
         assert!(parse(&["helyx-desktop", "--data-dir="]).is_err());
         assert!(parse(&["helyx-desktop", "--data-dir", ""]).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = OsString::from_vec(b"--data-dir=/tmp/\xffdir".to_vec());
+            assert_eq!(
+                parse_data_dir_arg([OsString::from("helyx-desktop"), raw]),
+                Ok(Some(OsString::from_vec(b"/tmp/\xffdir".to_vec())))
+            );
+        }
     }
 }

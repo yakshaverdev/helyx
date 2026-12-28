@@ -191,6 +191,8 @@ export type ActiveServer = { kind: "local" } | ({ kind: "paired" } & PairedServe
 
 export interface DesktopState {
   server: ServerStatus;
+  /** Strictly monotonic tunnel epoch from the Rust transport, when available. */
+  server_epoch?: number;
   active_server: ActiveServer;
   paired_servers: PairedServer[];
   /** Local product data directory when running against a local server. */

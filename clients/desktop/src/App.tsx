@@ -1,8 +1,9 @@
 import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { bootParams } from "./lib/boot";
 import { createBridge, type Bridge } from "./lib/bridge";
+import { applyProductCss } from "./lib/productLoader";
 import { beginLaunch, enterSafeMode, leaveSafeMode } from "./lib/safeMode";
-import { useProductUi } from "./lib/useProductUi";
+import { useProductUi, type DynamicProductUiState } from "./lib/useProductUi";
 import type { Product } from "./shell/regions";
 import { Shell, type ShellUiBanner } from "./shell/Shell";
 
@@ -21,20 +22,42 @@ function defaultBridge(): Bridge {
 /**
  * Safe mode: a failure that the guards of the regions did not hold restarts
  * the frame as the bare shell, with no product. A second failure stops.
+ *
+ * Only resets automatically when a strictly new, non-null `resetKey` (fixed
+ * product UI bundle hash) differs from the hash that crashed, so a late crash
+ * can never clear `failures` and re-enter a crash loop.
  */
 class SafeMode extends Component<
-  { children: (safe: boolean) => ReactNode; safe: boolean; resetKey?: string | null },
-  { failures: number; tripped: boolean; lastResetKey: string | null }
+  {
+    children: (safe: boolean) => ReactNode;
+    safe: boolean;
+    resetKey?: string | null;
+    onCrash?: (resetKey: string | null) => void;
+  },
+  { failures: number; tripped: boolean; crashedKey: string | null; lastResetKey: string | null }
 > {
-  state = { failures: 0, tripped: false, lastResetKey: null as string | null };
+  state = {
+    failures: 0,
+    tripped: false,
+    crashedKey: null as string | null,
+    lastResetKey: null as string | null,
+  };
 
   static getDerivedStateFromProps(
     props: { resetKey?: string | null },
-    state: { failures: number; tripped: boolean; lastResetKey: string | null },
+    state: { failures: number; tripped: boolean; crashedKey: string | null; lastResetKey: string | null },
   ) {
     const nextKey = props.resetKey ?? null;
+    if (
+      nextKey !== null &&
+      nextKey !== state.lastResetKey &&
+      nextKey !== state.crashedKey &&
+      (state.failures > 0 || state.tripped)
+    ) {
+      return { failures: 0, tripped: false, crashedKey: null, lastResetKey: nextKey };
+    }
     if (nextKey !== state.lastResetKey) {
-      return { failures: 0, tripped: false, lastResetKey: nextKey };
+      return { lastResetKey: nextKey };
     }
     return null;
   }
@@ -45,7 +68,9 @@ class SafeMode extends Component<
 
   componentDidCatch(error: unknown) {
     console.error("The shell failed:", error);
-    this.setState((s) => ({ failures: s.failures + 1, tripped: false }));
+    const key = this.props.resetKey ?? null;
+    this.props.onCrash?.(key);
+    this.setState((s) => ({ failures: s.failures + 1, tripped: false, crashedKey: key }));
   }
 
   render() {
@@ -70,25 +95,30 @@ function DynamicShell({
   bridge,
   bare,
   staticProducts,
+  dynamic,
+  resumeError,
   initialSettings,
   onEnterSafeMode,
   onLeaveSafeMode,
-  onBundleSha,
 }: {
   bridge: Bridge;
   bare: boolean;
   staticProducts?: Product[];
+  dynamic: DynamicProductUiState;
+  resumeError: string | null;
   initialSettings: string | null;
   onEnterSafeMode: () => void;
   onLeaveSafeMode: () => void;
-  onBundleSha: (sha: string | null) => void;
 }) {
   const dynamicEnabled = !bare && staticProducts === undefined;
-  const dynamic = useProductUi(bridge, dynamicEnabled);
 
   useEffect(() => {
-    onBundleSha(dynamic.bundleSha);
-  }, [dynamic.bundleSha, onBundleSha]);
+    if (bare || dynamic.serverSafeMode || staticProducts !== undefined) {
+      applyProductCss(null);
+    } else {
+      applyProductCss(dynamic.bundleCss);
+    }
+  }, [bare, dynamic.serverSafeMode, dynamic.bundleCss, staticProducts]);
 
   const activeProducts = bare ? NO_PRODUCTS : staticProducts ?? dynamic.products;
   const uiBanner: ShellUiBanner | null = useMemo(() => {
@@ -101,6 +131,14 @@ function DynamicShell({
         onAction: dynamic.trustCurrentServer,
       };
     }
+    if (dynamic.blockedSha && dynamic.error) {
+      return {
+        kind: "error",
+        message: dynamic.error,
+        actionLabel: "Try again",
+        onAction: dynamic.retryBlockedBundle,
+      };
+    }
     if (dynamic.error && !dynamic.serverSafeMode) {
       return {
         kind: "error",
@@ -108,7 +146,18 @@ function DynamicShell({
       };
     }
     return null;
-  }, [bare, dynamicEnabled, dynamic.pendingTrust, dynamic.trustCurrentServer, dynamic.error, dynamic.serverSafeMode]);
+  }, [
+    bare,
+    dynamicEnabled,
+    dynamic.pendingTrust,
+    dynamic.trustCurrentServer,
+    dynamic.blockedSha,
+    dynamic.retryBlockedBundle,
+    dynamic.error,
+    dynamic.serverSafeMode,
+  ]);
+
+  const safeModeReason = resumeError ?? (dynamic.serverSafeMode ? dynamic.error : null);
 
   return (
     <Shell
@@ -118,6 +167,7 @@ function DynamicShell({
       bundleKey={dynamic.bundleSha}
       uiBanner={uiBanner}
       safeMode={bare || dynamic.serverSafeMode}
+      safeModeReason={safeModeReason}
       initialSettings={initialSettings}
       onEnterSafeMode={onEnterSafeMode}
       onLeaveSafeMode={onLeaveSafeMode}
@@ -142,7 +192,12 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
   const [safe, setSafe] = useState(initialSafe);
   const [openRecovery, setOpenRecovery] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [bundleSha, setBundleSha] = useState<string | null>(null);
+  const [resumeError, setResumeError] = useState<string | null>(null);
+
+  // Run dynamic UI subscription above `<SafeMode>` so an outer error boundary
+  // crash stays connected to `changes.wait` and can recover automatically when
+  // a fixed bundle hash arrives.
+  const dynamic = useProductUi(bridge, !safe && products === undefined);
 
   const onEnterSafeMode = useCallback((showRecovery = false) => {
     try {
@@ -150,6 +205,7 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     } catch {
       // Ignore storage errors.
     }
+    setResumeError(null);
     setSafe(true);
     setOpenRecovery(showRecovery);
     setAttempt((n) => n + 1);
@@ -161,10 +217,20 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     } catch {
       // Ignore storage errors.
     }
+    setResumeError(null);
     setSafe(false);
     setOpenRecovery(false);
     setAttempt((n) => n + 1);
-  }, []);
+    if (dynamic.serverSafeMode) {
+      void bridge
+        .invoke("product.restart_full", {})
+        .then(() => dynamic.refresh())
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setResumeError(`Could not resume server: ${msg}`);
+        });
+    }
+  }, [bridge, dynamic]);
 
   // Native "Helyx → Restore / Safe Mode…" lives on `App` so it works offline
   // even when `Shell` is unmounted after repeated crashes.
@@ -214,16 +280,22 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
   }, [safe, onEnterSafeMode]);
 
   return (
-    <SafeMode key={attempt} safe={safe} resetKey={bundleSha}>
+    <SafeMode
+      key={attempt}
+      safe={safe}
+      resetKey={dynamic.bundleSha}
+      onCrash={dynamic.markBundleCrashed}
+    >
       {(bare) => (
         <DynamicShell
           bridge={bridge}
           bare={bare}
           staticProducts={products}
+          dynamic={dynamic}
+          resumeError={resumeError}
           initialSettings={openRecovery ? "recovery" : null}
           onEnterSafeMode={() => onEnterSafeMode(true)}
           onLeaveSafeMode={onLeaveSafeMode}
-          onBundleSha={setBundleSha}
         />
       )}
     </SafeMode>

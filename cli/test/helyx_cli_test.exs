@@ -617,6 +617,8 @@ defmodule HelyxCLITest do
              })}
 
           %{"action" => "reload"} = req ->
+            refute Map.has_key?(req, "scope")
+
             {:ok, 200,
              JSON.encode!(%{
                "ok" => true,
@@ -624,7 +626,20 @@ defmodule HelyxCLITest do
                  "loaded" => [],
                  "unloaded" => [],
                  "plugins" => [],
-                 "scope" => Map.get(req, "scope", "all")
+                 "scope" => "all"
+               }
+             })}
+
+          %{"action" => "reload_scoped", "scope" => scope} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "loaded" => [],
+                 "unloaded" => [],
+                 "plugins" => [],
+                 "scope" => scope,
+                 "ui" => %{"status" => "ready", "sha" => "abcdef1234567890"}
                }
              })}
 
@@ -669,6 +684,11 @@ defmodule HelyxCLITest do
         run_cli(["reload", "--scope", "ui", "--data-dir", fn_dir, "--json"], http_post: http_post)
 
       assert %{"scope" => "ui"} = JSON.decode!(rel_out)
+
+      {rel_plain, "", 0} =
+        run_cli(["reload", "--scope", "ui", "--data-dir", fn_dir], http_post: http_post)
+
+      assert rel_plain =~ "ui: ready (abcdef12)"
 
       {"", bad_scope_err, 1} =
         run_cli(["reload", "--scope", "bogus", "--data-dir", fn_dir], http_post: http_post)

@@ -485,6 +485,7 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
 
   return {
     server: mapTunnelStatus(wire.status, host.dataDir, isRemote),
+    server_epoch: wire.epoch,
     active_server: active,
     paired_servers: host.pairedServers,
     data_dir: host.dataDir || undefined,

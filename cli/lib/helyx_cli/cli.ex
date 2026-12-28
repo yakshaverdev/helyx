@@ -244,8 +244,8 @@ defmodule HelyxCLI.CLI do
 
   defp run_reload(argv, opts, write, write_err) do
     with {:ok, flags, []} <- parse_control_args(argv, allow_json: true, allow_scope: true),
-         {:ok, params} <- build_reload_params(Keyword.get(flags, :scope)),
-         {:ok, result} <- ControlClient.call("reload", params, merge_control_opts(opts, flags)) do
+         {:ok, action, params} <- build_reload_request(Keyword.get(flags, :scope)),
+         {:ok, result} <- ControlClient.call(action, params, merge_control_opts(opts, flags)) do
       format_control_output("reload", result, Keyword.get(flags, :json, false), write)
       0
     else
@@ -259,12 +259,16 @@ defmodule HelyxCLI.CLI do
     end
   end
 
-  defp build_reload_params(nil), do: {:ok, %{}}
+  # Use the unscoped `"reload"` action for default/"all" so older servers work
+  # identically, and `"reload_scoped"` for `"server"`/`"ui"` so older servers
+  # reject the request instead of silently performing a full server restart.
+  defp build_reload_request(nil), do: {:ok, "reload", %{}}
+  defp build_reload_request("all"), do: {:ok, "reload", %{}}
 
-  defp build_reload_params(scope) when scope in ["all", "server", "ui"],
-    do: {:ok, %{"scope" => scope}}
+  defp build_reload_request(scope) when scope in ["server", "ui"],
+    do: {:ok, "reload_scoped", %{"scope" => scope}}
 
-  defp build_reload_params(other),
+  defp build_reload_request(other),
     do: {:error, "invalid `--scope` #{inspect(other)}; expected one of: all, server, ui"}
 
   defp run_control(action, argv, opts, write, write_err) do
@@ -442,10 +446,22 @@ defmodule HelyxCLI.CLI do
   end
 
   defp format_control_output("reload", result, false, write) do
+    ui_suffix =
+      case result["ui"] do
+        %{"status" => status, "sha" => sha} when is_binary(sha) and sha != "" ->
+          ", ui: #{status} (#{String.slice(sha, 0, 8)})"
+
+        %{"status" => status} when is_binary(status) and status != "none" ->
+          ", ui: #{status}"
+
+        _ ->
+          ""
+      end
+
     write.(
       "Reloaded (loaded: #{length(result["loaded"] || [])}, " <>
         "unloaded: #{length(result["unloaded"] || [])}, " <>
-        "plugins: #{format_list(result["plugins"])})"
+        "plugins: #{format_list(result["plugins"])}#{ui_suffix})"
     )
   end
 

@@ -11,9 +11,9 @@ Every boot, reload, and mode transition bumps the `"helyx.product"` revision in 
 
 ## 2. What `reload` can and cannot do
 
-- **Can reload live:** Elixir modules under your product's namespace (`<Product>.*`), adding/updating/removing `plugins/0`, `children/0`, and `wire_extensions/0`.
+- **Can reload live:** Elixir modules under your product's namespace (`<Product>.*`), adding/updating/removing `plugins/0`, `children/0`, and `wire_extensions/0`, plus Desktop UI bundles under `clients/desktop/` (`scope: "all"` or `scope: "ui"` — UI-only reloads keep Elixir children running untouched).
 - **Requires a full restart:** Changes to `mix.exs` or `mix.lock` (`deps_changed` error).
-- **Requires client rebuild:** Changes under `clients/desktop/` or `clients/mobile/`.
+- **Requires client rebuild:** Changes under `clients/mobile/`.
 - **Namespace guard:** Modules under `Helyx.*` or outside the product namespace are always refused.
 - **Non-destructive soft purge:** Reload never hard-kills active sessions. If an in-flight turn is still executing an old module version, `reload` returns a retryable `busy` error — retry after the turn finishes.
 - **Harness providers (Claude Code / Codex):** Newly added product tools appear on the next turn after the provider picks up the updated tool list.

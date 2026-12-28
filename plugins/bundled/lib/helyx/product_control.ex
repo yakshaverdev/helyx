@@ -249,6 +249,18 @@ defmodule Helyx.ProductControl do
     end
   end
 
+  def dispatch(core, %{"action" => "reload_scoped"} = req, _opts) do
+    case Map.get(req, "scope") do
+      scope when scope in ["all", "server", "ui"] ->
+        {:ok, atom_scope} = parse_reload_scope(scope)
+        wrap_failed(reload(core, scope: atom_scope))
+
+      other ->
+        {:error, :bad_params,
+         "invalid reload scope #{inspect(other)}; expected one of: all, server, ui"}
+    end
+  end
+
   def dispatch(core, %{"action" => "enter_safe_mode"}, _opts),
     do: wrap_failed(enter_safe_mode(core))
 

@@ -558,11 +558,16 @@ defmodule Helyx.ProductSupervisor do
   end
 
   def handle_call({:reload, scope}, from, state) do
-    state = cancel_ui_boot_worker(state)
+    state = if scope in [:all, :ui], do: cancel_ui_boot_worker(state), else: state
     parent = self()
 
+    ui_stage_dir =
+      if scope in [:all, :ui], do: UiBuilder.new_stage_dir(state.build_dir), else: nil
+
     ui_cfg =
-      Map.take(state, [:project_dir, :build_dir, :esbuild, :ui_timeout_ms, :install_esbuild])
+      state
+      |> Map.take([:project_dir, :build_dir, :esbuild, :ui_timeout_ms, :install_esbuild])
+      |> Map.put(:stage_dir, ui_stage_dir)
 
     compile_cfg =
       Map.take(state, [
@@ -586,7 +591,15 @@ defmodule Helyx.ProductSupervisor do
         [:link, :monitor]
       )
 
-    reloading = %{from: from, pid: pid, ref: ref, scope: scope, was_full?: state.mode == :full}
+    reloading = %{
+      from: from,
+      pid: pid,
+      ref: ref,
+      scope: scope,
+      stage_dir: ui_stage_dir,
+      was_full?: state.mode == :full
+    }
+
     touch_product_change(state.core)
     {:noreply, %{state | reloading: reloading}}
   end
@@ -733,6 +746,14 @@ defmodule Helyx.ProductSupervisor do
 
   defp run_reload_worker(:all, compile_cfg, ui_cfg) do
     case UiBuilder.build(ui_cfg) do
+      {:error, :esbuild_unavailable} ->
+        # Offline hosts without esbuild must still be able to hot-reload Elixir;
+        # record the UI diagnostic and continue with server compilation.
+        case Reloader.compile_and_plan(compile_cfg) do
+          {:ok, plan} -> {:server, plan, {:error, :esbuild_unavailable}}
+          {:error, reason} -> {:error, reason}
+        end
+
       {:error, reason} ->
         {:ui_error, reason}
 
@@ -776,10 +797,12 @@ defmodule Helyx.ProductSupervisor do
 
   defp finish_async_reload(state, rel, {:error, reason}) do
     # Compile/deps/namespace failure leaves running product completely untouched;
-    # still bump "helyx.product" so clients observing reloading: true see it clear.
-    touch_product_change(state.core)
+    # restart initial UI boot if this reload canceled it while UI had no bundle yet,
+    # and bump "helyx.product" so clients observing reloading: true see it clear.
+    next = if state.mode == :full, do: maybe_start_ui_boot_worker(state), else: state
+    touch_product_change(next.core)
     GenServer.reply(rel.from, {:error, reason})
-    state
+    next
   end
 
   defp finish_async_reload(state, rel, {:server, plan, ui_result}) do
@@ -803,16 +826,21 @@ defmodule Helyx.ProductSupervisor do
     %{state | ui: %{state.ui | status: :error, error: reason}}
   end
 
-  defp maybe_start_ui_boot_worker(%{mode: :full, ui: %{sha: nil}, ui_boot_worker: nil} = state) do
+  defp maybe_start_ui_boot_worker(
+         %{mode: :full, ui: %{status: :none, sha: nil}, ui_boot_worker: nil} = state
+       ) do
     case UiBuilder.find_entry(state.project_dir) do
       :none ->
         state
 
       {:ok, _entry, _rel} ->
         parent = self()
+        stage_dir = UiBuilder.new_stage_dir(state.build_dir)
 
         ui_cfg =
-          Map.take(state, [:project_dir, :build_dir, :esbuild, :ui_timeout_ms, :install_esbuild])
+          state
+          |> Map.take([:project_dir, :build_dir, :esbuild, :ui_timeout_ms, :install_esbuild])
+          |> Map.put(:stage_dir, stage_dir)
 
         {pid, ref} =
           :erlang.spawn_opt(
@@ -820,7 +848,7 @@ defmodule Helyx.ProductSupervisor do
             [:link, :monitor]
           )
 
-        %{state | ui_boot_worker: %{pid: pid, ref: ref}}
+        %{state | ui_boot_worker: %{pid: pid, ref: ref, stage_dir: stage_dir}}
     end
   end
 
@@ -828,12 +856,11 @@ defmodule Helyx.ProductSupervisor do
 
   defp cancel_ui_boot_worker(%{ui_boot_worker: nil} = state), do: state
 
-  defp cancel_ui_boot_worker(%{ui_boot_worker: %{pid: pid, ref: ref}} = state) do
-    Process.exit(pid, :kill)
-    Process.demonitor(ref, [:flush])
+  defp cancel_ui_boot_worker(%{ui_boot_worker: worker} = state) do
+    kill_and_clean_worker(worker)
 
     receive do
-      {:ui_boot_built, ^pid, _} -> :ok
+      {:ui_boot_built, pid, _} when pid == worker.pid -> :ok
     after
       0 -> :ok
     end
@@ -843,12 +870,11 @@ defmodule Helyx.ProductSupervisor do
 
   defp cancel_reload(%{reloading: nil} = state, _reply), do: state
 
-  defp cancel_reload(%{reloading: %{pid: pid, ref: ref, from: from}} = state, reply) do
-    Process.exit(pid, :kill)
-    Process.demonitor(ref, [:flush])
+  defp cancel_reload(%{reloading: %{from: from} = worker} = state, reply) do
+    kill_and_clean_worker(worker)
 
     receive do
-      {:reload_compiled, ^pid, _} -> :ok
+      {:reload_compiled, pid, _} when pid == worker.pid -> :ok
     after
       0 -> :ok
     end
@@ -858,10 +884,21 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp stop_reload_worker(nil), do: :ok
+  defp stop_reload_worker(worker), do: kill_and_clean_worker(worker)
 
-  defp stop_reload_worker(%{pid: pid, ref: ref}) do
+  defp kill_and_clean_worker(%{pid: pid, ref: ref} = worker) do
     Process.exit(pid, :kill)
-    Process.demonitor(ref, [:flush])
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+    after
+      500 -> Process.demonitor(ref, [:flush])
+    end
+
+    if is_binary(Map.get(worker, :stage_dir)) do
+      _ = File.rm_rf(worker.stage_dir)
+    end
+
     :ok
   end
 
@@ -933,6 +970,7 @@ defmodule Helyx.ProductSupervisor do
   defp finish_reload_start(updated, loaded, unloaded) do
     case start_full(updated) do
       {:ok, next} ->
+        next = maybe_start_ui_boot_worker(next)
         reply_reload_started(next, loaded, unloaded)
 
       {:error, reason, next} ->

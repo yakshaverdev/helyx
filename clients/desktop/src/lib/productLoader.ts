@@ -13,69 +13,94 @@ const MAX_CRASH_ENTRIES = 64;
 export const MAX_BUNDLE_FAILURES = 2;
 
 type Store = Pick<Storage, "getItem" | "setItem"> & Partial<Pick<Storage, "removeItem">>;
-type FactoryFn = (require: HostRequire, module: { exports: Record<string, unknown> }, exports: Record<string, unknown>) => void;
+type FactoryFn = (
+  require: HostRequire,
+  module: { exports: Record<string, unknown> },
+  exports: Record<string, unknown>,
+) => void;
 
 let loadSeq = 0;
 
 /**
  * Evaluates a CommonJS product UI bundle compiled by `esbuild --format=cjs`
- * without `eval` or `new Function`, using a synchronous inline `<script>` that
- * works under the existing `script-src 'self' 'unsafe-inline'` CSP.
+ * without `eval` or `new Function`, using an external `blob:` `<script>` URL.
+ *
+ * Packaged Tauri apps inject `'sha256-...'` hashes for static assets into
+ * `script-src`, which causes browsers/WKWebView to ignore `'unsafe-inline'`
+ * per CSP Level 2+. Loading from a `blob:` script URL remains allowed under
+ * `script-src 'self' 'unsafe-inline' blob:`.
  */
-export function evaluateProductBundle(
+export async function evaluateProductBundle(
   js: string,
   sha: string,
   hostRequire: HostRequire = resolveHostModule,
-): Product {
-  const factory = compileFactory(js, sha);
+): Promise<Product> {
+  const factory = await compileFactory(js, sha);
   const mod: { exports: Record<string, unknown> } = { exports: {} };
   factory(hostRequire, mod, mod.exports);
   const raw = mod.exports.product ?? mod.exports.default;
   return validateProduct(raw);
 }
 
-function compileFactory(js: string, sha: string): FactoryFn {
+function compileFactory(js: string, sha: string): Promise<FactoryFn> {
   const safeSha = sha.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "bundle";
   const slot = `__helyx_product_factory_${++loadSeq}_${Date.now().toString(36)}`;
 
   if (typeof document === "undefined" || !document.head) {
-    throw new Error("cannot evaluate product UI without a document host");
+    return Promise.reject(new Error("cannot evaluate product UI without a document host"));
   }
 
   const hostWindow = (document.defaultView ?? globalThis) as unknown as Record<string, unknown>;
-  const script = document.createElement("script");
-  script.textContent =
+  const wrapped =
     `window[${JSON.stringify(slot)}]=function(require,module,exports){\n` +
     js +
     `\n//# sourceURL=helyx-product://${safeSha}.js\n};`;
 
-  try {
+  const blob = new Blob([wrapped], { type: "text/javascript" });
+  const url = URL.createObjectURL(blob);
+  const script = document.createElement("script");
+  script.src = url;
+
+  return new Promise<FactoryFn>((resolve, reject) => {
+    const finish = () => {
+      script.onload = null;
+      script.onerror = null;
+      script.remove();
+      URL.revokeObjectURL(url);
+    };
+
+    script.onload = () => {
+      const factory = hostWindow[slot];
+      delete hostWindow[slot];
+      finish();
+      if (typeof factory !== "function") {
+        reject(new Error("product UI bundle failed to parse"));
+      } else {
+        resolve(factory as FactoryFn);
+      }
+    };
+
+    script.onerror = () => {
+      delete hostWindow[slot];
+      finish();
+      reject(new Error("product UI bundle failed to load"));
+    };
+
     document.head.appendChild(script);
-  } finally {
-    script.remove();
-  }
-
-  const factory = hostWindow[slot];
-  delete hostWindow[slot];
-
-  if (typeof factory !== "function") {
-    throw new Error("product UI bundle failed to parse");
-  }
-
-  return factory as FactoryFn;
+  });
 }
 
 /** Validates the minimal runtime shape of an exported `Product`. */
 export function validateProduct(raw: unknown): Product {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error('product UI bundle must export `product` as an object');
+    throw new Error("product UI bundle must export `product` as an object");
   }
   const obj = raw as Record<string, unknown>;
   if (typeof obj.id !== "string" || obj.id.trim() === "") {
-    throw new Error('exported `product` must have a non-empty string `id`');
+    throw new Error("exported `product` must have a non-empty string `id`");
   }
   if (typeof obj.name !== "string" || obj.name.trim() === "") {
-    throw new Error('exported `product` must have a non-empty string `name`');
+    throw new Error("exported `product` must have a non-empty string `name`");
   }
   if (obj.workspace !== undefined && obj.workspace !== "canvas" && obj.workspace !== "threads") {
     throw new Error('exported `product.workspace` must be "canvas" or "threads"');
@@ -89,7 +114,12 @@ export function validateProduct(raw: unknown): Product {
         throw new Error("each screen contribution must be an object");
       }
       const s = screen as Record<string, unknown>;
-      if (typeof s.id !== "string" || s.id === "" || typeof s.title !== "string" || typeof s.component !== "function") {
+      if (
+        typeof s.id !== "string" ||
+        s.id === "" ||
+        typeof s.title !== "string" ||
+        typeof s.component !== "function"
+      ) {
         throw new Error("each screen must have string `id`, string `title`, and function `component`");
       }
     }
@@ -169,6 +199,23 @@ export function recordBundleAttempt(store: Store | null, scopeKey: string, sha: 
   return next;
 }
 
+/** Releases one in-flight launch attempt on a clean unmount/disconnect without crashing. */
+export function releaseBundleAttempt(store: Store | null, scopeKey: string, sha: string): void {
+  if (!store || !sha) return;
+  const counts = readCountMap(store, CRASH_STORAGE_KEY);
+  const k = crashEntryKey(scopeKey, sha);
+  const cur = counts[k] ?? 0;
+  if (cur <= 1) {
+    if (k in counts) {
+      delete counts[k];
+      writeTrimmedCounts(store, CRASH_STORAGE_KEY, counts);
+    }
+  } else {
+    counts[k] = cur - 1;
+    writeTrimmedCounts(store, CRASH_STORAGE_KEY, counts);
+  }
+}
+
 export function clearBundleFailures(store: Store | null, scopeKey: string, sha: string): void {
   if (!store || !sha) return;
   const counts = readCountMap(store, CRASH_STORAGE_KEY);
@@ -204,7 +251,8 @@ function readCountMap(store: Store, key: string): Record<string, number> {
 
 function writeTrimmedCounts(store: Store, key: string, counts: Record<string, number>): void {
   const entries = Object.entries(counts);
-  const trimmed = entries.length > MAX_CRASH_ENTRIES ? Object.fromEntries(entries.slice(-MAX_CRASH_ENTRIES)) : counts;
+  const trimmed =
+    entries.length > MAX_CRASH_ENTRIES ? Object.fromEntries(entries.slice(-MAX_CRASH_ENTRIES)) : counts;
   writeJson(store, key, trimmed);
 }
 
