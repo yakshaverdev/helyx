@@ -4,11 +4,11 @@ defmodule HelyxCLI.Dev do
   #
   #   1. Verifies the current directory is a Helyx product and checks `mix`
   #      (with actionable `mise` / Elixir install hints).
-  #   2. Checks dependency readiness (`mix deps.check --no-compile`) and runs
+  #   2. Checks dependency readiness (`mix deps.loadpaths --no-compile`) and runs
   #      `mix deps.get` automatically when dependencies are missing or stale.
   #   3. Starts `mix run --no-halt` (or attaches to an already-running server
-  #      after verifying matching `app` and `source_dir`) with Burrito env/PATH
-  #      scrubbing, `+Bi`, and a process-group parent-PID lifetime guard.
+  #      after verifying matching `app`, `can_reload`, and `source_dir`) with
+  #      Burrito env/PATH scrubbing, `+Bi`, and a process-group parent-PID guard.
   #   4. Downloads/caches the version-matched bare Helyx Desktop shell
   #      asynchronously without blocking signals or the file watcher, then
   #      launches it targeting `--data-dir <dir>`.
@@ -21,55 +21,10 @@ defmodule HelyxCLI.Dev do
   @default_debounce_ms 150
   @default_boot_inactivity_ms 180_000
   @liveness_poll_every 10
-  @max_hashed_file_bytes 2 * 1024 * 1024
+  @max_liveness_failures 3
+  @max_hashed_file_bytes 256 * 1024
   @ui_extensions MapSet.new(~w(.ts .tsx .js .jsx .css .svg .png .woff2))
-
-  # Pure POSIX sh process-group supervisor:
-  # - `set -m` places `"$@"` into its own process group (`pgid == $child`) so
-  #   signaling `-$child` terminates the entire process tree (mix + beam.smp +
-  #   child tools) with bounded TERM -> KILL escalation.
-  # - Watches the parent BEAM PID so abrupt exit from Ctrl-C (SIGINT) or SIGKILL
-  #   never leaves orphan processes holding ports, locks, or downloads.
-  @child_wrapper ~S"""
-  set -m
-  ppid="$1"
-  shift
-  "$@" &
-  child=$!
-  kill_group() {
-    sig="$1"
-    kill "-$sig" -- -"$child" 2>/dev/null || kill "-$sig" -"$child" 2>/dev/null || kill "-$sig" "$child" 2>/dev/null
-  }
-  stop_tree() {
-    kill_group TERM
-    i=0
-    while [ "$i" -lt 20 ] && kill -0 "$child" 2>/dev/null; do
-      sleep 0.1
-      i=$((i + 1))
-    done
-    kill_group KILL
-  }
-  trapped=0
-  trap 'trapped=1; stop_tree' TERM HUP INT
-  (
-    while kill -0 "$ppid" 2>/dev/null; do
-      sleep 0.2
-    done
-    stop_tree
-  ) </dev/null >/dev/null 2>&1 &
-  watcher=$!
-  while :; do
-    trapped=0
-    wait "$child"
-    status=$?
-    if [ "$trapped" -eq 1 ]; then
-      continue
-    fi
-    break
-  done
-  kill "$watcher" 2>/dev/null
-  exit "$status"
-  """
+  @hashed_extensions MapSet.new(~w(.ex .exs .lock .ts .tsx .js .jsx .css .svg))
 
   @usage """
   Usage:
@@ -350,7 +305,17 @@ defmodule HelyxCLI.Dev do
   defp launch_desktop_port(exe, project_dir, data_dir, opts, write) do
     write.("Opening Helyx Desktop...")
     sh = System.find_executable("sh") || "/bin/sh"
-    args = ["-c", @child_wrapper, "helyx-dev-desktop", System.pid(), exe, "--data-dir", data_dir]
+
+    args = [
+      "-c",
+      CodeBridge.child_wrapper(),
+      "helyx-dev-desktop",
+      System.pid(),
+      exe,
+      "--data-dir",
+      data_dir
+    ]
+
     env = CodeBridge.clean_env_opts([{"HELYX_INITIAL_CWD", project_dir}], opts)
 
     Port.open(
@@ -370,7 +335,16 @@ defmodule HelyxCLI.Dev do
     ]
 
     env = CodeBridge.clean_env_opts(extra_env, opts)
-    args = ["-c", @child_wrapper, "helyx-dev-server", System.pid(), mix_exe, "run", "--no-halt"]
+
+    args = [
+      "-c",
+      CodeBridge.child_wrapper(),
+      "helyx-dev-server",
+      System.pid(),
+      mix_exe,
+      "run",
+      "--no-halt"
+    ]
 
     Port.open(
       {:spawn_executable, sh},
@@ -473,6 +447,8 @@ defmodule HelyxCLI.Dev do
       debounce_ref: nil,
       reload_worker: nil,
       queued_scope: :none,
+      liveness_worker: nil,
+      liveness_failures: 0,
       opts: ctx.opts,
       write: ctx.write,
       write_err: ctx.write_err
@@ -521,6 +497,9 @@ defmodule HelyxCLI.Dev do
       {:reload_done, pid, result} ->
         loop(handle_reload_done(pid, result, state))
 
+      {:liveness_done, pid, result} ->
+        handle_liveness_done(pid, result, state)
+
       {:DOWN, ref, :process, pid, reason} ->
         loop(handle_worker_down(ref, pid, reason, state))
 
@@ -535,7 +514,8 @@ defmodule HelyxCLI.Dev do
   defp cleanup_loop(state) do
     flush_line_buf(state.server_buf, state.write)
     cancel_desktop_worker(state.desktop_worker)
-    stop_reload_worker(state.reload_worker)
+    stop_worker(state.reload_worker)
+    stop_worker(state.liveness_worker)
     stop_port(state.desktop_port)
   end
 
@@ -550,7 +530,8 @@ defmodule HelyxCLI.Dev do
     flush_line_buf(state.server_buf, state.write)
     state.write_err.("Server exited (status #{status}).")
     cancel_desktop_worker(state.desktop_worker)
-    stop_reload_worker(state.reload_worker)
+    stop_worker(state.reload_worker)
+    stop_worker(state.liveness_worker)
     stop_port(state.desktop_port)
     if status == 0, do: 0, else: 1
   end
@@ -598,33 +579,68 @@ defmodule HelyxCLI.Dev do
     flush_queued_reload(%{state | reload_worker: nil})
   end
 
+  defp handle_worker_down(ref, pid, _reason, %{liveness_worker: %{pid: pid, ref: ref}} = state) do
+    %{state | liveness_worker: nil}
+  end
+
   defp handle_worker_down(_ref, _pid, _reason, state), do: state
 
   defp handle_poll_tick(state) do
     next_count = state.poll_count + 1
 
-    if is_nil(state.server_port) and rem(next_count, @liveness_poll_every) == 0 and
-         not server_alive?(state.data_dir, state.opts) do
-      state.write_err.("Attached server is no longer running; exiting.")
-      cleanup_loop(state)
-      0
-    else
-      next = handle_poll(%{state | poll_count: next_count})
-      schedule_poll(next.poll_ms)
-      loop(next)
+    next =
+      state |> Map.put(:poll_count, next_count) |> maybe_start_liveness_probe() |> handle_poll()
+
+    schedule_poll(next.poll_ms)
+    loop(next)
+  end
+
+  defp maybe_start_liveness_probe(
+         %{server_port: nil, liveness_worker: nil, poll_count: count} = state
+       )
+       when rem(count, @liveness_poll_every) == 0 do
+    parent = self()
+    call_opts = Keyword.merge(state.opts, data_dir: state.data_dir, timeout_ms: 1_500)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        res = ControlClient.call("status", %{}, call_opts)
+        send(parent, {:liveness_done, self(), res})
+      end)
+
+    %{state | liveness_worker: %{pid: pid, ref: ref}}
+  end
+
+  defp maybe_start_liveness_probe(state), do: state
+
+  defp handle_liveness_done(pid, result, %{liveness_worker: %{pid: pid, ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    cleared = %{state | liveness_worker: nil}
+
+    case result do
+      {:ok, _} ->
+        loop(%{cleared | liveness_failures: 0})
+
+      {:error, msg} ->
+        failures = cleared.liveness_failures + 1
+
+        if server_definitely_gone?(msg) or failures >= @max_liveness_failures do
+          cleared.write_err.("Attached server is no longer running; exiting.")
+          cleanup_loop(cleared)
+          0
+        else
+          loop(%{cleared | liveness_failures: failures})
+        end
     end
   end
 
-  defp server_alive?(data_dir, opts) do
-    match?(
-      {:ok, _},
-      ControlClient.call(
-        "status",
-        %{},
-        Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
-      )
-    )
+  defp handle_liveness_done(_stale, _result, state), do: loop(state)
+
+  defp server_definitely_gone?(msg) when is_binary(msg) do
+    String.contains?(msg, "is not running") or String.contains?(msg, "server.json")
   end
+
+  defp server_definitely_gone?(_), do: false
 
   defp handle_debounce(ref, %{debounce_ref: ref, pending_scope: scope} = state) do
     trigger_or_queue_reload(%{state | debounce_ref: nil, pending_scope: :none}, scope)
@@ -638,9 +654,9 @@ defmodule HelyxCLI.Dev do
     trigger_or_queue_reload(%{state | queued_scope: :none}, scope)
   end
 
-  defp stop_reload_worker(nil), do: :ok
+  defp stop_worker(nil), do: :ok
 
-  defp stop_reload_worker(%{pid: pid, ref: ref}) do
+  defp stop_worker(%{pid: pid, ref: ref}) do
     Process.exit(pid, :kill)
     Process.demonitor(ref, [:flush])
     :ok
@@ -760,7 +776,7 @@ defmodule HelyxCLI.Dev do
 
     case System.cmd(
            mix_exe,
-           ["deps.check", "--no-compile"],
+           ["deps.loadpaths", "--no-compile"],
            [cd: project_dir, stderr_to_stdout: true] ++ cmd_env
          ) do
       {_out, 0} ->
@@ -774,7 +790,7 @@ defmodule HelyxCLI.Dev do
   defp run_deps_get(project_dir, mix_exe, opts, write) do
     write.("Fetching dependencies (`mix deps.get`)...")
     sh = System.find_executable("sh") || "/bin/sh"
-    args = ["-c", @child_wrapper, "helyx-deps-get", System.pid(), mix_exe, "deps.get"]
+    args = ["-c", CodeBridge.child_wrapper(), "helyx-deps-get", System.pid(), mix_exe, "deps.get"]
     env = CodeBridge.clean_env_opts([], opts)
 
     port =
@@ -819,17 +835,38 @@ defmodule HelyxCLI.Dev do
     srv_dir = status["source_dir"]
 
     cond do
-      is_binary(srv_app) and srv_app != "" and srv_app != manifest.app ->
-        {:error,
-         "a different product (`#{srv_app}`) is already running on #{data_dir}; stop it or pass --data-dir <other>"}
+      srv_app != manifest.app ->
+        other = if is_binary(srv_app) and srv_app != "", do: "`#{srv_app}`", else: "unknown app"
 
-      is_binary(srv_dir) and srv_dir != "" and
-          canonical_path(srv_dir) != canonical_path(project_dir) ->
+        {:error,
+         "a different product (#{other}) is already running on #{data_dir}; stop it or pass --data-dir <other>"}
+
+      status["can_reload"] != true ->
+        {:error,
+         "product `#{manifest.app}` running on #{data_dir} does not support live reload; stop it or pass --data-dir <other>"}
+
+      not is_binary(srv_dir) or srv_dir == "" ->
+        {:error,
+         "product `#{manifest.app}` running on #{data_dir} has no source checkout directory; stop it or pass --data-dir <other>"}
+
+      not same_directory?(srv_dir, project_dir) ->
         {:error,
          "product `#{manifest.app}` is already running from another checkout (#{srv_dir}); stop it or pass --data-dir <other>"}
 
       true ->
         {:ok, :attached}
+    end
+  end
+
+  defp same_directory?(a, b) do
+    case {File.stat(a), File.stat(b)} do
+      {{:ok, %File.Stat{major_device: dev_a, inode: ino_a}},
+       {:ok, %File.Stat{major_device: dev_b, inode: ino_b}}}
+      when is_integer(dev_a) and is_integer(ino_a) ->
+        dev_a == dev_b and ino_a == ino_b
+
+      _ ->
+        canonical_path(a) == canonical_path(b)
     end
   end
 
@@ -952,9 +989,13 @@ defmodule HelyxCLI.Dev do
   end
 
   defp fingerprint_from_stat(path, mtime, size) when size <= @max_hashed_file_bytes do
-    case File.read(path) do
-      {:ok, bin} -> {size, :crypto.hash(:sha256, bin)}
-      {:error, _} -> {mtime, size}
+    if MapSet.member?(@hashed_extensions, Path.extname(path)) do
+      case File.read(path) do
+        {:ok, bin} -> {size, :crypto.hash(:sha256, bin)}
+        {:error, _} -> {mtime, size}
+      end
+    else
+      {mtime, size}
     end
   end
 

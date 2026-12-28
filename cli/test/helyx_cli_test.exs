@@ -1506,17 +1506,41 @@ defmodule HelyxCLITest do
 
       assert {"", 0} = System.cmd("true", [], burrito_env)
 
-      # Stale stage sweep deletes dead-PID stages and preserves live-PID stages.
+      # Stale stage sweep deletes dead-PID stages (both embedded-PID and legacy `.owner_pid`)
+      # and preserves live-PID stages with zero race window.
       sweep_dir = Path.join(dir, "sweep_cache")
-      dead_stage = Path.join(sweep_dir, ".stage-dead")
-      live_stage = Path.join(sweep_dir, ".stage-live")
+      dead_stage = Path.join(sweep_dir, ".stage-99999999-deadbeef")
+      live_stage = Path.join(sweep_dir, ".stage-#{System.pid()}-cafebabe")
+      legacy_dead = Path.join(sweep_dir, ".stage-legacydead")
       File.mkdir_p!(dead_stage)
       File.mkdir_p!(live_stage)
-      File.write!(Path.join(dead_stage, ".owner_pid"), "99999999")
-      File.write!(Path.join(live_stage, ".owner_pid"), System.pid())
+      File.mkdir_p!(legacy_dead)
+      File.write!(Path.join(legacy_dead, ".owner_pid"), "99999999")
       DesktopRuntime.sweep_stale_stages(sweep_dir)
       refute File.exists?(dead_stage)
+      refute File.exists?(legacy_dead)
       assert File.exists?(live_stage)
+
+      # Cached `<tag>` directory that is itself a symlink to an external directory is rejected.
+      ext_dir = Path.join(dir, "ext_desktop_dir")
+      File.mkdir_p!(ext_dir)
+      ext_bin = Path.join(ext_dir, "helyx-desktop")
+      File.write!(ext_bin, "#!/bin/sh\nexit 0\n")
+      File.chmod!(ext_bin, 0o755)
+      symlink_cache = Path.join(dir, "symlink_tag_cache")
+      File.mkdir_p!(symlink_cache)
+      File.ln_s!(ext_dir, Path.join(symlink_cache, "v9.9.9-linkroot"))
+
+      assert {:error, _} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 desktop_tag: "v9.9.9-linkroot",
+                 cache_dir: symlink_cache,
+                 download: fn _url, _dest -> {:error, :not_found, "404"} end,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
 
       # Archive whose executable is a symlink to an external binary is rejected even with valid SHA.
       sym_tag = "v9.9.9-sym"
@@ -1717,7 +1741,8 @@ defmodule HelyxCLITest do
       assert long_tsx =~ long_intent
       refute long_tsx =~ " <> "
 
-      # Same-second equal-size edits are detected via content hash; directory symlinks do not loop.
+      # Same-second equal-size edits are detected on text sources; binary assets use {mtime, size}
+      # without hashing; directory symlinks do not loop.
       proj_dir = Path.join(dir, "watch_app")
       assert {:ok, _} = Scaffold.generate("watch_app", dir: proj_dir, platforms: "server,desktop")
       File.ln_s!(proj_dir, Path.join(proj_dir, "clients/desktop/loop_link"))
@@ -1730,6 +1755,82 @@ defmodule HelyxCLITest do
       snap_eq2 = Dev.snapshot_files(proj_dir)
       assert :ui == Dev.classify_changes(snap_eq1, snap_eq2)
 
+      png_file = Path.join(proj_dir, "clients/desktop/logo.png")
+      File.write!(png_file, <<137, 80, 78, 71, 1, 2, 3, 4>>)
+      snap_png = Dev.snapshot_files(proj_dir)
+      assert {mtime, 8} = snap_png["clients/desktop/logo.png"]
+      assert is_integer(mtime)
+
+      # POSIX process-group wrapper starts child in its own group without `set -m` tty warnings
+      # and terminates grandchild processes on SIGTERM even under dash with no TTY.
+      sh = System.find_executable("sh") || "/bin/sh"
+      gc_pid_file = Path.join(dir, "grandchild.pid")
+
+      gc_port =
+        Port.open(
+          {:spawn_executable, sh},
+          [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            args: [
+              "-c",
+              CodeBridge.child_wrapper(),
+              "helyx-wrapper-test",
+              System.pid(),
+              sh,
+              "-c",
+              "sleep 30 & echo $! > \"$1\"; sleep 30 & wait",
+              "gc-child",
+              gc_pid_file
+            ]
+          ]
+        )
+
+      wait_for_file(gc_pid_file, 2_000)
+      gc_pid = gc_pid_file |> File.read!() |> String.trim()
+      {:os_pid, wrapper_os_pid} = Port.info(gc_port, :os_pid)
+      {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(wrapper_os_pid)])
+      {wrapper_out, _status} = collect_port(gc_port, "", 5_000)
+      refute wrapper_out =~ "can't access tty"
+      wait_for_pid_exit(gc_pid, 3_000)
+
+      # Ready dependencies (`mix deps.loadpaths --no-compile` exits 0) skip `mix deps.get`.
+      fake_bin_dir = Path.join(dir, "fake_mix_bin")
+      File.mkdir_p!(fake_bin_dir)
+      mix_log = Path.join(dir, "fake_mix.log")
+      fake_mix = Path.join(fake_bin_dir, "mix")
+
+      File.write!(
+        fake_mix,
+        """
+        #!/bin/sh
+        echo "$@" >> "#{mix_log}"
+        case "$1" in
+          deps.loadpaths) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      )
+
+      File.chmod!(fake_mix, 0o755)
+      deps_data_dir = Path.join(dir, "deps_check_data")
+      File.mkdir_p!(deps_data_dir)
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", deps_data_dir, "--no-desktop"],
+                 find_executable: fn
+                   "mix" -> fake_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      mix_calls = mix_log |> File.read!() |> String.split("\n", trim: true)
+      assert "deps.loadpaths --no-compile" in mix_calls
+      refute Enum.any?(mix_calls, &String.starts_with?(&1, "deps.get"))
+
       data_dir = Path.join(dir, "watch_data")
       File.mkdir_p!(data_dir)
 
@@ -1738,7 +1839,7 @@ defmodule HelyxCLITest do
         JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_999, "token" => "watch-tok"})
       )
 
-      # Refuses attaching when an existing server on data_dir belongs to another checkout or app.
+      # Refuses attaching when an existing server belongs to another checkout OR cannot reload.
       mismatch_post = fn _url, _headers, _body, _timeout ->
         {:ok, 200,
          JSON.encode!(%{
@@ -1746,6 +1847,7 @@ defmodule HelyxCLITest do
            "result" => %{
              "app" => "watch_app",
              "source_dir" => "/tmp/some_other_checkout",
+             "can_reload" => true,
              "mode" => "full",
              "running" => true
            }
@@ -1762,23 +1864,63 @@ defmodule HelyxCLITest do
       assert_receive {:mismatch_err, mismatch_msg}
       assert mismatch_msg =~ "another checkout"
 
+      release_post = fn _url, _headers, _body, _timeout ->
+        {:ok, 200,
+         JSON.encode!(%{
+           "ok" => true,
+           "result" => %{
+             "app" => "watch_app",
+             "source_dir" => nil,
+             "can_reload" => false,
+             "mode" => "full",
+             "running" => true
+           }
+         })}
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", data_dir, "--no-desktop"],
+                 http_post: release_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(self(), {:release_err, msg}) end
+               )
+
+      assert_receive {:release_err, release_msg}
+      assert release_msg =~ "live reload"
+
+      # Attaches cleanly when the same checkout is accessed through a symlinked parent dir,
+      # survives a transient status timeout, and triggers scoped reloads on file edits.
+      parent_link = Path.join(dir, "symlink_parent")
+      File.ln_s!(dir, parent_link)
+      linked_proj_dir = Path.join(parent_link, "watch_app")
+
       test_pid = self()
+      {:ok, status_calls} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(status_calls), do: Agent.stop(status_calls) end)
 
       http_post = fn _url, _headers, body, _timeout ->
         req = JSON.decode!(body)
 
         case req do
           %{"action" => "status"} ->
-            {:ok, 200,
-             JSON.encode!(%{
-               "ok" => true,
-               "result" => %{
-                 "app" => "watch_app",
-                 "source_dir" => proj_dir,
-                 "mode" => "full",
-                 "running" => true
-               }
-             })}
+            n = Agent.get_and_update(status_calls, &{&1 + 1, &1 + 1})
+
+            if n == 2 do
+              # Simulate one transient timeout during a liveness probe.
+              {:error, :timeout}
+            else
+              {:ok, 200,
+               JSON.encode!(%{
+                 "ok" => true,
+                 "result" => %{
+                   "app" => "watch_app",
+                   "source_dir" => proj_dir,
+                   "can_reload" => true,
+                   "mode" => "full",
+                   "running" => true
+                 }
+               })}
+            end
 
           %{"action" => "reload_scoped", "scope" => scope} ->
             send(test_pid, {:watched_reload, scope})
@@ -1793,17 +1935,20 @@ defmodule HelyxCLITest do
 
       dev_task =
         Task.async(fn ->
-          Dev.run(["--dir", proj_dir, "--data-dir", data_dir, "--no-desktop"],
+          Dev.run(["--dir", linked_proj_dir, "--data-dir", data_dir, "--no-desktop"],
             http_post: http_post,
-            poll_ms: 40,
+            poll_ms: 25,
             debounce_ms: 20,
             write: fn _ -> :ok end,
             write_err: fn _ -> :ok end
           )
         end)
 
-      # Give watcher a moment to take its initial snapshot, then edit UI and Elixir files.
-      Process.sleep(80)
+      # Wait past the 10th poll (transient status timeout) so we verify the watcher stays alive.
+      Process.sleep(320)
+      assert Agent.get(status_calls, & &1) >= 2
+      assert Process.alive?(dev_task.pid)
+
       ui_file = Path.join(proj_dir, "clients/desktop/index.tsx")
       File.write!(ui_file, File.read!(ui_file) <> "\n// edited ui\n")
       assert_receive {:watched_reload, "ui"}, 2_000

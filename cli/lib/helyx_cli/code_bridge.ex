@@ -339,6 +339,66 @@ defmodule HelyxCLI.CodeBridge do
     base ++ extra_env
   end
 
+  @doc false
+  @spec child_wrapper() :: String.t()
+  def child_wrapper do
+    # Pure POSIX sh process-group supervisor that works without a TTY (dash/bash/macOS sh):
+    # - Starts `"$@"` in its own session/process group (`pgid == $child`) via `setsid`
+    #   (Linux) or `perl POSIX::setsid()` (macOS/Linux) or `python3 os.setsid()`,
+    #   avoiding `set -m` which dash rejects without a controlling terminal.
+    # - Watches the parent BEAM PID so abrupt exit from Ctrl-C (`+Bd`) or SIGKILL
+    #   tears down the entire child process tree with bounded TERM -> KILL escalation.
+    ~S"""
+    ppid="$1"
+    shift
+    if command -v setsid >/dev/null 2>&1; then
+      setsid "$@" &
+    elif command -v perl >/dev/null 2>&1; then
+      perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' -- "$@" &
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" &
+    else
+      "$@" &
+    fi
+    child=$!
+    kill_group() {
+      sig="$1"
+      kill "-$sig" -- -"$child" 2>/dev/null || kill "-$sig" -"$child" 2>/dev/null || kill "-$sig" "$child" 2>/dev/null
+    }
+    stop_tree() {
+      trap '' TERM HUP INT
+      kill_group TERM
+      i=0
+      while [ "$i" -lt 15 ] && kill -0 "$child" 2>/dev/null; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      kill_group KILL
+    }
+    trapped=0
+    trap 'trapped=1; stop_tree' TERM HUP INT
+    (
+      trap '' HUP INT
+      while kill -0 "$ppid" 2>/dev/null; do
+        sleep 0.2
+      done
+      stop_tree
+    ) </dev/null >/dev/null 2>&1 &
+    watcher=$!
+    while :; do
+      trapped=0
+      wait "$child"
+      status=$?
+      if [ "$trapped" -eq 1 ]; then
+        continue
+      fi
+      break
+    done
+    kill "$watcher" 2>/dev/null
+    exit "$status"
+    """
+  end
+
   defp burrito_clean_env_opts, do: clean_env_opts()
 
   defp port_os_pid(port) do

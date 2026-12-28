@@ -8,51 +8,9 @@ defmodule HelyxCLI.DesktopRuntime do
 
   @tag_re ~r/\A[A-Za-z0-9._-]+\z/
   @sha_re ~r/\A[0-9a-f]{64}\z/
+  @stage_pid_re ~r/\A(\d+)-[0-9a-f]+\z/
   @http_marker "__HELYX_HTTP__:"
   @default_base_url "https://github.com/#{Catalog.github_repo()}/releases/download"
-
-  # Runs `curl` in its own process group tied to the parent BEAM PID so Ctrl-C
-  # (SIGINT) or SIGKILL never leaves an orphan download running.
-  @curl_wrapper ~S"""
-  set -m
-  ppid="$1"
-  shift
-  "$@" &
-  child=$!
-  kill_group() {
-    sig="$1"
-    kill "-$sig" -- -"$child" 2>/dev/null || kill "-$sig" -"$child" 2>/dev/null || kill "-$sig" "$child" 2>/dev/null
-  }
-  stop_child() {
-    kill_group TERM
-    i=0
-    while [ "$i" -lt 10 ] && kill -0 "$child" 2>/dev/null; do
-      sleep 0.1
-      i=$((i + 1))
-    done
-    kill_group KILL
-  }
-  trapped=0
-  trap 'trapped=1; stop_child' TERM HUP INT
-  (
-    while kill -0 "$ppid" 2>/dev/null; do
-      sleep 0.2
-    done
-    stop_child
-  ) </dev/null >/dev/null 2>&1 &
-  watcher=$!
-  while :; do
-    trapped=0
-    wait "$child"
-    status=$?
-    if [ "$trapped" -eq 1 ]; then
-      continue
-    fi
-    break
-  done
-  kill "$watcher" 2>/dev/null
-  exit "$status"
-  """
 
   @type os_kind :: :macos | :linux
   @type target :: %{triple: String.t(), kind: os_kind()}
@@ -183,11 +141,16 @@ defmodule HelyxCLI.DesktopRuntime do
 
   # Internal helpers
 
-  defp maybe_remove_stale_stage(cache_root, ".stage-" <> _ = name) do
+  defp maybe_remove_stale_stage(cache_root, ".stage-" <> rest = name) do
     dir = Path.join(cache_root, name)
-    pid_file = Path.join(dir, ".owner_pid")
 
-    if not owner_alive?(pid_file) do
+    alive? =
+      case Regex.run(@stage_pid_re, rest) do
+        [_, pid_str] -> pid_alive?(pid_str)
+        _ -> legacy_owner_alive?(Path.join(dir, ".owner_pid"))
+      end
+
+    if not alive? do
       _ = File.rm_rf(dir)
     end
 
@@ -196,15 +159,16 @@ defmodule HelyxCLI.DesktopRuntime do
 
   defp maybe_remove_stale_stage(_cache_root, _other), do: :ok
 
-  defp owner_alive?(pid_file) do
-    with {:ok, raw} <- File.read(pid_file),
-         pid_str <- String.trim(raw),
-         true <- Regex.match?(~r/\A\d+\z/, pid_str),
-         {_, 0} <- System.cmd("kill", ["-0", pid_str], stderr_to_stdout: true) do
-      true
-    else
+  defp legacy_owner_alive?(pid_file) do
+    case File.read(pid_file) do
+      {:ok, raw} -> pid_alive?(String.trim(raw))
       _ -> false
     end
+  end
+
+  defp pid_alive?(pid_str) do
+    Regex.match?(~r/\A\d+\z/, pid_str) and
+      match?({_, 0}, System.cmd("kill", ["-0", pid_str], stderr_to_stdout: true))
   end
 
   defp match_checksum_line(line, filename) do
@@ -305,14 +269,12 @@ defmodule HelyxCLI.DesktopRuntime do
     archive_url = "#{base_url}/#{tag}/#{archive_name}"
 
     rand = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-    stage_dir = Path.join(cache_root, ".stage-#{rand}")
+    stage_dir = Path.join(cache_root, ".stage-#{System.pid()}-#{rand}")
     sums_path = Path.join(stage_dir, "DESKTOP-SHA256SUMS.txt")
     archive_path = Path.join(stage_dir, archive_name)
     extract_dir = Path.join(stage_dir, "extract")
 
     with :ok <- wrap_io(File.mkdir_p(extract_dir), "could not create #{extract_dir}") do
-      _ = File.write(Path.join(stage_dir, ".owner_pid"), System.pid())
-
       try do
         with :ok <- download_file(sums_url, sums_path, opts),
              {:ok, sums_text} <- wrap_io(File.read(sums_path), "could not read checksums"),
@@ -434,7 +396,7 @@ defmodule HelyxCLI.DesktopRuntime do
       url
     ]
 
-    args = ["-c", @curl_wrapper, "helyx-curl", System.pid() | curl_args]
+    args = ["-c", CodeBridge.child_wrapper(), "helyx-curl", System.pid() | curl_args]
 
     port_opts =
       [:binary, :exit_status, :stderr_to_stdout, args: args] ++
@@ -494,7 +456,7 @@ defmodule HelyxCLI.DesktopRuntime do
     receive do
       {^port, {:exit_status, _}} -> :ok
     after
-      1_500 ->
+      2_500 ->
         try do
           Port.close(port)
         catch
@@ -554,14 +516,15 @@ defmodule HelyxCLI.DesktopRuntime do
 
   defp binary_inside(dir, :linux), do: Path.join(dir, "helyx-desktop")
 
-  # Ensures `bin` is a real regular executable file strictly under `root` with
-  # no symlink components inside `root` (blocks tar symlink escapes cleanly on
-  # both macOS BSD tar and Linux GNU tar).
+  # Ensures `root` itself is a real directory (not a symlink) and `bin` is a real
+  # regular executable file strictly under `root` with no symlink components inside
+  # `root` (blocks tar symlink escapes cleanly on both macOS BSD tar and Linux GNU tar).
   defp safe_executable_inside?(root, bin) do
     rel = Path.relative_to(bin, root)
     segments = Path.split(rel)
 
-    not String.starts_with?(rel, "/") and
+    match?({:ok, %File.Stat{type: :directory}}, File.lstat(root)) and
+      not String.starts_with?(rel, "/") and
       ".." not in segments and
       no_symlink_segments?(root, segments) and
       regular_executable_lstat?(bin)
