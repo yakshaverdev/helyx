@@ -1959,6 +1959,131 @@ defmodule HelyxCLITest do
 
       send(dev_task.pid, {:dev_signal, :sigterm})
       assert 0 == Task.await(dev_task, 2_000)
+
+      # Server replacement between polls: when server.json changes to a server from another
+      # checkout, an edit must re-verify and exit 1 WITHOUT sending `reload_scoped` to it.
+      swap_data_dir = Path.join(dir, "swap_data")
+      File.mkdir_p!(swap_data_dir)
+      swap_srv_file = Path.join(swap_data_dir, "server.json")
+
+      File.write!(
+        swap_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_998, "token" => "tok-a"})
+      )
+
+      {:ok, swapped?} = Agent.start_link(fn -> false end)
+      on_exit(fn -> if Process.alive?(swapped?), do: Agent.stop(swapped?) end)
+
+      swap_post = fn _url, _headers, body, _timeout ->
+        case JSON.decode!(body) do
+          %{"action" => "status"} ->
+            dir_for_status =
+              if Agent.get(swapped?, & &1), do: "/tmp/other_checkout_b", else: proj_dir
+
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "app" => "watch_app",
+                 "source_dir" => dir_for_status,
+                 "can_reload" => true,
+                 "mode" => "full",
+                 "running" => true
+               }
+             })}
+
+          %{"action" => action} ->
+            send(test_pid, {:unexpected_reload_after_swap, action})
+            {:ok, 200, JSON.encode!(%{"ok" => true, "result" => %{}})}
+        end
+      end
+
+      swap_task =
+        Task.async(fn ->
+          Dev.run(["--dir", proj_dir, "--data-dir", swap_data_dir, "--no-desktop"],
+            http_post: swap_post,
+            poll_ms: 40,
+            debounce_ms: 20,
+            write: fn _ -> :ok end,
+            write_err: fn msg -> send(test_pid, {:swap_err, msg}) end
+          )
+        end)
+
+      Process.sleep(80)
+      # Replace server A with server B (new token in server.json, different source_dir) then edit.
+      Agent.update(swapped?, fn _ -> true end)
+
+      File.write!(
+        swap_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_997, "token" => "tok-b"})
+      )
+
+      File.write!(ui_file, File.read!(ui_file) <> "\n// edited after server swap\n")
+      assert 1 == Task.await(swap_task, 2_000)
+      assert_receive {:swap_err, swap_err_msg}
+      assert swap_err_msg =~ "another checkout"
+      refute_receive {:unexpected_reload_after_swap, _}, 100
+
+      # Startup identity check: if initial probe times out and another checkout answers during
+      # wait_for_server_ready, managed startup rejects it with exit 1.
+      boot_data_dir = Path.join(dir, "boot_mismatch_data")
+      File.mkdir_p!(boot_data_dir)
+
+      File.write!(
+        Path.join(boot_data_dir, "server.json"),
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_996, "token" => "tok-boot"})
+      )
+
+      boot_mix = Path.join(fake_bin_dir, "boot_mix")
+
+      File.write!(
+        boot_mix,
+        """
+        #!/bin/sh
+        case "$1" in
+          deps.loadpaths) exit 0 ;;
+          *) sleep 30 ;;
+        esac
+        """
+      )
+
+      File.chmod!(boot_mix, 0o755)
+      {:ok, boot_calls} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(boot_calls), do: Agent.stop(boot_calls) end)
+
+      boot_post = fn _url, _headers, _body, _timeout ->
+        n = Agent.get_and_update(boot_calls, &{&1 + 1, &1 + 1})
+
+        if n == 1 do
+          {:error, :timeout}
+        else
+          {:ok, 200,
+           JSON.encode!(%{
+             "ok" => true,
+             "result" => %{
+               "app" => "watch_app",
+               "source_dir" => "/tmp/other_checkout_during_boot",
+               "can_reload" => true,
+               "mode" => "full",
+               "running" => true
+             }
+           })}
+        end
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", boot_data_dir, "--no-desktop"],
+                 find_executable: fn
+                   "mix" -> boot_mix
+                   _ -> nil
+                 end,
+                 http_post: boot_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(test_pid, {:boot_mismatch_err, msg}) end
+               )
+
+      assert_receive {:boot_mismatch_err, boot_err_msg}
+      assert boot_err_msg =~ "another checkout"
     end
   end
 

@@ -177,9 +177,19 @@ defmodule HelyxCLI.Dev do
          data_dir <- resolve_data_dir(flags.data_dir, manifest.app, get_env, opts),
          {:ok, mode} <- probe_existing_server(data_dir, project_dir, manifest, opts) do
       case mode do
-        :attached ->
+        {:attached, server_fp} ->
           write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
-          run_session(project_dir, manifest, data_dir, nil, flags, opts, write, write_err)
+
+          run_attached(%{
+            project_dir: project_dir,
+            manifest: manifest,
+            data_dir: data_dir,
+            server_fp: server_fp,
+            flags: flags,
+            opts: opts,
+            write: write,
+            write_err: write_err
+          })
 
         :start ->
           run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err)
@@ -203,8 +213,16 @@ defmodule HelyxCLI.Dev do
       sig_handle = install_signal_handler(self())
 
       try do
-        case wait_for_server_ready(server_port, desktop_worker, data_dir, opts, write) do
-          {:ok, desktop_state, line_buf} ->
+        case wait_for_server_ready(
+               server_port,
+               desktop_worker,
+               data_dir,
+               project_dir,
+               manifest,
+               opts,
+               write
+             ) do
+          {:ok, desktop_state, line_buf, server_fp} ->
             write.("#{manifest.name} server is ready.")
 
             enter_watch_loop(%{
@@ -212,6 +230,7 @@ defmodule HelyxCLI.Dev do
               manifest: manifest,
               data_dir: data_dir,
               server_port: server_port,
+              server_fp: server_fp,
               desktop_state: desktop_state,
               initial_snap: initial_snap,
               line_buf: line_buf,
@@ -241,23 +260,24 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  defp run_session(project_dir, manifest, data_dir, server_port, flags, opts, write, write_err) do
-    initial_snap = snapshot_files(project_dir)
-    desktop_worker = maybe_start_desktop_worker(flags, opts, write)
+  defp run_attached(session) do
+    initial_snap = snapshot_files(session.project_dir)
+    desktop_worker = maybe_start_desktop_worker(session.flags, session.opts, session.write)
     sig_handle = install_signal_handler(self())
 
     try do
       enter_watch_loop(%{
-        project_dir: project_dir,
-        manifest: manifest,
-        data_dir: data_dir,
-        server_port: server_port,
+        project_dir: session.project_dir,
+        manifest: session.manifest,
+        data_dir: session.data_dir,
+        server_port: nil,
+        server_fp: session.server_fp,
         desktop_state: desktop_worker,
         initial_snap: initial_snap,
         line_buf: "",
-        opts: opts,
-        write: write,
-        write_err: write_err
+        opts: session.opts,
+        write: session.write,
+        write_err: session.write_err
       })
     after
       remove_signal_handler(sig_handle)
@@ -352,31 +372,49 @@ defmodule HelyxCLI.Dev do
     )
   end
 
-  defp wait_for_server_ready(server_port, desktop_state, data_dir, opts, write) do
+  defp wait_for_server_ready(
+         server_port,
+         desktop_state,
+         data_dir,
+         project_dir,
+         manifest,
+         opts,
+         write
+       ) do
     inactivity_ms = Keyword.get(opts, :boot_timeout_ms, @default_boot_inactivity_ms)
     deadline = System.monotonic_time(:millisecond) + inactivity_ms
-    do_wait_ready(server_port, desktop_state, data_dir, "", deadline, inactivity_ms, opts, write)
+
+    boot = %{
+      port: server_port,
+      data_dir: data_dir,
+      project_dir: project_dir,
+      manifest: manifest,
+      inactivity_ms: inactivity_ms,
+      opts: opts,
+      write: write
+    }
+
+    do_wait_ready(boot, desktop_state, "", deadline)
   end
 
-  defp do_wait_ready(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write) do
-    case ControlClient.call(
-           "status",
-           %{},
-           Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
-         ) do
-      {:ok, _status} ->
-        {:ok, desktop, buf}
+  defp do_wait_ready(boot, desktop, buf, deadline) do
+    case verify_running_server(boot.data_dir, boot.project_dir, boot.manifest, boot.opts) do
+      {:ok, fp} ->
+        {:ok, desktop, buf, fp}
 
-      {:error, _} ->
+      {:mismatch, reason} ->
+        {:error, reason, desktop}
+
+      _waiting ->
         if System.monotonic_time(:millisecond) >= deadline do
           {:error, "timed out waiting for product server to become ready", desktop}
         else
-          await_boot_event(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write)
+          await_boot_event(boot, desktop, buf, deadline)
         end
     end
   end
 
-  defp await_boot_event(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write) do
+  defp await_boot_event(%{port: port} = boot, desktop, buf, deadline) do
     receive do
       {:dev_signal, _sig} ->
         {:error, :interrupted, desktop}
@@ -384,34 +422,24 @@ defmodule HelyxCLI.Dev do
       {:desktop_resolved, pid, res}
       when elem(desktop, 0) == :loading and elem(desktop, 1) == pid ->
         Process.demonitor(elem(desktop, 2), [:flush])
-        do_wait_ready(port, {:ready, res}, data_dir, buf, deadline, inactivity_ms, opts, write)
+        do_wait_ready(boot, {:ready, res}, buf, deadline)
 
       {:DOWN, ref, :process, pid, reason}
       when elem(desktop, 0) == :loading and elem(desktop, 1) == pid and elem(desktop, 2) == ref ->
         res = {:error, "Desktop download crashed: #{inspect(reason)}"}
-        do_wait_ready(port, {:ready, res}, data_dir, buf, deadline, inactivity_ms, opts, write)
+        do_wait_ready(boot, {:ready, res}, buf, deadline)
 
       {^port, {:data, chunk}} ->
-        next_buf = emit_buffered_lines(buf, chunk, write)
-        next_deadline = System.monotonic_time(:millisecond) + inactivity_ms
-
-        do_wait_ready(
-          port,
-          desktop,
-          data_dir,
-          next_buf,
-          next_deadline,
-          inactivity_ms,
-          opts,
-          write
-        )
+        next_buf = emit_buffered_lines(buf, chunk, boot.write)
+        next_deadline = System.monotonic_time(:millisecond) + boot.inactivity_ms
+        do_wait_ready(boot, desktop, next_buf, next_deadline)
 
       {^port, {:exit_status, status}} ->
-        flush_line_buf(buf, write)
+        flush_line_buf(buf, boot.write)
         {:error, "product server exited during startup (status #{status})", desktop}
     after
       250 ->
-        do_wait_ready(port, desktop, data_dir, buf, deadline, inactivity_ms, opts, write)
+        do_wait_ready(boot, desktop, buf, deadline)
     end
   end
 
@@ -436,6 +464,7 @@ defmodule HelyxCLI.Dev do
       manifest: ctx.manifest,
       data_dir: ctx.data_dir,
       server_port: ctx.server_port,
+      server_fp: ctx.server_fp,
       server_buf: ctx.line_buf,
       desktop_worker: desktop_worker,
       desktop_port: desktop_port,
@@ -495,7 +524,7 @@ defmodule HelyxCLI.Dev do
         loop(handle_desktop_resolved(pid, res, state))
 
       {:reload_done, pid, result} ->
-        loop(handle_reload_done(pid, result, state))
+        handle_reload_done(pid, result, state)
 
       {:liveness_done, pid, result} ->
         handle_liveness_done(pid, result, state)
@@ -563,11 +592,21 @@ defmodule HelyxCLI.Dev do
 
   defp handle_reload_done(pid, result, %{reload_worker: %{pid: pid, ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
-    next = report_reload_result(result, %{state | reload_worker: nil})
-    flush_queued_reload(next)
+    cleared = %{state | reload_worker: nil}
+
+    case result do
+      {:server_mismatch, reason} ->
+        cleared.write_err.("error: #{reason}")
+        cleanup_loop(cleared)
+        1
+
+      {scope, res, new_fp} ->
+        next = report_reload_result({scope, res}, %{cleared | server_fp: new_fp})
+        loop(flush_queued_reload(next))
+    end
   end
 
-  defp handle_reload_done(_stale, _result, state), do: state
+  defp handle_reload_done(_stale, _result, state), do: loop(state)
 
   defp handle_worker_down(ref, pid, reason, %{desktop_worker: {:loading, pid, ref}} = state) do
     state.write_err.("warning: Desktop download crashed: #{inspect(reason)}")
@@ -604,8 +643,11 @@ defmodule HelyxCLI.Dev do
 
     {pid, ref} =
       spawn_monitor(fn ->
+        fp_before = read_server_fingerprint(state.data_dir)
         res = ControlClient.call("status", %{}, call_opts)
-        send(parent, {:liveness_done, self(), res})
+        fp_after = read_server_fingerprint(state.data_dir)
+        stable_fp = if fp_before == fp_after, do: fp_after, else: nil
+        send(parent, {:liveness_done, self(), {res, stable_fp}})
       end)
 
     %{state | liveness_worker: %{pid: pid, ref: ref}}
@@ -613,13 +655,25 @@ defmodule HelyxCLI.Dev do
 
   defp maybe_start_liveness_probe(state), do: state
 
-  defp handle_liveness_done(pid, result, %{liveness_worker: %{pid: pid, ref: ref}} = state) do
+  defp handle_liveness_done(
+         pid,
+         {result, stable_fp},
+         %{liveness_worker: %{pid: pid, ref: ref}} = state
+       ) do
     Process.demonitor(ref, [:flush])
     cleared = %{state | liveness_worker: nil}
 
     case result do
-      {:ok, _} ->
-        loop(%{cleared | liveness_failures: 0})
+      {:ok, status} ->
+        case verify_attach_match(status, cleared.data_dir, cleared.project_dir, cleared.manifest) do
+          {:ok, :attached} ->
+            loop(%{cleared | liveness_failures: 0, server_fp: stable_fp || cleared.server_fp})
+
+          {:error, reason} ->
+            cleared.write_err.("error: #{reason}")
+            cleanup_loop(cleared)
+            1
+        end
 
       {:error, msg} ->
         failures = cleared.liveness_failures + 1
@@ -712,11 +766,63 @@ defmodule HelyxCLI.Dev do
 
     {pid, ref} =
       spawn_monitor(fn ->
-        res = ControlClient.call(action, params, call_opts)
-        send(parent, {:reload_done, self(), {scope, res}})
+        res = run_verified_reload(state, scope, action, params, call_opts)
+        send(parent, {:reload_done, self(), res})
       end)
 
     %{state | reload_worker: %{pid: pid, ref: ref}}
+  end
+
+  defp run_verified_reload(state, scope, action, params, call_opts) do
+    current_fp = read_server_fingerprint(state.data_dir)
+
+    if current_fp == state.server_fp and not is_nil(current_fp) do
+      {scope, ControlClient.call(action, params, call_opts), current_fp}
+    else
+      verify_and_reload(state, scope, action, params, call_opts)
+    end
+  end
+
+  defp verify_and_reload(state, scope, action, params, call_opts) do
+    case verify_running_server(state.data_dir, state.project_dir, state.manifest, state.opts) do
+      {:ok, fp} ->
+        {scope, ControlClient.call(action, params, call_opts), fp}
+
+      :changed ->
+        {scope, {:error, "server discovery file changed during reload verification"},
+         state.server_fp}
+
+      {:mismatch, reason} ->
+        {:server_mismatch, reason}
+
+      {:error, msg} ->
+        {scope, {:error, msg}, state.server_fp}
+    end
+  end
+
+  defp verify_running_server(data_dir, project_dir, manifest, opts) do
+    fp_before = read_server_fingerprint(data_dir)
+    call_opts = Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
+
+    with {:ok, status} <- ControlClient.call("status", %{}, call_opts),
+         :ok <- check_attach_match(status, data_dir, project_dir, manifest) do
+      fp_after = read_server_fingerprint(data_dir)
+      if fp_after == fp_before and not is_nil(fp_after), do: {:ok, fp_after}, else: :changed
+    end
+  end
+
+  defp check_attach_match(status, data_dir, project_dir, manifest) do
+    case verify_attach_match(status, data_dir, project_dir, manifest) do
+      {:ok, :attached} -> :ok
+      {:error, reason} -> {:mismatch, reason}
+    end
+  end
+
+  defp read_server_fingerprint(data_dir) do
+    case File.read(Path.join(data_dir, "server.json")) do
+      {:ok, bin} -> :crypto.hash(:sha256, bin)
+      {:error, _} -> nil
+    end
   end
 
   defp report_reload_result({:ui, {:ok, result}}, state) do
@@ -817,16 +923,11 @@ defmodule HelyxCLI.Dev do
   end
 
   defp probe_existing_server(data_dir, project_dir, manifest, opts) do
-    case ControlClient.call(
-           "status",
-           %{},
-           Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
-         ) do
-      {:ok, status} ->
-        verify_attach_match(status, data_dir, project_dir, manifest)
-
-      {:error, _} ->
-        {:ok, :start}
+    case verify_running_server(data_dir, project_dir, manifest, opts) do
+      {:ok, fp} -> {:ok, {:attached, fp}}
+      :changed -> {:ok, {:attached, nil}}
+      {:mismatch, reason} -> {:error, reason}
+      {:error, _} -> {:ok, :start}
     end
   end
 
