@@ -1,0 +1,243 @@
+name: Build Desktop (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag label (empty falls back to <allowed_prefix><version>)"
+        required: false
+        type: string
+        default: ""
+      require_tag_match:
+        description: "Require tag to equal <allowed_prefix><version> exactly"
+        required: false
+        type: boolean
+        default: false
+      allowed_prefix:
+        description: "Expected tag prefix when validating (v or desktop-v)"
+        required: false
+        type: string
+        default: "desktop-v"
+    outputs:
+      tag:
+        description: "Validated Desktop release tag"
+        value: ${{ jobs.meta.outputs.tag }}
+      version:
+        description: "Validated Desktop release version"
+        value: ${{ jobs.meta.outputs.version }}
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  meta:
+    name: resolve-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate Desktop release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REQUIRE_MATCH: ${{ inputs.require_tag_match }}
+          PREFIX: ${{ inputs.allowed_prefix }}
+        run: |
+          PKG_VER="$(python3 - <<'PY'
+          import json, re, sys
+
+          tauri_ver = json.load(open("clients/desktop/src-tauri/tauri.conf.json"))["version"]
+          pkg_ver = json.load(open("clients/desktop/package.json"))["version"]
+          cargo_toml = open("clients/desktop/src-tauri/Cargo.toml").read()
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "could not read version from Cargo.toml"
+          cargo_ver = m.group(1)
+
+          if not (tauri_ver == pkg_ver == cargo_ver):
+              sys.stderr.write(
+                  f"Desktop version mismatch: tauri.conf.json={tauri_ver}, "
+                  f"package.json={pkg_ver}, Cargo.toml={cargo_ver}\n"
+              )
+              sys.exit(1)
+
+          sys.stdout.write(tauri_ver)
+          PY
+          )"
+
+          if [ "$PREFIX" != "v" ] && [ "$PREFIX" != "desktop-v" ]; then
+            echo "Invalid allowed_prefix: $PREFIX" >&2
+            exit 1
+          fi
+
+          TAG="${INPUT_TAG:-${PREFIX}${PKG_VER}}"
+          if [ "$REQUIRE_MATCH" = "true" ] && [ "$TAG" != "${PREFIX}${PKG_VER}" ]; then
+            echo "Tag ($TAG) does not match Desktop version ($PKG_VER); expected ${PREFIX}${PKG_VER}" >&2
+            exit 1
+          fi
+
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.triple }})
+    needs: meta
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triple: aarch64-apple-darwin, os: macos-latest, kind: macos, arch: arm64 }
+          - { triple: x86_64-apple-darwin, os: macos-15-intel, kind: macos, arch: x86_64 }
+          - { triple: x86_64-unknown-linux-gnu, os: ubuntu-latest, kind: linux, arch: x86-64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config patchelf \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: clients/desktop/package-lock.json
+
+      - id: rust
+        shell: bash
+        run: echo "version=$(awk '$1 == "rust" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: ${{ matrix.triple }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+          key: desktop-release-${{ matrix.triple }}
+
+      - name: Install Desktop JS dependencies
+        working-directory: clients/desktop
+        shell: bash
+        run: npm ci
+
+      # `npx tauri build` runs `beforeBuildCommand` (`npm run build`) and enables
+      # `tauri/custom-protocol` so the production frontend is embedded into the binary.
+      - name: Build macOS Helyx.app bundle
+        if: matrix.kind == 'macos'
+        working-directory: clients/desktop
+        shell: bash
+        run: npx tauri build --bundles app --target "${{ matrix.triple }}" -- --locked
+
+      - name: Build Linux Desktop binary (custom-protocol embedded)
+        if: matrix.kind == 'linux'
+        working-directory: clients/desktop
+        shell: bash
+        run: npx tauri build --no-bundle --target "${{ matrix.triple }}" -- --locked
+
+      - name: Package and verify macOS tarball
+        if: matrix.kind == 'macos'
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          TRIPLE: ${{ matrix.triple }}
+          ARCH: ${{ matrix.arch }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          APP_SRC="clients/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos/Helyx.app"
+          test -d "$APP_SRC"
+
+          STAGE="helyx-desktop-${TAG}-${TRIPLE}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          ditto "$APP_SRC" "${STAGE}/Helyx.app"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          # Ad-hoc sign so Apple Silicon accepts the bundle without an Apple Developer cert.
+          codesign --force --deep --sign - "${STAGE}/Helyx.app"
+          codesign --verify --deep --strict "${STAGE}/Helyx.app"
+
+          BIN="${STAGE}/Helyx.app/Contents/MacOS/helyx-desktop"
+          test -x "$BIN"
+          lipo "$BIN" -verify_arch "$ARCH"
+
+          # Verify the production frontend was embedded (`tauri/custom-protocol`).
+          python3 - "$BIN" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert b"/theme-init.js" in data, "embedded frontend asset /theme-init.js not found in binary"
+          PY
+
+          # Verify CLI argument parsing fails cleanly before GUI initialization.
+          set +e
+          ERR="$("$BIN" --data-dir 2>&1)"
+          CODE=$?
+          set -e
+          test "$CODE" -eq 2
+          echo "$ERR" | grep -q "missing value for --data-dir"
+
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package and verify Linux tarball
+        if: matrix.kind == 'linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          TRIPLE: ${{ matrix.triple }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          BIN_SRC="clients/desktop/src-tauri/target/${TRIPLE}/release/helyx-desktop"
+          test -x "$BIN_SRC"
+
+          STAGE="helyx-desktop-${TAG}-${TRIPLE}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "$BIN_SRC" "${STAGE}/helyx-desktop"
+          chmod 0755 "${STAGE}/helyx-desktop"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          BIN="${STAGE}/helyx-desktop"
+          file -b "$BIN" | grep -q "$ARCH"
+
+          # Verify the production frontend was embedded (`tauri/custom-protocol`).
+          python3 - "$BIN" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert b"/theme-init.js" in data, "embedded frontend asset /theme-init.js not found in binary"
+          PY
+
+          # Verify CLI argument parsing fails cleanly headless before GUI initialization.
+          set +e
+          ERR="$("$BIN" --data-dir 2>&1)"
+          CODE=$?
+          set -e
+          test "$CODE" -eq 2
+          echo "$ERR" | grep -q "missing value for --data-dir"
+
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.triple }}
+          path: helyx-desktop-${{ needs.meta.outputs.tag }}-${{ matrix.triple }}.tar.gz
+          if-no-files-found: error

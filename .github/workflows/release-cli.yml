@@ -63,10 +63,8 @@ jobs:
           PKG_VER="$(mix run --no-start --no-compile --no-deps-check -e 'IO.write(Mix.Project.config()[:version])')"
           if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
-            TAG_VER="${TAG#cli-v}"
-            TAG_VER="${TAG_VER#v}"
-            if [ "$TAG_VER" != "$PKG_VER" ]; then
-              echo "Tag version ($TAG_VER) does not match cli/mix.exs version ($PKG_VER)" >&2
+            if [ "$TAG" != "v${PKG_VER}" ] && [ "$TAG" != "cli-v${PKG_VER}" ]; then
+              echo "Tag ($TAG) does not match cli/mix.exs version ($PKG_VER); expected v${PKG_VER} or cli-v${PKG_VER}" >&2
               exit 1
             fi
           else
@@ -190,11 +188,26 @@ jobs:
           PY
           done
 
+  # On unified `v*` tags, build prebuilt bare Desktop binaries in parallel with CLI
+  # so the single `publish` job uploads both CLI and Desktop assets atomically.
+  desktop:
+    name: desktop
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    uses: ./.github/workflows/build-desktop.yml
+    with:
+      tag: ${{ github.ref_name }}
+      require_tag_match: true
+      allowed_prefix: "v"
+
   publish:
     name: publish
-    needs: [build, smoke-test]
+    needs: [build, smoke-test, desktop]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.smoke-test.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: github-release-${{ github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -203,13 +216,14 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify archives, generate SHA256SUMS.txt and Homebrew formula
+      - name: Verify archives, generate checksums and Homebrew formula
         working-directory: dist
         shell: bash
         env:
           TAG: ${{ needs.build.outputs.tag }}
           VERSION: ${{ needs.build.outputs.version }}
           REPO: ${{ github.repository }}
+          INCLUDE_DESKTOP: ${{ needs.desktop.result == 'success' && 'true' || 'false' }}
         run: |
           EXPECTED=(
             "helyx-${TAG}-aarch64-apple-darwin.tar.gz"
@@ -227,6 +241,23 @@ jobs:
           sha256sum "${EXPECTED[@]}" | sort -k2 > SHA256SUMS.txt
           test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+          if [ "$INCLUDE_DESKTOP" = "true" ]; then
+            DESKTOP_EXPECTED=(
+              "helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
+              "helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
+              "helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            )
+            for archive in "${DESKTOP_EXPECTED[@]}"; do
+              if [ ! -f "$archive" ]; then
+                echo "Missing expected Desktop archive: $archive" >&2
+                exit 1
+              fi
+            done
+            sha256sum "${DESKTOP_EXPECTED[@]}" | sort -k2 > DESKTOP-SHA256SUMS.txt
+            test -s DESKTOP-SHA256SUMS.txt
+            cat DESKTOP-SHA256SUMS.txt
+          fi
 
           python3 - "$TAG" "$VERSION" "$REPO" <<'PY' > helyx.rb
           import sys
@@ -286,7 +317,7 @@ jobs:
         with:
           name: release-metadata
           path: |
-            dist/SHA256SUMS.txt
+            dist/*SHA256SUMS.txt
             dist/helyx.rb
           if-no-files-found: error
 
@@ -298,45 +329,96 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
           VERSION: ${{ needs.build.outputs.version }}
           REPO: ${{ github.repository }}
+          INCLUDE_DESKTOP: ${{ needs.desktop.result == 'success' && 'true' || 'false' }}
         run: |
           PRERELEASE_FLAG=()
+          LATEST_FLAG=(--latest)
           if [[ "$VERSION" == *-* ]]; then
             PRERELEASE_FLAG+=(--prerelease)
+            LATEST_FLAG=(--latest=false)
           fi
 
-          ASSETS=(
+          ARCHIVES=(
             "dist/helyx-${TAG}-aarch64-apple-darwin.tar.gz"
             "dist/helyx-${TAG}-x86_64-apple-darwin.tar.gz"
             "dist/helyx-${TAG}-aarch64-unknown-linux-musl.tar.gz"
             "dist/helyx-${TAG}-x86_64-unknown-linux-musl.tar.gz"
-            "dist/SHA256SUMS.txt"
           )
+          CHECKSUMS=("dist/SHA256SUMS.txt")
+          TITLE="Helyx CLI ${TAG}"
 
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
-            if [ "$IS_DRAFT" != "true" ]; then
+          if [ "$INCLUDE_DESKTOP" = "true" ]; then
+            ARCHIVES+=(
+              "dist/helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
+              "dist/helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
+              "dist/helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            )
+            CHECKSUMS+=("dist/DESKTOP-SHA256SUMS.txt")
+            TITLE="Helyx ${TAG}"
+          fi
+
+          # Paginated authenticated lookup returns both published and draft releases
+          # and fails loudly on API errors (never misclassifying errors as "not found").
+          RELEASES_FILE="$(mktemp)"
+          trap 'rm -f "$RELEASES_FILE"' EXIT
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" > "$RELEASES_FILE"
+          REL_STATE="$(python3 - "$TAG" "$RELEASES_FILE" <<'PY'
+          import json, sys
+
+          tag, path = sys.argv[1], sys.argv[2]
+          pages = json.load(open(path))
+          releases = [r for page in pages for r in page if r.get("tag_name") == tag]
+          if any(not r.get("draft") for r in releases):
+              print("published")
+          elif len(releases) == 1:
+              print("draft")
+          elif len(releases) > 1:
+              sys.stderr.write(f"Multiple draft releases exist for tag {tag}; clean up manually.\n")
+              sys.exit(1)
+          else:
+              print("missing")
+          PY
+          )"
+
+          case "$REL_STATE" in
+            published)
               echo "Release $TAG is already published; refusing to overwrite assets" >&2
               exit 1
+              ;;
+            missing)
+              gh release create "$TAG" \
+                --repo "$REPO" \
+                --verify-tag \
+                --draft \
+                --title "$TITLE" \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"
+              ;;
+            draft)
+              ;;
+          esac
+
+          # Upload archives first and checksum files last so interrupted draft uploads can be retried cleanly.
+          gh release upload "$TAG" "${ARCHIVES[@]}" --repo "$REPO" --clobber
+          gh release upload "$TAG" "${CHECKSUMS[@]}" --repo "$REPO" --clobber
+
+          EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+          for asset in "${ARCHIVES[@]}" "${CHECKSUMS[@]}"; do
+            base="$(basename "$asset")"
+            if ! echo "$EXISTING" | grep -Fxq "$base"; then
+              echo "Expected asset $base missing from draft release $TAG" >&2
+              exit 1
             fi
-            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
-            gh release edit "$TAG" --repo "$REPO" --draft=false
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --repo "$REPO" \
-              --verify-tag \
-              --draft \
-              --title "Helyx CLI ${TAG}" \
-              --generate-notes \
-              "${PRERELEASE_FLAG[@]}"
-            gh release edit "$TAG" --repo "$REPO" --draft=false
-          fi
+          done
+
+          gh release edit "$TAG" --repo "$REPO" --draft=false "${LATEST_FLAG[@]}"
 
   # Separate job so a failed tap push can be retried independently without
   # tripping the immutable-release check in `publish`.
   update-homebrew-tap:
     name: update-homebrew-tap
     needs: [build, publish]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(needs.build.outputs.version, '-')
+    if: ${{ !cancelled() && needs.publish.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && !contains(needs.build.outputs.version, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

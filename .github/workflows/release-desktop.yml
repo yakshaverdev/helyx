@@ -1,0 +1,148 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run artifacts (default: desktop-v<desktop version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: desktop
+    uses: ./.github/workflows/build-desktop.yml
+    with:
+      tag: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+      require_tag_match: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+      allowed_prefix: "desktop-v"
+
+  publish:
+    name: publish
+    needs: desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: github-release-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives and generate DESKTOP-SHA256SUMS.txt
+        working-directory: dist
+        shell: bash
+        env:
+          TAG: ${{ needs.desktop.outputs.tag }}
+        run: |
+          EXPECTED=(
+            "helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
+            "helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
+            "helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          )
+          for archive in "${EXPECTED[@]}"; do
+            if [ ! -f "$archive" ]; then
+              echo "Missing expected Desktop archive: $archive" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${EXPECTED[@]}" | sort -k2 > DESKTOP-SHA256SUMS.txt
+          test -s DESKTOP-SHA256SUMS.txt
+          cat DESKTOP-SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-metadata
+          path: dist/DESKTOP-SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish standalone Desktop GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.desktop.outputs.tag }}
+          VERSION: ${{ needs.desktop.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          ARCHIVES=(
+            "dist/helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
+            "dist/helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
+            "dist/helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          )
+          CHECKSUM="dist/DESKTOP-SHA256SUMS.txt"
+
+          # Paginated authenticated lookup returns both published and draft releases
+          # and fails loudly on API errors (never misclassifying errors as "not found").
+          RELEASES_FILE="$(mktemp)"
+          trap 'rm -f "$RELEASES_FILE"' EXIT
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" > "$RELEASES_FILE"
+          REL_STATE="$(python3 - "$TAG" "$RELEASES_FILE" <<'PY'
+          import json, sys
+
+          tag, path = sys.argv[1], sys.argv[2]
+          pages = json.load(open(path))
+          releases = [r for page in pages for r in page if r.get("tag_name") == tag]
+          if any(not r.get("draft") for r in releases):
+              print("published")
+          elif len(releases) == 1:
+              print("draft")
+          elif len(releases) > 1:
+              sys.stderr.write(f"Multiple draft releases exist for tag {tag}; clean up manually.\n")
+              sys.exit(1)
+          else:
+              print("missing")
+          PY
+          )"
+
+          case "$REL_STATE" in
+            published)
+              echo "Release $TAG is already published; refusing to overwrite assets" >&2
+              exit 1
+              ;;
+            missing)
+              gh release create "$TAG" \
+                --repo "$REPO" \
+                --verify-tag \
+                --draft \
+                --latest=false \
+                --title "Helyx Desktop ${TAG}" \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"
+              ;;
+            draft)
+              ;;
+          esac
+
+          # Upload archives first and checksum last so interrupted draft uploads can be retried cleanly.
+          gh release upload "$TAG" "${ARCHIVES[@]}" --repo "$REPO" --clobber
+          gh release upload "$TAG" "$CHECKSUM" --repo "$REPO" --clobber
+
+          EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+          for asset in "${ARCHIVES[@]}" "$CHECKSUM"; do
+            base="$(basename "$asset")"
+            if ! echo "$EXISTING" | grep -Fxq "$base"; then
+              echo "Expected asset $base missing from draft release $TAG" >&2
+              exit 1
+            fi
+          done
+
+          # Always `--latest=false` for standalone `desktop-v*` releases so `install.sh`
+          # (`/releases/latest`) continues resolving CLI releases cleanly.
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest=false
