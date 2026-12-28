@@ -121,13 +121,29 @@ function DynamicShell({
   }, [bare, dynamic.serverSafeMode, dynamic.bundleCss, staticProducts]);
 
   // Mark the active bundle healthy ONLY when the non-bare shell stays mounted
-  // cleanly for HEALTHY_DELAY_MS (never while SafeMode is holding bare).
+  // cleanly for HEALTHY_DELAY_MS on the same server scope and bundle SHA.
   useEffect(() => {
-    if (bare || dynamic.serverSafeMode || staticProducts !== undefined || !dynamic.bundleSha) return;
+    if (
+      bare ||
+      dynamic.serverSafeMode ||
+      staticProducts !== undefined ||
+      !dynamic.bundleScopeKey ||
+      !dynamic.bundleSha
+    ) {
+      return;
+    }
+    const scopeKey = dynamic.bundleScopeKey;
     const sha = dynamic.bundleSha;
-    const timer = setTimeout(() => dynamic.markBundleHealthy(sha), HEALTHY_DELAY_MS);
+    const timer = setTimeout(() => dynamic.markBundleHealthy(scopeKey, sha), HEALTHY_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [bare, dynamic.serverSafeMode, staticProducts, dynamic.bundleSha, dynamic.markBundleHealthy]);
+  }, [
+    bare,
+    dynamic.serverSafeMode,
+    staticProducts,
+    dynamic.bundleScopeKey,
+    dynamic.bundleSha,
+    dynamic.markBundleHealthy,
+  ]);
 
   const activeProducts = bare ? NO_PRODUCTS : staticProducts ?? dynamic.products;
   const uiBanner: ShellUiBanner | null = useMemo(() => {

@@ -61,6 +61,7 @@ export interface PendingRemoteTrust {
 export interface DynamicProductUiState {
   products: Product[];
   bundleSha: string | null;
+  bundleScopeKey: string | null;
   bundleCss: string | null;
   blockedSha: string | null;
   error: string | null;
@@ -69,7 +70,7 @@ export interface DynamicProductUiState {
   trustCurrentServer: () => void;
   retryBlockedBundle: () => void;
   markBundleCrashed: (sha: string | null) => void;
-  markBundleHealthy: (sha: string | null) => void;
+  markBundleHealthy: (scopeKey: string | null, sha: string | null) => void;
   refresh: () => void;
 }
 
@@ -124,6 +125,7 @@ function resolveConnectedTarget(state: DesktopState): ConnectedTarget | null {
 export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUiState {
   const [products, setProducts] = useState<Product[]>(NO_PRODUCTS);
   const [bundleSha, setBundleSha] = useState<string | null>(null);
+  const [bundleScopeKey, setBundleScopeKey] = useState<string | null>(null);
   const [bundleCss, setBundleCss] = useState<string | null>(null);
   const [blockedSha, setBlockedSha] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -142,6 +144,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     if (!enabled) {
       setProducts(NO_PRODUCTS);
       setBundleSha(null);
+      setBundleScopeKey(null);
       setBundleCss(null);
       setBlockedSha(null);
       setError(null);
@@ -210,15 +213,15 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     }
   }, []);
 
-  const markBundleHealthy = useCallback((sha: string | null) => {
+  const markBundleHealthy = useCallback((scopeKey: string | null, sha: string | null) => {
     const target = activeTargetRef.current;
-    if (!target || !sha) return;
+    if (!target || !scopeKey || !sha) return;
+    if (target.scopeKey !== scopeKey || loadedShaRef.current !== sha) return;
     const pending = pendingAttemptRef.current;
-    if (pending && pending.scopeKey === target.scopeKey && pending.sha === sha) {
-      if (pending.crashed) return;
+    if (pending && pending.scopeKey === scopeKey && pending.sha === sha) {
       pendingAttemptRef.current = null;
     }
-    clearBundleFailures(safeStorage(), target.scopeKey, sha);
+    clearBundleFailures(safeStorage(), scopeKey, sha);
   }, []);
 
   const refresh = useCallback(() => {
@@ -247,6 +250,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     if (!enabled || !conn) {
       setProducts(NO_PRODUCTS);
       setBundleSha(null);
+      setBundleScopeKey(null);
       setBundleCss(null);
       setBlockedSha(null);
       setError(null);
@@ -264,6 +268,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
     // Reset product UI immediately on server/epoch change before pulling the new server's UI.
     setProducts(NO_PRODUCTS);
     setBundleSha(null);
+    setBundleScopeKey(null);
     setBundleCss(null);
     setBlockedSha(null);
     setError(null);
@@ -374,6 +379,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
           setBlockedSha(null);
           setBundleCss(css);
           setProducts([product]);
+          setBundleScopeKey(scopeKey);
           setBundleSha(sha);
           setError(buildError);
         } catch (err) {
@@ -508,6 +514,7 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
   return {
     products,
     bundleSha,
+    bundleScopeKey,
     bundleCss,
     blockedSha,
     error,
