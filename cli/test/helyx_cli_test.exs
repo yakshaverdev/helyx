@@ -1,7 +1,17 @@
 defmodule HelyxCLITest do
   use ExUnit.Case, async: true
 
-  alias HelyxCLI.{Catalog, CLI, CodeBridge, ControlClient, MCP, Scaffold, Wizard}
+  alias HelyxCLI.{
+    Catalog,
+    CLI,
+    CodeBridge,
+    ControlClient,
+    DesktopRuntime,
+    Dev,
+    MCP,
+    Scaffold,
+    Wizard
+  }
 
   @moduletag :tmp_dir
 
@@ -85,7 +95,7 @@ defmodule HelyxCLITest do
       assert spec.app == "crm"
       assert spec.module == "Crm"
       assert spec.platforms == ["server", "desktop", "mobile"]
-      assert length(files) == 21
+      assert length(files) == 20
 
       # .tool-versions pins Erlang and Elixir so mise picks the right toolchain inside the new repo.
       tool_versions = File.read!(Path.join(target, ".tool-versions"))
@@ -155,11 +165,45 @@ defmodule HelyxCLITest do
 
       assert manifest["intent"] == "Remember people I meet and when to follow up."
 
-      # Desktop imports fonts + neutral canvas; Mobile uses named HelyxApp export + lazy loader.
-      assert File.read!(Path.join(target, "clients/desktop/index.ts")) =~ ~s|workspace: "canvas"|
+      # Desktop generates a live editable starter screen (no main.tsx / HELYX_ENTRY ceremony);
+      # Mobile keeps named HelyxApp export + lazy loader.
+      desktop_ui = File.read!(Path.join(target, "clients/desktop/index.tsx"))
+      assert desktop_ui =~ ~s|workspace: "canvas"|
+      assert desktop_ui =~ "function HomeScreen"
+      assert desktop_ui =~ "screens: [homeScreen]"
+      refute File.exists?(Path.join(target, "clients/desktop/main.tsx"))
 
-      assert File.read!(Path.join(target, "clients/desktop/main.tsx")) =~
-               "@fontsource/hanken-grotesk"
+      # Verify real esbuild compiles the starter screen cleanly when available.
+      real_esbuild = Path.expand("../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
+
+      if File.regular?(real_esbuild) do
+        out_js = Path.join(dir, "starter_bundle.js")
+
+        {eb_out, eb_status} =
+          System.cmd(
+            real_esbuild,
+            [
+              Path.join(target, "clients/desktop/index.tsx"),
+              "--bundle",
+              "--format=cjs",
+              "--jsx=automatic",
+              "--target=safari16",
+              "--tsconfig-raw={}",
+              "--external:react",
+              "--external:react/jsx-runtime",
+              "--external:react-dom",
+              "--external:@helyx/desktop-shell/*",
+              "--outfile=" <> out_js
+            ],
+            stderr_to_stdout: true
+          )
+
+        assert eb_status == 0, eb_out
+        bundled = File.read!(out_js)
+        assert bundled =~ ~s|require("react")|
+        assert bundled =~ ~s|require("react/jsx-runtime")|
+        assert bundled =~ ~s|require("@helyx/desktop-shell/shell/icons")|
+      end
 
       mobile_app = File.read!(Path.join(target, "clients/mobile/App.tsx"))
       assert mobile_app =~ "import { HelyxApp, type ProductLoader }"
@@ -178,7 +222,7 @@ defmodule HelyxCLITest do
                )
 
       assert spec.platforms == ["server"]
-      refute File.exists?(Path.join(server_dir, "clients/desktop/index.ts"))
+      refute File.exists?(Path.join(server_dir, "clients/desktop/index.tsx"))
       refute File.exists?(Path.join(server_dir, "clients/mobile/App.tsx"))
 
       # Non-empty directory rejected before writing.
@@ -1101,20 +1145,34 @@ defmodule HelyxCLITest do
       assert test_status == 0, test_out
       assert test_out =~ "4 passed"
 
-      # 3. Verify generated Desktop & Mobile UI templates type-check and bundle cleanly when node_modules exist.
+      # 3. Verify generated Desktop (esbuild runtime bundle) & Mobile UI templates compile cleanly.
       desktop_dir = Path.join([repo_root, "clients", "desktop"])
+      esbuild_bin = Path.join([desktop_dir, "node_modules", ".bin", "esbuild"])
 
-      if File.dir?(Path.join(desktop_dir, "node_modules")) do
-        dist_out = Path.join(dir, "desktop_dist")
+      if File.regular?(esbuild_bin) do
+        out_bundle = Path.join(dir, "desktop_bundle.js")
 
-        {vite_out, vite_status} =
-          System.cmd("npx", ["vite", "build", "--outDir", dist_out],
-            cd: desktop_dir,
-            env: [{"HELYX_ENTRY", Path.join(product_dir, "clients/desktop/main.tsx")}],
+        {eb_out, eb_status} =
+          System.cmd(
+            esbuild_bin,
+            [
+              Path.join(product_dir, "clients/desktop/index.tsx"),
+              "--bundle",
+              "--format=cjs",
+              "--jsx=automatic",
+              "--target=safari16",
+              "--tsconfig-raw={}",
+              "--external:react",
+              "--external:react/jsx-runtime",
+              "--external:react-dom",
+              "--external:@helyx/desktop-shell/*",
+              "--outfile=" <> out_bundle
+            ],
             stderr_to_stdout: true
           )
 
-        assert vite_status == 0, vite_out
+        assert eb_status == 0, eb_out
+        assert File.read!(out_bundle) =~ ~s|require("react")|
       end
 
       mobile_dir = Path.join([repo_root, "clients", "mobile"])
@@ -1377,6 +1435,763 @@ defmodule HelyxCLITest do
 
       _ ->
         :ok
+    end
+  end
+
+  describe "DesktopRuntime and helyx dev" do
+    test "resolves platform triples, verifies SHA-256 and tar safety, falls back to desktop-v tag, and caches binary",
+         %{tmp_dir: dir} do
+      assert {:ok, %{triple: "aarch64-apple-darwin", kind: :macos}} =
+               DesktopRuntime.target_triple(os_type: {:unix, :darwin}, arch: "aarch64")
+
+      assert {:ok, %{triple: "x86_64-apple-darwin", kind: :macos}} =
+               DesktopRuntime.target_triple(os_type: {:unix, :darwin}, arch: "x86_64")
+
+      assert {:ok, %{triple: "x86_64-unknown-linux-gnu", kind: :linux}} =
+               DesktopRuntime.target_triple(os_type: {:unix, :linux}, arch: "x86_64")
+
+      assert {:error, unsupported} =
+               DesktopRuntime.target_triple(os_type: {:unix, :linux}, arch: "aarch64")
+
+      assert unsupported =~ "--no-desktop"
+
+      # Tar traversal, absolute path entries, newline/dot tags, and curl HTTP code parsing.
+      assert :ok =
+               DesktopRuntime.validate_tar_entries(
+                 ["helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu/helyx-desktop"],
+                 "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
+               )
+
+      assert {:error, _} =
+               DesktopRuntime.validate_tar_entries(
+                 ["../evil"],
+                 "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
+               )
+
+      assert {:error, _} =
+               DesktopRuntime.validate_tar_entries(
+                 ["/etc/passwd"],
+                 "helyx-desktop-v0.1.0-x86_64-unknown-linux-gnu"
+               )
+
+      for bad_tag <- ["v0.1.0\n", ".", "..", "a/b"] do
+        assert {:error, _} =
+                 DesktopRuntime.ensure_installed(
+                   os_type: {:unix, :linux},
+                   arch: "x86_64",
+                   desktop_tag: bad_tag,
+                   get_env: fn _ -> nil end
+                 )
+      end
+
+      assert "000" ==
+               DesktopRuntime.parse_curl_http_code(
+                 "curl: (28) Operation timed out after 4042 milliseconds\n__HELYX_HTTP__:000\n"
+               )
+
+      assert "404" == DesktopRuntime.parse_curl_http_code("\n__HELYX_HTTP__:404\n")
+
+      # Burrito `clean_cmd_env_opts` produces valid binary/nil env accepted by `System.cmd/3`.
+      burrito_env =
+        CodeBridge.clean_cmd_env_opts([],
+          mix_loaded?: false,
+          code_root: "/tmp/burrito_root",
+          get_env: fn
+            "__BURRITO" -> "1"
+            "RELEASE_ROOT" -> "/tmp/burrito_root"
+            "PATH" -> "/tmp/burrito_root/bin:/usr/bin:/bin"
+            _ -> nil
+          end
+        )
+
+      assert {"", 0} = System.cmd("true", [], burrito_env)
+
+      # Stale stage sweep deletes dead-PID stages (both embedded-PID and legacy `.owner_pid`)
+      # and preserves live-PID stages with zero race window.
+      sweep_dir = Path.join(dir, "sweep_cache")
+      dead_stage = Path.join(sweep_dir, ".stage-99999999-deadbeef")
+      live_stage = Path.join(sweep_dir, ".stage-#{System.pid()}-cafebabe")
+      legacy_dead = Path.join(sweep_dir, ".stage-legacydead")
+      File.mkdir_p!(dead_stage)
+      File.mkdir_p!(live_stage)
+      File.mkdir_p!(legacy_dead)
+      File.write!(Path.join(legacy_dead, ".owner_pid"), "99999999")
+      DesktopRuntime.sweep_stale_stages(sweep_dir)
+      refute File.exists?(dead_stage)
+      refute File.exists?(legacy_dead)
+      assert File.exists?(live_stage)
+
+      # Cached `<tag>` directory that is itself a symlink to an external directory is rejected.
+      ext_dir = Path.join(dir, "ext_desktop_dir")
+      File.mkdir_p!(ext_dir)
+      ext_bin = Path.join(ext_dir, "helyx-desktop")
+      File.write!(ext_bin, "#!/bin/sh\nexit 0\n")
+      File.chmod!(ext_bin, 0o755)
+      symlink_cache = Path.join(dir, "symlink_tag_cache")
+      File.mkdir_p!(symlink_cache)
+      File.ln_s!(ext_dir, Path.join(symlink_cache, "v9.9.9-linkroot"))
+
+      assert {:error, _} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 desktop_tag: "v9.9.9-linkroot",
+                 cache_dir: symlink_cache,
+                 download: fn _url, _dest -> {:error, :not_found, "404"} end,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      # Archive whose executable is a symlink to an external binary is rejected even with valid SHA.
+      sym_tag = "v9.9.9-sym"
+      sym_root = "helyx-desktop-#{sym_tag}-x86_64-unknown-linux-gnu"
+      sym_src = Path.join(dir, sym_root)
+      File.mkdir_p!(sym_src)
+      File.ln_s!("/bin/sh", Path.join(sym_src, "helyx-desktop"))
+      sym_tar = Path.join(dir, "#{sym_root}.tar.gz")
+      {_, 0} = System.cmd("tar", ["-czf", sym_tar, "-C", dir, sym_root])
+      {:ok, sym_sha} = DesktopRuntime.sha256_file(sym_tar)
+
+      sym_dl = fn url, dest ->
+        if String.ends_with?(url, "DESKTOP-SHA256SUMS.txt") do
+          File.write!(dest, "#{sym_sha}  #{sym_root}.tar.gz\n")
+        else
+          File.cp!(sym_tar, dest)
+        end
+
+        :ok
+      end
+
+      assert {:error, sym_err} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 desktop_tag: sym_tag,
+                 cache_dir: Path.join(dir, "sym_cache"),
+                 download: sym_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert sym_err =~ "missing safe executable"
+
+      # Build a real release tarball; verify download, desktop-v fallback on 404,
+      # SHA-256 mismatch rejection, and cache hit.
+      ver = Catalog.generator_version()
+      tag = "desktop-v#{ver}"
+      triple = "x86_64-unknown-linux-gnu"
+      root_name = "helyx-desktop-#{tag}-#{triple}"
+      stage_src = Path.join(dir, root_name)
+      File.mkdir_p!(stage_src)
+      fake_bin = Path.join(stage_src, "helyx-desktop")
+      File.write!(fake_bin, "#!/bin/sh\nexit 0\n")
+      File.chmod!(fake_bin, 0o755)
+
+      archive_file = Path.join(dir, "#{root_name}.tar.gz")
+      {_, 0} = System.cmd("tar", ["-czf", archive_file, "-C", dir, root_name])
+      {:ok, good_sha} = DesktopRuntime.sha256_file(archive_file)
+      good_sums = "#{good_sha}  #{root_name}.tar.gz\n"
+      bad_sums = "#{String.duplicate("0", 64)}  #{root_name}.tar.gz\n"
+
+      cache_dir = Path.join(dir, "desktop_cache")
+      {:ok, dl_counter} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(dl_counter), do: Agent.stop(dl_counter) end)
+
+      # Corrupted SHA-256 must be rejected before extraction.
+      bad_dl = fn url, dest ->
+        cond do
+          String.ends_with?(url, "/#{tag}/DESKTOP-SHA256SUMS.txt") ->
+            File.write!(dest, bad_sums)
+            :ok
+
+          String.ends_with?(url, "/#{tag}/#{root_name}.tar.gz") ->
+            File.cp!(archive_file, dest)
+            :ok
+
+          true ->
+            {:error, :not_found, "404"}
+        end
+      end
+
+      assert {:error, sha_err} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 cache_dir: cache_dir,
+                 download: bad_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert sha_err =~ "SHA-256 mismatch"
+      refute File.exists?(Path.join(cache_dir, tag))
+
+      # Valid download: v<ver> returns 404, falls back to desktop-v<ver>, installs atomically, and caches.
+      good_dl = fn url, dest ->
+        Agent.update(dl_counter, &(&1 + 1))
+
+        cond do
+          String.ends_with?(url, "/#{tag}/DESKTOP-SHA256SUMS.txt") ->
+            File.write!(dest, good_sums)
+            :ok
+
+          String.ends_with?(url, "/#{tag}/#{root_name}.tar.gz") ->
+            File.cp!(archive_file, dest)
+            :ok
+
+          true ->
+            {:error, :not_found, "404"}
+        end
+      end
+
+      assert {:ok, %{executable: installed_bin, kind: :linux, tag: ^tag}} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 cache_dir: cache_dir,
+                 download: good_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert File.regular?(installed_bin)
+      calls_after_first = Agent.get(dl_counter, & &1)
+      assert calls_after_first >= 2
+
+      # Second call hits cache with zero downloads.
+      assert {:ok, %{executable: ^installed_bin, tag: ^tag}} =
+               DesktopRuntime.ensure_installed(
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 cache_dir: cache_dir,
+                 download: good_dl,
+                 write: fn _ -> :ok end,
+                 get_env: fn _ -> nil end
+               )
+
+      assert Agent.get(dl_counter, & &1) == calls_after_first
+
+      # Explicit --desktop-app override resolves without downloading.
+      assert {:ok, %{executable: ^fake_bin, tag: :custom}} =
+               DesktopRuntime.ensure_installed(desktop_app: fake_bin, get_env: fn _ -> nil end)
+    end
+
+    test "helyx dev checks toolchain hints, classifies file changes, and triggers scoped reloads in watcher",
+         %{tmp_dir: dir} do
+      assert {:error, mise_hint} =
+               Dev.check_mix_toolchain(
+                 find_executable: fn
+                   "mix" -> nil
+                   "mise" -> "/usr/local/bin/mise"
+                 end
+               )
+
+      assert mise_hint =~ "mise install"
+
+      assert {:error, install_hint} =
+               Dev.check_mix_toolchain(find_executable: fn _ -> nil end)
+
+      assert install_hint =~ "brew install elixir"
+
+      # Outside a Helyx product directory -> crisp error exit 1.
+      empty_dir = Path.join(dir, "not_a_product")
+      File.mkdir_p!(empty_dir)
+      {_out, err, code} = run_cli(["dev", "--dir", empty_dir, "--no-desktop"], [])
+      assert code == 1
+      assert err =~ "no Helyx product found"
+
+      # Pure change classification across UI, server, both, and deps.
+      s0 = %{
+        "lib/app.ex" => {100, 10},
+        "clients/desktop/index.tsx" => {100, 20},
+        "mix.exs" => {100, 30}
+      }
+
+      assert :none == Dev.classify_changes(s0, s0)
+      assert :ui == Dev.classify_changes(s0, Map.put(s0, "clients/desktop/index.tsx", {101, 22}))
+      assert :server == Dev.classify_changes(s0, Map.put(s0, "lib/app.ex", {101, 15}))
+
+      assert :all ==
+               Dev.classify_changes(
+                 s0,
+                 s0
+                 |> Map.put("lib/app.ex", {101, 15})
+                 |> Map.put("clients/desktop/index.tsx", {101, 22})
+               )
+
+      assert :deps_changed == Dev.classify_changes(s0, Map.put(s0, "mix.exs", {101, 31}))
+
+      # UTF-8 multi-byte characters split across port chunks reconstruct cleanly.
+      <<part1::binary-size(2), part2::binary>> = "✓ ok\nnext"
+      assert {[], ^part1} = Dev.consume_lines("", part1)
+      assert {["✓ ok"], "next"} = Dev.consume_lines(part1, part2)
+
+      # Long 5,000-char intent encodes as valid JSON string in TSX (no Elixir inspect truncation).
+      long_dir = Path.join(dir, "long_intent_app")
+      long_intent = String.duplicate("a", 5_000)
+
+      assert {:ok, _} =
+               Scaffold.generate("long_intent_app",
+                 dir: long_dir,
+                 platforms: "server,desktop",
+                 intent: long_intent
+               )
+
+      long_tsx = File.read!(Path.join(long_dir, "clients/desktop/index.tsx"))
+      assert long_tsx =~ long_intent
+      refute long_tsx =~ " <> "
+
+      # Same-second equal-size edits are detected on text sources; binary assets use {mtime, size}
+      # without hashing; directory symlinks do not loop.
+      proj_dir = Path.join(dir, "watch_app")
+      assert {:ok, _} = Scaffold.generate("watch_app", dir: proj_dir, platforms: "server,desktop")
+      File.ln_s!(proj_dir, Path.join(proj_dir, "clients/desktop/loop_link"))
+      snap_a = Dev.snapshot_files(proj_dir)
+      refute Enum.any?(Map.keys(snap_a), &String.contains?(&1, "loop_link"))
+      eq_file = Path.join(proj_dir, "clients/desktop/eq.ts")
+      File.write!(eq_file, "export const x = 1;\n")
+      snap_eq1 = Dev.snapshot_files(proj_dir)
+      File.write!(eq_file, "export const x = 2;\n")
+      snap_eq2 = Dev.snapshot_files(proj_dir)
+      assert :ui == Dev.classify_changes(snap_eq1, snap_eq2)
+
+      png_file = Path.join(proj_dir, "clients/desktop/logo.png")
+      File.write!(png_file, <<137, 80, 78, 71, 1, 2, 3, 4>>)
+      snap_png = Dev.snapshot_files(proj_dir)
+      assert {mtime, 8} = snap_png["clients/desktop/logo.png"]
+      assert is_integer(mtime)
+
+      # POSIX process-group wrapper starts child in its own group without `set -m` tty warnings
+      # and terminates grandchild processes on SIGTERM even under dash with no TTY.
+      sh = System.find_executable("sh") || "/bin/sh"
+      gc_pid_file = Path.join(dir, "grandchild.pid")
+
+      gc_port =
+        Port.open(
+          {:spawn_executable, sh},
+          [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            args: [
+              "-c",
+              CodeBridge.child_wrapper(),
+              "helyx-wrapper-test",
+              System.pid(),
+              sh,
+              "-c",
+              "sleep 30 & echo $! > \"$1\"; sleep 30 & wait",
+              "gc-child",
+              gc_pid_file
+            ]
+          ]
+        )
+
+      wait_for_file(gc_pid_file, 2_000)
+      gc_pid = gc_pid_file |> File.read!() |> String.trim()
+      {:os_pid, wrapper_os_pid} = Port.info(gc_port, :os_pid)
+      {_, 0} = System.cmd("kill", ["-TERM", Integer.to_string(wrapper_os_pid)])
+      {wrapper_out, _status} = collect_port(gc_port, "", 5_000)
+      refute wrapper_out =~ "can't access tty"
+      wait_for_pid_exit(gc_pid, 3_000)
+
+      # Ready dependencies (`mix deps.loadpaths --no-compile` exits 0) skip `mix deps.get`.
+      fake_bin_dir = Path.join(dir, "fake_mix_bin")
+      File.mkdir_p!(fake_bin_dir)
+      mix_log = Path.join(dir, "fake_mix.log")
+      fake_mix = Path.join(fake_bin_dir, "mix")
+
+      File.write!(
+        fake_mix,
+        """
+        #!/bin/sh
+        echo "$@" >> "#{mix_log}"
+        case "$1" in
+          deps.loadpaths) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      )
+
+      File.chmod!(fake_mix, 0o755)
+      deps_data_dir = Path.join(dir, "deps_check_data")
+      File.mkdir_p!(deps_data_dir)
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", deps_data_dir, "--no-desktop"],
+                 find_executable: fn
+                   "mix" -> fake_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      mix_calls = mix_log |> File.read!() |> String.split("\n", trim: true)
+      assert "deps.loadpaths --no-compile" in mix_calls
+      refute Enum.any?(mix_calls, &String.starts_with?(&1, "deps.get"))
+
+      data_dir = Path.join(dir, "watch_data")
+      File.mkdir_p!(data_dir)
+
+      File.write!(
+        Path.join(data_dir, "server.json"),
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_999, "token" => "watch-tok"})
+      )
+
+      # Refuses attaching when an existing server belongs to another checkout OR cannot reload.
+      mismatch_post = fn _url, _headers, _body, _timeout ->
+        {:ok, 200,
+         JSON.encode!(%{
+           "ok" => true,
+           "result" => %{
+             "app" => "watch_app",
+             "source_dir" => "/tmp/some_other_checkout",
+             "can_reload" => true,
+             "mode" => "full",
+             "running" => true
+           }
+         })}
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", data_dir, "--no-desktop"],
+                 http_post: mismatch_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(self(), {:mismatch_err, msg}) end
+               )
+
+      assert_receive {:mismatch_err, mismatch_msg}
+      assert mismatch_msg =~ "another checkout"
+
+      release_post = fn _url, _headers, _body, _timeout ->
+        {:ok, 200,
+         JSON.encode!(%{
+           "ok" => true,
+           "result" => %{
+             "app" => "watch_app",
+             "source_dir" => nil,
+             "can_reload" => false,
+             "mode" => "full",
+             "running" => true
+           }
+         })}
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", data_dir, "--no-desktop"],
+                 http_post: release_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(self(), {:release_err, msg}) end
+               )
+
+      assert_receive {:release_err, release_msg}
+      assert release_msg =~ "live reload"
+
+      # Attaches cleanly when the same checkout is accessed through a symlinked parent dir,
+      # survives a transient status timeout, and triggers scoped reloads on file edits.
+      parent_link = Path.join(dir, "symlink_parent")
+      File.ln_s!(dir, parent_link)
+      linked_proj_dir = Path.join(parent_link, "watch_app")
+
+      test_pid = self()
+      {:ok, status_calls} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(status_calls), do: Agent.stop(status_calls) end)
+
+      http_post = fn _url, _headers, body, _timeout ->
+        req = JSON.decode!(body)
+
+        case req do
+          %{"action" => "status"} ->
+            n = Agent.get_and_update(status_calls, &{&1 + 1, &1 + 1})
+
+            if n == 2 do
+              # Simulate one transient timeout during a liveness probe.
+              {:error, :timeout}
+            else
+              {:ok, 200,
+               JSON.encode!(%{
+                 "ok" => true,
+                 "result" => %{
+                   "app" => "watch_app",
+                   "source_dir" => proj_dir,
+                   "can_reload" => true,
+                   "mode" => "full",
+                   "running" => true
+                 }
+               })}
+            end
+
+          %{"action" => "reload_scoped", "scope" => scope} ->
+            send(test_pid, {:watched_reload, scope})
+
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"loaded" => [], "unloaded" => [], "ui" => %{"sha" => "12345678abcd"}}
+             })}
+        end
+      end
+
+      dev_task =
+        Task.async(fn ->
+          Dev.run(["--dir", linked_proj_dir, "--data-dir", data_dir, "--no-desktop"],
+            http_post: http_post,
+            poll_ms: 25,
+            debounce_ms: 20,
+            write: fn _ -> :ok end,
+            write_err: fn _ -> :ok end
+          )
+        end)
+
+      # Wait past the 10th poll (transient status timeout) so we verify the watcher stays alive.
+      Process.sleep(320)
+      assert Agent.get(status_calls, & &1) >= 2
+      assert Process.alive?(dev_task.pid)
+
+      ui_file = Path.join(proj_dir, "clients/desktop/index.tsx")
+      File.write!(ui_file, File.read!(ui_file) <> "\n// edited ui\n")
+      assert_receive {:watched_reload, "ui"}, 2_000
+
+      ex_file = Path.join(proj_dir, "lib/watch_app.ex")
+      File.write!(ex_file, File.read!(ex_file) <> "\n# edited server\n")
+      assert_receive {:watched_reload, "server"}, 2_000
+
+      send(dev_task.pid, {:dev_signal, :sigterm})
+      assert 0 == Task.await(dev_task, 2_000)
+
+      # Server replacement between polls: when server.json changes to a server from another
+      # checkout, an edit must re-verify and exit 1 WITHOUT sending `reload_scoped` to it.
+      swap_data_dir = Path.join(dir, "swap_data")
+      File.mkdir_p!(swap_data_dir)
+      swap_srv_file = Path.join(swap_data_dir, "server.json")
+
+      File.write!(
+        swap_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_998, "token" => "tok-a"})
+      )
+
+      {:ok, swapped?} = Agent.start_link(fn -> false end)
+      on_exit(fn -> if Process.alive?(swapped?), do: Agent.stop(swapped?) end)
+
+      swap_post = fn _url, _headers, body, _timeout ->
+        case JSON.decode!(body) do
+          %{"action" => "status"} ->
+            dir_for_status =
+              if Agent.get(swapped?, & &1), do: "/tmp/other_checkout_b", else: proj_dir
+
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "app" => "watch_app",
+                 "source_dir" => dir_for_status,
+                 "can_reload" => true,
+                 "mode" => "full",
+                 "running" => true
+               }
+             })}
+
+          %{"action" => action} ->
+            send(test_pid, {:unexpected_reload_after_swap, action})
+            {:ok, 200, JSON.encode!(%{"ok" => true, "result" => %{}})}
+        end
+      end
+
+      swap_task =
+        Task.async(fn ->
+          Dev.run(["--dir", proj_dir, "--data-dir", swap_data_dir, "--no-desktop"],
+            http_post: swap_post,
+            poll_ms: 40,
+            debounce_ms: 20,
+            write: fn _ -> :ok end,
+            write_err: fn msg -> send(test_pid, {:swap_err, msg}) end
+          )
+        end)
+
+      Process.sleep(80)
+      # Replace server A with server B (new token in server.json, different source_dir) then edit.
+      Agent.update(swapped?, fn _ -> true end)
+
+      File.write!(
+        swap_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_997, "token" => "tok-b"})
+      )
+
+      File.write!(ui_file, File.read!(ui_file) <> "\n// edited after server swap\n")
+      assert 1 == Task.await(swap_task, 2_000)
+      assert_receive {:swap_err, swap_err_msg}
+      assert swap_err_msg =~ "another checkout"
+      refute_receive {:unexpected_reload_after_swap, _}, 100
+
+      # Startup identity check: if initial probe times out and another checkout answers during
+      # wait_for_server_ready, managed startup rejects it with exit 1.
+      boot_data_dir = Path.join(dir, "boot_mismatch_data")
+      File.mkdir_p!(boot_data_dir)
+
+      File.write!(
+        Path.join(boot_data_dir, "server.json"),
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_996, "token" => "tok-boot"})
+      )
+
+      boot_mix = Path.join(fake_bin_dir, "boot_mix")
+
+      File.write!(
+        boot_mix,
+        """
+        #!/bin/sh
+        case "$1" in
+          deps.loadpaths) exit 0 ;;
+          *) sleep 30 ;;
+        esac
+        """
+      )
+
+      File.chmod!(boot_mix, 0o755)
+      {:ok, boot_calls} = Agent.start_link(fn -> 0 end)
+      on_exit(fn -> if Process.alive?(boot_calls), do: Agent.stop(boot_calls) end)
+
+      boot_post = fn _url, _headers, _body, _timeout ->
+        n = Agent.get_and_update(boot_calls, &{&1 + 1, &1 + 1})
+
+        if n == 1 do
+          {:error, :timeout}
+        else
+          {:ok, 200,
+           JSON.encode!(%{
+             "ok" => true,
+             "result" => %{
+               "app" => "watch_app",
+               "source_dir" => "/tmp/other_checkout_during_boot",
+               "can_reload" => true,
+               "mode" => "full",
+               "running" => true
+             }
+           })}
+        end
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", boot_data_dir, "--no-desktop"],
+                 find_executable: fn
+                   "mix" -> boot_mix
+                   _ -> nil
+                 end,
+                 http_post: boot_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(test_pid, {:boot_mismatch_err, msg}) end
+               )
+
+      assert_receive {:boot_mismatch_err, boot_err_msg}
+      assert boot_err_msg =~ "another checkout"
+
+      # Initial probe retries when server.json changes mid-status and rejects replacement server
+      # instead of attaching with an unverified/nil fingerprint.
+      race_data_dir = Path.join(dir, "race_attach_data")
+      File.mkdir_p!(race_data_dir)
+      race_srv_file = Path.join(race_data_dir, "server.json")
+
+      File.write!(
+        race_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_995, "token" => "tok-race-a"})
+      )
+
+      race_post = fn url, _headers, _body, _timeout ->
+        if String.contains?(url, ":41995") do
+          File.write!(
+            race_srv_file,
+            JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_994, "token" => "tok-race-b"})
+          )
+
+          {:ok, 200,
+           JSON.encode!(%{
+             "ok" => true,
+             "result" => %{
+               "app" => "watch_app",
+               "source_dir" => proj_dir,
+               "can_reload" => true,
+               "mode" => "full",
+               "running" => true
+             }
+           })}
+        else
+          {:ok, 200,
+           JSON.encode!(%{
+             "ok" => true,
+             "result" => %{
+               "app" => "watch_app",
+               "source_dir" => "/tmp/replaced_checkout",
+               "can_reload" => true,
+               "mode" => "full",
+               "running" => true
+             }
+           })}
+        end
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", race_data_dir, "--no-desktop"],
+                 http_post: race_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(test_pid, {:race_attach_err, msg}) end
+               )
+
+      assert_receive {:race_attach_err, race_err_msg}
+      assert race_err_msg =~ "another checkout"
+
+      # Pinned server target: `reload_scoped` uses the exact verified server address/token
+      # without re-reading server.json, so a swap after verification cannot redirect the reload.
+      pin_data_dir = Path.join(dir, "pin_reload_data")
+      File.mkdir_p!(pin_data_dir)
+      pin_srv_file = Path.join(pin_data_dir, "server.json")
+
+      File.write!(
+        pin_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_993, "token" => "tok-pin-a"})
+      )
+
+      pin_post = fn url, _headers, body, _timeout ->
+        case JSON.decode!(body) do
+          %{"action" => "status"} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "app" => "watch_app",
+                 "source_dir" => proj_dir,
+                 "can_reload" => true,
+                 "mode" => "full",
+                 "running" => true
+               }
+             })}
+
+          %{"action" => "reload_scoped"} ->
+            send(test_pid, {:pinned_reload_url, url})
+
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"loaded" => [], "unloaded" => [], "ui" => %{"sha" => "deadbeef1234"}}
+             })}
+        end
+      end
+
+      assert {:ok, pinned} = ControlClient.read_server(pin_data_dir)
+
+      File.write!(
+        pin_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_992, "token" => "tok-pin-b"})
+      )
+
+      assert {:ok, _} =
+               ControlClient.call_server(
+                 pinned,
+                 "reload_scoped",
+                 %{"scope" => "ui"},
+                 http_post: pin_post
+               )
+
+      assert_receive {:pinned_reload_url, "http://127.0.0.1:41993/control"}
     end
   end
 

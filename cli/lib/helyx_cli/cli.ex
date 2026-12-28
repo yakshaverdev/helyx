@@ -7,13 +7,14 @@ defmodule HelyxCLI.CLI do
   when installed.
   """
 
-  alias HelyxCLI.{Catalog, CodeBridge, ControlClient, MCP, Scaffold, Wizard}
+  alias HelyxCLI.{Catalog, CodeBridge, ControlClient, Dev, MCP, Scaffold, Wizard}
 
   @usage """
   helyx #{Catalog.generator_version()} — create and manage Helyx products
 
   Usage:
     helyx new [name] [options]
+    helyx dev [--no-desktop] [--dir DIR] [--data-dir DIR]
     helyx status [--product NAME | --data-dir DIR] [--json]
     helyx reload [--scope all|server|ui] [--product NAME | --data-dir DIR] [--json]
     helyx safe-mode <enter|exit> [--product NAME | --data-dir DIR] [--json]
@@ -75,6 +76,10 @@ defmodule HelyxCLI.CLI do
 
   defp dispatch(["new" | rest], opts, write, write_err) do
     run_new(rest, opts, write, write_err)
+  end
+
+  defp dispatch(["dev" | rest], opts, _write, _write_err) do
+    Dev.run(rest, opts)
   end
 
   defp dispatch(["status" | rest], opts, write, write_err) do
@@ -496,9 +501,7 @@ defmodule HelyxCLI.CLI do
 
     Next steps:
       cd #{cd_target}
-      mix deps.get
-      mix test
-      mix run --no-halt
+      helyx dev
     """)
   end
 

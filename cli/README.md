@@ -1,6 +1,6 @@
 # `helyx_cli`
 
-Standalone, zero-dependency CLI for creating and controlling Helyx products (`helyx new`, `helyx status`, `helyx reload`, `helyx safe-mode`, `helyx guide`, `helyx ops`, `helyx op`, `helyx mcp`) independently of Helyx Code.
+Standalone, zero-dependency CLI for creating, running, and controlling Helyx products (`helyx new`, `helyx dev`, `helyx status`, `helyx reload`, `helyx safe-mode`, `helyx guide`, `helyx ops`, `helyx op`, `helyx mcp`) independently of Helyx Code.
 
 ## Install
 
@@ -44,10 +44,10 @@ Valid `BURRITO_TARGET` values: `macos_arm64`, `macos_x86_64`, `linux_x86_64`, `l
 ```bash
 helyx new fieldnotes
 cd fieldnotes
-mix deps.get
-mix test
-mix run --no-halt
+helyx dev
 ```
+
+`helyx dev` fetches dependencies if needed, starts the product server, downloads/caches the matching prebuilt bare Helyx Desktop shell (`~/.helyx/desktop/<tag>/`), opens your app's starter screen (`clients/desktop/index.tsx`), and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save. Pass `--no-desktop` for server-only mode.
 
 Generated products include `.tool-versions` (`erlang 28.5.0.6` / `elixir 1.20.5-otp-28`) and pull `:helyx` / `:helyx_plugins` from `yakshaverdev/helyx` on GitHub (`--helyx-ref <ref>` pins a tag or commit SHA, or `--helyx-path <dir>` uses a local checkout).
 
