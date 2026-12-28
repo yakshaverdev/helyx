@@ -177,14 +177,14 @@ defmodule HelyxCLI.Dev do
          data_dir <- resolve_data_dir(flags.data_dir, manifest.app, get_env, opts),
          {:ok, mode} <- probe_existing_server(data_dir, project_dir, manifest, opts) do
       case mode do
-        {:attached, server_fp} ->
+        {:attached, verified_server} ->
           write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
 
           run_attached(%{
             project_dir: project_dir,
             manifest: manifest,
             data_dir: data_dir,
-            server_fp: server_fp,
+            verified_server: verified_server,
             flags: flags,
             opts: opts,
             write: write,
@@ -222,7 +222,7 @@ defmodule HelyxCLI.Dev do
                opts,
                write
              ) do
-          {:ok, desktop_state, line_buf, server_fp} ->
+          {:ok, desktop_state, line_buf, verified_server} ->
             write.("#{manifest.name} server is ready.")
 
             enter_watch_loop(%{
@@ -230,7 +230,7 @@ defmodule HelyxCLI.Dev do
               manifest: manifest,
               data_dir: data_dir,
               server_port: server_port,
-              server_fp: server_fp,
+              verified_server: verified_server,
               desktop_state: desktop_state,
               initial_snap: initial_snap,
               line_buf: line_buf,
@@ -271,7 +271,7 @@ defmodule HelyxCLI.Dev do
         manifest: session.manifest,
         data_dir: session.data_dir,
         server_port: nil,
-        server_fp: session.server_fp,
+        verified_server: session.verified_server,
         desktop_state: desktop_worker,
         initial_snap: initial_snap,
         line_buf: "",
@@ -399,8 +399,8 @@ defmodule HelyxCLI.Dev do
 
   defp do_wait_ready(boot, desktop, buf, deadline) do
     case verify_running_server(boot.data_dir, boot.project_dir, boot.manifest, boot.opts) do
-      {:ok, fp} ->
-        {:ok, desktop, buf, fp}
+      {:ok, verified_server} ->
+        {:ok, desktop, buf, verified_server}
 
       {:mismatch, reason} ->
         {:error, reason, desktop}
@@ -464,7 +464,7 @@ defmodule HelyxCLI.Dev do
       manifest: ctx.manifest,
       data_dir: ctx.data_dir,
       server_port: ctx.server_port,
-      server_fp: ctx.server_fp,
+      verified_server: ctx.verified_server,
       server_buf: ctx.line_buf,
       desktop_worker: desktop_worker,
       desktop_port: desktop_port,
@@ -600,8 +600,8 @@ defmodule HelyxCLI.Dev do
         cleanup_loop(cleared)
         1
 
-      {scope, res, new_fp} ->
-        next = report_reload_result({scope, res}, %{cleared | server_fp: new_fp})
+      {scope, res, next_server} ->
+        next = report_reload_result({scope, res}, %{cleared | verified_server: next_server})
         loop(flush_queued_reload(next))
     end
   end
@@ -639,15 +639,11 @@ defmodule HelyxCLI.Dev do
        )
        when rem(count, @liveness_poll_every) == 0 do
     parent = self()
-    call_opts = Keyword.merge(state.opts, data_dir: state.data_dir, timeout_ms: 1_500)
 
     {pid, ref} =
       spawn_monitor(fn ->
-        fp_before = read_server_fingerprint(state.data_dir)
-        res = ControlClient.call("status", %{}, call_opts)
-        fp_after = read_server_fingerprint(state.data_dir)
-        stable_fp = if fp_before == fp_after, do: fp_after, else: nil
-        send(parent, {:liveness_done, self(), {res, stable_fp}})
+        res = verify_running_server(state.data_dir, state.project_dir, state.manifest, state.opts)
+        send(parent, {:liveness_done, self(), res})
       end)
 
     %{state | liveness_worker: %{pid: pid, ref: ref}}
@@ -655,25 +651,21 @@ defmodule HelyxCLI.Dev do
 
   defp maybe_start_liveness_probe(state), do: state
 
-  defp handle_liveness_done(
-         pid,
-         {result, stable_fp},
-         %{liveness_worker: %{pid: pid, ref: ref}} = state
-       ) do
+  defp handle_liveness_done(pid, result, %{liveness_worker: %{pid: pid, ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     cleared = %{state | liveness_worker: nil}
 
     case result do
-      {:ok, status} ->
-        case verify_attach_match(status, cleared.data_dir, cleared.project_dir, cleared.manifest) do
-          {:ok, :attached} ->
-            loop(%{cleared | liveness_failures: 0, server_fp: stable_fp || cleared.server_fp})
+      {:ok, verified_server} ->
+        loop(%{cleared | liveness_failures: 0, verified_server: verified_server})
 
-          {:error, reason} ->
-            cleared.write_err.("error: #{reason}")
-            cleanup_loop(cleared)
-            1
-        end
+      :changed ->
+        loop(cleared)
+
+      {:mismatch, reason} ->
+        cleared.write_err.("error: #{reason}")
+        cleanup_loop(cleared)
+        1
 
       {:error, msg} ->
         failures = cleared.liveness_failures + 1
@@ -776,8 +768,9 @@ defmodule HelyxCLI.Dev do
   defp run_verified_reload(state, scope, action, params, call_opts) do
     current_fp = read_server_fingerprint(state.data_dir)
 
-    if current_fp == state.server_fp and not is_nil(current_fp) do
-      {scope, ControlClient.call(action, params, call_opts), current_fp}
+    if current_fp == state.verified_server.fp do
+      {scope, ControlClient.call_server(state.verified_server, action, params, call_opts),
+       state.verified_server}
     else
       verify_and_reload(state, scope, action, params, call_opts)
     end
@@ -785,29 +778,28 @@ defmodule HelyxCLI.Dev do
 
   defp verify_and_reload(state, scope, action, params, call_opts) do
     case verify_running_server(state.data_dir, state.project_dir, state.manifest, state.opts) do
-      {:ok, fp} ->
-        {scope, ControlClient.call(action, params, call_opts), fp}
+      {:ok, new_server} ->
+        {scope, ControlClient.call_server(new_server, action, params, call_opts), new_server}
 
       :changed ->
         {scope, {:error, "server discovery file changed during reload verification"},
-         state.server_fp}
+         state.verified_server}
 
       {:mismatch, reason} ->
         {:server_mismatch, reason}
 
       {:error, msg} ->
-        {scope, {:error, msg}, state.server_fp}
+        {scope, {:error, msg}, state.verified_server}
     end
   end
 
   defp verify_running_server(data_dir, project_dir, manifest, opts) do
-    fp_before = read_server_fingerprint(data_dir)
-    call_opts = Keyword.merge(opts, data_dir: data_dir, timeout_ms: 1_500)
+    call_opts = Keyword.put(opts, :timeout_ms, 1_500)
 
-    with {:ok, status} <- ControlClient.call("status", %{}, call_opts),
+    with {:ok, server} <- ControlClient.read_server(data_dir),
+         {:ok, status} <- ControlClient.call_server(server, "status", %{}, call_opts),
          :ok <- check_attach_match(status, data_dir, project_dir, manifest) do
-      fp_after = read_server_fingerprint(data_dir)
-      if fp_after == fp_before and not is_nil(fp_after), do: {:ok, fp_after}, else: :changed
+      if read_server_fingerprint(data_dir) == server.fp, do: {:ok, server}, else: :changed
     end
   end
 
@@ -922,12 +914,22 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  defp probe_existing_server(data_dir, project_dir, manifest, opts) do
+  defp probe_existing_server(data_dir, project_dir, manifest, opts, retries \\ 2) do
     case verify_running_server(data_dir, project_dir, manifest, opts) do
-      {:ok, fp} -> {:ok, {:attached, fp}}
-      :changed -> {:ok, {:attached, nil}}
-      {:mismatch, reason} -> {:error, reason}
-      {:error, _} -> {:ok, :start}
+      {:ok, verified_server} ->
+        {:ok, {:attached, verified_server}}
+
+      :changed when retries > 0 ->
+        probe_existing_server(data_dir, project_dir, manifest, opts, retries - 1)
+
+      :changed ->
+        {:error, "server discovery file changed during startup check; retry `helyx dev`"}
+
+      {:mismatch, reason} ->
+        {:error, reason}
+
+      {:error, _} ->
+        {:ok, :start}
     end
   end
 

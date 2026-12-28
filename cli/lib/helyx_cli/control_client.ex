@@ -175,8 +175,13 @@ defmodule HelyxCLI.ControlClient do
   end
 
   defp call_target_raw(target, action, params, opts) do
-    with {:ok, server} <- read_server_file_raw(target),
-         {:ok, url, ipv6?} <- control_url(server),
+    with {:ok, server} <- read_server_file_raw(target) do
+      call_server_raw(target, server, action, params, opts)
+    end
+  end
+
+  defp call_server_raw(target, server, action, params, opts) do
+    with {:ok, url, ipv6?} <- control_url(server),
          headers <- auth_headers(server.token),
          body <- JSON.encode!(Map.put(params, "action", action)),
          timeout <- timeout_for(action, opts) do
@@ -188,6 +193,27 @@ defmodule HelyxCLI.ControlClient do
   @spec call_target(target(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, String.t()}
   def call_target(target, action, params \\ %{}, opts \\ []) do
     case call_target_raw(target, action, params, opts) do
+      {:ok, result} -> {:ok, result}
+      {:error, _kind, msg} -> {:error, msg}
+    end
+  end
+
+  @doc false
+  @spec read_server(Path.t()) :: {:ok, map()} | {:error, String.t()}
+  def read_server(data_dir) when is_binary(data_dir) do
+    target = dir_target(data_dir)
+
+    case read_server_file_raw(target) do
+      {:ok, server} -> {:ok, Map.put(server, :target, target)}
+      {:error, _kind, msg} -> {:error, msg}
+    end
+  end
+
+  @doc false
+  @spec call_server(map(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, String.t()}
+  def call_server(%{target: target} = server, action, params \\ %{}, opts \\ [])
+      when is_binary(action) and is_map(params) do
+    case call_server_raw(target, server, action, params, opts) do
       {:ok, result} -> {:ok, result}
       {:error, _kind, msg} -> {:error, msg}
     end
@@ -280,7 +306,14 @@ defmodule HelyxCLI.ControlClient do
          {:ok, %{"address" => addr, "port" => port} = data}
          when is_binary(addr) and is_integer(port) and port in 1..65_535 <- decode_json(raw) do
       token = Map.get(data, "token")
-      {:ok, %{address: addr, port: port, token: if(is_binary(token) and token != "", do: token)}}
+
+      {:ok,
+       %{
+         address: addr,
+         port: port,
+         token: if(is_binary(token) and token != "", do: token),
+         fp: :crypto.hash(:sha256, raw)
+       }}
     else
       {:error, :enoent} ->
         {:error, :not_running,

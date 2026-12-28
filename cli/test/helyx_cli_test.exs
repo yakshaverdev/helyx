@@ -2084,6 +2084,114 @@ defmodule HelyxCLITest do
 
       assert_receive {:boot_mismatch_err, boot_err_msg}
       assert boot_err_msg =~ "another checkout"
+
+      # Initial probe retries when server.json changes mid-status and rejects replacement server
+      # instead of attaching with an unverified/nil fingerprint.
+      race_data_dir = Path.join(dir, "race_attach_data")
+      File.mkdir_p!(race_data_dir)
+      race_srv_file = Path.join(race_data_dir, "server.json")
+
+      File.write!(
+        race_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_995, "token" => "tok-race-a"})
+      )
+
+      race_post = fn url, _headers, _body, _timeout ->
+        if String.contains?(url, ":41995") do
+          File.write!(
+            race_srv_file,
+            JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_994, "token" => "tok-race-b"})
+          )
+
+          {:ok, 200,
+           JSON.encode!(%{
+             "ok" => true,
+             "result" => %{
+               "app" => "watch_app",
+               "source_dir" => proj_dir,
+               "can_reload" => true,
+               "mode" => "full",
+               "running" => true
+             }
+           })}
+        else
+          {:ok, 200,
+           JSON.encode!(%{
+             "ok" => true,
+             "result" => %{
+               "app" => "watch_app",
+               "source_dir" => "/tmp/replaced_checkout",
+               "can_reload" => true,
+               "mode" => "full",
+               "running" => true
+             }
+           })}
+        end
+      end
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", race_data_dir, "--no-desktop"],
+                 http_post: race_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(test_pid, {:race_attach_err, msg}) end
+               )
+
+      assert_receive {:race_attach_err, race_err_msg}
+      assert race_err_msg =~ "another checkout"
+
+      # Pinned server target: `reload_scoped` uses the exact verified server address/token
+      # without re-reading server.json, so a swap after verification cannot redirect the reload.
+      pin_data_dir = Path.join(dir, "pin_reload_data")
+      File.mkdir_p!(pin_data_dir)
+      pin_srv_file = Path.join(pin_data_dir, "server.json")
+
+      File.write!(
+        pin_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_993, "token" => "tok-pin-a"})
+      )
+
+      pin_post = fn url, _headers, body, _timeout ->
+        case JSON.decode!(body) do
+          %{"action" => "status"} ->
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{
+                 "app" => "watch_app",
+                 "source_dir" => proj_dir,
+                 "can_reload" => true,
+                 "mode" => "full",
+                 "running" => true
+               }
+             })}
+
+          %{"action" => "reload_scoped"} ->
+            send(test_pid, {:pinned_reload_url, url})
+
+            {:ok, 200,
+             JSON.encode!(%{
+               "ok" => true,
+               "result" => %{"loaded" => [], "unloaded" => [], "ui" => %{"sha" => "deadbeef1234"}}
+             })}
+        end
+      end
+
+      assert {:ok, pinned} = ControlClient.read_server(pin_data_dir)
+
+      File.write!(
+        pin_srv_file,
+        JSON.encode!(%{"address" => "127.0.0.1", "port" => 41_992, "token" => "tok-pin-b"})
+      )
+
+      assert {:ok, _} =
+               ControlClient.call_server(
+                 pinned,
+                 "reload_scoped",
+                 %{"scope" => "ui"},
+                 http_post: pin_post
+               )
+
+      assert_receive {:pinned_reload_url, "http://127.0.0.1:41993/control"}
     end
   end
 
