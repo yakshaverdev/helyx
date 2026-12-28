@@ -312,24 +312,56 @@ jobs:
             "dist/SHA256SUMS.txt"
           )
 
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
-            if [ "$IS_DRAFT" != "true" ]; then
-              echo "Release $TAG is already published; refusing to overwrite assets" >&2
-              exit 1
+          create_or_upload() {
+            if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              if gh release create "$TAG" "${ASSETS[@]}" \
+                --repo "$REPO" \
+                --verify-tag \
+                --draft \
+                --title "Helyx ${TAG}" \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"; then
+                gh release edit "$TAG" --repo "$REPO" --draft=false
+                return 0
+              fi
+              # If another workflow (e.g. release-desktop.yml) created the release concurrently,
+              # fall through to the existing-release path below.
+              if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+                return 1
+              fi
             fi
-            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
-            gh release edit "$TAG" --repo "$REPO" --draft=false
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --repo "$REPO" \
-              --verify-tag \
-              --draft \
-              --title "Helyx CLI ${TAG}" \
-              --generate-notes \
-              "${PRERELEASE_FLAG[@]}"
-            gh release edit "$TAG" --repo "$REPO" --draft=false
-          fi
+
+            # Wait briefly if a sibling release workflow is finishing its initial draft.
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
+              EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+              if [ "$IS_DRAFT" != "true" ] || echo "$EXISTING" | grep -q "^SHA256SUMS.txt$"; then
+                break
+              fi
+              sleep 5
+            done
+
+            IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
+            EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+
+            if [ "$IS_DRAFT" = "true" ]; then
+              gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+              gh release edit "$TAG" --repo "$REPO" --draft=false
+              return 0
+            fi
+
+            for asset in "${ASSETS[@]}"; do
+              base="$(basename "$asset")"
+              if echo "$EXISTING" | grep -Fxq "$base"; then
+                echo "CLI asset $base is already published on $TAG; refusing to overwrite" >&2
+                return 1
+              fi
+            done
+
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO"
+          }
+
+          create_or_upload
 
   # Separate job so a failed tap push can be retried independently without
   # tripping the immutable-release check in `publish`.

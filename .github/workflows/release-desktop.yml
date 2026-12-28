@@ -1,0 +1,328 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "desktop-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run artifacts (default: v<desktop version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  meta:
+    name: resolve-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate Desktop release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          PKG_VER="$(python3 - <<'PY'
+          import json, re, sys
+
+          tauri_ver = json.load(open("clients/desktop/src-tauri/tauri.conf.json"))["version"]
+          pkg_ver = json.load(open("clients/desktop/package.json"))["version"]
+          cargo_toml = open("clients/desktop/src-tauri/Cargo.toml").read()
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "could not read version from Cargo.toml"
+          cargo_ver = m.group(1)
+
+          if not (tauri_ver == pkg_ver == cargo_ver):
+              sys.stderr.write(
+                  f"Desktop version mismatch: tauri.conf.json={tauri_ver}, "
+                  f"package.json={pkg_ver}, Cargo.toml={cargo_ver}\n"
+              )
+              sys.exit(1)
+
+          sys.stdout.write(tauri_ver)
+          PY
+          )"
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#desktop-v}"
+            TAG_VER="${TAG_VER#v}"
+            if [ "$TAG_VER" != "$PKG_VER" ]; then
+              echo "Tag version ($TAG_VER) does not match Desktop version ($PKG_VER)" >&2
+              exit 1
+            fi
+          else
+            TAG="${INPUT_TAG:-v${PKG_VER}}"
+          fi
+
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.triple }})
+    needs: meta
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triple: aarch64-apple-darwin, os: macos-latest, kind: macos, file_arch: arm64 }
+          - { triple: x86_64-apple-darwin, os: macos-15-intel, kind: macos, file_arch: x86_64 }
+          - { triple: x86_64-unknown-linux-gnu, os: ubuntu-latest, kind: linux, file_arch: x86-64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config patchelf \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: clients/desktop/package-lock.json
+
+      - id: rust
+        shell: bash
+        run: echo "version=$(awk '$1 == "rust" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: ${{ matrix.triple }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+          key: desktop-release-${{ matrix.triple }}
+
+      - name: Build bare Desktop frontend
+        working-directory: clients/desktop
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build macOS Helyx.app bundle
+        if: matrix.kind == 'macos'
+        working-directory: clients/desktop
+        shell: bash
+        env:
+          TAURI_SKIP_DEVTOOLS_WARNING: "1"
+        run: npx tauri build --bundles app --target "${{ matrix.triple }}" -- --locked
+
+      - name: Build Linux Desktop binary
+        if: matrix.kind == 'linux'
+        working-directory: clients/desktop/src-tauri
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.triple }}"
+
+      - name: Package and verify macOS tarball
+        if: matrix.kind == 'macos'
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          TRIPLE: ${{ matrix.triple }}
+          FILE_ARCH: ${{ matrix.file_arch }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          APP_SRC="clients/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos/Helyx.app"
+          test -d "$APP_SRC"
+
+          STAGE="helyx-desktop-${TAG}-${TRIPLE}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          ditto "$APP_SRC" "${STAGE}/Helyx.app"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          # Ad-hoc sign so Apple Silicon accepts the bundle without an Apple Developer cert.
+          codesign --force --deep --sign - "${STAGE}/Helyx.app"
+          codesign --verify --deep --strict "${STAGE}/Helyx.app"
+
+          BIN="${STAGE}/Helyx.app/Contents/MacOS/helyx-desktop"
+          test -x "$BIN"
+          file "$BIN" | grep -q "$FILE_ARCH"
+
+          # Verify CLI argument parsing fails cleanly before GUI initialization.
+          set +e
+          ERR="$("$BIN" --data-dir 2>&1)"
+          CODE=$?
+          set -e
+          test "$CODE" -eq 2
+          echo "$ERR" | grep -q "missing value for --data-dir"
+
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package and verify Linux tarball
+        if: matrix.kind == 'linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          TRIPLE: ${{ matrix.triple }}
+          FILE_ARCH: ${{ matrix.file_arch }}
+        run: |
+          BIN_SRC="clients/desktop/src-tauri/target/${TRIPLE}/release/helyx-desktop"
+          test -x "$BIN_SRC"
+
+          STAGE="helyx-desktop-${TAG}-${TRIPLE}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "$BIN_SRC" "${STAGE}/helyx-desktop"
+          chmod 0755 "${STAGE}/helyx-desktop"
+          cp LICENSE "${STAGE}/LICENSE"
+
+          file "${STAGE}/helyx-desktop" | grep -q "$FILE_ARCH"
+
+          # Verify CLI argument parsing fails cleanly headless before GUI initialization.
+          set +e
+          ERR="$("${STAGE}/helyx-desktop" --data-dir 2>&1)"
+          CODE=$?
+          set -e
+          test "$CODE" -eq 2
+          echo "$ERR" | grep -q "missing value for --data-dir"
+
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.triple }}
+          path: helyx-desktop-${{ needs.meta.outputs.tag }}-${{ matrix.triple }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives and generate DESKTOP-SHA256SUMS.txt
+        working-directory: dist
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          EXPECTED=(
+            "helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
+            "helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
+            "helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          )
+          for archive in "${EXPECTED[@]}"; do
+            if [ ! -f "$archive" ]; then
+              echo "Missing expected Desktop archive: $archive" >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${EXPECTED[@]}" | sort -k2 > DESKTOP-SHA256SUMS.txt
+          test -s DESKTOP-SHA256SUMS.txt
+          cat DESKTOP-SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-metadata
+          path: dist/DESKTOP-SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish Desktop assets to GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          PRERELEASE_FLAG=()
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          ASSETS=(
+            "dist/helyx-desktop-${TAG}-aarch64-apple-darwin.tar.gz"
+            "dist/helyx-desktop-${TAG}-x86_64-apple-darwin.tar.gz"
+            "dist/helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            "dist/DESKTOP-SHA256SUMS.txt"
+          )
+
+          create_or_upload() {
+            if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              if gh release create "$TAG" "${ASSETS[@]}" \
+                --repo "$REPO" \
+                --verify-tag \
+                --draft \
+                --title "Helyx ${TAG}" \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"; then
+                gh release edit "$TAG" --repo "$REPO" --draft=false
+                return 0
+              fi
+              # If another workflow (e.g. release-cli.yml) created the release concurrently,
+              # fall through to the existing-release path below.
+              if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+                return 1
+              fi
+            fi
+
+            # Wait briefly if a sibling release workflow is finishing its initial draft.
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
+              EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+              if [ "$IS_DRAFT" != "true" ] || echo "$EXISTING" | grep -q "^DESKTOP-SHA256SUMS.txt$"; then
+                break
+              fi
+              sleep 5
+            done
+
+            IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q '.isDraft')"
+            EXISTING="$(gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name')"
+
+            if [ "$IS_DRAFT" = "true" ]; then
+              gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO" --clobber
+              gh release edit "$TAG" --repo "$REPO" --draft=false
+              return 0
+            fi
+
+            for asset in "${ASSETS[@]}"; do
+              base="$(basename "$asset")"
+              if echo "$EXISTING" | grep -Fxq "$base"; then
+                echo "Desktop asset $base is already published on $TAG; refusing to overwrite" >&2
+                return 1
+              fi
+            done
+
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$REPO"
+          }
+
+          create_or_upload
