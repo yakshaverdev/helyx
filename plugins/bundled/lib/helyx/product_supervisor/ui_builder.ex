@@ -214,34 +214,38 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
   end
 
   defp safe_esbuild_bin_path do
-    if Code.ensure_loaded?(Esbuild) and function_exported?(Esbuild, :bin_path, 0) do
-      Esbuild.bin_path()
+    with {:module, mod} <- Code.ensure_loaded(Esbuild),
+         true <- function_exported?(mod, :bin_path, 0) do
+      mod.bin_path()
+    else
+      _ -> nil
     end
   rescue
     _ -> nil
   end
 
   defp install_esbuild(timeout_ms) do
-    if Code.ensure_loaded?(Esbuild) and function_exported?(Esbuild, :install, 0) do
+    with {:module, mod} <- Code.ensure_loaded(Esbuild),
+         true <- function_exported?(mod, :install, 0) do
       install_timeout = min(max(timeout_ms, 1_000), 60_000)
-      task = Task.async(&locked_esbuild_install/0)
+      task = Task.async(fn -> locked_esbuild_install(mod) end)
 
       case Task.yield(task, install_timeout) || Task.shutdown(task, :brutal_kill) do
         {:ok, {:ok, exe}} -> {:ok, exe}
         _ -> {:error, :esbuild_unavailable}
       end
     else
-      {:error, :esbuild_unavailable}
+      _ -> {:error, :esbuild_unavailable}
     end
   end
 
   # Use `self()` as lock requester ID so concurrent callers serialize cleanly,
   # and never mutate global `:esbuild` Application env (Esbuild.install/0 already
   # defaults to configured_version/latest_version and bin_path).
-  defp locked_esbuild_install do
+  defp locked_esbuild_install(mod) do
     case :global.trans(
            {{__MODULE__, :install_esbuild}, self()},
-           fn -> find_existing_esbuild() || run_esbuild_install() end,
+           fn -> find_existing_esbuild() || run_esbuild_install(mod) end,
            [node()],
            10
          ) do
@@ -250,8 +254,8 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
     end
   end
 
-  defp run_esbuild_install do
-    Esbuild.install()
+  defp run_esbuild_install(mod) do
+    mod.install()
     find_existing_esbuild() || {:error, :esbuild_unavailable}
   rescue
     _ -> {:error, :esbuild_unavailable}
