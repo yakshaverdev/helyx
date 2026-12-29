@@ -31,7 +31,7 @@ defmodule Helyx.Tool.Product do
   @impl true
   def description do
     ~s|Inspect, learn, and manage the running Helyx product: | <>
-      ~s|read versioned Helyx guides BEFORE editing product code ("guide" with topic: "extend", "ui_screens", or "reload_and_safety"), | <>
+      ~s|read versioned Helyx guides or live BEAM module APIs BEFORE editing product code ("guide" with topic: "extend", "ui_screens", "reload_and_safety", or an allowlisted Helyx.* module), | <>
       ~s|inspect live status, plugins, UI bundle status, reload capability, and versions ("status"), | <>
       ~s|compile and atomically reload Elixir product code and/or Desktop UI bundles ("reload", optional scope: "all", "server", or "ui"), | <>
       ~s|enter safe mode ("enter_safe_mode"), or restart in full mode ("restart_full").|
@@ -49,8 +49,9 @@ defmodule Helyx.Tool.Product do
         },
         "topic" => %{
           "type" => "string",
-          "enum" => ProductControl.guide_topics(),
-          "description" => "Guide topic (required when action is \"guide\")"
+          "enum" => ProductControl.valid_guide_targets(),
+          "description" =>
+            "Guide topic or allowlisted Helyx API module (required when action is \"guide\")"
         },
         "scope" => %{
           "type" => "string",

@@ -67,11 +67,43 @@ defmodule MyProduct.Hooks.AuditTool do
 end
 ```
 
-## 3. Register plugins, children, and live wire extensions in `lib/<app>.ex`
+## 3. Add a `Helyx.Transport.WebSocket.Extension` (live wire ops)
+
+Expose custom WebSocket operations to Desktop/Mobile screens and MCP (`helyx_discover` / `helyx_run`) without restarting the server. Never use reserved prefixes (`product.`, `changes.`, `mobile.`, `pair.`, `hub.`, `push.`, `records.`). Call `Helyx.Changes.touch(core, "app.<topic>")` after mutations so subscribed screens refresh immediately.
+
+```elixir
+defmodule MyProduct.Extensions.Notes do
+  @behaviour Helyx.Transport.WebSocket.Extension
+
+  @impl true
+  def id, do: "notes"
+
+  @impl true
+  def ops(_opts) do
+    %{
+      "notes.list" => %{access: :operator, params: %{}},
+      "notes.add" => %{
+        access: :operator,
+        params: %{"text" => {:required, :string}}
+      }
+    }
+  end
+
+  @impl true
+  def run("notes.list", _params, _env, _opts) do
+    {:ok, %{"notes" => []}}
+  end
+
+  def run("notes.add", %{"text" => text}, %{core: core}, _opts) do
+    _ = Helyx.Changes.touch(core, "app.notes")
+    {:ok, %{"note" => %{"text" => text}}}
+  end
+end
+```
+
+## 4. Register plugins, children, and wire extensions in `lib/<app>.ex`
 
 `Helyx.ProductSupervisor` calls `plugins/0`, `children/0`, and optional `wire_extensions/0` on boot and after every `product` `reload`.
-
-To expose custom WebSocket operations to Desktop/Mobile screens without restarting the server, implement `Helyx.Transport.WebSocket.Extension` (never using reserved prefixes `product.`, `changes.`, `mobile.`, `pair.`, `hub.`, `push.`, `records.`) and bump a static topic with `Helyx.Changes.touch(core, "app.<topic>")` whenever server state changes.
 
 ```elixir
 defmodule MyProduct.Worker do
@@ -97,13 +129,17 @@ defmodule MyProduct.RegistryExample do
     ]
   end
 
-  def wire_extensions, do: []
+  def wire_extensions do
+    [
+      MyProduct.Extensions.Notes
+    ]
+  end
 end
 ```
 
-## 4. Verify with ExUnit
+## 5. Verify with ExUnit
 
-Write a focused test for each new tool or hook (e.g. `test/<app>_test.exs`) and run `mix test` before or after reloading:
+Write a focused test for each new tool, hook, or wire extension (e.g. `test/<app>_test.exs`) and run `mix test` before or after reloading:
 
 ```elixir
 assert {:ok, raw} = MyProduct.Tools.FollowUps.run(%{"status" => "open"}, ".")

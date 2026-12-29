@@ -180,9 +180,13 @@ defmodule HelyxCLI.MCP do
       %{
         "name" => "guide",
         "description" =>
-          "Read a version-matched Helyx guide from the running product before modifying product code.",
+          "Read a version-matched Helyx guide (with live BEAM API reference) or an allowlisted Helyx.* API module before modifying product code.",
         "params" =>
-          Map.put(target_doc, "topic", "required: extend | ui_screens | reload_and_safety")
+          Map.put(
+            target_doc,
+            "topic",
+            "required: guide topic (see guide_topics, e.g. extend | ui_screens | reload_and_safety) or allowlisted Helyx.* API module (see api_modules)"
+          )
       },
       %{
         "name" => "reload",
@@ -256,10 +260,11 @@ defmodule HelyxCLI.MCP do
          {:ok, query} <- extract_optional_string(args, "query"),
          {:ok, target_opts} <- resolve_call_target_opts(opts, args),
          products = ControlClient.discover_products(target_opts),
-         {:ok, {ops_target, product_ops, ops_error}} <-
+         {:ok, {ops_target, ops_data_dir, product_ops, ops_error}} <-
            fetch_live_ops(target_opts, explicit_target?, products != []) do
       actions = filter_items(action_catalog(), query, ["name", "description"])
       filtered_ops = filter_items(product_ops, query, ["name", "access"])
+      {guide_topics, api_modules} = extract_guide_metadata(products, ops_data_dir)
 
       payload =
         %{
@@ -269,6 +274,8 @@ defmodule HelyxCLI.MCP do
         }
         |> maybe_put_map("ops_target", ops_target)
         |> maybe_put_map("ops_error", ops_error)
+        |> maybe_put_map("guide_topics", guide_topics)
+        |> maybe_put_map("api_modules", api_modules)
 
       tool_ok(JSON.encode!(payload))
     else
@@ -290,6 +297,15 @@ defmodule HelyxCLI.MCP do
 
   defp maybe_put_map(map, _key, nil), do: map
   defp maybe_put_map(map, key, val), do: Map.put(map, key, val)
+
+  defp extract_guide_metadata(_products, nil), do: {nil, nil}
+
+  defp extract_guide_metadata(products, ops_data_dir) do
+    case Enum.find(products, &(&1["running"] == true and &1["data_dir"] == ops_data_dir)) do
+      %{} = p -> {p["guide_topics"], p["api_modules"]}
+      nil -> {nil, nil}
+    end
+  end
 
   defp extract_run_params(args) do
     case Map.fetch(args, "params") do
@@ -410,12 +426,7 @@ defmodule HelyxCLI.MCP do
           "platforms" => spec.platforms,
           "plugins" => spec.plugins,
           "files_count" => length(files),
-          "next_steps" => [
-            "cd #{spec.dir}",
-            "mix deps.get",
-            "mix test",
-            "mix run --no-halt"
-          ]
+          "next_steps" => Scaffold.next_steps(spec, relative?: false)
         })
       )
     else
@@ -452,19 +463,24 @@ defmodule HelyxCLI.MCP do
         call_opts = Keyword.put(target_opts, :timeout_ms, 2_000)
 
         case ControlClient.call_target(target, "ops", %{}, call_opts) do
-          {:ok, %{"ops" => ops}} when is_list(ops) -> {:ok, {target.app, ops, nil}}
-          {:ok, _other} -> {:ok, {target.app, [], nil}}
-          {:error, msg} -> {:ok, {target.app, [], msg}}
+          {:ok, %{"ops" => ops}} when is_list(ops) ->
+            {:ok, {target.app, target.data_dir, ops, nil}}
+
+          {:ok, _other} ->
+            {:ok, {target.app, target.data_dir, [], nil}}
+
+          {:error, msg} ->
+            {:ok, {target.app, target.data_dir, [], msg}}
         end
 
       {:error, msg} when explicit_target? ->
         {:error, msg}
 
       {:error, msg} when has_products? ->
-        {:ok, {nil, [], msg}}
+        {:ok, {nil, nil, [], msg}}
 
       {:error, _reason} ->
-        {:ok, {nil, [], nil}}
+        {:ok, {nil, nil, [], nil}}
     end
   end
 
