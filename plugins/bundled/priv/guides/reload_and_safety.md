@@ -2,7 +2,7 @@
 
 ## 1. The `product` tool lifecycle
 
-- `product(action: "status")` — returns `mode` (`"full"` or `"safe"`), `running`, `reloading`, active `plugins`, `wire_extensions`, supervised `children`, `source_dir`, `can_reload`, `versions`, and `last_error`.
+- `product(action: "status")` — returns `mode` (`"full"` or `"safe"`), `running`, `reloading`, active `plugins`, `wire_extensions`, supervised `children`, `source_dir`, `can_reload`, `guide_topics`, `api_modules`, `versions`, and `last_error`.
 - `product(action: "reload")` — runs an incremental `mix compile` asynchronously in a staging build directory **before** touching the running app (`status` stays responsive while compiling; concurrent reloads return `reload_in_progress`). If compilation fails, the live app keeps running untouched.
 - `product(action: "enter_safe_mode")` — cancels any in-flight compile, stops product children, disables product plugins and wire extensions, and persists safe mode across restarts while keeping the bare server and chat online.
 - `product(action: "restart_full")` — restarts product children and re-enables product plugins and wire extensions without recompiling.

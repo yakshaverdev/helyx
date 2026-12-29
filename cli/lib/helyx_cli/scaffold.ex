@@ -212,11 +212,15 @@ defmodule HelyxCLI.Scaffold do
   end
 
   @doc "Returns canonical next-step commands after generating a product."
-  @spec next_steps(spec()) :: [String.t()]
-  def next_steps(%{dir: dir}) do
-    case Path.relative_to_cwd(dir) do
-      "." -> ["helyx dev"]
-      rel_dir -> ["cd #{shell_quote(rel_dir)}", "helyx dev"]
+  @spec next_steps(spec(), keyword()) :: [String.t()]
+  def next_steps(%{dir: dir}, opts \\ []) do
+    if Keyword.get(opts, :relative?, true) do
+      case Path.relative_to_cwd(dir) do
+        "." -> ["helyx dev"]
+        rel_dir -> ["cd #{shell_quote(rel_dir)}", "helyx dev"]
+      end
+    else
+      ["cd #{shell_quote(dir)}", "helyx dev"]
     end
   end
 

@@ -1016,6 +1016,18 @@ defmodule Helyx.ProductSupervisorTest do
         assert doc =~ "### `#{mod_name}`"
       end
 
+      assert {:ok, tool_doc} =
+               ProductTool.run(%{"action" => "guide", "topic" => "Helyx.Tool"}, dir)
+
+      assert tool_doc =~ "@callback run("
+      assert tool_doc =~ "@spec hold("
+
+      assert {:ok, hook_doc} =
+               ProductTool.run(%{"action" => "guide", "topic" => "Helyx.Hook"}, dir)
+
+      assert hook_doc =~ "@callback before_tool("
+      assert hook_doc =~ "@spec ask("
+
       assert {:error, msg} = ProductTool.run(%{"action" => "guide"}, dir)
       assert msg =~ "topic"
 

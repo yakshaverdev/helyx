@@ -645,19 +645,26 @@ defmodule HelyxCLITest do
 
         case JSON.decode!(body) do
           %{"action" => "status"} ->
-            app = if String.contains?(url, ":41235/"), do: "crm", else: "fieldnotes"
-
-            {:ok, 200,
-             JSON.encode!(%{
-               "ok" => true,
-               "result" => %{
-                 "app" => app,
-                 "mode" => "full",
-                 "running" => true,
-                 "guide_topics" => ["extend", "ui_screens", "reload_and_safety"],
-                 "api_modules" => ["Helyx.Changes", "Helyx.Transport.WebSocket.Extension"]
-               }
-             })}
+            if String.contains?(url, ":41235/") do
+              # Simulate an older server that omits guide_topics/api_modules.
+              {:ok, 200,
+               JSON.encode!(%{
+                 "ok" => true,
+                 "result" => %{"app" => "crm", "mode" => "full", "running" => true}
+               })}
+            else
+              {:ok, 200,
+               JSON.encode!(%{
+                 "ok" => true,
+                 "result" => %{
+                   "app" => "fieldnotes",
+                   "mode" => "full",
+                   "running" => true,
+                   "guide_topics" => ["extend", "ui_screens", "reload_and_safety"],
+                   "api_modules" => ["Helyx.Changes", "Helyx.Transport.WebSocket.Extension"]
+                 }
+               })}
+            end
 
           %{"action" => "guide", "topic" => "extend"} ->
             {:ok, 200,
@@ -969,10 +976,33 @@ defmodule HelyxCLITest do
       assert %{"app" => "mcp_demo", "dir" => ^new_mcp_dir, "next_steps" => mcp_next_steps} =
                JSON.decode!(new_text)
 
-      assert List.last(mcp_next_steps) == "helyx dev"
+      assert [cd_step, "helyx dev"] = mcp_next_steps
+      assert cd_step == "cd '#{new_mcp_dir}'" or cd_step == "cd #{new_mcp_dir}"
       assert File.regular?(Path.join(new_mcp_dir, ".tool-versions"))
       assert File.read!(Path.join(new_mcp_dir, "AGENTS.md")) =~ "mise x -- mix test"
       assert ["helyx dev"] == Scaffold.next_steps(%{dir: File.cwd!()})
+
+      assert ["cd '/tmp/my app'", "helyx dev"] ==
+               Scaffold.next_steps(%{dir: "/tmp/my app"}, relative?: false)
+
+      # Discovering a legacy product without guide metadata must not leak another product's lists.
+      {:reply, %{"result" => %{"isError" => false, "content" => [%{"text" => crm_disc_text}]}}} =
+        MCP.handle_message(
+          %{
+            "jsonrpc" => "2.0",
+            "id" => 99,
+            "method" => "tools/call",
+            "params" => %{"name" => "helyx_discover", "arguments" => %{"product" => "crm"}}
+          },
+          data_dir: fn_dir,
+          products_root: products_root,
+          http_post: http_post
+        )
+
+      crm_disc = JSON.decode!(crm_disc_text)
+      assert crm_disc["ops_target"] == "crm"
+      refute Map.has_key?(crm_disc, "guide_topics")
+      refute Map.has_key?(crm_disc, "api_modules")
 
       assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
       assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 9)

@@ -32,7 +32,7 @@ defmodule Helyx.ProductControl.ApiDoc do
     types = fetch_public_types(mod)
     callbacks = fetch_callbacks(mod)
     optional = optional_callbacks(mod)
-    specs = if callbacks == [], do: fetch_documented_specs(mod, doc_map), else: []
+    specs = fetch_documented_specs(mod, doc_map)
 
     if is_nil(moduledoc) and types == [] and callbacks == [] and specs == [] do
       {:error, :unavailable}
@@ -79,8 +79,12 @@ defmodule Helyx.ProductControl.ApiDoc do
       callbacks
       |> Enum.sort_by(&elem(&1, 0))
       |> Enum.flat_map(fn {{name, arity} = key, clauses} ->
-        tag = if MapSet.member?(optional, key), do: " (optional)", else: ""
         doc_comment = one_line_doc(Map.get(doc_map, {:callback, name, arity}))
+
+        tag =
+          if MapSet.member?(optional, key) and not mentions_optional?(doc_comment),
+            do: " (optional)",
+            else: ""
 
         spec_lines =
           Enum.map(clauses, fn clause ->
@@ -154,6 +158,9 @@ defmodule Helyx.ProductControl.ApiDoc do
     |> hd()
     |> String.replace(~r/\s+/, " ")
   end
+
+  defp mentions_optional?(nil), do: false
+  defp mentions_optional?(text), do: String.contains?(String.downcase(text), "optional")
 
   defp fetch_public_types(mod) do
     case Code.Typespec.fetch_types(mod) do

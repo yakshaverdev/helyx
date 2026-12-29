@@ -39,13 +39,7 @@ defmodule Helyx.ProductControl do
     "Helyx.ProductSupervisor" => Helyx.ProductSupervisor
   }
 
-  @api_module_names [
-    "Helyx.Changes",
-    "Helyx.Hook",
-    "Helyx.ProductSupervisor",
-    "Helyx.Tool",
-    "Helyx.Transport.WebSocket.Extension"
-  ]
+  @api_module_names @api_modules |> Map.keys() |> Enum.sort()
 
   @doc "Returns the supported versioned guide topic names."
   @spec guide_topics() :: [String.t()]
@@ -117,6 +111,12 @@ defmodule Helyx.ProductControl do
     end
   end
 
+  defp available_api_modules do
+    Enum.filter(@api_module_names, fn name ->
+      match?({:ok, _}, ApiDoc.render_module(Map.fetch!(@api_modules, name)))
+    end)
+  end
+
   @doc "Returns normalized runtime status, source/reload capability, and package versions."
   @spec status(Helyx.Core.name() | nil) :: {:ok, map()} | {:error, String.t()}
   def status(core) do
@@ -134,7 +134,7 @@ defmodule Helyx.ProductControl do
          "source_dir" => source_dir,
          "can_reload" => status.can_reload,
          "guide_topics" => @guide_topics,
-         "api_modules" => @api_module_names,
+         "api_modules" => available_api_modules(),
          "versions" => runtime_versions(app),
          "children" => Enum.map(status.children, &inspect/1),
          "plugins" => Enum.map(status.plugins, &inspect/1),

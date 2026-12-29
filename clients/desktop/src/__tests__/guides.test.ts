@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,11 +53,13 @@ describe("ui_screens.md Desktop examples", () => {
       const tmpConfigPath = path.join(tmpDir, "tsconfig.json");
       fs.writeFileSync(tmpConfigPath, JSON.stringify(tmpConfig, null, 2), "utf8");
 
-      execFileSync(TSC_BIN, ["--noEmit", "-p", tmpConfigPath], {
+      const result = spawnSync(TSC_BIN, ["--noEmit", "-p", tmpConfigPath], {
         cwd: DESKTOP_ROOT,
-        stdio: "pipe",
         encoding: "utf8",
       });
+      const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+      expect(result.error, output || result.error?.message).toBeUndefined();
+      expect(result.status, output || "tsc exited non-zero without diagnostics").toBe(0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
