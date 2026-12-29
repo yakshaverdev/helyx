@@ -211,6 +211,23 @@ defmodule HelyxCLI.Scaffold do
     |> Enum.map_join(" ", &String.capitalize/1)
   end
 
+  @doc "Returns canonical next-step commands after generating a product."
+  @spec next_steps(spec()) :: [String.t()]
+  def next_steps(%{dir: dir}) do
+    case Path.relative_to_cwd(dir) do
+      "." -> ["helyx dev"]
+      rel_dir -> ["cd #{shell_quote(rel_dir)}", "helyx dev"]
+    end
+  end
+
+  defp shell_quote(path) do
+    if Regex.match?(~r/^[A-Za-z0-9_.\/-]+$/, path) do
+      path
+    else
+      "'" <> String.replace(path, "'", ~S('\'')) <> "'"
+    end
+  end
+
   @doc false
   @spec render_files(spec()) :: [{String.t(), String.t()}]
   def render_files(spec) do
@@ -1215,13 +1232,13 @@ defmodule HelyxCLI.Scaffold do
 
     ## Versioned Helyx guides & live control (read before modifying this app)
 
-    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"`) and `product` (`action: "status"` / `"reload"`).
-    - **From an external coding agent (CLI or MCP):** read the version-matched guides in `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`), and inspect, hot-reload, or invoke product ops with `helyx status`, `helyx reload`, `helyx ops`, `helyx op <name> [json]` (or via `helyx mcp` using `helyx_discover` + `helyx_run`).
+    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"` | an allowlisted `Helyx.*` API module such as `"Helyx.Transport.WebSocket.Extension"`) and `product` (`action: "status"` / `"reload"`).
+    - **From an external coding agent (CLI or MCP):** prefer `helyx guide <topic>` or MCP `helyx_run` (`action: "guide"`) to get version-matched guides with live BEAM API signatures, or read `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`). Start the dev loop with `helyx dev`, and inspect, hot-reload, or invoke product ops via `helyx status`, `helyx reload`, `helyx ops`, `helyx op <name> [json]` (or `helyx mcp` with `helyx_discover` + `helyx_run`).
 
     ## Guardrails
 
     - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
-    - Run `mix test` to verify changes.
+    - `.tool-versions` pins Elixir `#{Catalog.elixir_version()}` and Erlang `#{Catalog.erlang_version()}`. Run `mix test` (or `mise x -- mix test` if your default shell `mix` is older) to verify changes.
     - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code and Desktop UI (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart, and Mobile (`clients/mobile/`) edits require rebuilding/reloading Expo.
     """
   end

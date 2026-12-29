@@ -18,7 +18,7 @@ defmodule HelyxCLI.CLI do
     helyx status [--product NAME | --data-dir DIR] [--json]
     helyx reload [--scope all|server|ui] [--product NAME | --data-dir DIR] [--json]
     helyx safe-mode <enter|exit> [--product NAME | --data-dir DIR] [--json]
-    helyx guide <extend|ui_screens|reload_and_safety> [--product NAME | --data-dir DIR]
+    helyx guide <topic|Helyx.Module> [--product NAME | --data-dir DIR]
     helyx ops [--product NAME | --data-dir DIR] [--json]
     helyx op <name> [json_params] [--product NAME | --data-dir DIR] [--json]
     helyx mcp [--product NAME | --data-dir DIR]
@@ -327,7 +327,7 @@ defmodule HelyxCLI.CLI do
     else
       {:ok, _flags, _pos} ->
         write_err.(
-          "error: usage: helyx guide <extend|ui_screens|reload_and_safety> [--product NAME | --data-dir DIR]"
+          "error: usage: helyx guide <topic|Helyx.Module> [--product NAME | --data-dir DIR]"
         )
 
         1
@@ -489,7 +489,7 @@ defmodule HelyxCLI.CLI do
 
   defp print_success(%{spec: spec, files: files}, detected, write) do
     rel_dir = Path.relative_to_cwd(spec.dir)
-    cd_target = shell_quote(rel_dir)
+    steps = spec |> Scaffold.next_steps() |> Enum.map_join("\n", &("  " <> &1))
 
     write.("#{spec.display_name} is ready in #{rel_dir} (#{length(files)} files).")
 
@@ -500,17 +500,8 @@ defmodule HelyxCLI.CLI do
     write.("""
 
     Next steps:
-      cd #{cd_target}
-      helyx dev
+    #{steps}
     """)
-  end
-
-  defp shell_quote(path) do
-    if Regex.match?(~r/^[A-Za-z0-9_.\/-]+$/, path) do
-      path
-    else
-      "'" <> String.replace(path, "'", ~S('\'')) <> "'"
-    end
   end
 
   defp interactive_tty? do

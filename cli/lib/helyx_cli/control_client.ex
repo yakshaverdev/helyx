@@ -156,6 +156,8 @@ defmodule HelyxCLI.ControlClient do
           "can_reload" => status["can_reload"],
           "source_dir" => status["source_dir"]
         }
+        |> maybe_put_list("guide_topics", status["guide_topics"])
+        |> maybe_put_list("api_modules", status["api_modules"])
 
       {:error, :not_running, _msg} ->
         %{
@@ -173,6 +175,9 @@ defmodule HelyxCLI.ControlClient do
         }
     end
   end
+
+  defp maybe_put_list(map, key, val) when is_list(val) and val != [], do: Map.put(map, key, val)
+  defp maybe_put_list(map, _key, _other), do: map
 
   defp call_target_raw(target, action, params, opts) do
     with {:ok, server} <- read_server_file_raw(target) do

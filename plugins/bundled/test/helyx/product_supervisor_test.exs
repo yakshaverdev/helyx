@@ -994,33 +994,60 @@ defmodule Helyx.ProductSupervisorTest do
 
     test "versioned guides compile cleanly and Product tool/context expose self-awareness safely",
          %{tmp_dir: dir} do
-      # 1. Tool.Product serves every packaged guide topic without requiring a running supervisor.
+      # 1. Tool.Product serves every guide topic (with live BEAM API reference) and allowlisted API modules.
       for topic <- ProductTool.guide_topics() do
         assert {:ok, content} = ProductTool.run(%{"action" => "guide", "topic" => topic}, dir)
         assert String.length(content) > 100
       end
 
+      assert {:ok, extend_doc} = ProductTool.run(%{"action" => "guide", "topic" => "extend"}, dir)
+      assert extend_doc =~ "## Live API Reference (from loaded BEAM)"
+      assert extend_doc =~ "### `Helyx.Transport.WebSocket.Extension`"
+      assert extend_doc =~ "@callback ops("
+      assert extend_doc =~ "### `Helyx.Changes`"
+
+      assert {:ok, safety_doc} =
+               ProductTool.run(%{"action" => "guide", "topic" => "reload_and_safety"}, dir)
+
+      assert safety_doc =~ "### `Helyx.ProductSupervisor`"
+
+      for mod_name <- Helyx.ProductControl.api_modules() do
+        assert {:ok, doc} = ProductTool.run(%{"action" => "guide", "topic" => mod_name}, dir)
+        assert doc =~ "### `#{mod_name}`"
+      end
+
       assert {:error, msg} = ProductTool.run(%{"action" => "guide"}, dir)
       assert msg =~ "topic"
 
-      assert {:error, _} =
-               ProductTool.run(%{"action" => "guide", "topic" => "../secret"}, dir)
+      for bad_topic <- ["../secret", "Helyx.DoesNotExist", "extensions"] do
+        assert {:error, _} = ProductTool.run(%{"action" => "guide", "topic" => bad_topic}, dir)
+      end
 
-      # 2. Every Elixir fenced code block in priv/guides/*.md compiles cleanly against live APIs.
+      # 2. Every Elixir block in priv/guides/*.md compiles with zero warnings and passes live validators.
       guides_dir = Application.app_dir(:helyx_plugins, "priv/guides")
       uid = System.unique_integer([:positive])
       ns = "GuideCheck#{uid}"
 
-      compiled_mods =
+      {compiled_mods, snippet_blocks} =
         for topic <- ProductTool.guide_topics(),
             raw = File.read!(Path.join(guides_dir, "#{topic}.md")),
             [_, block] <- Regex.scan(~r/```elixir\n(.*?)\n```/s, raw),
-            String.contains?(block, "defmodule ") do
-          code = String.replace(block, "MyProduct", ns)
-          mods = Code.compile_string(code, "#{topic}.md")
-          Enum.map(mods, &elem(&1, 0))
+            reduce: {[], []} do
+          {mods_acc, snips_acc} ->
+            code = String.replace(block, "MyProduct", ns)
+
+            if String.contains?(block, "defmodule ") do
+              {mods, diagnostics} =
+                Code.with_diagnostics(fn -> Code.compile_string(code, "#{topic}.md") end)
+
+              assert diagnostics == [],
+                     "guide #{topic}.md produced compiler diagnostics: #{inspect(diagnostics)}"
+
+              {mods_acc ++ Enum.map(mods, &elem(&1, 0)), snips_acc}
+            else
+              {mods_acc, snips_acc ++ [{topic, code}]}
+            end
         end
-        |> List.flatten()
 
       on_exit(fn ->
         for mod <- compiled_mods do
@@ -1032,13 +1059,39 @@ defmodule Helyx.ProductSupervisorTest do
 
       follow_ups_mod = Module.concat(ns, "Tools.FollowUps")
       audit_hook_mod = Module.concat(ns, "Hooks.AuditTool")
+      notes_ext_mod = Module.concat(ns, "Extensions.Notes")
+      registry_mod = Module.concat(ns, "RegistryExample")
       assert follow_ups_mod in compiled_mods
       assert audit_hook_mod in compiled_mods
+      assert notes_ext_mod in compiled_mods
+      assert registry_mod in compiled_mods
 
-      # Register the compiled guide tool + hook in a real Core and execute a tool call through Session.
+      for {topic, snippet} <- snippet_blocks do
+        {_val, diagnostics} =
+          Code.with_diagnostics(fn ->
+            Code.eval_string("import ExUnit.Assertions\n" <> snippet, [], file: "#{topic}.md")
+          end)
+
+        assert diagnostics == [],
+               "guide #{topic}.md snippet produced diagnostics: #{inspect(diagnostics)}"
+      end
+
+      # Register the compiled guide tool, hook, and wire extension against a live Core.
       guide_core = :"guide_core_#{uid}"
       start_supervised!({Core, name: guide_core, plugins: [Fake]}, id: :guide_core)
       assert :ok = Core.set_product_plugins(guide_core, [follow_ups_mod, audit_hook_mod])
+
+      assert {:ok, indexed} =
+               Helyx.Transport.WebSocket.Extension.index_product(registry_mod.wire_extensions())
+
+      assert "notes" in indexed.names
+      assert Map.has_key?(indexed.ops, "notes.list")
+      assert Map.has_key?(indexed.ops, "notes.add")
+
+      assert {:ok, %{"note" => %{"text" => "hello"}}} =
+               notes_ext_mod.run("notes.add", %{"text" => "hello"}, %{core: guide_core}, [])
+
+      assert Helyx.Changes.snapshot(guide_core).revs["app.notes"] == 1
 
       {:ok, g_sess} = Session.start(guide_core, model: "fake/guide_#{uid}", cwd: dir)
       {:ok, _snap, g_ref} = Session.subscribe(g_sess)

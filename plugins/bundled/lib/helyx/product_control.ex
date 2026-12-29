@@ -8,6 +8,7 @@ defmodule Helyx.ProductControl do
   `POST /control` for `helyx status`, `helyx reload`, and `helyx mcp`).
   """
 
+  alias Helyx.ProductControl.ApiDoc
   alias Helyx.ProductSupervisor
   alias Helyx.Transport.WebSocket.{Ops, ProductExtensions}
 
@@ -19,9 +20,44 @@ defmodule Helyx.ProductControl do
 
   @guide_topics ["extend", "ui_screens", "reload_and_safety"]
 
+  @guide_api_modules %{
+    "extend" => [
+      Helyx.Tool,
+      Helyx.Hook,
+      Helyx.Transport.WebSocket.Extension,
+      Helyx.Changes
+    ],
+    "reload_and_safety" => [Helyx.ProductSupervisor],
+    "ui_screens" => []
+  }
+
+  @api_modules %{
+    "Helyx.Tool" => Helyx.Tool,
+    "Helyx.Hook" => Helyx.Hook,
+    "Helyx.Transport.WebSocket.Extension" => Helyx.Transport.WebSocket.Extension,
+    "Helyx.Changes" => Helyx.Changes,
+    "Helyx.ProductSupervisor" => Helyx.ProductSupervisor
+  }
+
+  @api_module_names [
+    "Helyx.Changes",
+    "Helyx.Hook",
+    "Helyx.ProductSupervisor",
+    "Helyx.Tool",
+    "Helyx.Transport.WebSocket.Extension"
+  ]
+
   @doc "Returns the supported versioned guide topic names."
   @spec guide_topics() :: [String.t()]
   def guide_topics, do: @guide_topics
+
+  @doc "Returns allowlisted framework API module names accepted by `read_guide/1`."
+  @spec api_modules() :: [String.t()]
+  def api_modules, do: @api_module_names
+
+  @doc "Returns all valid targets accepted by `read_guide/1` (guide topics and API modules)."
+  @spec valid_guide_targets() :: [String.t()]
+  def valid_guide_targets, do: @guide_topics ++ @api_module_names
 
   @doc "Returns true when `core` has a `:product_tool` supervisor configured."
   @spec configured?(Helyx.Core.name() | nil) :: boolean()
@@ -32,27 +68,53 @@ defmodule Helyx.ProductControl do
     end
   end
 
-  @doc "Reads a packaged versioned Helyx guide by topic name."
+  @doc "Reads a packaged versioned Helyx guide or live BEAM API reference for an allowlisted `Helyx.*` module."
   @spec read_guide(term()) :: {:ok, String.t()} | {:error, String.t()}
   def read_guide(topic) when is_binary(topic) do
-    case Map.fetch(@guide_files, topic) do
-      {:ok, filename} ->
-        path = Path.join([Application.app_dir(:helyx_plugins, "priv/guides"), filename])
+    cond do
+      Map.has_key?(@guide_files, topic) ->
+        read_packaged_guide(topic)
 
-        case File.read(path) do
-          {:ok, content} -> {:ok, content}
-          {:error, reason} -> {:error, "could not read guide #{topic}: #{inspect(reason)}"}
-        end
+      Map.has_key?(@api_modules, topic) ->
+        read_api_module(topic, Map.fetch!(@api_modules, topic))
 
-      :error ->
+      true ->
         {:error,
-         "unknown guide topic #{inspect(topic)}; expected one of: #{Enum.join(@guide_topics, ", ")}"}
+         "unknown guide topic #{inspect(topic)}; expected one of: #{Enum.join(@guide_topics, ", ")} " <>
+           "(or API module: #{Enum.join(@api_module_names, ", ")})"}
     end
   end
 
   def read_guide(_other) do
     {:error,
      ~s|missing required "topic" for action "guide"; expected one of: #{Enum.join(@guide_topics, ", ")}|}
+  end
+
+  defp read_packaged_guide(topic) do
+    filename = Map.fetch!(@guide_files, topic)
+    path = Path.join([Application.app_dir(:helyx_plugins, "priv/guides"), filename])
+
+    case File.read(path) do
+      {:ok, content} ->
+        api_ref = @guide_api_modules |> Map.get(topic, []) |> ApiDoc.render_modules()
+
+        full =
+          if api_ref,
+            do: String.trim_trailing(content) <> "\n\n" <> api_ref <> "\n",
+            else: content
+
+        {:ok, full}
+
+      {:error, reason} ->
+        {:error, "could not read guide #{topic}: #{inspect(reason)}"}
+    end
+  end
+
+  defp read_api_module(name, mod) do
+    case ApiDoc.render_module(mod) do
+      {:ok, doc} -> {:ok, doc <> "\n"}
+      {:error, :unavailable} -> {:error, "BEAM docs unavailable for #{name} in this build"}
+    end
   end
 
   @doc "Returns normalized runtime status, source/reload capability, and package versions."
@@ -71,6 +133,8 @@ defmodule Helyx.ProductControl do
          "reloading" => status.reloading,
          "source_dir" => source_dir,
          "can_reload" => status.can_reload,
+         "guide_topics" => @guide_topics,
+         "api_modules" => @api_module_names,
          "versions" => runtime_versions(app),
          "children" => Enum.map(status.children, &inspect/1),
          "plugins" => Enum.map(status.plugins, &inspect/1),

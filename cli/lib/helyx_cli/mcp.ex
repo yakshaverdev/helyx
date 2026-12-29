@@ -180,9 +180,13 @@ defmodule HelyxCLI.MCP do
       %{
         "name" => "guide",
         "description" =>
-          "Read a version-matched Helyx guide from the running product before modifying product code.",
+          "Read a version-matched Helyx guide (with live BEAM API reference) or an allowlisted Helyx.* API module before modifying product code.",
         "params" =>
-          Map.put(target_doc, "topic", "required: extend | ui_screens | reload_and_safety")
+          Map.put(
+            target_doc,
+            "topic",
+            "required: guide topic (see guide_topics, e.g. extend | ui_screens | reload_and_safety) or allowlisted Helyx.* API module (see api_modules)"
+          )
       },
       %{
         "name" => "reload",
@@ -260,6 +264,7 @@ defmodule HelyxCLI.MCP do
            fetch_live_ops(target_opts, explicit_target?, products != []) do
       actions = filter_items(action_catalog(), query, ["name", "description"])
       filtered_ops = filter_items(product_ops, query, ["name", "access"])
+      {guide_topics, api_modules} = extract_guide_metadata(products, ops_target)
 
       payload =
         %{
@@ -269,6 +274,8 @@ defmodule HelyxCLI.MCP do
         }
         |> maybe_put_map("ops_target", ops_target)
         |> maybe_put_map("ops_error", ops_error)
+        |> maybe_put_map("guide_topics", guide_topics)
+        |> maybe_put_map("api_modules", api_modules)
 
       tool_ok(JSON.encode!(payload))
     else
@@ -290,6 +297,20 @@ defmodule HelyxCLI.MCP do
 
   defp maybe_put_map(map, _key, nil), do: map
   defp maybe_put_map(map, key, val), do: Map.put(map, key, val)
+
+  defp extract_guide_metadata(products, ops_target) do
+    running = Enum.filter(products, &(&1["running"] == true))
+
+    picked =
+      Enum.find(running, fn p ->
+        ops_target != nil and p["app"] == ops_target and is_list(p["guide_topics"])
+      end) || Enum.find(running, &is_list(&1["guide_topics"]))
+
+    case picked do
+      %{} = p -> {p["guide_topics"], p["api_modules"]}
+      nil -> {nil, nil}
+    end
+  end
 
   defp extract_run_params(args) do
     case Map.fetch(args, "params") do
@@ -410,12 +431,7 @@ defmodule HelyxCLI.MCP do
           "platforms" => spec.platforms,
           "plugins" => spec.plugins,
           "files_count" => length(files),
-          "next_steps" => [
-            "cd #{spec.dir}",
-            "mix deps.get",
-            "mix test",
-            "mix run --no-halt"
-          ]
+          "next_steps" => Scaffold.next_steps(spec)
         })
       )
     else

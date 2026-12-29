@@ -650,7 +650,13 @@ defmodule HelyxCLITest do
             {:ok, 200,
              JSON.encode!(%{
                "ok" => true,
-               "result" => %{"app" => app, "mode" => "full", "running" => true}
+               "result" => %{
+                 "app" => app,
+                 "mode" => "full",
+                 "running" => true,
+                 "guide_topics" => ["extend", "ui_screens", "reload_and_safety"],
+                 "api_modules" => ["Helyx.Changes", "Helyx.Transport.WebSocket.Extension"]
+               }
              })}
 
           %{"action" => "guide", "topic" => "extend"} ->
@@ -931,8 +937,12 @@ defmodule HelyxCLITest do
              } =
                Enum.at(replies, 3)
 
-      assert %{"ops_target" => "fieldnotes", "product_ops" => [%{"name" => "items.list"}]} =
-               JSON.decode!(disc_text)
+      assert %{
+               "ops_target" => "fieldnotes",
+               "product_ops" => [%{"name" => "items.list"}],
+               "guide_topics" => ["extend", "ui_screens", "reload_and_safety"],
+               "api_modules" => ["Helyx.Changes", "Helyx.Transport.WebSocket.Extension"]
+             } = JSON.decode!(disc_text)
 
       assert %{
                "id" => 5,
@@ -956,8 +966,13 @@ defmodule HelyxCLITest do
              } =
                Enum.at(replies, 7)
 
-      assert %{"app" => "mcp_demo", "dir" => ^new_mcp_dir} = JSON.decode!(new_text)
+      assert %{"app" => "mcp_demo", "dir" => ^new_mcp_dir, "next_steps" => mcp_next_steps} =
+               JSON.decode!(new_text)
+
+      assert List.last(mcp_next_steps) == "helyx dev"
       assert File.regular?(Path.join(new_mcp_dir, ".tool-versions"))
+      assert File.read!(Path.join(new_mcp_dir, "AGENTS.md")) =~ "mise x -- mix test"
+      assert ["helyx dev"] == Scaffold.next_steps(%{dir: File.cwd!()})
 
       assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
       assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 9)
