@@ -113,7 +113,7 @@ defmodule Helyx.ProductControl do
 
   defp available_api_modules do
     Enum.filter(@api_module_names, fn name ->
-      match?({:ok, _}, ApiDoc.render_module(Map.fetch!(@api_modules, name)))
+      ApiDoc.available?(Map.fetch!(@api_modules, name))
     end)
   end
 

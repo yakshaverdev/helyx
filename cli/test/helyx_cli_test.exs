@@ -982,6 +982,9 @@ defmodule HelyxCLITest do
       assert File.read!(Path.join(new_mcp_dir, "AGENTS.md")) =~ "mise x -- mix test"
       assert ["helyx dev"] == Scaffold.next_steps(%{dir: File.cwd!()})
 
+      assert ["cd ../sibling", "helyx dev"] ==
+               Scaffold.next_steps(%{dir: Path.expand("../sibling")})
+
       assert ["cd '/tmp/my app'", "helyx dev"] ==
                Scaffold.next_steps(%{dir: "/tmp/my app"}, relative?: false)
 

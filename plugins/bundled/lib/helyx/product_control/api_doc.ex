@@ -1,6 +1,28 @@
 defmodule Helyx.ProductControl.ApiDoc do
   @moduledoc false
 
+  @doc "Returns true when `mod` has loadable BEAM docs or typespecs (cached per module MD5)."
+  @spec available?(module()) :: boolean()
+  def available?(mod) when is_atom(mod) do
+    case Code.ensure_loaded(mod) do
+      {:module, ^mod} ->
+        key = {__MODULE__, :available, mod, mod.module_info(:md5)}
+
+        case :persistent_term.get(key, :miss) do
+          :miss ->
+            val = match?({:ok, _}, build_module_doc(mod))
+            :persistent_term.put(key, val)
+            val
+
+          cached ->
+            cached
+        end
+
+      _ ->
+        false
+    end
+  end
+
   @doc "Renders a Markdown API reference for a single loaded Elixir module from BEAM chunks."
   @spec render_module(module()) :: {:ok, String.t()} | {:error, :unavailable}
   def render_module(mod) when is_atom(mod) do
@@ -160,7 +182,7 @@ defmodule Helyx.ProductControl.ApiDoc do
   end
 
   defp mentions_optional?(nil), do: false
-  defp mentions_optional?(text), do: String.contains?(String.downcase(text), "optional")
+  defp mentions_optional?(text), do: text |> String.downcase() |> String.starts_with?("optional")
 
   defp fetch_public_types(mod) do
     case Code.Typespec.fetch_types(mod) do

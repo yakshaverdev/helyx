@@ -215,7 +215,7 @@ defmodule HelyxCLI.Scaffold do
   @spec next_steps(spec(), keyword()) :: [String.t()]
   def next_steps(%{dir: dir}, opts \\ []) do
     if Keyword.get(opts, :relative?, true) do
-      case Path.relative_to_cwd(dir) do
+      case Path.relative_to_cwd(dir, force: true) do
         "." -> ["helyx dev"]
         rel_dir -> ["cd #{shell_quote(rel_dir)}", "helyx dev"]
       end

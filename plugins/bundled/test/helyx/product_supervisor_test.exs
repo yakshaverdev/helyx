@@ -1028,6 +1028,17 @@ defmodule Helyx.ProductSupervisorTest do
       assert hook_doc =~ "@callback before_tool("
       assert hook_doc =~ "@spec ask("
 
+      assert {:ok, ext_doc} =
+               ProductTool.run(
+                 %{"action" => "guide", "topic" => "Helyx.Transport.WebSocket.Extension"},
+                 dir
+               )
+
+      assert ext_doc =~
+               "# Declare additional optional start parameters. (optional)\n@callback start_params("
+
+      assert ext_doc =~ "(optional)\n@callback prepare_start("
+
       assert {:error, msg} = ProductTool.run(%{"action" => "guide"}, dir)
       assert msg =~ "topic"
 
