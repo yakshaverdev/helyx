@@ -9,7 +9,10 @@ defmodule Helyx.Hub do
   the server token text), and `:name`. Hub supervises `Helyx.Hub.RecordFeed`
   and `Helyx.Hub.Wake`, shares Core's single `Helyx.Store` writer over
   `<sessions_dir>/helyx.db` via `Helyx.DB`, and runs pure reads, simple writes,
-  and webhook verification directly in caller processes. Invalid options or a
+  and webhook verification directly in caller processes. Pass
+  `Helyx.Hub.authority(hub)` to `Helyx.Transport.WebSocket` and
+  `coordinator_hubs: %{core => hub}` in Core's `plugin_config` for schedule and
+  coordinator tools. Invalid options or a
   `:core` that names no running Core with `:sessions_dir` return
   `{:error, {:invalid_option, key}}`; a group- or world-writable data folder
   returns `{:error, :unsafe_folder}`.

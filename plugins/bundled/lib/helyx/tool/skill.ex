@@ -1,9 +1,15 @@
 defmodule Helyx.Tool.Skill do
   @moduledoc """
-  Loads a skill by name from `.agents/skills` in the working directory or
-  home folder, returning its `SKILL.md` contents and absolute directory. If
-  the session transcript already contains the skill (via this tool or a
-  slash command), returns a short reminder instead (`Helyx.Tool.transcript/0`).
+  Loads reusable `SKILL.md` instruction packages by name.
+
+  Skills are discovered from `.agents/skills/<name>/SKILL.md`, walking up from
+  the session working directory to the git root and falling back to
+  `~/.agents/skills/<name>/SKILL.md` (project-local entries win). Each file
+  starts with YAML frontmatter (`name`, `description`). When registered,
+  `Helyx.ModelContext.Builder` appends a bounded catalog to the system prompt,
+  users can invoke `/<name> [args]` inline, and models can load skills on
+  demand via this tool. If the session transcript already contains the skill,
+  returns a short reminder instead (`Helyx.Tool.transcript/0`).
   """
 
   @behaviour Helyx.Tool

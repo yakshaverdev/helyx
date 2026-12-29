@@ -29,6 +29,14 @@ defmodule Helyx.ModelContext.HelyxDocsTest do
 
     assert Helyx.ModelContext.HelyxDocs.opts()[:docs_root] ==
              Path.expand("../../../../..", __DIR__)
+
+    root = Helyx.ModelContext.HelyxDocs.opts()[:docs_root]
+
+    for {_topic, paths} <- Helyx.ModelContext.HelyxDocs.opts()[:docs_map],
+        rel <- paths do
+      assert File.regular?(Path.join(root, rel)),
+             "missing doc file referenced in HelyxDocs: #{rel}"
+    end
   end
 
   # In a product, the same number of folders up from the Hex package is the

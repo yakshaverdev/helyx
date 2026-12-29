@@ -43,4 +43,4 @@ helyx serve --public host:port            # second listener with built-in TLS fo
 helyx pair --client name                  # mint a one-time pairing link
 ```
 
-`helyx serve` runs the WebSocket server (see `docs/wire-protocol.md` and `docs/pairing.md`), locks the data directory (`~/.helyx/sessions`), and writes `server.json` (`0600`) with address, port, fresh token, protocol version, and pid.
+`helyx serve` runs the WebSocket server (see `docs/wire-protocol.md`), locks the data directory (`~/.helyx/sessions`), and writes `server.json` (`0600`) with address, port, fresh token, protocol version, and pid.

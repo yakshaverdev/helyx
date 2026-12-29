@@ -34,6 +34,8 @@ defmodule Helyx.ProductControl do
   @api_modules %{
     "Helyx.Tool" => Helyx.Tool,
     "Helyx.Hook" => Helyx.Hook,
+    "Helyx.Hub" => Helyx.Hub,
+    "Helyx.Tool.Skill" => Helyx.Tool.Skill,
     "Helyx.Transport.WebSocket.Extension" => Helyx.Transport.WebSocket.Extension,
     "Helyx.Changes" => Helyx.Changes,
     "Helyx.ProductSupervisor" => Helyx.ProductSupervisor

@@ -2,8 +2,7 @@ defmodule Helyx.Hook do
   @max_limit_ms 600_000
 
   @moduledoc """
-  Checks before and after each Helyx tool call, and before a session settles
-  (`docs/hooks.md`).
+  Checks before and after each Helyx tool call, and before a session settles.
 
   A hook plugin implements one or more optional hook points plus `limit/1` or
   `limit/2`. Core refuses a hook plugin with no point (`{:no_hook_point,

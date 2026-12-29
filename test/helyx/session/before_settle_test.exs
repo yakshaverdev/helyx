@@ -1,5 +1,5 @@
 defmodule Helyx.Session.BeforeSettleTest do
-  # The `before_settle` hook chain and continue turns (`docs/hooks.md`).
+  # The `before_settle` hook chain and continue turns (`Helyx.Hook`).
   use ExUnit.Case, async: true
 
   import Helyx.Test.Events,

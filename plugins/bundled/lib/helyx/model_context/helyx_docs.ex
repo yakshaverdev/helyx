@@ -9,13 +9,16 @@ defmodule Helyx.ModelContext.HelyxDocs do
   @docs_root if Path.join(@checkout, "plugins/bundled/lib/helyx/model_context") == __DIR__,
                do: @checkout
   @docs_rule "You run in Helyx. Read these files only when the user asks about Helyx itself: " <>
-               "its architecture, wire protocol, pairing, Hub, hooks, or skills. Use your normal tools to read them."
+               "its architecture, wire protocol, pairing, hooks, or extending products. Use your normal tools to read them."
   @docs_map [
     {"architecture and plugins", ["README.md", "docs/architecture.md"]},
-    {"wire protocol and clients", ["docs/wire-protocol.md", "docs/pairing.md"]},
-    {"hub and schedules", ["docs/hub.md"]},
-    {"hooks and safety", ["docs/hooks.md"]},
-    {"skills", ["docs/skills.md"]}
+    {"wire protocol and pairing", ["docs/wire-protocol.md"]},
+    {"extending products, hooks, and UI screens",
+     [
+       "plugins/bundled/priv/guides/extend.md",
+       "plugins/bundled/priv/guides/ui_screens.md",
+       "plugins/bundled/priv/guides/reload_and_safety.md"
+     ]}
   ]
 
   @spec opts(keyword()) :: keyword()
