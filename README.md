@@ -34,7 +34,7 @@ cd my_app
 helyx dev
 ```
 
-`helyx dev` fetches deps on first run, boots the Elixir server, bundles `clients/desktop/index.tsx` via `:esbuild`, caches the matching Desktop binary in `~/.helyx/desktop/`, opens the app, and reloads `lib/` and `clients/desktop/` on save.
+`helyx dev` fetches deps on first run, boots the Elixir server, bundles `clients/desktop/index.tsx` via `:esbuild`, caches the matching Desktop binary in `~/.helyx/desktop/` (macOS arm64/Intel and Linux x86_64; pass `helyx dev --no-desktop` on Linux arm64), opens the app, and reloads `lib/` and `clients/desktop/` on save.
 
 ## Using with Claude Code / Codex
 
@@ -42,16 +42,19 @@ Register the MCP server once:
 
 ```bash
 claude mcp add --scope user helyx -- helyx mcp
+# or for Codex:
+codex mcp add helyx -- helyx mcp
 ```
 
 `helyx_discover` lists running products, guide topics, and custom product ops; `helyx_run` runs `new`, `products`, `status`, `guide`, `reload`, `safe_mode`, and live product `op` calls.
 
 ## What a product looks like
 
-`lib/my_app.ex` declares product plugins, OTP children, and WebSocket extensions:
+In `lib/my_app.ex` (alongside the generated `bare_plugins/0`), declare product plugins, OTP children, and WebSocket extensions:
 
 ```elixir
 defmodule MyApp do
+  # keep generated bare_plugins/0 intact
   def plugins, do: [MyApp.Tools.Notes]
   def children, do: [MyApp.NotesStore]
   def wire_extensions, do: [MyApp.Extensions.Notes]
@@ -61,9 +64,9 @@ end
 `clients/desktop/index.tsx` contributes React screens rendered inside the prebuilt Desktop shell:
 
 ```tsx
-import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
+import type { Product, ScreenContribution } from "@helyx/desktop-shell/shell/regions";
 
-function HomeScreen({ api }: { api: ShellApi }) {
+function HomeScreen() {
   return <section className="screen-pad"><h1>My App</h1></section>;
 }
 
@@ -106,7 +109,7 @@ docs/              Architecture and wire protocol reference
 | Architecture & invariants | [docs/architecture.md](docs/architecture.md) |
 | Wire protocol & TLS pairing | [docs/wire-protocol.md](docs/wire-protocol.md) |
 | Extending products, UI screens, reload | `helyx guide <extend\|ui_screens\|reload_and_safety>` ([priv/guides/](plugins/bundled/priv/guides/)) |
-| Live module `@type` / `@callback` / `@spec` | `helyx guide <Helyx.Module>` (served from loaded BEAM chunks) |
+| Live module `@type` / `@callback` / `@spec` | `helyx guide <Helyx.Module>` (allowlisted `Helyx.*` module, served from a running product's BEAM) |
 
 Elixir and TypeScript examples in `priv/guides/` are compiled and type-checked in CI.
 

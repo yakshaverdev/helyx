@@ -14,7 +14,7 @@ Clients connect to `Helyx.Transport.WebSocket` over WebSocket using UTF-8 JSON t
 Remote Desktop and Mobile clients connect over built-in TLS using single-use `helyx-pair:1:...` links (created via `pair.create` or `helyx pair --client <name>` on a server started with `--public <host>:<port>`):
 
 1. `--public` loads or generates a self-signed TLS certificate in the server data directory and starts a TLS WebSocket listener. Each pairing link carries the public address, the SHA-256 pin of the server's DER-encoded SubjectPublicKeyInfo (SPKI), a short-lived one-time token, and the client name.
-2. The client (`clients/rust/core` + `net`) connects over TLS, verifies the server's SPKI pin against the link, generates an Ed25519 keypair, and registers its public key in `hello.pair` using the one-time token.
+2. The client scans a QR code, pastes the `helyx-pair:1:...` link, or opens a `helyx://pair?link=...` deep link; `clients/rust/core` + `net` connects over TLS, verifies the server's SPKI pin against the link, generates an Ed25519 keypair, and registers its public key in `hello.pair` using the one-time token.
 3. Paired credentials and fallback routes are stored locally (`0600` JSON `FileStore` on Desktop; OS Keychain / EncryptedSharedPreferences on Mobile).
 
 ## Request / reply & streaming
