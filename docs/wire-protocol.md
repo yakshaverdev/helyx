@@ -9,6 +9,14 @@ Clients connect to `Helyx.Transport.WebSocket` over WebSocket using UTF-8 JSON t
 3. Server responds with `{"type": "welcome", "protocol": 1, "extensions": [...]}` on success, sends `{"type": "refused", "code": "protocol", "server_protocol": 1}` and closes with `4426` on protocol mismatch, or closes with `4401` (auth failed), `4400` (bad frame), `4413` (oversized pre-auth frame), or `4503` (authority unavailable).
 4. Optional `:origins` allowlists enforce browser `Origin` checks on any listener; remote listeners require authentication.
 
+## Remote TLS & device pairing
+
+Remote Desktop and Mobile clients connect over built-in TLS using single-use `helyx-pair:1:...` links (created via `pair.create` or `helyx pair --client <name>` on a server started with `--public <host>:<port>`):
+
+1. `--public` loads or generates a self-signed TLS certificate in the server data directory and starts a TLS WebSocket listener. Each pairing link carries the public address, the SHA-256 pin of the server's DER-encoded SubjectPublicKeyInfo (SPKI), a short-lived one-time token, and the client name.
+2. The client (`clients/rust/core` + `net`) connects over TLS, verifies the server's SPKI pin against the link, generates an Ed25519 keypair, and registers its public key in `hello.pair` using the one-time token.
+3. Paired credentials and fallback routes are stored locally (`0600` JSON `FileStore` on Desktop; OS Keychain / EncryptedSharedPreferences on Mobile).
+
 ## Request / reply & streaming
 
 - **Requests:** `{"type": "req", "id": "<string>", "op": "<name>", "params": {...}}`

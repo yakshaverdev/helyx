@@ -65,7 +65,7 @@ defmodule CodingAgent.Serve do
 
   Options: `:sessions_dir` (absolute path), `:model` (default model ref),
   `:ip`, `:port`, and `:public` (`{ip, port, address}` for a TLS listener; see
-  `docs/pairing.md`).
+  `docs/wire-protocol.md`).
   """
   @spec run(keyword()) :: :ok | {:error, String.t()}
   def run(opts) do
