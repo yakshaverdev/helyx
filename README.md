@@ -16,7 +16,7 @@ Helyx is an Elixir framework for stateful, agent-driven desktop and mobile apps.
 
 ## Quickstart
 
-Install the `helyx` CLI (macOS arm64/Intel and Linux; Windows works under WSL2, native Windows is tracked in [#1196](https://github.com/yakshaverdev/helyx/issues/1196)):
+Install the `helyx` CLI (macOS and Linux; Windows via WSL2):
 
 ```bash
 # Homebrew
