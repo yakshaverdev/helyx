@@ -23,17 +23,17 @@ jobs:
   elixir:
     name: elixir (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
           # .credo.exs covers plugins/ and apps/ from the root, so only
           # the root runs Credo.
-          - { name: helyx, project: ., credo: true, hex: true, rust: false, test_args: "--include integration --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter" }
-          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true, test_args: "--include integration --include cargo --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter" }
-          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false, test_args: "--include integration --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter" }
-          - { name: helyx_cli, project: cli, credo: false, hex: true, rust: false, test_args: "--include integration --formatter ExUnit.CLIFormatter" }
+          - { name: helyx, project: ., credo: true, hex: true, rust: false, cache_p1: "mix.exs", cache_p2: "mix.lock", cache_p3: "mix.lock", test_args: "--include integration --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter" }
+          - { name: helyx_plugins, project: plugins/bundled, credo: false, hex: true, rust: true, cache_p1: "plugins/bundled/mix.*", cache_p2: "mix.exs", cache_p3: "mix.lock", test_args: "--include integration --include cargo --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter" }
+          - { name: coding_agent, project: apps/coding_agent, credo: false, hex: false, rust: false, cache_p1: "apps/coding_agent/mix.*", cache_p2: "plugins/bundled/mix.*", cache_p3: "mix.*", test_args: "--include integration --formatter ExUnit.CLIFormatter --formatter Helyx.Test.SlowestFormatter" }
+          - { name: helyx_cli, project: cli, credo: false, hex: true, rust: false, cache_p1: "cli/mix.exs", cache_p2: "cli/mix.lock", cache_p3: "cli/mix.lock", test_args: "--include integration --formatter ExUnit.CLIFormatter" }
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -82,7 +82,7 @@ jobs:
             ${{ matrix.project }}/deps
             ${{ matrix.project }}/_build
             ~/.mix/dialyxir
-          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-${{ hashFiles('**/mix.exs', '**/mix.lock') }}
+          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-${{ hashFiles(matrix.cache_p1, matrix.cache_p2, matrix.cache_p3) }}
           restore-keys: |
             mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-
 
@@ -96,6 +96,7 @@ jobs:
       - run: mix dialyzer --no-compile --format github
 
       - run: mix test ${{ matrix.test_args }}
+        timeout-minutes: 5
 
       - if: matrix.hex
         run: mix hex.build
@@ -103,7 +104,7 @@ jobs:
   rust-kit:
     name: rust-kit
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: clients/rust
@@ -132,7 +133,7 @@ jobs:
   desktop:
     name: desktop
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: clients/desktop
@@ -186,7 +187,7 @@ jobs:
   mobile:
     name: mobile
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: clients/mobile

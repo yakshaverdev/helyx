@@ -1,6 +1,6 @@
 # Helyx
 
-[![CI](https://github.com/yakshaverdev/helyx/actions/workflows/ci.yml/badge.svg)](https://github.com/yakshaverdev/helyx/actions/workflows/ci.yml)
+[![CI](https://github.com/yakshaverdev/helyx/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/yakshaverdev/helyx/actions/workflows/ci.yml?query=branch%3Amaster)
 [![Release](https://img.shields.io/github/v/release/yakshaverdev/helyx)](https://github.com/yakshaverdev/helyx/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Elixir](https://img.shields.io/badge/elixir-1.20.5%20%2F%20OTP%2028-6e4a7e.svg)](.tool-versions)
