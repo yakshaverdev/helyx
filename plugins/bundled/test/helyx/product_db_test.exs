@@ -1,0 +1,561 @@
+defmodule Helyx.ProductDBTest do
+  use ExUnit.Case, async: true
+
+  alias Helyx.{Changes, Core, DB, ProductControl, ProductDB, ProductSupervisor}
+  alias Helyx.DB.Server, as: DBServer
+  alias Helyx.Hook.Approval
+  alias Helyx.ProductDB.Extension, as: ProductDBExtension
+  alias Helyx.Tool.{DataQuery, DataWrite}
+  alias Helyx.Transport.WebSocket.Extension, as: WSExtension
+
+  @moduletag :tmp_dir
+
+  @lot_migration """
+  CREATE TABLE green_lots (
+    id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    stock_kg REAL NOT NULL,
+    meta TEXT NOT NULL DEFAULT '{}'
+  );
+  """
+
+  @batch_migration """
+  CREATE TABLE roast_batches (
+    id TEXT PRIMARY KEY,
+    lot_id TEXT NOT NULL REFERENCES green_lots(id),
+    drop_temp_c REAL NOT NULL,
+    weight_loss_pct REAL NOT NULL,
+    cupping_score REAL,
+    raw_blob BLOB,
+    meta TEXT NOT NULL DEFAULT '{}'
+  );
+  """
+
+  defmodule FakeAdapter do
+    def schema({:fake, id}, _opts),
+      do: {:ok, %{columns: ["adapter"], rows: [[id]], truncated: false}}
+
+    def query({:fake, id}, sql, params, _opts),
+      do: {:ok, %{columns: ["id", "sql", "params"], rows: [[id, sql, params]], truncated: false}}
+
+    def write({:fake, _id}, _sql, _params, _opts),
+      do: {:ok, %{rows_affected: 7, snapshot: nil}}
+  end
+
+  defmodule RoastProduct do
+    def bare_plugins, do: [Helyx.Provider.Fake, DataQuery, DataWrite]
+    def plugins, do: []
+
+    def children(%{data_dir: data_dir, core: core}) do
+      [
+        {DBServer,
+         data_dir: data_dir,
+         name: db_name(core),
+         migrations: [
+           """
+           CREATE TABLE green_lots (
+             id TEXT PRIMARY KEY,
+             origin TEXT NOT NULL,
+             stock_kg REAL NOT NULL,
+             meta TEXT NOT NULL DEFAULT '{}'
+           );
+           """,
+           """
+           CREATE TABLE roast_batches (
+             id TEXT PRIMARY KEY,
+             lot_id TEXT NOT NULL REFERENCES green_lots(id),
+             drop_temp_c REAL NOT NULL,
+             weight_loss_pct REAL NOT NULL,
+             cupping_score REAL,
+             meta TEXT NOT NULL DEFAULT '{}'
+           );
+           """
+         ]}
+      ]
+    end
+
+    def wire_extensions, do: [ProductDBExtension]
+
+    def db_name(core), do: Module.concat(core, DB)
+  end
+
+  defp unique_name(prefix), do: :"#{prefix}_#{System.unique_integer([:positive])}"
+
+  test "isolates app.db from helyx.db, enforces authorizer, DDL policies, limits, snapshots, and cancellation",
+       %{tmp_dir: dir} do
+    core_name = unique_name(:pdb_core)
+    db_name = unique_name(:pdb_db)
+    data_dir = Path.join(dir, "data")
+
+    start_supervised!(
+      {Core,
+       name: core_name,
+       sessions_dir: data_dir,
+       plugins: [Helyx.Provider.Fake, DataQuery, DataWrite],
+       plugin_config: %{
+         product_db: [db: db_name, data_dir: data_dir, ddl: :views_and_indexes]
+       },
+       model: "fake/echo"}
+    )
+
+    start_supervised!(
+      {DBServer,
+       data_dir: data_dir, name: db_name, migrations: [@lot_migration, @batch_migration]}
+    )
+
+    # app.db is isolated from Core's helyx.db.
+    assert {:ok, app_db_path} = ProductDB.db_path(core_name)
+    assert Path.basename(app_db_path) == "app.db"
+    assert File.regular?(app_db_path)
+    assert File.regular?(Path.join(data_dir, "helyx.db"))
+
+    # Empty/missing DB path returns clean schema/rows without crashing.
+    missing_path = Path.join(dir, "does_not_exist.db")
+
+    assert {:ok, %{columns: ["type", "name", "tbl_name", "sql"], rows: [], truncated: false}} =
+             ProductDB.schema(missing_path)
+
+    assert {:ok, %{columns: [], rows: [], truncated: false}} =
+             ProductDB.query(missing_path, "SELECT 1")
+
+    # Reserved helyx.db and hardlinks are rejected.
+    assert {:error, :reserved_database_name} =
+             ProductDB.query(Path.join(data_dir, "helyx.db"), "SELECT 1")
+
+    hardlink = Path.join(dir, "alias.db")
+    File.ln!(Path.join(data_dir, "helyx.db"), hardlink)
+    assert {:error, :hardlinked_database} = ProductDB.query(hardlink, "SELECT 1")
+
+    # Trusted transaction commits and touches "app.data"; rollback does not touch.
+    cursor0 = Changes.snapshot(core_name)
+    assert {:error, :nope} = ProductDB.transaction(core_name, fn _conn -> {:error, :nope} end)
+    assert Changes.snapshot(core_name).revs == cursor0.revs
+
+    assert :ok =
+             ProductDB.transaction(core_name, fn conn ->
+               with :ok <-
+                      DB.run(
+                        conn,
+                        "INSERT INTO green_lots (id, origin, stock_kg) VALUES (?1, ?2, ?3)",
+                        ["eth1", "Ethiopia", 25.0]
+                      ),
+                    :ok <-
+                      DB.run(
+                        conn,
+                        "INSERT INTO roast_batches (id, lot_id, drop_temp_c, weight_loss_pct, cupping_score, raw_blob) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        ["b1", "eth1", 203.0, 12.8, 88.5, <<0xFF, 0xFE, 0x00, 0x01>>]
+                      ),
+                    :ok <-
+                      DB.run(
+                        conn,
+                        "INSERT INTO roast_batches (id, lot_id, drop_temp_c, weight_loss_pct, cupping_score) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        ["b2", "eth1", 216.0, 14.5, 86.0]
+                      ) do
+                 :ok
+               end
+             end)
+
+    cursor1 = Changes.snapshot(core_name)
+    assert Map.get(cursor1.revs, "app.data", 0) > Map.get(cursor0.revs, "app.data", 0)
+
+    # Read authorizer & multi-statement rejection (table-driven).
+    helyx_db = Path.join(data_dir, "helyx.db")
+    vac_dest = Path.join(dir, "stolen.db")
+
+    for bad_read <- [
+          "ATTACH DATABASE '#{helyx_db}' AS k",
+          "DETACH DATABASE main",
+          "VACUUM INTO '#{vac_dest}'",
+          "PRAGMA user_version",
+          "INSERT INTO green_lots VALUES ('x', 'y', 1.0, '{}')",
+          "DELETE FROM green_lots",
+          "SELECT 1; SELECT 2",
+          "; SELECT 1",
+          "   "
+        ] do
+      assert {:error, _} = ProductDB.query(core_name, bad_read),
+             "expected read rejection for: #{bad_read}"
+    end
+
+    refute File.exists?(vac_dest)
+
+    # Semicolons inside quotes/comments and optional trailing semicolon are valid single statements.
+    assert {:ok, %{rows: [[";", "ok"]]}} =
+             ProductDB.query(core_name, "SELECT ';', 'ok' -- comment ;\n;", [])
+
+    # Boolean parameter normalization (true -> 1, false -> 0).
+    assert {:ok, %{rows: [[1, 0]]}} = ProductDB.query(core_name, "SELECT ?1, ?2", [true, false])
+
+    # Non-UTF-8 BLOB encodes cleanly to valid JSON.
+    assert {:ok, %{rows: [[%{"__blob_base64__" => b64}]]}} =
+             ProductDB.query(core_name, "SELECT raw_blob FROM roast_batches WHERE id = ?1", ["b1"])
+
+    assert Base.decode64!(b64) == <<0xFF, 0xFE, 0x00, 0x01>>
+    assert is_binary(JSON.encode!(%{"blob" => b64}))
+
+    # Row cap & encoded byte cap set truncated accurately.
+    assert {:ok, %{rows: rows_exact, truncated: false}} =
+             ProductDB.query(core_name, "SELECT id FROM roast_batches ORDER BY id", [],
+               max_rows: 2
+             )
+
+    assert length(rows_exact) == 2
+
+    assert {:ok, %{rows: rows_cut, truncated: true}} =
+             ProductDB.query(core_name, "SELECT id FROM roast_batches ORDER BY id", [],
+               max_rows: 1
+             )
+
+    assert length(rows_cut) == 1
+
+    assert {:ok, %{rows: [], truncated: true}} =
+             ProductDB.query(
+               core_name,
+               "SELECT printf('%.*c', 600, 'a') AS big",
+               [],
+               max_bytes: 256
+             )
+
+    # Runaway recursive CTE is cancelled within timeout by Sqlite3.cancel/1.
+    runaway_sql =
+      "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c"
+
+    t0 = System.monotonic_time(:millisecond)
+    assert {:error, :timeout} = ProductDB.query(core_name, runaway_sql, [], timeout_ms: 80)
+    assert System.monotonic_time(:millisecond) - t0 < 2_000
+
+    # Write authorizer + DDL policies: default :views_and_indexes blocks table DDL & transaction escape.
+    for bad_write <- [
+          "ATTACH DATABASE '#{helyx_db}' AS k",
+          "PRAGMA user_version = 99",
+          "COMMIT",
+          "ROLLBACK",
+          "SAVEPOINT s1",
+          "CREATE TABLE rogue (id INTEGER)",
+          "ALTER TABLE green_lots ADD COLUMN bad TEXT",
+          "DROP TABLE roast_batches",
+          "CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END",
+          "UPDATE green_lots SET stock_kg = 0; DELETE FROM green_lots"
+        ] do
+      assert {:error, _} = ProductDB.write(core_name, bad_write),
+             "expected write rejection under :views_and_indexes for: #{bad_write}"
+    end
+
+    # Failed/rejected writes must not leave junk snapshots or touch "app.data".
+    assert ProductDB.snapshots(core_name) == []
+    assert Changes.snapshot(core_name).revs == cursor1.revs
+
+    # :none blocks even CREATE VIEW; :views_and_indexes allows CREATE VIEW & CREATE INDEX.
+    assert {:error, _} =
+             ProductDB.write(
+               core_name,
+               "CREATE VIEW v_nope AS SELECT id FROM green_lots",
+               [],
+               ddl: :none
+             )
+
+    assert {:ok, %{rows_affected: _, snapshot: snap1}} =
+             ProductDB.write(
+               core_name,
+               "CREATE VIEW IF NOT EXISTS top_lots_view AS SELECT b.id, l.origin, b.cupping_score FROM roast_batches b JOIN green_lots l ON l.id = b.lot_id WHERE b.cupping_score > 87"
+             )
+
+    assert is_binary(snap1) and File.regular?(snap1)
+
+    # Pre-write snapshot captures state BEFORE the mutation; pruning caps snapshot count; failed write preserves existing snapshots.
+    assert {:ok, %{rows_affected: 2, snapshot: snap2}} =
+             ProductDB.write(
+               core_name,
+               "UPDATE roast_batches SET meta = json_set(meta, '$.roast_level', CASE WHEN drop_temp_c < 205 THEN 'light' ELSE 'dark' END)",
+               [],
+               max_snapshots: 2
+             )
+
+    assert {:ok, [["{}"]]} = DB.all(snap2, "SELECT meta FROM roast_batches WHERE id = 'b1'", [])
+
+    assert {:ok, %{rows: [[~s({"roast_level":"light"})]]}} =
+             ProductDB.query(core_name, "SELECT meta FROM roast_batches WHERE id = 'b1'")
+
+    # One more write triggers pruning to max_snapshots: 2; a subsequent failing write does not evict them.
+    assert {:ok, %{snapshot: _snap3}} =
+             ProductDB.write(
+               core_name,
+               "UPDATE green_lots SET stock_kg = stock_kg - 1 WHERE id = ?1",
+               ["eth1"],
+               max_snapshots: 2
+             )
+
+    kept_before_fail = ProductDB.snapshots(core_name)
+    assert length(kept_before_fail) == 2
+
+    assert {:error, _} =
+             ProductDB.write(core_name, "UPDATE no_such_table SET x = 1", [], max_snapshots: 2)
+
+    assert ProductDB.snapshots(core_name) == kept_before_fail
+
+    # :all DDL allows creating scratch tables; writer remains healthy after a cancelled runaway write.
+    assert {:ok, _} =
+             ProductDB.write(core_name, "CREATE TABLE scratch (n INTEGER)", [], ddl: :all)
+
+    assert {:error, :timeout} =
+             ProductDB.write(
+               core_name,
+               "INSERT INTO scratch(n) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c",
+               [],
+               timeout_ms: 80
+             )
+
+    assert {:ok, %{rows_affected: 1}} =
+             ProductDB.write(core_name, "INSERT INTO scratch(n) VALUES (?1)", [42])
+
+    assert {:ok, %{rows: [[42]]}} = ProductDB.query(core_name, "SELECT n FROM scratch")
+
+    # Concurrent agent writes + trusted Elixir transactions serialize cleanly without SQLITE_BUSY.
+    tasks =
+      for i <- 1..10 do
+        Task.async(fn ->
+          if rem(i, 2) == 0 do
+            ProductDB.write(core_name, "INSERT INTO scratch(n) VALUES (?1)", [i],
+              max_snapshots: 5
+            )
+          else
+            ProductDB.transaction(core_name, fn conn ->
+              DB.run(conn, "INSERT INTO scratch(n) VALUES (?1)", [i])
+            end)
+          end
+        end)
+      end
+
+    Enum.each(tasks, fn task ->
+      res = Task.await(task, 10_000)
+      assert res == :ok or match?({:ok, _}, res)
+    end)
+
+    assert {:ok, %{rows: [[11]]}} = ProductDB.query(core_name, "SELECT count(*) FROM scratch")
+  end
+
+  test "supports pluggable per-session resolver (multi-tenant SQLite) and custom store adapters",
+       %{tmp_dir: dir} do
+    tenant_a =
+      start_supervised!(
+        {DBServer,
+         data_dir: Path.join(dir, "tenant_a"),
+         name: unique_name(:tenant_a),
+         migrations: ["CREATE TABLE leads (name TEXT); INSERT INTO leads VALUES ('Alice');"]},
+        id: :tenant_a
+      )
+
+    tenant_b =
+      start_supervised!(
+        {DBServer,
+         data_dir: Path.join(dir, "tenant_b"),
+         name: unique_name(:tenant_b),
+         migrations: ["CREATE TABLE leads (name TEXT); INSERT INTO leads VALUES ('Bob');"]},
+        id: :tenant_b
+      )
+
+    core_name = unique_name(:mt_core)
+
+    start_supervised!(
+      {Core,
+       name: core_name,
+       sessions_dir: Path.join(dir, "core"),
+       plugins: [Helyx.Provider.Fake],
+       plugin_config: %{
+         product_db: [
+           resolver: fn
+             %{session_id: "sess_a"} -> {:ok, tenant_a}
+             %{session_id: "sess_b"} -> {:ok, tenant_b}
+             %{session_id: "sess_pg"} -> {:ok, {FakeAdapter, {:fake, "pg_tenant"}}}
+             _ -> {:error, :unknown_tenant}
+           end
+         ]
+       },
+       model: "fake/echo"}
+    )
+
+    assert {:ok, %{rows: [["Alice"]]}} =
+             ProductDB.query(%{core: core_name, session_id: "sess_a"}, "SELECT name FROM leads")
+
+    assert {:ok, %{rows: [["Bob"]]}} =
+             ProductDB.query(%{core: core_name, session_id: "sess_b"}, "SELECT name FROM leads")
+
+    assert {:ok, %{rows: [["pg_tenant"]]}} =
+             ProductDB.schema(%{core: core_name, session_id: "sess_pg"})
+
+    assert {:ok, %{rows_affected: 7, snapshot: nil}} =
+             ProductDB.write(%{core: core_name, session_id: "sess_pg"}, "UPDATE leads SET x = 1")
+
+    assert {:error, :unknown_tenant} =
+             ProductDB.query(%{core: core_name, session_id: "other"}, "SELECT 1")
+  end
+
+  test "end-to-end tools, approval separation, data.query extension, Changes.wait, and :safe mode recovery",
+       %{tmp_dir: dir} do
+    core_name = unique_name(:roast_core)
+    sup_name = unique_name(:roast_sup)
+    data_dir = Path.join(dir, "roast_data")
+    File.mkdir_p!(data_dir)
+
+    start_supervised!(
+      {Core,
+       name: core_name,
+       sessions_dir: data_dir,
+       plugins: RoastProduct.bare_plugins(),
+       plugin_config: %{
+         product_db: [db: RoastProduct.db_name(core_name), data_dir: data_dir]
+       },
+       model: "fake/echo"}
+    )
+
+    start_supervised!(
+      {ProductSupervisor,
+       name: sup_name,
+       core: core_name,
+       product_module: RoastProduct,
+       app: :helyx_plugins,
+       data_dir: data_dir,
+       state_file: Path.join(data_dir, "safe_mode.json")}
+    )
+
+    assert ProductSupervisor.status(sup_name).mode == :full
+
+    # Seed two related tables via trusted ProductDB.transaction/2.
+    assert :ok =
+             ProductDB.transaction(core_name, fn conn ->
+               with :ok <-
+                      DB.run(
+                        conn,
+                        "INSERT INTO green_lots (id, origin, stock_kg) VALUES (?1, ?2, ?3)",
+                        ["lot1", "Ethiopia", 18.5]
+                      ),
+                    :ok <-
+                      DB.run(
+                        conn,
+                        "INSERT INTO roast_batches (id, lot_id, drop_temp_c, weight_loss_pct, cupping_score) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        ["rb1", "lot1", 204.0, 13.2, 89.0]
+                      ) do
+                 :ok
+               end
+             end)
+
+    # Approval hook can auto-allow data_query while gating data_write by tool name.
+    approval_cfg = [
+      rules: [
+        [tool: "data_query", provider: "fake", action: :allow],
+        [tool: "data_write", provider: "fake", action: :deny]
+      ],
+      default: :ask
+    ]
+
+    assert {:allow, _} =
+             Approval.decide(
+               %{tool: "data_query", provider: "fake", arguments: %{}},
+               approval_cfg
+             )
+
+    assert {:deny, _} =
+             Approval.decide(
+               %{tool: "data_write", provider: "fake", arguments: %{"sql" => "DELETE FROM x"}},
+               approval_cfg
+             )
+
+    # Execute DataQuery & DataWrite with active tool call context (simulating a session turn).
+    Process.put(:helyx_call, %{core: core_name, session_id: "s1"})
+
+    on_exit(fn -> Process.delete(:helyx_call) end)
+
+    # data_query({}) returns sqlite_schema.
+    assert {:ok, schema_json} = DataQuery.run(%{}, ".")
+    schema = JSON.decode!(schema_json)
+    table_names = Enum.map(schema["rows"], &Enum.at(&1, 1))
+    assert "green_lots" in table_names
+    assert "roast_batches" in table_names
+
+    # Cross-table join via data_query.
+    assert {:ok, join_json} =
+             DataQuery.run(
+               %{
+                 "sql" =>
+                   "SELECT l.origin, b.cupping_score, l.stock_kg FROM roast_batches b JOIN green_lots l ON l.id = b.lot_id WHERE b.cupping_score > ?1",
+                 "params" => [87]
+               },
+               "."
+             )
+
+    assert %{"rows" => [["Ethiopia", 89.0, 18.5]], "truncated" => false} = JSON.decode!(join_json)
+
+    # Start Changes.wait before creating a view + backfilling via data_write.
+    cursor = Changes.snapshot(core_name)
+
+    waiter =
+      Task.async(fn -> Changes.wait(core_name, cursor, wait_ms: 2_000, coalesce_ms: 10) end)
+
+    Process.sleep(30)
+
+    assert {:ok, view_json} =
+             DataWrite.run(
+               %{
+                 "sql" =>
+                   "CREATE VIEW IF NOT EXISTS top_lots_view AS SELECT l.origin, b.cupping_score FROM roast_batches b JOIN green_lots l ON l.id = b.lot_id WHERE b.cupping_score > 87"
+               },
+               "."
+             )
+
+    assert %{"snapshot" => snap} = JSON.decode!(view_json)
+    assert is_binary(snap)
+
+    wait_res = Task.await(waiter, 2_000)
+    assert wait_res.changed
+    assert Map.get(wait_res.revs, "app.data", 0) > Map.get(cursor.revs, "app.data", 0)
+
+    # Opt-in WebSocket extension exposes read-only "data.query" (validated through WSExtension.index).
+    assert {:ok, indexed} = WSExtension.index([ProductDBExtension])
+    assert Map.has_key?(indexed.ops, "data.query")
+    assert "product_db" in indexed.names
+
+    assert {:ok, %{"rows" => [["Ethiopia", 89.0]]}} =
+             ProductDBExtension.run(
+               "data.query",
+               %{"sql" => "SELECT * FROM top_lots_view"},
+               %{core: core_name},
+               []
+             )
+
+    assert {:error, "query_failed", _} =
+             ProductDBExtension.run(
+               "data.query",
+               %{"sql" => "DELETE FROM roast_batches"},
+               %{core: core_name},
+               []
+             )
+
+    assert :error = ProductDBExtension.cast_sql_params([%{"nested" => "bad"}])
+
+    # ProductControl serves live BEAM API docs for Helyx.ProductDB.
+    assert {:ok, api_doc} = ProductControl.read_guide("Helyx.ProductDB")
+    assert api_doc =~ "Helyx.ProductDB"
+
+    # Enter :safe mode: wire_extensions/0 and Helyx.DB.Server child stop, while bare data_query/data_write still repair app.db.
+    assert :ok = ProductSupervisor.enter_safe_mode(sup_name)
+    assert ProductSupervisor.status(sup_name).mode == :safe
+    assert ProductSupervisor.status(sup_name).wire_extensions == []
+    assert {:error, :not_found} = DBServer.path(RoastProduct.db_name(core_name))
+
+    assert {:ok, repaired_json} =
+             DataWrite.run(
+               %{
+                 "sql" => "UPDATE green_lots SET stock_kg = 20.0 WHERE id = ?1",
+                 "params" => ["lot1"]
+               },
+               "."
+             )
+
+    assert %{"rows_affected" => 1} = JSON.decode!(repaired_json)
+
+    assert {:ok, check_json} =
+             DataQuery.run(%{"sql" => "SELECT stock_kg FROM green_lots WHERE id = 'lot1'"}, ".")
+
+    assert %{"rows" => [[20.0]]} = JSON.decode!(check_json)
+  end
+end

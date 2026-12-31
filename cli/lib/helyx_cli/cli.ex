@@ -32,6 +32,7 @@ defmodule HelyxCLI.CLI do
     --intent TEXT          Optional one-sentence description of what the app is for
     --helyx-ref REF        Pin a git tag or commit SHA on yakshaverdev/helyx (default: branch master)
     --helyx-path DIR       Use a local Helyx checkout instead of GitHub dependencies
+    --no-db                Skip default product SQLite DB (`Helyx.DB.Server`, `data_query`, `data_write`)
     --no-interactive       Skip interactive wizard prompts
   """
 
@@ -165,6 +166,7 @@ defmodule HelyxCLI.CLI do
              intent: answers.intent,
              helyx_path: parsed.helyx_path,
              helyx_ref: parsed.helyx_ref,
+             db: not parsed.no_db,
              model: model
            ) do
       print_success(result, detected, write)
@@ -215,6 +217,7 @@ defmodule HelyxCLI.CLI do
       intent: :string,
       helyx_path: :string,
       helyx_ref: :string,
+      no_db: :boolean,
       no_interactive: :boolean
     ]
 
@@ -243,6 +246,7 @@ defmodule HelyxCLI.CLI do
       intent: Keyword.get(flags, :intent),
       helyx_path: Keyword.get(flags, :helyx_path),
       helyx_ref: Keyword.get(flags, :helyx_ref),
+      no_db: Keyword.get(flags, :no_db, false),
       no_interactive: Keyword.get(flags, :no_interactive, false)
     }
   end

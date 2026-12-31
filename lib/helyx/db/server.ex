@@ -5,13 +5,16 @@ defmodule Helyx.DB.Server do
   Start as an OTP child in a product's `children/1` so product tables stay
   isolated from Core's kernel database (`helyx.db`). Pass the registered name
   or pid to `Helyx.DB.ensure_schema/6`, `Helyx.DB.transaction/3`,
-  `Helyx.DB.read/2`, `Helyx.DB.all/3`, and `Helyx.DB.one/3`.
+  `Helyx.DB.read/2`, `Helyx.DB.all/3`, `Helyx.DB.one/3`, or `Helyx.ProductDB`.
 
   Options:
   - `:path` — SQLite file path (mutually exclusive with `:data_dir`)
   - `:data_dir` — directory where `app.db` is created
   - `:name` — optional `GenServer.name()`
+  - `:migrations` — optional ordered list of SQL migration strings tracked by
+    `PRAGMA user_version` (snapshots existing databases before applying pending steps)
   - `:init` — optional `fn conn -> :ok | {:error, term()} end` run once at startup
+    (after `:migrations` if both are given)
   """
 
   use GenServer
@@ -20,16 +23,130 @@ defmodule Helyx.DB.Server do
   alias Helyx.DB
 
   @busy_ms 5_000
-  @init_pragmas "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = #{@busy_ms};"
   @reserved_basename "helyx.db"
+  @snapshots_dirname "app_db_snapshots"
+  @default_max_snapshots 20
 
   @doc "Starts an isolated SQLite WAL server for product state."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
     with {:ok, path} <- resolve_path(opts),
+         {:ok, migrations} <- resolve_migrations(opts),
          {:ok, init_fun} <- resolve_init(opts) do
       gen_opts = if opts[:name], do: [name: opts[:name]], else: []
-      GenServer.start_link(__MODULE__, {path, init_fun}, gen_opts)
+      GenServer.start_link(__MODULE__, {path, migrations, init_fun}, gen_opts)
+    end
+  end
+
+  @doc "Returns the SQLite file path owned by a running `Helyx.DB.Server`."
+  @spec path(GenServer.server()) :: {:ok, Path.t()} | {:error, :not_found}
+  def path(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) and node(pid) == node() ->
+        case :erlang.process_info(pid, {:dictionary, :helyx_db_path}) do
+          {{:dictionary, :helyx_db_path}, path} when is_binary(path) -> {:ok, path}
+          _ -> {:error, :not_found}
+        end
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
+  @doc """
+  Runs `fun.(conn, path)` serialized on the single writer process outside any
+  transaction.
+
+  Use this for operations that must serialize with `Helyx.DB.transaction/3` but
+  cannot run inside an open transaction (such as `VACUUM INTO` followed by a
+  transaction). Exceptions re-raise in the caller without crashing the server.
+  """
+  @spec exec_serialized(
+          GenServer.server(),
+          (Sqlite3.db(), Path.t() -> result),
+          keyword()
+        ) :: result | {:error, :timeout | :failed}
+        when result: var
+  def exec_serialized(server, fun, opts \\ []) when is_function(fun, 2) do
+    timeout = Keyword.get(opts, :timeout, :infinity)
+
+    server
+    |> call_serialized(fun, timeout)
+    |> unwrap_serialized()
+  end
+
+  @doc "Lists existing snapshot files for `db_path`, newest first."
+  @spec list_snapshots(Path.t()) :: [Path.t()]
+  def list_snapshots(db_path) when is_binary(db_path) do
+    dir = snapshots_dir(db_path)
+
+    case File.ls(dir) do
+      {:ok, entries} ->
+        entries
+        |> Enum.filter(&String.ends_with?(&1, ".db"))
+        |> Enum.sort(:desc)
+        |> Enum.map(&Path.join(dir, &1))
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  @doc false
+  def snapshots_dir(db_path) when is_binary(db_path) do
+    Path.join(Path.dirname(db_path), @snapshots_dirname)
+  end
+
+  @doc false
+  def create_snapshot(conn, db_path, opts \\ []) when is_reference(conn) and is_binary(db_path) do
+    max_keep = Keyword.get(opts, :max_snapshots, @default_max_snapshots)
+    prune? = Keyword.get(opts, :prune, true)
+    dir = snapshots_dir(db_path)
+    ms = System.system_time(:millisecond) |> Integer.to_string() |> String.pad_leading(16, "0")
+
+    seq =
+      System.unique_integer([:monotonic, :positive])
+      |> Integer.to_string()
+      |> String.pad_leading(12, "0")
+
+    token = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
+    dest = Path.join(dir, "#{ms}_#{seq}_#{token}.db")
+
+    with :ok <- DB.mkdir(dir),
+         :ok <- vacuum_into(conn, dest),
+         :ok <- restrict_snapshot(dest) do
+      if prune?, do: prune_snapshots_dir(dir, max_keep)
+      {:ok, dest}
+    else
+      {:error, reason} ->
+        _ = File.rm(dest)
+        {:error, reason}
+    end
+  end
+
+  @doc false
+  def prune_snapshots(db_path, max_keep \\ @default_max_snapshots)
+      when is_binary(db_path) and is_integer(max_keep) and max_keep >= 0 do
+    prune_snapshots_dir(snapshots_dir(db_path), max_keep)
+  end
+
+  @doc false
+  def check_unlinked(path) do
+    case File.lstat(path) do
+      {:error, :enoent} ->
+        :ok
+
+      {:ok, %File.Stat{type: :regular, links: 1}} ->
+        :ok
+
+      {:ok, %File.Stat{type: :regular, links: links}} when links > 1 ->
+        {:error, :hardlinked_database}
+
+      {:ok, _other} ->
+        {:error, :not_regular}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -43,13 +160,13 @@ defmodule Helyx.DB.Server do
   end
 
   @impl true
-  def init({path, init_fun}) do
+  def init({path, migrations, init_fun}) do
     Process.flag(:trap_exit, true)
 
     with :ok <- DB.mkdir(Path.dirname(path)),
          :ok <- check_unlinked(path),
          {:ok, readonly?} <- DB.prepare_private_file(path),
-         {:ok, conn} <- open_and_configure(path, readonly?, init_fun) do
+         {:ok, conn} <- open_and_configure(path, readonly?, migrations, init_fun) do
       Process.put(:helyx_db_path, path)
       {:ok, %{conn: conn, path: path}}
     else
@@ -62,11 +179,38 @@ defmodule Helyx.DB.Server do
     {:reply, DB.run_writer_transaction(conn, deadline, fun), state}
   end
 
+  def handle_call({:db_serialized, fun}, _from, %{conn: conn, path: path} = state) do
+    reply =
+      try do
+        fun.(conn, path)
+      catch
+        kind, reason ->
+          _ = Sqlite3.set_authorizer(conn, [])
+          _ = Sqlite3.execute(conn, "ROLLBACK")
+          {:__helyx_db_raise__, kind, reason, __STACKTRACE__}
+      end
+
+    {:reply, reply, state}
+  end
+
   @impl true
   def terminate(_reason, %{conn: conn}) do
     _ = Sqlite3.close(conn)
     :ok
   end
+
+  defp call_serialized(server, fun, timeout) do
+    GenServer.call(server, {:db_serialized, fun}, timeout)
+  catch
+    :exit, {:calling_self, _} = reason -> exit(reason)
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _reason -> {:error, :failed}
+  end
+
+  defp unwrap_serialized({:__helyx_db_raise__, kind, reason, stacktrace}),
+    do: :erlang.raise(kind, reason, stacktrace)
+
+  defp unwrap_serialized(result), do: result
 
   defp resolve_path(opts) do
     case {Keyword.fetch(opts, :path), Keyword.fetch(opts, :data_dir)} do
@@ -81,6 +225,26 @@ defmodule Helyx.DB.Server do
 
       _ ->
         {:error, {:invalid_option, :path}}
+    end
+  end
+
+  defp resolve_migrations(opts) do
+    case Keyword.fetch(opts, :migrations) do
+      :error ->
+        {:ok, []}
+
+      {:ok, nil} ->
+        {:ok, []}
+
+      {:ok, list} when is_list(list) ->
+        if Enum.all?(list, &(is_binary(&1) and String.trim(&1) != "")) do
+          {:ok, list}
+        else
+          {:error, {:invalid_option, :migrations}}
+        end
+
+      {:ok, _other} ->
+        {:error, {:invalid_option, :migrations}}
     end
   end
 
@@ -101,41 +265,27 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  # Reject symlinks and hard-linked files so an alias cannot share Core's `helyx.db`.
-  defp check_unlinked(path) do
-    case File.lstat(path) do
-      {:error, :enoent} ->
-        :ok
-
-      {:ok, %File.Stat{type: :regular, links: 1}} ->
-        :ok
-
-      {:ok, %File.Stat{type: :regular, links: links}} when links > 1 ->
-        {:error, :hardlinked_database}
-
-      {:ok, _other} ->
-        {:error, :not_regular}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp open_and_configure(path, readonly?, init_fun) do
+  defp open_and_configure(path, readonly?, migrations, init_fun) do
     with {:ok, conn} <- Sqlite3.open(path) do
-      prepare_connection(conn, path, readonly?, init_fun)
+      prepare_connection(conn, path, readonly?, migrations, init_fun)
     end
   end
 
-  defp prepare_connection(conn, path, readonly?, init_fun) do
-    with :ok <- Sqlite3.execute(conn, @init_pragmas),
+  defp prepare_connection(conn, path, readonly?, migrations, init_fun) do
+    with :ok <- configure_pragmas(conn),
          {:ok, restored?} <- DB.restrict_db_files(path),
          {:ok, conn} <- maybe_reopen(conn, path, readonly? or restored?) do
-      finish_configure(conn, path, init_fun)
+      finish_configure(conn, path, migrations, init_fun)
     else
       {:error, reason} ->
         _ = Sqlite3.close(conn)
         {:error, reason}
+    end
+  end
+
+  defp configure_pragmas(conn) do
+    with :ok <- Sqlite3.set_busy_timeout(conn, @busy_ms) do
+      Sqlite3.execute(conn, "PRAGMA foreign_keys = ON;")
     end
   end
 
@@ -145,7 +295,7 @@ defmodule Helyx.DB.Server do
     _ = Sqlite3.close(conn)
 
     with {:ok, fresh} <- Sqlite3.open(path) do
-      case Sqlite3.execute(fresh, @init_pragmas) do
+      case configure_pragmas(fresh) do
         :ok ->
           {:ok, fresh}
 
@@ -156,9 +306,10 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp finish_configure(conn, path, init_fun) do
+  defp finish_configure(conn, path, migrations, init_fun) do
     with :ok <- DB.set_wal(conn),
          :ok <- Sqlite3.execute(conn, "PRAGMA synchronous = NORMAL;"),
+         :ok <- run_migrations(conn, path, migrations),
          :ok <- run_init(conn, init_fun),
          {:ok, _} <- DB.restrict_db_files(path) do
       {:ok, conn}
@@ -166,6 +317,110 @@ defmodule Helyx.DB.Server do
       {:error, reason} ->
         _ = Sqlite3.close(conn)
         {:error, reason}
+    end
+  end
+
+  defp run_migrations(_conn, _path, []), do: :ok
+
+  defp run_migrations(conn, path, migrations) do
+    with {:ok, current} <- read_user_version(conn) do
+      apply_migrations_from(conn, path, migrations, current)
+    end
+  end
+
+  defp apply_migrations_from(_conn, _path, migrations, current) when current > length(migrations),
+    do: {:error, {:schema_version_ahead, current, length(migrations)}}
+
+  defp apply_migrations_from(_conn, _path, migrations, current)
+       when current == length(migrations),
+       do: :ok
+
+  defp apply_migrations_from(conn, path, migrations, current) do
+    pending = migrations |> Enum.with_index(1) |> Enum.drop(current)
+
+    with :ok <- maybe_snapshot_before_migrate(conn, path, current) do
+      apply_pending_migrations(conn, pending)
+    end
+  end
+
+  defp read_user_version(conn) do
+    case DB.one(conn, "PRAGMA user_version", []) do
+      {:ok, [version]} when is_integer(version) and version >= 0 -> {:ok, version}
+      {:ok, other} -> {:error, {:invalid_user_version, other}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp maybe_snapshot_before_migrate(conn, path, current) do
+    has_existing? =
+      current > 0 or
+        match?(
+          {:ok, [count]} when is_integer(count) and count > 0,
+          DB.one(conn, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'", [])
+        )
+
+    if has_existing? do
+      with {:ok, _snap} <- create_snapshot(conn, path), do: :ok
+    else
+      :ok
+    end
+  end
+
+  defp apply_pending_migrations(conn, pending) do
+    Enum.reduce_while(pending, :ok, fn {sql, version}, :ok ->
+      case apply_single_migration(conn, sql, version) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:migration_failed, version, reason}}}
+      end
+    end)
+  end
+
+  defp apply_single_migration(conn, sql, version) do
+    DB.run_writer_transaction(conn, :infinity, fn c ->
+      with :ok <- Sqlite3.execute(c, sql) do
+        Sqlite3.execute(c, "PRAGMA user_version = #{version};")
+      end
+    end)
+  end
+
+  defp vacuum_into(conn, dest) do
+    case Sqlite3.prepare(conn, "VACUUM INTO ?1") do
+      {:ok, stmt} ->
+        try do
+          with :ok <- Sqlite3.bind(stmt, [dest]) do
+            case Sqlite3.step(conn, stmt) do
+              :done -> :ok
+              {:row, _} -> :ok
+              {:error, reason} -> {:error, reason}
+            end
+          end
+        after
+          _ = Sqlite3.release(conn, stmt)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp restrict_snapshot(path) do
+    case File.chmod(path, 0o600) do
+      :ok -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp prune_snapshots_dir(dir, max_keep) when is_integer(max_keep) and max_keep >= 0 do
+    case File.ls(dir) do
+      {:ok, entries} ->
+        entries
+        |> Enum.filter(&String.ends_with?(&1, ".db"))
+        |> Enum.sort(:desc)
+        |> Enum.drop(max_keep)
+        |> Enum.each(fn name -> _ = File.rm(Path.join(dir, name)) end)
+
+      {:error, _} ->
+        :ok
     end
   end
 

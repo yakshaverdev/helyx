@@ -110,5 +110,55 @@ defmodule Helyx.DBTest do
              end)
 
     assert {:ok, [["after_chmod"]]} = DB.all(ro_pid2, "SELECT body FROM app_notes", [])
+
+    # Declarative migrations track PRAGMA user_version, snapshot on upgrade, fail closed on bad SQL or downgrade.
+    mig_dir = Path.join(dir, "migrations_test")
+    mig1 = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+    mig2 = "ALTER TABLE items ADD COLUMN tag TEXT NOT NULL DEFAULT 'none';"
+
+    m1 = start_supervised!({Server, data_dir: mig_dir, migrations: [mig1]}, id: :mig_v1)
+    assert {:ok, mig_path} = Server.path(m1)
+    assert Server.list_snapshots(mig_path) == []
+    assert {:ok, [1]} = DB.one(m1, "PRAGMA user_version", [])
+
+    assert :ok =
+             DB.transaction(m1, fn conn ->
+               DB.run(conn, "INSERT INTO items (name) VALUES (?1)", ["alpha"])
+             end)
+
+    # exec_serialized re-raises exceptions without crashing the server.
+    assert_raise RuntimeError, "boom", fn ->
+      Server.exec_serialized(m1, fn _conn, _path -> raise "boom" end)
+    end
+
+    assert {:ok, [["alpha"]]} = DB.all(m1, "SELECT name FROM items", [])
+    stop_supervised!(:mig_v1)
+
+    # Upgrading v1 -> v2 snapshots pre-migration state and advances user_version.
+    m2 = start_supervised!({Server, data_dir: mig_dir, migrations: [mig1, mig2]}, id: :mig_v2)
+    assert {:ok, [2]} = DB.one(m2, "PRAGMA user_version", [])
+    assert {:ok, [["alpha", "none"]]} = DB.all(m2, "SELECT name, tag FROM items", [])
+    assert [pre_mig_snap] = Server.list_snapshots(mig_path)
+    assert Bitwise.band(File.stat!(pre_mig_snap).mode, 0o777) == 0o600
+    assert {:ok, [1]} = DB.one(pre_mig_snap, "PRAGMA user_version", [])
+    stop_supervised!(:mig_v2)
+
+    # Downgrade (version ahead of migration list) and bad SQL fail closed without advancing user_version.
+    assert {:error, {:invalid_option, :migrations}} =
+             Server.start_link(data_dir: mig_dir, migrations: ["", "SELECT 1"])
+
+    assert {:error, {{:schema_version_ahead, 2, 1}, _}} =
+             start_supervised({Server, data_dir: mig_dir, migrations: [mig1]}, id: :mig_downgrade)
+
+    assert {:error, {{:migration_failed, 3, _reason}, _}} =
+             start_supervised(
+               {Server, data_dir: mig_dir, migrations: [mig1, mig2, "NOT VALID SQL"]},
+               id: :mig_bad_sql
+             )
+
+    m2_again =
+      start_supervised!({Server, data_dir: mig_dir, migrations: [mig1, mig2]}, id: :mig_v2_again)
+
+    assert {:ok, [2]} = DB.one(m2_again, "PRAGMA user_version", [])
   end
 end

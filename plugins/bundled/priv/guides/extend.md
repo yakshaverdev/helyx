@@ -67,13 +67,16 @@ defmodule MyProduct.Hooks.AuditTool do
 end
 ```
 
-## 3. Persist product data (`Helyx.DB.Server` or any external DB)
+## 3. Persist and query product data (`Helyx.DB.Server`, `Helyx.ProductDB`, or external DBs)
 
-Helyx keeps Core/Hub state in `<data_dir>/helyx.db`. Store your product's own data separately so app migrations never interfere with Core or `:safe` mode:
+Helyx keeps Core/Hub state in `<data_dir>/helyx.db`. Store product data separately so app migrations never interfere with Core or `:safe` mode:
 
-- **Default (zero-setup SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, init: &MyProduct.NotesStore.init_schema/1}` in `children/1` (writes `<data_dir>/app.db`). Use `Helyx.DB.ensure_schema/5` inside `:init` to initialize once at boot (`_helyx_meta` is recorded automatically), `Helyx.DB.all/3` / `one/3` for concurrent WAL reads, and `Helyx.DB.transaction/2` for writes.
-- **Schema upgrades:** match `{:error, {:version, 1}}` from `ensure_schema/5` inside `:init`, run your `ALTER TABLE` and `UPDATE _helyx_meta SET version = 2 WHERE component = 'app.notes'` inside `Helyx.DB.transaction(conn, ...)`.
-- **External DBs (Postgres/Ecto, ClickHouse, Mongo, Redis, etc.):** add the Hex client to `mix.exs` and supervise its Repo/pool in `children/1`.
+- **Default (zero-setup SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, migrations: [...]}` in `children/1` (writes `<data_dir>/app.db`). Ordered SQL strings in `:migrations` are tracked by `PRAGMA user_version` and automatically snapshot existing databases before applying pending steps.
+- **Trusted Elixir reads/writes:** use `Helyx.DB.all/3` / `one/3` for concurrent WAL reads and `Helyx.ProductDB.transaction(core, fn conn -> ... end)` (or `Helyx.DB.transaction/3`) for writes — `Helyx.ProductDB.transaction/2` automatically calls `Helyx.Changes.touch(core, "app.data")` on commit. (You can also pass `:init` with `Helyx.DB.ensure_schema/5` if you manage `_helyx_meta` directly.)
+- **Live agent data manipulation:** bare tools `Helyx.Tool.DataQuery` (`data_query`, `{}` returns `sqlite_schema`) and `Helyx.Tool.DataWrite` (`data_write`, pre-write snapshot + `"app.data"` refresh) stay active even in `:safe` mode and are separate tools so `Helyx.Hook.Approval` can allow reads while gating writes. Configure `plugin_config: %{product_db: [db: MyProduct.DB, data_dir: data_dir, ddl: :views_and_indexes]}` (`:ddl` accepts `:views_and_indexes` default, `:none`, or `:all`; pass `resolver: fn ctx -> {:ok, db_or_adapter} end` for per-session/multi-tenant routing).
+- **Schema discipline:** put tables and columns referenced by Elixir code in `:migrations`; use `data_write` for DML backfills, views, and indexes (mixing the same column change in both paths causes a duplicate-column error on the next migration).
+- **Opt-in read-only `"data.query"` wire op:** add `Helyx.ProductDB.Extension` to `wire_extensions/0` if Desktop/Mobile screens or `helyx mcp` should run read-only SQL queries (e.g. reading agent-created SQL views and refreshing on `"app.data"`).
+- **External DBs (Postgres/Ecto, ClickHouse, Mongo, Redis, etc.):** scaffold with `helyx new <app> --no-db`, add the Hex client to `mix.exs`, supervise its Repo/pool in `children/1`, and optionally plug a custom `{module, target}` adapter into `plugin_config[:product_db]`.
 
 ## 4. Add a `Helyx.Transport.WebSocket.Extension` (live wire ops)
 
