@@ -432,6 +432,9 @@ defmodule Helyx.ProductDB.SQL do
   defp strip_bom(<<0xEF, 0xBB, 0xBF, rest::binary>>), do: rest
   defp strip_bom(bin), do: bin
 
+  defp skip_ws_and_comments(<<0xEF, 0xBB, 0xBF, rest::binary>>),
+    do: skip_ws_and_comments(rest)
+
   defp skip_ws_and_comments(<<c, rest::binary>>) when c in [?\s, ?\t, ?\r, ?\n, ?\f, ?\v],
     do: skip_ws_and_comments(rest)
 
@@ -458,6 +461,9 @@ defmodule Helyx.ProductDB.SQL do
 
   # Quote- and comment-aware SQL scanner rejecting multiple statements.
   defp scan_sql(<<>>, _state, has_token?, _terminated?), do: {:ok, has_token?}
+
+  defp scan_sql(<<0xEF, 0xBB, 0xBF, rest::binary>>, :normal, has_token?, terminated?),
+    do: scan_sql(rest, :normal, has_token?, terminated?)
 
   defp scan_sql(<<c, rest::binary>>, :normal, has_token?, terminated?)
        when c in [?\s, ?\t, ?\r, ?\n, ?\f, ?\v],

@@ -98,9 +98,7 @@ defmodule Helyx.DB.Server do
   end
 
   @doc false
-  def create_snapshot(conn, db_path, opts \\ []) when is_reference(conn) and is_binary(db_path) do
-    max_keep = Keyword.get(opts, :max_snapshots, @default_max_snapshots)
-    prune? = Keyword.get(opts, :prune, true)
+  def next_snapshot_path(db_path) when is_binary(db_path) do
     dir = snapshots_dir(db_path)
     ms = System.system_time(:millisecond) |> Integer.to_string() |> String.pad_leading(16, "0")
 
@@ -110,7 +108,15 @@ defmodule Helyx.DB.Server do
       |> String.pad_leading(12, "0")
 
     token = Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)
-    dest = Path.join(dir, "#{ms}_#{seq}_#{token}.db")
+    Path.join(dir, "#{ms}_#{seq}_#{token}.db")
+  end
+
+  @doc false
+  def create_snapshot(conn, db_path, opts \\ []) when is_reference(conn) and is_binary(db_path) do
+    max_keep = Keyword.get(opts, :max_snapshots, @default_max_snapshots)
+    prune? = Keyword.get(opts, :prune, true)
+    dest = Keyword.get_lazy(opts, :dest, fn -> next_snapshot_path(db_path) end)
+    dir = Path.dirname(dest)
 
     with :ok <- DB.mkdir(dir),
          :ok <- vacuum_into(conn, dest),

@@ -255,6 +255,7 @@ defmodule Helyx.ProductDBTest do
     for {bad_write, params} <- [
           {"SELECT 1", []},
           {<<0xEF, 0xBB, 0xBF>> <> "SELECT 1", []},
+          {"-- c\n" <> <<0xEF, 0xBB, 0xBF>> <> "SELECT 1", []},
           {"-- c\n\fSELECT 1", []},
           {"EXPLAIN DELETE FROM green_lots", []},
           {"EXPLAIN QUERY PLAN UPDATE green_lots SET stock_kg = 99", []},
@@ -270,6 +271,7 @@ defmodule Helyx.ProductDBTest do
           {"DROP TABLE roast_batches", []},
           {"CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END", []},
           {"CREATE UNIQUE INDEX idx_meta_v ON _helyx_meta(version)", []},
+          {"UPDATE _helyx_meta SET component = CAST(component AS BLOB)", []},
           {"UPDATE _helyx_meta SET version = 99 WHERE component = 'helyx.migrations'", []},
           {"UPDATE green_lots SET stock_kg = ?1", []},
           {"UPDATE green_lots SET stock_kg = ?1", [Bitwise.bsl(1, 70)]},
@@ -592,6 +594,45 @@ defmodule Helyx.ProductDBTest do
     assert {:ok, %{snapshot: mix_snap}} = Task.await(queued_direct, 2_000)
     assert {:ok, [[10]]} = DB.all(mix_snap, "SELECT v FROM counter", [])
     assert {:ok, %{rows: [[11]]}} = ProductDB.query(mix_srv, "SELECT v FROM counter")
+
+    # Callback returning `:aborted` runs exactly once (never confused with `:global.trans` lock abort).
+    calls = :atomics.new(1, [])
+
+    assert :aborted =
+             ProductDB.transaction(
+               mix_path,
+               fn _conn ->
+                 :atomics.add(calls, 1, 1)
+                 :aborted
+               end,
+               deadline: System.monotonic_time(:millisecond) + 500
+             )
+
+    assert :atomics.get(calls, 1) == 1
+
+    # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
+    raw_holder =
+      Task.async(fn ->
+        DB.transaction(mix_srv, fn _conn ->
+          send(parent, {:holding_raw_srv, self()})
+
+          receive do
+            :release_raw_srv -> :ok
+          after
+            2_000 -> :ok
+          end
+        end)
+      end)
+
+    assert_receive {:holding_raw_srv, raw_srv_pid}, 1_000
+    t_srv_q = System.monotonic_time(:millisecond)
+
+    assert {:error, :timeout} =
+             ProductDB.write(mix_srv, "UPDATE counter SET v = v + 1", [], timeout_ms: 60)
+
+    assert System.monotonic_time(:millisecond) - t_srv_q < 400
+    send(raw_srv_pid, :release_raw_srv)
+    assert :ok = Task.await(raw_holder, 2_000)
 
     # Creating a view named _helyx_meta when the table is absent is also blocked.
     empty_meta_path = Path.join(dir, "empty_meta.db")

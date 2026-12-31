@@ -157,11 +157,21 @@ defmodule Helyx.ProductDB do
 
   defp run_server_tx(server, fun, opts) do
     deadline = Keyword.get(opts, :deadline, :infinity)
+    call_timeout = call_timeout_for(deadline)
 
-    with {:ok, path} <- DBServer.path(server) do
-      with_path_lock(path, deadline, fn -> DB.transaction(server, fun, opts) end)
-    end
+    DBServer.exec_serialized(
+      server,
+      fn conn, path ->
+        with_path_lock(path, deadline, fn -> DB.transaction(conn, fun, deadline: deadline) end)
+      end,
+      timeout: call_timeout
+    )
   end
+
+  defp call_timeout_for(:infinity), do: :infinity
+
+  defp call_timeout_for(deadline) when is_integer(deadline),
+    do: max(deadline - System.monotonic_time(:millisecond) + 100, 100)
 
   @doc """
   Runs a single snapshotted SQL write or DDL statement under the configured DDL
@@ -412,14 +422,17 @@ defmodule Helyx.ProductDB do
   # -- Write path --
 
   defp write_via_server(server, core, sql, params, ddl, opts) do
-    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts),
-         {:ok, path} <- DBServer.path(server) do
-      with_path_lock(path, req.deadline, fn -> exec_server_write(server, req) end)
+    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
+      DBServer.exec_serialized(
+        server,
+        &exec_locked_server_write(&1, &2, req),
+        timeout: call_timeout_for(req.deadline)
+      )
     end
   end
 
-  defp exec_server_write(server, req) do
-    DBServer.exec_serialized(server, &run_guarded_write(&1, &2, req), timeout: :infinity)
+  defp exec_locked_server_write(conn, path, req) do
+    with_path_lock(path, req.deadline, fn -> run_guarded_write(conn, path, req) end)
   end
 
   defp write_via_path(path, core, sql, params, ddl, opts) do
@@ -524,14 +537,47 @@ defmodule Helyx.ProductDB do
 
   defp run_guarded_write(conn, path, req) do
     with :ok <- check_requester_and_deadline(req.requester, req.deadline),
-         :ok <- preflight_write(conn, req.sql, req.params, req.deny_actions),
-         {:ok, snapshot} <- maybe_snapshot_before_write(conn, path, req) do
-      run_with_snapshot_cleanup(conn, path, req, snapshot)
+         :ok <- preflight_write(conn, req.sql, req.params, req.deny_actions) do
+      run_snapshot_and_tx(conn, path, req)
     end
   end
 
-  defp run_with_snapshot_cleanup(conn, path, req, snapshot) do
-    guard = start_snapshot_guard(snapshot)
+  defp run_snapshot_and_tx(conn, path, req) do
+    case needs_snapshot?(conn) do
+      {:ok, false} ->
+        run_with_snapshot_cleanup(conn, path, req, nil, nil)
+
+      {:ok, true} ->
+        dest = DBServer.next_snapshot_path(path)
+        guard = start_snapshot_guard(dest)
+        create_guarded_snapshot_and_run(conn, path, req, dest, guard)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp create_guarded_snapshot_and_run(conn, path, req, dest, guard) do
+    snap_res =
+      SQL.with_cancel_watchdog(conn, req.requester, req.deadline, fn ->
+        DBServer.create_snapshot(conn, path, Keyword.merge(req.opts, prune: false, dest: dest))
+      end)
+
+    case snap_res do
+      {:ok, ^dest} ->
+        run_with_snapshot_cleanup(conn, path, req, dest, guard)
+
+      {:error, reason} ->
+        release_snapshot_guard(guard, :discard)
+        {:error, reason}
+    end
+  catch
+    kind, reason ->
+      release_snapshot_guard(guard, :discard)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp run_with_snapshot_cleanup(conn, path, req, snapshot, guard) do
     tx = Map.put(req, :conn, conn)
 
     try do
@@ -578,16 +624,22 @@ defmodule Helyx.ProductDB do
 
           {^token, :discard} ->
             Process.demonitor(owner_mon, [:flush])
-            _ = File.rm(snapshot)
+            remove_snapshot_files(snapshot)
             :ok
 
           {:DOWN, ^owner_mon, :process, ^owner, _reason} ->
-            _ = File.rm(snapshot)
+            remove_snapshot_files(snapshot)
             :ok
         end
       end)
 
     {pid, mon, token}
+  end
+
+  defp remove_snapshot_files(snapshot) do
+    Enum.each(["", "-journal", "-wal", "-shm"], fn suffix ->
+      _ = File.rm(snapshot <> suffix)
+    end)
   end
 
   defp release_snapshot_guard(nil, _action), do: :ok
@@ -664,29 +716,16 @@ defmodule Helyx.ProductDB do
     ArgumentError -> {:error, :invalid_params}
   end
 
-  defp maybe_snapshot_before_write(conn, path, req) do
-    SQL.with_cancel_watchdog(conn, req.requester, req.deadline, fn ->
-      do_snapshot_before_write(conn, path, req.opts)
-    end)
-  end
-
-  defp do_snapshot_before_write(conn, path, opts) do
+  defp needs_snapshot?(conn) do
     case DB.one(
            conn,
            "SELECT count(*) FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_' AND name != '_helyx_meta'",
            []
          ) do
-      {:ok, [count]} when is_integer(count) and count > 0 ->
-        DBServer.create_snapshot(conn, path, Keyword.put(opts, :prune, false))
-
-      {:ok, [0]} ->
-        {:ok, nil}
-
-      {:ok, other} ->
-        {:error, {:unexpected_schema_count, other}}
-
-      {:error, reason} ->
-        {:error, reason}
+      {:ok, [count]} when is_integer(count) and count > 0 -> {:ok, true}
+      {:ok, [0]} -> {:ok, false}
+      {:ok, other} -> {:error, {:unexpected_schema_count, other}}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -734,7 +773,11 @@ defmodule Helyx.ProductDB do
       end)
 
     if has_table? do
-      DB.all(conn, "SELECT component, version FROM _helyx_meta ORDER BY component", [])
+      DB.all(
+        conn,
+        "SELECT typeof(component), component, typeof(version), version FROM _helyx_meta ORDER BY typeof(component), component",
+        []
+      )
     else
       {:ok, :absent}
     end
@@ -852,14 +895,18 @@ defmodule Helyx.ProductDB do
     if SQL.expired?(deadline) do
       {:error, :timeout}
     else
-      case :global.trans(lock_id, fun, [node()], 0) do
-        :aborted ->
-          Process.sleep(15)
-          acquire_path_lock(lock_id, deadline, fun)
+      try_lock_once(lock_id, deadline, fun)
+    end
+  end
 
-        result ->
-          result
-      end
+  defp try_lock_once(lock_id, deadline, fun) do
+    case :global.trans(lock_id, fn -> {:__helyx_lock_ok__, fun.()} end, [node()], 0) do
+      :aborted ->
+        Process.sleep(15)
+        acquire_path_lock(lock_id, deadline, fun)
+
+      {:__helyx_lock_ok__, result} ->
+        result
     end
   end
 
