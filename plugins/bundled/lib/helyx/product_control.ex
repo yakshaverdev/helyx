@@ -25,7 +25,9 @@ defmodule Helyx.ProductControl do
       Helyx.Tool,
       Helyx.Hook,
       Helyx.Transport.WebSocket.Extension,
-      Helyx.Changes
+      Helyx.Changes,
+      Helyx.DB,
+      Helyx.DB.Server
     ],
     "reload_and_safety" => [Helyx.ProductSupervisor],
     "ui_screens" => []
@@ -38,6 +40,8 @@ defmodule Helyx.ProductControl do
     "Helyx.Tool.Skill" => Helyx.Tool.Skill,
     "Helyx.Transport.WebSocket.Extension" => Helyx.Transport.WebSocket.Extension,
     "Helyx.Changes" => Helyx.Changes,
+    "Helyx.DB" => Helyx.DB,
+    "Helyx.DB.Server" => Helyx.DB.Server,
     "Helyx.ProductSupervisor" => Helyx.ProductSupervisor
   }
 

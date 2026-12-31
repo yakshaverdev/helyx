@@ -535,8 +535,8 @@ defmodule HelyxCLI.Scaffold do
       end
 
       @doc "Product-owned OTP children supervised under `Helyx.ProductSupervisor`."
-      @spec children() :: [Supervisor.child_spec()]
-      def children, do: []
+      @spec children(map()) :: [Supervisor.child_spec()]
+      def children(_ctx), do: []
 
       @doc "Product-owned WebSocket extensions managed live by `Helyx.ProductSupervisor`."
       @spec wire_extensions() :: [module() | {module(), term()}]
@@ -643,6 +643,7 @@ defmodule HelyxCLI.Scaffold do
             core: core_name,
             product_module: #{spec.module},
             app: :#{spec.app},
+            data_dir: data_dir,
             state_file: Path.join(data_dir, "safe_mode.json")
           ] ++ if(is_binary(source_dir), do: [project_dir: source_dir], else: [])
 
@@ -1231,7 +1232,7 @@ defmodule HelyxCLI.Scaffold do
     ## Project layout
 
     - `priv/helyx_manifest.json` — product metadata and dependency requirements
-    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/0`, `wire_extensions/0`)
+    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/1`, `wire_extensions/0`)
     - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
 
     ## Versioned Helyx guides & live control (read before modifying this app)

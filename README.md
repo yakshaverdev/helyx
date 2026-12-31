@@ -56,7 +56,7 @@ In `lib/my_app.ex` (alongside the generated `bare_plugins/0`), declare product p
 defmodule MyApp do
   # keep generated bare_plugins/0 intact
   def plugins, do: [MyApp.Tools.Notes]
-  def children, do: [MyApp.NotesStore]
+  def children(%{data_dir: dir}), do: [{Helyx.DB.Server, data_dir: dir, name: MyApp.DB}]
   def wire_extensions, do: [MyApp.Extensions.Notes]
 end
 ```

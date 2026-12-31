@@ -7,7 +7,7 @@ defmodule Helyx.ProductSupervisor do
   dynamic plugin set in `Helyx.Core`.
 
   When a product child fails to start, `product_module` is missing,
-  `product_module.plugins/0` or `product_module.children/0` raises, or the
+  `product_module.plugins/0` or `product_module.children/1` raises, or the
   isolated supervisor exceeds its restart intensity, `ProductSupervisor`
   disables product plugins in `Helyx.Core`, stops product children, records a
   sanitized error (including the last failing child's id and exception),
@@ -32,7 +32,7 @@ defmodule Helyx.ProductSupervisor do
      hard-purging active sessions), atomically loads changed `.beam`s with
      `:code.atomic_load/1`, publishes validated beams and switches the app code
      path to active ebin, and unloads removed product modules.
-  5. Calls `product_module.plugins/0`, `product_module.children/0`, and
+  5. Calls `product_module.plugins/0`, `product_module.children/1` (or `children/0`), and
      optional `product_module.wire_extensions/0`, atomically swaps product
      plugins and WebSocket extensions, and starts the product children.
 
@@ -47,9 +47,9 @@ defmodule Helyx.ProductSupervisor do
     * `:core` - optional `Helyx.Core.name()` whose product plugins and dynamic
       wire extensions are managed
     * `:product_module` - optional product entrypoint module exposing `plugins/0`,
-      `children/0`, and/or `wire_extensions/0`
+      `children/1` (or `children/0`), and/or `wire_extensions/0`
     * `:product_plugins` - fallback static list of product plugin modules (default `[]`)
-    * `:children` - fallback static child specs or 0-arity factory (default `[]`)
+    * `:children` - fallback static child specs or 0/1-arity factory (default `[]`)
     * `:wire_extensions` - fallback static list of `Helyx.Transport.WebSocket.Extension`
       modules or `{module, opts}` pairs (default `[]`)
     * `:project_dir` - optional absolute path to the product Mix project root
@@ -293,7 +293,7 @@ defmodule Helyx.ProductSupervisor do
     do: "product plugins/0 failed (#{summarize_exit(reason)})"
 
   defp sanitize_error({:children_callback_failed, reason}),
-    do: "product children/0 failed (#{summarize_exit(reason)})"
+    do: "product children callback failed (#{summarize_exit(reason)})"
 
   defp sanitize_error({:plugin_failed, mod, reason}) when is_atom(mod),
     do: "product plugin #{inspect(mod)} failed (#{summarize_exit(reason)})"
@@ -399,6 +399,11 @@ defmodule Helyx.ProductSupervisor do
       app = Keyword.get(opts, :app) || infer_app(product_module)
       build_dir = Keyword.get(opts, :build_dir) || default_build_dir(project_dir)
       state_file = Keyword.get(opts, :state_file)
+
+      data_dir =
+        Keyword.get(opts, :data_dir) ||
+          if(is_binary(state_file), do: Path.dirname(state_file), else: nil)
+
       module_hashes = Reloader.initial_hashes(app, namespace, build_dir)
 
       state = %{
@@ -408,6 +413,7 @@ defmodule Helyx.ProductSupervisor do
         static_children: Keyword.get(opts, :children, []),
         static_wire_extensions: Keyword.get(opts, :wire_extensions, []),
         project_dir: project_dir,
+        data_dir: data_dir,
         app: app,
         build_dir: build_dir,
         mix_env: Keyword.get_lazy(opts, :mix_env, &default_mix_env/0),
@@ -1201,22 +1207,28 @@ defmodule Helyx.ProductSupervisor do
     kind, reason -> {:error, {:plugins_callback_failed, "#{kind}: #{summarize_exit(reason)}"}}
   end
 
-  defp resolve_children(%{product_module: mod, static_children: fallback}) do
-    cond do
-      is_atom(mod) and mod != nil and function_exported?(mod, :children, 0) ->
-        check_children(mod.children())
-
-      is_function(fallback, 0) ->
-        check_children(fallback.())
-
-      true ->
-        check_children(fallback)
-    end
+  defp resolve_children(%{product_module: mod, static_children: fallback} = state) do
+    ctx = %{data_dir: state.data_dir, core: state.core, app: state.app}
+    check_children(invoke_children(mod, fallback, ctx))
   rescue
     e -> {:error, {:children_callback_failed, summarize_exit(e)}}
   catch
     kind, reason -> {:error, {:children_callback_failed, "#{kind}: #{summarize_exit(reason)}"}}
   end
+
+  defp invoke_children(mod, fallback, ctx) when is_atom(mod) and not is_nil(mod) do
+    cond do
+      function_exported?(mod, :children, 1) -> mod.children(ctx)
+      function_exported?(mod, :children, 0) -> mod.children()
+      true -> invoke_fallback_children(fallback, ctx)
+    end
+  end
+
+  defp invoke_children(_mod, fallback, ctx), do: invoke_fallback_children(fallback, ctx)
+
+  defp invoke_fallback_children(fun, ctx) when is_function(fun, 1), do: fun.(ctx)
+  defp invoke_fallback_children(fun, _ctx) when is_function(fun, 0), do: fun.()
+  defp invoke_fallback_children(list, _ctx), do: list
 
   defp check_children(list) when is_list(list), do: {:ok, list}
   defp check_children(other), do: {:error, {:invalid_product_children, safe_tag(other)}}

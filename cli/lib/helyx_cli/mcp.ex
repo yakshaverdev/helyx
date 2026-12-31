@@ -151,6 +151,8 @@ defmodule HelyxCLI.MCP do
   @spec action_catalog() :: [map()]
   def action_catalog do
     target_doc = %{"product" => "optional string", "data_dir" => "optional string"}
+    all_plugins = Enum.map_join(Catalog.plugins(), ", ", & &1.id)
+    default_plugins = Enum.join(Catalog.default_plugins(), ", ")
 
     [
       %{
@@ -159,8 +161,10 @@ defmodule HelyxCLI.MCP do
         "params" => %{
           "name" => "required string (snake_case OTP app name)",
           "dir" => "optional string (target directory, default ./<name>)",
-          "platforms" => "optional string or array of server|desktop|mobile",
-          "plugins" => "optional string or array of starter plugin ids",
+          "platforms" =>
+            "optional string or array of server|desktop|mobile (default: server,desktop,mobile; server is always included automatically)",
+          "plugins" =>
+            "optional string or array of plugin ids (valid: #{all_plugins}; default: #{default_plugins})",
           "intent" => "optional one-sentence app description",
           "helyx_ref" => "optional git tag or commit SHA on yakshaverdev/helyx",
           "helyx_path" => "optional local Helyx checkout path (exclusive with helyx_ref)"

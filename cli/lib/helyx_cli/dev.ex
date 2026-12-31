@@ -15,7 +15,7 @@ defmodule HelyxCLI.Dev do
   #   5. Runs a zero-dependency polling file watcher (`lib/**/*.ex` -> server,
   #      `clients/desktop/**` -> ui, both -> all) with clean teardown.
 
-  alias HelyxCLI.{CodeBridge, ControlClient, DesktopRuntime}
+  alias HelyxCLI.{CodeBridge, ControlClient, DesktopRuntime, Toolchain}
 
   @default_poll_ms 500
   @default_debounce_ms 150
@@ -60,42 +60,11 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  @doc "Checks whether `mix` is reachable on the scrubbed PATH, with actionable install hints."
+  @doc "Checks whether `mix` is reachable and satisfies `.tool-versions` / `mix.exs`."
   @spec check_mix_toolchain(keyword()) :: {:ok, Path.t()} | {:error, String.t()}
   def check_mix_toolchain(opts \\ []) do
-    find_exe = Keyword.get(opts, :find_executable)
-
-    mix =
-      if is_function(find_exe, 1),
-        do: find_exe.("mix"),
-        else: find_on_clean_path("mix", opts)
-
-    if is_binary(mix) do
+    with {:ok, %{mix: mix}} <- Toolchain.resolve_mix(Keyword.get(opts, :project_dir), opts) do
       {:ok, mix}
-    else
-      mise =
-        if is_function(find_exe, 1),
-          do: find_exe.("mise"),
-          else: find_on_clean_path("mise", opts)
-
-      hint =
-        if is_binary(mise) do
-          """
-          Elixir (`mix`) is not installed for this project yet.
-          `mise` is available — run:
-            mise install
-          Then re-run `helyx dev`.
-          """
-        else
-          """
-          Elixir (`mix`) is required to run a Helyx product locally.
-          Install Elixir 1.20.5 / OTP 28 via mise (https://mise.jdx.dev) or Homebrew:
-            brew install elixir
-          Then re-run `helyx dev`.
-          """
-        end
-
-      {:error, String.trim_trailing(hint)}
     end
   end
 
@@ -202,14 +171,14 @@ defmodule HelyxCLI.Dev do
   end
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
-    with {:ok, mix_exe} <- check_mix_toolchain(opts),
-         :ok <- ensure_deps_ready(project_dir, mix_exe, opts, write) do
+    with {:ok, %{mix: mix_exe, env: toolchain_env}} <- Toolchain.resolve_mix(project_dir, opts),
+         :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
       # Capture baseline snapshot BEFORE booting server so edits saved during
       # compilation or Desktop download are picked up immediately on first poll.
       initial_snap = snapshot_files(project_dir)
       desktop_worker = maybe_start_desktop_worker(flags, opts, write)
       write.("Starting #{manifest.name} server (#{data_dir})...")
-      server_port = spawn_server(project_dir, mix_exe, data_dir, opts)
+      server_port = spawn_server(project_dir, mix_exe, toolchain_env, data_dir, opts)
       sig_handle = install_signal_handler(self())
 
       try do
@@ -344,15 +313,21 @@ defmodule HelyxCLI.Dev do
     )
   end
 
-  defp spawn_server(project_dir, mix_exe, data_dir, opts) do
+  defp spawn_server(project_dir, mix_exe, toolchain_env, data_dir, opts) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
     sh = System.find_executable("sh") || "/bin/sh"
-    erl_opts = append_erl_opt(get_env.("ELIXIR_ERL_OPTIONS"), "+Bi")
 
-    extra_env = [
-      {"HELYX_DATA_DIR", data_dir},
-      {"ELIXIR_ERL_OPTIONS", erl_opts}
-    ]
+    base_erl_opts =
+      env_value(toolchain_env, "ELIXIR_ERL_OPTIONS") || get_env.("ELIXIR_ERL_OPTIONS")
+
+    erl_opts = append_erl_opt(base_erl_opts, "+Bi")
+
+    extra_env =
+      toolchain_env ++
+        [
+          {"HELYX_DATA_DIR", data_dir},
+          {"ELIXIR_ERL_OPTIONS", erl_opts}
+        ]
 
     env = CodeBridge.clean_env_opts(extra_env, opts)
 
@@ -869,27 +844,101 @@ defmodule HelyxCLI.Dev do
   defp merge_scopes(same, same), do: same
   defp merge_scopes(_, _), do: :all
 
-  defp ensure_deps_ready(project_dir, mix_exe, opts, write) do
-    cmd_env = CodeBridge.clean_cmd_env_opts([], opts)
+  defp ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+    with :ok <- ensure_hex_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+      case run_mix_step(
+             project_dir,
+             mix_exe,
+             ["deps.loadpaths", "--no-compile"],
+             toolchain_env,
+             opts,
+             "helyx-deps-check"
+           ) do
+        :ok ->
+          :ok
 
-    case System.cmd(
-           mix_exe,
-           ["deps.loadpaths", "--no-compile"],
-           [cd: project_dir, stderr_to_stdout: true] ++ cmd_env
-         ) do
-      {_out, 0} ->
-        :ok
+        {:error, _needs_fetch} ->
+          write.("Fetching dependencies (`mix deps.get`)...")
 
-      _needs_fetch ->
-        run_deps_get(project_dir, mix_exe, opts, write)
+          run_mix_step(
+            project_dir,
+            mix_exe,
+            ["deps.get"],
+            toolchain_env,
+            opts,
+            "helyx-deps-get"
+          )
+      end
     end
   end
 
-  defp run_deps_get(project_dir, mix_exe, opts, write) do
-    write.("Fetching dependencies (`mix deps.get`)...")
+  defp ensure_hex_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+    if hex_installed?(toolchain_env, opts) do
+      :ok
+    else
+      write.("Installing Hex and Rebar (`mix local.hex --force --if-missing`)...")
+
+      with :ok <-
+             run_mix_step(
+               project_dir,
+               mix_exe,
+               ["local.hex", "--force", "--if-missing"],
+               toolchain_env,
+               opts,
+               "helyx-local-hex"
+             ) do
+        run_mix_step(
+          project_dir,
+          mix_exe,
+          ["local.rebar", "--force", "--if-missing"],
+          toolchain_env,
+          opts,
+          "helyx-local-rebar"
+        )
+      end
+    end
+  end
+
+  defp hex_installed?(toolchain_env, opts) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+    archives_dir = resolve_mix_archives_dir(toolchain_env, get_env)
+
+    is_binary(archives_dir) and
+      Path.wildcard(Path.join(archives_dir, "hex-*")) != []
+  end
+
+  defp resolve_mix_archives_dir(toolchain_env, get_env) do
+    non_empty(env_value(toolchain_env, "MIX_ARCHIVES") || get_env.("MIX_ARCHIVES")) ||
+      case resolve_mix_home(toolchain_env, get_env) do
+        nil -> nil
+        mix_home -> Path.join(mix_home, "archives")
+      end
+  end
+
+  defp resolve_mix_home(toolchain_env, get_env) do
+    non_empty(env_value(toolchain_env, "MIX_HOME") || get_env.("MIX_HOME")) ||
+      case non_empty(get_env.("HOME") || System.user_home()) do
+        nil -> nil
+        home -> Path.join(home, ".mix")
+      end
+  end
+
+  defp non_empty(val) when is_binary(val) and val != "", do: val
+  defp non_empty(_), do: nil
+
+  defp env_value(env_list, key) do
+    env_list
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      {^key, val} when is_binary(val) and val != "" -> val
+      _ -> nil
+    end)
+  end
+
+  defp run_mix_step(project_dir, mix_exe, mix_args, toolchain_env, opts, label) do
     sh = System.find_executable("sh") || "/bin/sh"
-    args = ["-c", CodeBridge.child_wrapper(), "helyx-deps-get", System.pid(), mix_exe, "deps.get"]
-    env = CodeBridge.clean_env_opts([], opts)
+    args = ["-c", CodeBridge.child_wrapper(), label, System.pid(), mix_exe | mix_args]
+    env = CodeBridge.clean_env_opts(toolchain_env, opts)
 
     port =
       Port.open(
@@ -897,20 +946,20 @@ defmodule HelyxCLI.Dev do
         [:binary, :exit_status, :stderr_to_stdout, {:cd, project_dir}, {:args, args}] ++ env
       )
 
-    collect_deps_port(port, [])
+    collect_mix_port(port, Enum.join(mix_args, " "), [])
   end
 
-  defp collect_deps_port(port, chunks) do
+  defp collect_mix_port(port, cmd_label, chunks) do
     receive do
       {^port, {:data, chunk}} ->
-        collect_deps_port(port, [chunk | chunks])
+        collect_mix_port(port, cmd_label, [chunk | chunks])
 
       {^port, {:exit_status, 0}} ->
         :ok
 
       {^port, {:exit_status, status}} ->
         out = chunks |> Enum.reverse() |> IO.iodata_to_binary() |> String.replace_invalid()
-        {:error, "`mix deps.get` failed (exit #{status}):\n#{String.trim(out)}"}
+        {:error, "`mix #{cmd_label}` failed (exit #{status}):\n#{String.trim(out)}"}
     end
   end
 
@@ -1110,29 +1159,6 @@ defmodule HelyxCLI.Dev do
 
   defp elixir_file?(name), do: String.ends_with?(name, ".ex")
   defp ui_file?(name), do: MapSet.member?(@ui_extensions, Path.extname(name))
-
-  defp find_on_clean_path(name, opts) do
-    case CodeBridge.clean_path(opts) do
-      path when is_binary(path) -> find_in_path(path, name)
-      _ -> System.find_executable(name)
-    end
-  end
-
-  defp find_in_path(path, name) do
-    path
-    |> String.split(":", trim: true)
-    |> Enum.find_value(fn dir ->
-      candidate = Path.join(dir, name)
-      if executable_file?(candidate), do: candidate
-    end)
-  end
-
-  defp executable_file?(path) do
-    case File.stat(path) do
-      {:ok, %File.Stat{type: :regular, mode: mode}} -> Bitwise.band(mode, 0o111) != 0
-      _ -> false
-    end
-  end
 
   defp append_erl_opt(nil, flag), do: flag
   defp append_erl_opt("", flag), do: flag

@@ -1006,6 +1006,10 @@ defmodule HelyxCLITest do
       assert crm_disc["ops_target"] == "crm"
       refute Map.has_key?(crm_disc, "guide_topics")
       refute Map.has_key?(crm_disc, "api_modules")
+      new_action = Enum.find(crm_disc["actions"], &(&1["name"] == "new"))
+      assert new_action["params"]["platforms"] =~ "server"
+      assert new_action["params"]["plugins"] =~ "compaction"
+      assert new_action["params"]["plugins"] =~ "web_fetch"
 
       assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
       assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 9)
@@ -1855,6 +1859,8 @@ defmodule HelyxCLITest do
         #!/bin/sh
         echo "$@" >> "#{mix_log}"
         case "$1" in
+          --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
+          local.hex|local.rebar) exit 0 ;;
           deps.loadpaths) exit 0 ;;
           *) exit 9 ;;
         esac
@@ -2089,6 +2095,8 @@ defmodule HelyxCLITest do
         """
         #!/bin/sh
         case "$1" in
+          --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
+          local.hex|local.rebar) exit 0 ;;
           deps.loadpaths) exit 0 ;;
           *) sleep 30 ;;
         esac
@@ -2240,6 +2248,175 @@ defmodule HelyxCLITest do
                )
 
       assert_receive {:pinned_reload_url, "http://127.0.0.1:41993/control"}
+
+      # Toolchain honors `.tool-versions` via `mise`, parses real `Mix x.y.z` output,
+      # rejects old/unparseable versions, preserves mise `ELIXIR_ERL_OPTIONS`, and installs
+      # Hex/Rebar non-interactively when `mise` points to an empty `MIX_HOME`.
+      mise_mix_dir = Path.join(dir, "mise_elixir_bin")
+      File.mkdir_p!(mise_mix_dir)
+      mise_mix = Path.join(mise_mix_dir, "mix")
+      mise_erl_log = Path.join(dir, "mise_erl.log")
+      mise_mix_home = Path.join(dir, "empty_mise_mix_home")
+      File.mkdir_p!(mise_mix_home)
+
+      File.write!(
+        mise_mix,
+        """
+        #!/bin/sh
+        echo "$@ | ERL=$ELIXIR_ERL_OPTIONS" >> "#{mise_erl_log}"
+        case "$1" in
+          --version) printf 'Erlang/OTP 28\\n\\nMix 1.20.5 (compiled with Erlang/OTP 28)\\n'; exit 0 ;;
+          local.hex|local.rebar|deps.loadpaths) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      )
+
+      File.chmod!(mise_mix, 0o755)
+
+      old_mix_dir = Path.join(dir, "old_elixir_bin")
+      File.mkdir_p!(old_mix_dir)
+      old_mix = Path.join(old_mix_dir, "mix")
+      File.write!(old_mix, "#!/bin/sh\necho 'Mix 1.19.5 (compiled with Erlang/OTP 27)'\n")
+      File.chmod!(old_mix, 0o755)
+
+      assert {:ok, %{mix: ^mise_mix, env: mise_env}} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mise" -> "/usr/local/bin/mise"
+                   "mix" -> old_mix
+                 end,
+                 run_cmd: fn
+                   "/usr/local/bin/mise", ["-q", "env", "--json"], _opts ->
+                     {JSON.encode!(%{
+                        "PATH" => "#{mise_mix_dir}:/usr/bin",
+                        "ELIXIR_ERL_OPTIONS" => "+S 2:2",
+                        "MIX_HOME" => mise_mix_home
+                      }), 0}
+
+                   ^mise_mix, ["--version"], _opts ->
+                     {"Erlang/OTP 28\n\nMix 1.20.5 (compiled with Erlang/OTP 28)\n", 0}
+                 end
+               )
+
+      assert {"PATH", "#{mise_mix_dir}:/usr/bin"} in mise_env
+
+      assert {:error, ver_err} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mise" -> "/usr/local/bin/mise"
+                   "mix" -> old_mix
+                 end,
+                 run_cmd: fn
+                   "/usr/local/bin/mise", ["-q", "env", "--json"], _opts ->
+                     {"not installed", 1}
+
+                   ^old_mix, ["--version"], _opts ->
+                     {"Mix 1.19.5 (compiled with Erlang/OTP 27)\n", 0}
+                 end
+               )
+
+      assert ver_err =~ "found Elixir 1.19.5"
+      assert ver_err =~ "mise install"
+
+      assert {:error, unparseable_err} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mix" -> old_mix
+                   _ -> nil
+                 end,
+                 run_cmd: fn ^old_mix, ["--version"], _opts -> {"unexpected banner\n", 0} end
+               )
+
+      assert unparseable_err =~ "could not determine Elixir version"
+
+      assert :error = HelyxCLI.Toolchain.parse_elixir_version("Mix 1.20.5oops")
+      assert :error = HelyxCLI.Toolchain.parse_elixir_version("Mix 1.20.05")
+
+      assert {:ok, "1.20.5"} =
+               HelyxCLI.Toolchain.parse_elixir_version(
+                 "warning: the VM is running with native name encoding of latin1 which may cause Elixir to malfunction\nMix 1.20.5 (compiled with Erlang/OTP 28)\n"
+               )
+
+      commented_dir = Path.join(dir, "commented_mix_exs")
+      File.mkdir_p!(commented_dir)
+
+      File.write!(
+        Path.join(commented_dir, "mix.exs"),
+        """
+        defmodule Commented.MixProject do
+          def project do
+            [
+              # elixir: "~> 1.19.0",
+              elixir: ">= 1.20.5"
+            ]
+          end
+        end
+        """
+      )
+
+      assert ">= 1.20.5" == HelyxCLI.Toolchain.read_elixir_requirement(commented_dir)
+
+      assert {:ok, %{mix: ^mise_mix, env: []}} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mise" -> "/usr/local/bin/mise"
+                   "mix" -> mise_mix
+                 end,
+                 run_cmd: fn
+                   "/usr/local/bin/mise", ["-q", "env", "--json"], _opts ->
+                     {"not installed", 1}
+
+                   ^mise_mix, ["--version"], _opts ->
+                     {"Mix 1.20.5 (compiled with Erlang/OTP 28)\n", 0}
+                 end
+               )
+
+      # End-to-end Dev.run with fake mise preserves ELIXIR_ERL_OPTIONS alongside +Bi and installs Hex/Rebar.
+      fake_mise = Path.join(fake_bin_dir, "mise")
+
+      File.write!(
+        fake_mise,
+        """
+        #!/bin/sh
+        printf '{"PATH":"%s:/usr/bin:/bin","ELIXIR_ERL_OPTIONS":"+S 2:2","MIX_HOME":"%s"}\\n' "#{mise_mix_dir}" "#{mise_mix_home}"
+        """
+      )
+
+      File.chmod!(fake_mise, 0o755)
+      mise_data_dir = Path.join(dir, "mise_dev_data")
+      File.mkdir_p!(mise_data_dir)
+
+      assert 1 ==
+               Dev.run(["--dir", proj_dir, "--data-dir", mise_data_dir, "--no-desktop"],
+                 find_executable: fn
+                   "mise" -> fake_mise
+                   "mix" -> old_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      mise_log_lines = mise_erl_log |> File.read!() |> String.split("\n", trim: true)
+      assert Enum.any?(mise_log_lines, &String.starts_with?(&1, "local.hex --force --if-missing"))
+
+      assert Enum.any?(
+               mise_log_lines,
+               &String.starts_with?(&1, "local.rebar --force --if-missing")
+             )
+
+      assert Enum.any?(mise_log_lines, &(&1 =~ "run --no-halt | ERL=+S 2:2 +Bi"))
+
+      # ControlClient "not running" error directs users to `helyx dev`.
+      missing_data_dir = Path.join(dir, "never_started_data")
+      File.mkdir_p!(missing_data_dir)
+
+      assert {:error, not_running_err} =
+               ControlClient.call("status", %{}, data_dir: missing_data_dir)
+
+      assert not_running_err =~ "helyx dev"
+      refute not_running_err =~ "mix run --no-halt"
     end
   end
 
