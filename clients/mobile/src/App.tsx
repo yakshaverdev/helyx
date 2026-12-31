@@ -3,7 +3,7 @@
 // the theme, deep links, and the stack of the shell.
 
 import { HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold, useFonts } from "@expo-google-fonts/hanken-grotesk";
-import { DarkTheme, DefaultTheme, NavigationContainer, createNavigationContainerRef, type Theme as NavTheme } from "@react-navigation/native";
+import { DarkTheme, DefaultTheme, NavigationContainer, StackActions, createNavigationContainerRef, type Theme as NavTheme } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import Constants from "expo-constants";
 import * as Linking from "expo-linking";
@@ -256,15 +256,6 @@ function Root({ ready }: { ready: boolean }) {
     return { ...base, colors: { ...base.colors, primary: c.ink, background: c.shell, card: c.shell, text: c.ink, border: c.rule, notification: c.you } };
   }, [c, dark]);
 
-  if (!ready || state.phase === "booting") {
-    return (
-      <View style={{ flex: 1, backgroundColor: c.stage, alignItems: "center", justifyContent: "center" }}>
-        <StatusBar style={dark ? "light" : "dark"} />
-        <BrandMark size={40} tone="ink" />
-      </View>
-    );
-  }
-
   // Safe mode always keeps the thread stack so "Ask to fix" repair chat works.
   const isThreads = Boolean(ota?.boot.safeMode) || workspaceOf(products) === "threads";
 
@@ -276,7 +267,9 @@ function Root({ ready }: { ready: boolean }) {
         const followed = opts?.newThread ? null : store.getState().snapshot.followed;
         if (opts?.newThread || !followed) {
           store.draftNewThread(opts?.prompt ?? "");
-          if (navigation.isReady()) navigation.navigate("Threads");
+          if (navigation.isReady() && navigation.canGoBack()) {
+            navigation.dispatch(StackActions.popToTop());
+          }
           return;
         }
         if (typeof opts?.prompt === "string" && !store.getState().drafts[followed]) {
@@ -287,6 +280,15 @@ function Root({ ready }: { ready: boolean }) {
     });
     return () => store.setShellNav(null);
   }, [isThreads, store]);
+
+  if (!ready || state.phase === "booting") {
+    return (
+      <View style={{ flex: 1, backgroundColor: c.stage, alignItems: "center", justifyContent: "center" }}>
+        <StatusBar style={dark ? "light" : "dark"} />
+        <BrandMark size={40} tone="ink" />
+      </View>
+    );
+  }
 
   return (
     <View style={{ flex: 1, backgroundColor: c.shell }}>

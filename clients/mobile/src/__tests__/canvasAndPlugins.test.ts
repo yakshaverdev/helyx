@@ -1,6 +1,9 @@
 // Tests for #1175 on Mobile: progressive screen partitioning (0 / 1 / 2-4 / 5+
 // tabs + More), workspace mode defaults, and shared pluginConfig secret safety.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import {
   filterRegistryPlugins,
@@ -160,6 +163,41 @@ describe("mobile canvas shell and plugin config", () => {
 
     // Unknown screen ID is a safe no-op.
     expect(canvasNavReducer(nav, { type: "open_screen", id: "missing", screenIds: ids })).toEqual(nav);
+  });
+
+  it("never places React hooks after an early return in App Root or CanvasRoot", () => {
+    const checkNoHooksAfterReturn = (relPath: string, fnName: string) => {
+      const fullPath = join(__dirname, "..", relPath);
+      const src = readFileSync(fullPath, "utf8");
+      const sf = ts.createSourceFile(fullPath, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      let fn: ts.FunctionDeclaration | undefined;
+      sf.forEachChild((node) => {
+        if (ts.isFunctionDeclaration(node) && node.name?.text === fnName) fn = node;
+      });
+      expect(fn?.body, `${relPath}:${fnName}`).toBeDefined();
+      let sawReturn = false;
+      const containsReturn = (n: ts.Node): boolean => {
+        if (ts.isReturnStatement(n)) return true;
+        if (ts.isFunctionLike(n)) return false;
+        return ts.forEachChild(n, containsReturn) ?? false;
+      };
+      const findHookCall = (n: ts.Node): string | null => {
+        if (ts.isFunctionLike(n)) return null;
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && /^use[A-Z]/.test(n.expression.text)) {
+          return n.expression.text;
+        }
+        return ts.forEachChild(n, findHookCall) ?? null;
+      };
+      for (const stmt of fn!.body!.statements) {
+        if (sawReturn) {
+          expect(findHookCall(stmt), `${relPath}:${fnName} hook after early return`).toBeNull();
+        }
+        if (containsReturn(stmt)) sawReturn = true;
+      }
+    };
+
+    checkNoHooksAfterReturn("App.tsx", "Root");
+    checkNoHooksAfterReturn("shell/CanvasRoot.tsx", "CanvasRoot");
   });
 
   it("never carries secret values in plain-text config and reports missing fields and removal blast radius", () => {

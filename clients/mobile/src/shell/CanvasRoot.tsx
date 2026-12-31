@@ -88,7 +88,10 @@ export function CanvasRoot() {
   const appName = products[0]?.word ? `Helyx ${products[0].word}` : "Helyx";
   const title = active?.title ?? appName;
 
-  const ctx = createShellContext(store, state, null);
+  const ctx = createShellContext(store, state, null, {
+    openScreen: (id) => openScreenRef.current(id),
+    openChat: (opts) => openChatRef.current(opts),
+  });
   const { showTabs, tabs, overflow } = partitionMobileScreens(screens);
   const ScreenComp = active?.component;
 

@@ -70,7 +70,16 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const ota = useOta();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
-  const ctx = createShellContext(store, state, null);
+  const ctx = createShellContext(store, state, null, {
+    openScreen: (id) => {
+      onClose();
+      store.getShellNav()?.openScreen(id);
+    },
+    openChat: (opts) => {
+      onClose();
+      store.getShellNav()?.openChat(opts);
+    },
+  });
   const server = state.server;
   const providers = providerStates(state.snapshot.providers);
   const version = ota?.controller.currentVersion ?? Constants.expoConfig?.version ?? pkg.version;

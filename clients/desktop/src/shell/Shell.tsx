@@ -365,15 +365,16 @@ export function Frame({
 
   const chatEnabled = registry.chat;
 
+  const activeFollowError =
+    followError ?? (state.follow_error && state.follow_error.session === selected ? state.follow_error.message : null);
+
   const toggleChat = () => {
-    setChatOpen((o) => {
-      const next = !o;
-      if (next) {
-        if (followError && selected) setFollowNonce((n) => n + 1);
-        requestAnimationFrame(() => composer.current?.focus());
-      }
-      return next;
-    });
+    const next = !chatOpen;
+    setChatOpen(next);
+    if (next) {
+      if (activeFollowError && selected) setFollowNonce((n) => n + 1);
+      requestAnimationFrame(() => composer.current?.focus());
+    }
   };
 
   const openScreen = (id: string) => {
@@ -393,7 +394,7 @@ export function Frame({
       inspector.close();
       strip.reset();
       drafts.clearCites(NEW);
-    } else if (followError && activeSession) {
+    } else if (activeFollowError && activeSession) {
       setFollowNonce((n) => n + 1);
     }
     if (typeof opts?.prompt === "string") {
@@ -616,9 +617,9 @@ export function Frame({
         </div>
       </div>
     </>
-  ) : followError ? (
+  ) : activeFollowError ? (
     <div className="gate">
-      <span>Could not open the thread: {followError}</span>
+      <span>Could not open the thread: {activeFollowError}</span>
       <button type="button" className="btn quiet" onClick={() => setFollowNonce((n) => n + 1)}>
         Try again
       </button>
@@ -634,12 +635,14 @@ export function Frame({
 
   const chatThreads = useMemo(
     () =>
-      state.threads.filter(
-        (t) =>
-          (t.parent?.kind !== "child" && t.inbox.state !== "archived" && t.inbox.archived_at === null) ||
-          t.session === selected,
-      ),
-    [state.threads, selected],
+      showCanvasChat
+        ? state.threads.filter(
+            (t) =>
+              (t.parent?.kind !== "child" && t.inbox.state !== "archived" && t.inbox.archived_at === null) ||
+              t.session === selected,
+          )
+        : [],
+    [showCanvasChat, state.threads, selected],
   );
   const sections = isThreads ? sidebarSections(state.threads, state.projects, nowSeconds) : null;
   const project = thread ? state.projects.find((p) => p.id === thread.project)?.name ?? null : null;
