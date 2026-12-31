@@ -95,7 +95,7 @@ defmodule HelyxCLITest do
       assert spec.app == "crm"
       assert spec.module == "Crm"
       assert spec.platforms == ["server", "desktop", "mobile"]
-      assert length(files) == 20
+      assert length(files) == 21
 
       # .tool-versions pins Erlang and Elixir so mise picks the right toolchain inside the new repo.
       tool_versions = File.read!(Path.join(target, ".tool-versions"))
@@ -173,8 +173,50 @@ defmodule HelyxCLITest do
       assert desktop_ui =~ "screens: [homeScreen]"
       refute File.exists?(Path.join(target, "clients/desktop/main.tsx"))
 
-      # Verify real esbuild compiles the starter screen cleanly when available.
+      desktop_tsconfig_path = Path.join(target, "clients/desktop/tsconfig.json")
+      assert File.regular?(desktop_tsconfig_path)
+      desktop_tsconfig = desktop_tsconfig_path |> File.read!() |> JSON.decode!()
+
+      assert is_list(
+               get_in(desktop_tsconfig, [
+                 "compilerOptions",
+                 "paths",
+                 "@helyx/desktop-shell/shell/regions"
+               ])
+             )
+
+      assert is_list(get_in(desktop_tsconfig, ["compilerOptions", "paths", "react-dom"]))
+      assert Enum.any?(desktop_tsconfig["include"], &String.ends_with?(&1, "/assets.d.ts"))
+
+      # Verify real tsc type-checks the starter screen (required on CI) and esbuild bundles if present.
       real_esbuild = Path.expand("../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
+      real_tsc = Path.expand("../../clients/desktop/node_modules/.bin/tsc", __DIR__)
+
+      if System.get_env("CI") == "true" do
+        assert File.regular?(real_tsc),
+               "CI must install clients/desktop/node_modules for tsc check"
+      end
+
+      if File.regular?(real_tsc) do
+        # Simulate `mix deps.get` GitHub checkout layout (`deps/helyx_plugins/plugins/bundled/priv/desktop_types`).
+        deps_dir = Path.join(target, "deps")
+        File.mkdir_p!(deps_dir)
+        File.ln_s!(Path.expand("../..", __DIR__), Path.join(deps_dir, "helyx_plugins"))
+
+        # Confirm CSS/PNG imports type-check even in files that never import `regions`.
+        asset_probe = Path.join(target, "clients/desktop/asset_probe.tsx")
+
+        File.write!(
+          asset_probe,
+          ~s(import "./panel.css";\nimport logo from "./logo.png";\nexport const img = <img src={logo} alt="logo" />;\n)
+        )
+
+        {tsc_out, tsc_status} =
+          System.cmd(real_tsc, ["--noEmit", "-p", desktop_tsconfig_path], stderr_to_stdout: true)
+
+        File.rm!(asset_probe)
+        assert tsc_status == 0, "scaffolded Desktop tsconfig failed tsc:\n#{tsc_out}"
+      end
 
       if File.regular?(real_esbuild) do
         out_js = Path.join(dir, "starter_bundle.js")
@@ -223,6 +265,7 @@ defmodule HelyxCLITest do
 
       assert spec.platforms == ["server"]
       refute File.exists?(Path.join(server_dir, "clients/desktop/index.tsx"))
+      refute File.exists?(Path.join(server_dir, "clients/desktop/tsconfig.json"))
       refute File.exists?(Path.join(server_dir, "clients/mobile/App.tsx"))
 
       # Non-empty directory rejected before writing.

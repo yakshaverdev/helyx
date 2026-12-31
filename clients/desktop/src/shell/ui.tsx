@@ -173,7 +173,7 @@ export class Guard extends Component<
 
   private retry = () => this.setState({ failed: false });
 
-  render() {
+  render(): ReactNode {
     if (!this.state.failed) return this.props.children;
     if (this.props.silent) return null;
     if (this.props.fallback !== undefined) return this.props.fallback;

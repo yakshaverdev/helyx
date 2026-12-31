@@ -258,6 +258,7 @@ defmodule HelyxCLI.Scaffold do
     desktop =
       if "desktop" in spec.platforms do
         [
+          {"clients/desktop/tsconfig.json", render_desktop_tsconfig(spec)},
           {"clients/desktop/index.tsx", render_desktop_product(spec)}
         ]
       else
@@ -1062,6 +1063,76 @@ defmodule HelyxCLI.Scaffold do
     """
   end
 
+  defp render_desktop_tsconfig(spec) do
+    type_dirs =
+      case spec.helyx_path do
+        nil ->
+          [
+            "../../deps/helyx_plugins/plugins/bundled/priv/desktop_types",
+            "../../deps/helyx_plugins/priv/desktop_types"
+          ]
+
+        helyx_path ->
+          [
+            Path.join([helyx_path, "plugins", "bundled", "priv", "desktop_types"]),
+            "../../deps/helyx_plugins/plugins/bundled/priv/desktop_types",
+            "../../deps/helyx_plugins/priv/desktop_types"
+          ]
+      end
+
+    type_paths = fn file -> Enum.map(type_dirs, &Path.join(&1, file)) end
+
+    # Load ambient asset declarations unconditionally so screens without a `regions`
+    # import still type-check CSS/image/font imports; pick one path for local checkouts
+    # so `assets.d.ts` is never matched twice.
+    asset_includes =
+      case spec.helyx_path do
+        nil ->
+          type_paths.("assets.d.ts")
+
+        helyx_path ->
+          [Path.join([helyx_path, "plugins", "bundled", "priv", "desktop_types", "assets.d.ts"])]
+      end
+
+    config = %{
+      "compilerOptions" => %{
+        "target" => "ES2022",
+        "lib" => ["ES2022", "DOM", "DOM.Iterable"],
+        "module" => "ESNext",
+        "moduleResolution" => "bundler",
+        "jsx" => "react-jsx",
+        "strict" => true,
+        "noEmit" => true,
+        "skipLibCheck" => true,
+        "types" => [],
+        "paths" => %{
+          "react" => [
+            "./node_modules/@types/react/index.d.ts",
+            "../../node_modules/@types/react/index.d.ts"
+            | type_paths.("react.d.ts")
+          ],
+          "react/jsx-runtime" => [
+            "./node_modules/@types/react/jsx-runtime.d.ts",
+            "../../node_modules/@types/react/jsx-runtime.d.ts"
+            | type_paths.("react-jsx-runtime.d.ts")
+          ],
+          "react-dom" => [
+            "./node_modules/@types/react-dom/index.d.ts",
+            "../../node_modules/@types/react-dom/index.d.ts"
+            | type_paths.("react-dom.d.ts")
+          ],
+          "@helyx/desktop-shell/shell/regions" => type_paths.("regions.d.ts"),
+          "@helyx/desktop-shell/shell/icons" => type_paths.("icons.d.ts"),
+          "@helyx/desktop-shell/shell/ui" => type_paths.("ui.d.ts"),
+          "@helyx/desktop-shell/lib/invoke" => type_paths.("invoke.d.ts")
+        }
+      },
+      "include" => ["./**/*.ts", "./**/*.tsx" | asset_includes]
+    }
+
+    encode_json_pretty(config) <> "\n"
+  end
+
   defp render_desktop_product(spec) do
     intent_jsx =
       if spec.intent == "" do
@@ -1212,7 +1283,8 @@ defmodule HelyxCLI.Scaffold do
     client_lines =
       [
         if("desktop" in spec.platforms,
-          do: "- `clients/desktop/index.tsx` — Desktop product screens & contributions"
+          do:
+            "- `clients/desktop/index.tsx` — Desktop product screens & contributions (type-check with `tsc --noEmit -p clients/desktop/tsconfig.json`)"
         ),
         if("mobile" in spec.platforms,
           do: "- `clients/mobile/index.ts` — Mobile product screens & contributions"
