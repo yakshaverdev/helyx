@@ -44,7 +44,7 @@ export const product: Product = {
 };
 ```
 
-Run locally with zero Node.js setup via `helyx dev` inside your product directory (it boots the server, opens the prebuilt Helyx Desktop app, and hot-reloads `clients/desktop/` automatically on save):
+Run locally with zero Node.js setup via `helyx dev` inside your product directory (it boots the server, opens the prebuilt Helyx Desktop app, and hot-reloads `clients/desktop/` automatically on save). Type-check Desktop screens anytime with `tsc --noEmit -p clients/desktop/tsconfig.json` using the type definitions shipped in `helyx_plugins`:
 
 ```bash
 helyx dev
