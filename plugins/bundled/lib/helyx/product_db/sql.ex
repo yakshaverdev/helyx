@@ -161,9 +161,6 @@ defmodule Helyx.ProductDB.SQL do
       expected when is_integer(expected) and expected == length(params) ->
         Sqlite3.bind(stmt, params)
 
-      {:ok, expected} when is_integer(expected) and expected == length(params) ->
-        Sqlite3.bind(stmt, params)
-
       _other ->
         {:error, :invalid_params}
     end

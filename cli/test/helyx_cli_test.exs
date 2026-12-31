@@ -163,7 +163,7 @@ defmodule HelyxCLITest do
 
       assert crm_ex =~ "def wire_extensions, do: []"
 
-      # --no-db omits Helyx.DB.Server, product_db config, and DataQuery/DataWrite tools; conflicts with explicit product_db.
+      # --no-db omits Helyx.DB.Server, product_db config, and data tools; conflicts with product_db.
       nodb_target = Path.join(dir, "crm_nodb")
 
       assert {:ok, %{spec: nodb_spec}} =

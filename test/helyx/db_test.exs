@@ -111,7 +111,7 @@ defmodule Helyx.DBTest do
 
     assert {:ok, [["after_chmod"]]} = DB.all(ro_pid2, "SELECT body FROM app_notes", [])
 
-    # Declarative migrations track version in _helyx_meta, snapshot on upgrade, fail closed on bad SQL or downgrade.
+    # Declarative migrations track PRAGMA user_version, run atomically, and snapshot on upgrade.
     mig_dir = Path.join(dir, "migrations_test")
     mig1 = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
     mig2 = "ALTER TABLE items ADD COLUMN tag TEXT NOT NULL DEFAULT 'none';"
@@ -119,13 +119,7 @@ defmodule Helyx.DBTest do
     m1 = start_supervised!({Server, data_dir: mig_dir, migrations: [mig1]}, id: :mig_v1)
     assert {:ok, mig_path} = Server.path(m1)
     assert Server.list_snapshots(mig_path) == []
-
-    assert {:ok, [1]} =
-             DB.one(
-               m1,
-               "SELECT version FROM _helyx_meta WHERE component = 'helyx.migrations'",
-               []
-             )
+    assert {:ok, [1]} = DB.one(m1, "PRAGMA user_version", [])
 
     assert :ok =
              DB.transaction(m1, fn conn ->
@@ -140,32 +134,21 @@ defmodule Helyx.DBTest do
     assert {:ok, [["alpha"]]} = DB.all(m1, "SELECT name FROM items", [])
     stop_supervised!(:mig_v1)
 
-    # Upgrading v1 -> v2 snapshots pre-migration state and advances version.
+    # Upgrading v1 -> v2 snapshots pre-migration state and advances user_version.
     m2 = start_supervised!({Server, data_dir: mig_dir, migrations: [mig1, mig2]}, id: :mig_v2)
-
-    assert {:ok, [2]} =
-             DB.one(
-               m2,
-               "SELECT version FROM _helyx_meta WHERE component = 'helyx.migrations'",
-               []
-             )
-
+    assert {:ok, [2]} = DB.one(m2, "PRAGMA user_version", [])
     assert {:ok, [["alpha", "none"]]} = DB.all(m2, "SELECT name, tag FROM items", [])
     assert [pre_mig_snap] = Server.list_snapshots(mig_path)
     assert Bitwise.band(File.stat!(pre_mig_snap).mode, 0o777) == 0o600
-
-    assert {:ok, [1]} =
-             DB.one(
-               pre_mig_snap,
-               "SELECT version FROM _helyx_meta WHERE component = 'helyx.migrations'",
-               []
-             )
-
+    assert {:ok, [1]} = DB.one(pre_mig_snap, "PRAGMA user_version", [])
     stop_supervised!(:mig_v2)
 
-    # Downgrade (including explicit migrations: []) and bad SQL fail closed without advancing version or evicting snapshots.
+    # Invalid options, mutual exclusion with :init, downgrades, and bad SQL fail closed.
     assert {:error, {:invalid_option, :migrations}} =
              Server.start_link(data_dir: mig_dir, migrations: ["", "SELECT 1"])
+
+    assert {:error, {:invalid_option, :migrations}} =
+             Server.start_link(data_dir: mig_dir, migrations: [mig1], init: fn _ -> :ok end)
 
     assert {:error, {{:schema_version_ahead, 2, 1}, _}} =
              start_supervised({Server, data_dir: mig_dir, migrations: [mig1]}, id: :mig_downgrade)
@@ -177,7 +160,7 @@ defmodule Helyx.DBTest do
 
     snaps_before_fail = Server.list_snapshots(mig_path)
 
-    # Multi-step migration failure (including explicit COMMIT escape) rolls back atomically without losing data or snapshots.
+    # Multi-step migration failure (including COMMIT or PRAGMA escape) rolls back atomically.
     assert {:error, {{:migration_failed, 3, _reason}, _}} =
              start_supervised(
                {Server,
@@ -199,51 +182,19 @@ defmodule Helyx.DBTest do
     assert Server.list_snapshots(mig_path) == snaps_before_fail
     assert {:ok, [["alpha", "none"]]} = DB.all(mig_path, "SELECT name, tag FROM items", [])
 
-    # :migrations and :init ensure_schema coexist cleanly in both directions.
-    m2_again =
-      start_supervised!(
-        {Server,
-         data_dir: mig_dir,
-         migrations: [mig1, mig2],
-         init: fn conn ->
-           DB.ensure_schema(
-             conn,
-             "app.extra",
-             ["app_extra"],
-             1,
-             "CREATE TABLE app_extra (k TEXT PRIMARY KEY);"
-           )
-         end},
-        id: :mig_v2_again
-      )
+    # Refuses :migrations on an existing _helyx_meta DB instead of silently conflicting.
+    meta_dir = Path.join(dir, "ensure_schema_db")
 
-    assert {:ok, [2]} =
-             DB.one(
-               m2_again,
-               "SELECT version FROM _helyx_meta WHERE component = 'helyx.migrations'",
-               []
-             )
-
-    assert {:ok, []} = DB.all(m2_again, "SELECT k FROM app_extra", [])
-
-    upgrade_dir = Path.join(dir, "ensure_then_mig")
-
-    init_extra = fn conn ->
+    init_meta = fn conn ->
       DB.ensure_schema(conn, "app.legacy", ["legacy_t"], 1, "CREATE TABLE legacy_t (id INT);")
     end
 
-    u1 = start_supervised!({Server, data_dir: upgrade_dir, init: init_extra}, id: :u1)
+    u1 = start_supervised!({Server, data_dir: meta_dir, init: init_meta}, id: :u1)
     assert {:ok, []} = DB.all(u1, "SELECT id FROM legacy_t", [])
     stop_supervised!(:u1)
 
-    u2 =
-      start_supervised!(
-        {Server, data_dir: upgrade_dir, init: init_extra, migrations: [mig1]},
-        id: :u2
-      )
-
-    assert {:ok, []} = DB.all(u2, "SELECT id FROM legacy_t", [])
-    assert {:ok, []} = DB.all(u2, "SELECT name FROM items", [])
+    assert {:error, {:incompatible_schema_metadata, _}} =
+             start_supervised({Server, data_dir: meta_dir, migrations: [mig1]}, id: :u2_reject)
 
     # Databases in the same directory isolate their snapshot directories and retention.
     shared_dir = Path.join(dir, "shared_snaps")
