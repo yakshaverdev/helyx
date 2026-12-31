@@ -74,6 +74,25 @@ describe("ui_screens.md Desktop examples and shipped desktop_types", () => {
   it("keeps shipped priv/desktop_types in strict exact sync with the real Desktop shell ABI", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "helyx-abi-drift-"));
     try {
+      const exportedTypeNames = (relPath: string): string[] => {
+        const src = fs.readFileSync(path.join(DESKTOP_ROOT, relPath), "utf8");
+        return [...src.matchAll(/^export\s+(?:type|interface)\s+(\w+)/gm)].map((m) => m[1]);
+      };
+
+      const regionTypes = exportedTypeNames("src/shell/regions.ts");
+      const iconTypes = exportedTypeNames("src/shell/icons.tsx");
+      const uiTypes = exportedTypeNames("src/shell/ui.tsx");
+      expect(regionTypes).toContain("StageViewContribution");
+      expect(regionTypes).toContain("ShellApi");
+      expect(iconTypes).toContain("IconName");
+      expect(uiTypes).toContain("MenuItem");
+
+      const typeAssertions = [
+        ...iconTypes.map((name) => `assertEq<Eq<ShippedIcons.${name}, RealIcons.${name}>>();`),
+        ...regionTypes.map((name) => `assertEq<Eq<ShippedRegions.${name}, RealRegions.${name}>>();`),
+        ...uiTypes.map((name) => `assertEq<Eq<ShippedUi.${name}, RealUi.${name}>>();`),
+      ].join("\n");
+
       const checkFile = path.join(tmpDir, "abi-check.ts");
       const baseChecks = `
 import type * as RealRegions from "${path.join(DESKTOP_ROOT, "src/shell/regions")}";
@@ -88,24 +107,21 @@ import type * as ShippedInvoke from "${path.join(SHIPPED_TYPES_DIR, "invoke")}";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 declare function assertEq<T extends true>(): void;
 
-assertEq<Eq<ShippedIcons.IconName, RealIcons.IconName>>();
+// Catch any added or removed value export automatically.
+assertEq<Eq<keyof typeof ShippedIcons, keyof typeof RealIcons>>();
+assertEq<Eq<keyof typeof ShippedInvoke, keyof typeof RealInvoke>>();
+assertEq<Eq<keyof typeof ShippedRegions, keyof typeof RealRegions>>();
+assertEq<Eq<keyof typeof ShippedUi, keyof typeof RealUi>>();
+
+// Every exported type and interface in the real shell sources.
+${typeAssertions}
+
 assertEq<Eq<typeof ShippedIcons.Icon, typeof RealIcons.Icon>>();
 
 assertEq<Eq<typeof ShippedInvoke.InvokeError, typeof RealInvoke.InvokeError>>();
 assertEq<Eq<typeof ShippedInvoke.invokeError, typeof RealInvoke.invokeError>>();
 
-assertEq<Eq<ShippedRegions.WorkspaceMode, RealRegions.WorkspaceMode>>();
-assertEq<Eq<ShippedRegions.Region, RealRegions.Region>>();
 assertEq<Eq<typeof ShippedRegions.REGIONS, typeof RealRegions.REGIONS>>();
-assertEq<Eq<ShippedRegions.ToastAction, RealRegions.ToastAction>>();
-assertEq<Eq<ShippedRegions.OpenChatOptions, RealRegions.OpenChatOptions>>();
-assertEq<Eq<ShippedRegions.ShellApi, RealRegions.ShellApi>>();
-assertEq<Eq<ShippedRegions.ScreenContribution, RealRegions.ScreenContribution>>();
-assertEq<Eq<ShippedRegions.Product, RealRegions.Product>>();
-assertEq<Eq<ShippedRegions.Registry, RealRegions.Registry>>();
-assertEq<Eq<ShippedRegions.SettingsGroup, RealRegions.SettingsGroup>>();
-assertEq<Eq<ShippedRegions.CommandGroup, RealRegions.CommandGroup>>();
-assertEq<Eq<ShippedRegions.FacetFact, RealRegions.FacetFact>>();
 assertEq<Eq<ShippedRegions.Bridge, RealRegions.ShellApi["bridge"]>>();
 assertEq<Eq<ShippedRegions.DesktopState, RealRegions.ShellApi["state"]>>();
 assertEq<Eq<typeof ShippedRegions.INSPECTOR_ROWS, typeof RealRegions.INSPECTOR_ROWS>>();
@@ -133,7 +149,6 @@ assertEq<Eq<typeof ShippedUi.Dot, typeof RealUi.Dot>>();
 assertEq<Eq<typeof ShippedUi.Ring, typeof RealUi.Ring>>();
 assertEq<Eq<typeof ShippedUi.IconButton, typeof RealUi.IconButton>>();
 assertEq<Eq<typeof ShippedUi.useDismiss, typeof RealUi.useDismiss>>();
-assertEq<Eq<ShippedUi.MenuItem, RealUi.MenuItem>>();
 assertEq<Eq<typeof ShippedUi.MenuItems, typeof RealUi.MenuItems>>();
 assertEq<Eq<typeof ShippedUi.Menu, typeof RealUi.Menu>>();
 assertEq<Eq<InstanceType<typeof ShippedUi.Guard>["props"], InstanceType<typeof RealUi.Guard>["props"]>>();
@@ -204,12 +219,38 @@ assertEq<Eq<typeof ShippedUi.copyText, typeof RealUi.copyText>>();
             "@helyx/desktop-shell/lib/invoke": [path.join(SHIPPED_TYPES_DIR, "invoke.d.ts")],
           },
         },
-        include: ["./**/*.ts", "./**/*.tsx"],
+        include: ["./**/*.ts", "./**/*.tsx", path.join(SHIPPED_TYPES_DIR, "assets.d.ts")],
       };
       const tsconfigPath = path.join(tmpDir, "tsconfig.json");
       fs.writeFileSync(tsconfigPath, JSON.stringify(tsconfig, null, 2), "utf8");
 
-      // Valid standalone screen using hooks, nullable DOM ref, FC, IconButton, Guard, react-dom createPortal, CSS/PNG assets, InvokeError, and shell ABI.
+      // File without any `regions` import must still resolve supported asset modules and React fallback props.
+      fs.writeFileSync(
+        path.join(tmpDir, "assets_only.tsx"),
+        `
+import type { ComponentProps } from "react";
+import "./screen.css";
+import styles from "./panel.module.css";
+import logoUrl from "./logo.png";
+import iconUrl from "./mark.svg";
+import fontUrl from "./mono.woff2";
+
+export function BrandBadge(props: ComponentProps<"button">) {
+  return (
+    <button {...props} className={styles.badge} onAnimationEnd={() => {}}>
+      <img src={logoUrl} alt={iconUrl} data-font={fontUrl} />
+      <svg role="img" aria-label="Mark" viewBox="0 0 16 16">
+        <line x1="0" y1="0" x2="16" y2="16" strokeDasharray="2 2" />
+      </svg>
+      <input list="tags" />
+    </button>
+  );
+}
+`,
+        "utf8",
+      );
+
+      // Valid standalone screen using hooks, nullable DOM ref, FC, IconButton, Guard, react-dom createPortal, InvokeError, and shell ABI.
       fs.writeFileSync(path.join(tmpDir, "screen.css"), ".screen-pad { padding: 16px; }\n", "utf8");
       const indexPath = path.join(tmpDir, "index.tsx");
       fs.writeFileSync(
@@ -283,14 +324,15 @@ export const _opt = currentOption;
       expect(good.result.error, good.output || good.result.error?.message).toBeUndefined();
       expect(good.result.status, good.output || "standalone tsc failed").toBe(0);
 
-      // Invalid screen must be rejected with real diagnostics.
+      // Invalid screen and unsupported asset imports must be rejected with real diagnostics.
       fs.writeFileSync(
         path.join(tmpDir, "bad.tsx"),
         `
 import { Icon } from "@helyx/desktop-shell/shell/icons";
 import type { Product, ShellApi } from "@helyx/desktop-shell/shell/regions";
+import unsupported from "./photo.jpg";
 export function Bad({ api }: { api: ShellApi }) {
-  api.toast("x", { label: 42, onClick: () => {} });
+  api.toast(unsupported, { label: 42, onClick: () => {} });
   return <Icon name="not_a_real_icon" />;
 }
 export const badProduct: Product = { id: "b", name: "B", workspace: "invalid" };
@@ -300,6 +342,7 @@ export const badProduct: Product = { id: "b", name: "B", workspace: "invalid" };
       const bad = runTsc(tsconfigPath, tmpDir);
       expect(bad.result.status).not.toBe(0);
       expect(bad.output).toContain("not_a_real_icon");
+      expect(bad.output).toContain("photo.jpg");
       expect(bad.output).toContain("TS2322");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

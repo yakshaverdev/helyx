@@ -27,6 +27,14 @@ export type JSXElementConstructor<P> =
   | ((props: P) => ReactNode)
   | (new (props: P) => Component<P, any>);
 
+export type ComponentProps<T extends keyof JSX.IntrinsicElements | JSXElementConstructor<any>> =
+  T extends JSXElementConstructor<infer P>
+    ? P
+    : T extends keyof JSX.IntrinsicElements
+      ? JSX.IntrinsicElements[T]
+      : {};
+export type ComponentPropsWithoutRef<T extends keyof JSX.IntrinsicElements | JSXElementConstructor<any>> =
+  Omit<ComponentProps<T>, "ref">;
 export type PropsWithChildren<P = unknown> = P & { children?: ReactNode };
 export type FC<P = {}> = (props: P) => ReactNode;
 export type FunctionComponent<P = {}> = FC<P>;
@@ -132,6 +140,7 @@ export interface WheelEvent<T = Element> extends MouseEvent<T> {
 export interface DOMAttributes<T> {
   children?: ReactNode;
   dangerouslySetInnerHTML?: { __html: string };
+  onAnimationEnd?: (e: SyntheticEvent<T>) => void;
   onBlur?: (e: FocusEvent<T>) => void;
   onChange?: (e: ChangeEvent<T>) => void;
   onClick?: (e: MouseEvent<T>) => void;
@@ -159,25 +168,12 @@ export interface DOMAttributes<T> {
   onPointerUp?: (e: PointerEvent<T>) => void;
   onScroll?: (e: SyntheticEvent<T>) => void;
   onSubmit?: (e: FormEvent<T>) => void;
+  onTransitionEnd?: (e: SyntheticEvent<T>) => void;
   onWheel?: (e: WheelEvent<T>) => void;
 }
 
-export interface HTMLAttributes<T> extends DOMAttributes<T> {
-  key?: Key | null;
-  ref?: Ref<T>;
-  id?: string;
-  className?: string;
-  style?: CSSProperties;
-  title?: string;
+export interface AriaAttributes {
   role?: string;
-  tabIndex?: number;
-  hidden?: boolean;
-  draggable?: boolean;
-  contentEditable?: boolean | "inherit" | "plaintext-only";
-  inputMode?: "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search";
-  spellCheck?: boolean;
-  dir?: string;
-  lang?: string;
   "aria-label"?: string;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
@@ -190,6 +186,23 @@ export interface HTMLAttributes<T> extends DOMAttributes<T> {
   "aria-disabled"?: boolean | "true" | "false";
   "aria-live"?: "off" | "assertive" | "polite";
   "aria-haspopup"?: boolean | "menu" | "listbox" | "tree" | "grid" | "dialog" | "true" | "false";
+}
+
+export interface HTMLAttributes<T> extends DOMAttributes<T>, AriaAttributes {
+  key?: Key | null;
+  ref?: Ref<T>;
+  id?: string;
+  className?: string;
+  style?: CSSProperties;
+  title?: string;
+  tabIndex?: number;
+  hidden?: boolean;
+  draggable?: boolean;
+  contentEditable?: boolean | "inherit" | "plaintext-only";
+  inputMode?: "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search";
+  spellCheck?: boolean;
+  dir?: string;
+  lang?: string;
   [dataAttr: `data-${string}`]: string | number | boolean | undefined;
 }
 
@@ -210,6 +223,7 @@ export interface InputHTMLAttributes<T> extends HTMLAttributes<T> {
   defaultChecked?: boolean;
   defaultValue?: string | number | readonly string[];
   disabled?: boolean;
+  list?: string;
   max?: number | string;
   maxLength?: number;
   min?: number | string;
@@ -320,7 +334,7 @@ export interface ProgressHTMLAttributes<T> extends HTMLAttributes<T> {
   value?: string | readonly string[] | number;
 }
 
-export interface SVGAttributes<T> extends DOMAttributes<T> {
+export interface SVGAttributes<T> extends DOMAttributes<T>, AriaAttributes {
   key?: Key | null;
   ref?: Ref<T>;
   id?: string;
@@ -332,6 +346,7 @@ export interface SVGAttributes<T> extends DOMAttributes<T> {
   fill?: string;
   stroke?: string;
   strokeWidth?: number | string;
+  strokeDasharray?: string | number;
   strokeLinecap?: "inherit" | "butt" | "round" | "square";
   strokeLinejoin?: "inherit" | "miter" | "round" | "bevel";
   opacity?: number | string;
@@ -353,7 +368,6 @@ export interface SVGAttributes<T> extends DOMAttributes<T> {
   points?: string;
   textAnchor?: string;
   fontSize?: number | string;
-  "aria-hidden"?: boolean | "true" | "false";
 }
 
 export declare const Fragment: ComponentType<{ children?: ReactNode; key?: Key | null }>;

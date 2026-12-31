@@ -1082,6 +1082,18 @@ defmodule HelyxCLI.Scaffold do
 
     type_paths = fn file -> Enum.map(type_dirs, &Path.join(&1, file)) end
 
+    # Load ambient asset declarations unconditionally so screens without a `regions`
+    # import still type-check CSS/image/font imports; pick one path for local checkouts
+    # so `assets.d.ts` is never matched twice.
+    asset_includes =
+      case spec.helyx_path do
+        nil ->
+          type_paths.("assets.d.ts")
+
+        helyx_path ->
+          [Path.join([helyx_path, "plugins", "bundled", "priv", "desktop_types", "assets.d.ts"])]
+      end
+
     config = %{
       "compilerOptions" => %{
         "target" => "ES2022",
@@ -1115,7 +1127,7 @@ defmodule HelyxCLI.Scaffold do
           "@helyx/desktop-shell/lib/invoke" => type_paths.("invoke.d.ts")
         }
       },
-      "include" => ["./**/*.ts", "./**/*.tsx"]
+      "include" => ["./**/*.ts", "./**/*.tsx" | asset_includes]
     }
 
     encode_json_pretty(config) <> "\n"

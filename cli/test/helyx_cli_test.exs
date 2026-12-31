@@ -186,6 +186,7 @@ defmodule HelyxCLITest do
              )
 
       assert is_list(get_in(desktop_tsconfig, ["compilerOptions", "paths", "react-dom"]))
+      assert Enum.any?(desktop_tsconfig["include"], &String.ends_with?(&1, "/assets.d.ts"))
 
       # Verify real tsc type-checks the starter screen (required on CI) and esbuild bundles if present.
       real_esbuild = Path.expand("../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
@@ -202,9 +203,18 @@ defmodule HelyxCLITest do
         File.mkdir_p!(deps_dir)
         File.ln_s!(Path.expand("../..", __DIR__), Path.join(deps_dir, "helyx_plugins"))
 
+        # Confirm CSS/PNG imports type-check even in files that never import `regions`.
+        asset_probe = Path.join(target, "clients/desktop/asset_probe.tsx")
+
+        File.write!(
+          asset_probe,
+          ~s(import "./panel.css";\nimport logo from "./logo.png";\nexport const img = <img src={logo} alt="logo" />;\n)
+        )
+
         {tsc_out, tsc_status} =
           System.cmd(real_tsc, ["--noEmit", "-p", desktop_tsconfig_path], stderr_to_stdout: true)
 
+        File.rm!(asset_probe)
         assert tsc_status == 0, "scaffolded Desktop tsconfig failed tsc:\n#{tsc_out}"
       end
 

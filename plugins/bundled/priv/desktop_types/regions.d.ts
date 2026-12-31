@@ -1,8 +1,6 @@
 // Public Desktop shell ABI for `@helyx/desktop-shell/shell/regions`.
 // Verified against `clients/desktop/src/shell/regions.ts` in CI.
 
-/// <reference path="./assets.d.ts" />
-
 import type { ComponentType, ReactNode } from "react";
 import type { IconName } from "./icons";
 
