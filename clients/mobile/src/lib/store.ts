@@ -41,11 +41,18 @@ export interface PendingSend {
   op: "prompt" | "steer" | "followUp";
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
 export interface Toast {
   id: number;
   text: string;
   /** The toast has an Undo button. */
   undo: boolean;
+  /** Optional custom action button for product toasts. */
+  action?: ToastAction;
 }
 
 /** What a reset ends: every request of the connection, or the view of the thread that was open. */
@@ -836,11 +843,13 @@ export class Store {
     return true;
   }
 
-  /** Shows a line for 5 seconds; with `undo`, the line has an Undo button. */
-  showToast(text: string, undo = false) {
+  /** Shows a line for 5 seconds; accepts `true` for internal undo or a `ToastAction` button. */
+  showToast(text: string, actionOrUndo: boolean | ToastAction = false) {
     if (this.toastTimer !== null) this.deps.clearTimer(this.toastTimer);
     this.toastTimer = null;
-    const toast = { id: ++this.toastId, text, undo };
+    const undo = actionOrUndo === true;
+    const action = typeof actionOrUndo === "object" && actionOrUndo !== null ? actionOrUndo : undefined;
+    const toast: Toast = { id: ++this.toastId, text, undo, action };
     if (!undo) {
       this.toastTimer = this.deps.setTimer(() => {
         this.toastTimer = null;
@@ -851,7 +860,27 @@ export class Store {
     this.listeners.forEach((l) => l());
   }
 
+  /** Runs a toast's custom action once and dismisses the toast. */
+  runToastAction(id: number): boolean {
+    const current = this.state.toast;
+    if (!current || current.id !== id || !current.action) return false;
+    const action = current.action;
+    if (this.toastTimer !== null) {
+      this.deps.clearTimer(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.set({ toast: null });
+    Promise.resolve()
+      .then(() => action.onClick())
+      .catch((error) => this.showToast(reason(error), false));
+    return true;
+  }
+
   dismissToast(): void {
+    if (this.toastTimer !== null) {
+      this.deps.clearTimer(this.toastTimer);
+      this.toastTimer = null;
+    }
     this.set({ toast: null });
   }
 

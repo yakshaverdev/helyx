@@ -520,4 +520,121 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
       errSpy.mockRestore();
     }
   });
+
+  it("runs product toast actions once, navigates with openScreen, and toggles canvas chat with opt-out and Safe Mode override", async () => {
+    const bridge = createMockBridge();
+    const snap = state({ threads: [thread({ session: "s-1", title: "Tidy notes" })] });
+    const undoClick = vi.fn();
+    let liveApi: import("../shell/regions").ShellApi | null = null;
+
+    const notesProduct: Product = {
+      id: "notes",
+      name: "Notes",
+      screens: [
+        {
+          id: "list",
+          title: "Notes",
+          component: ({ api }) => {
+            liveApi = api;
+            return (
+              <div className="notes-screen">
+                <button
+                  type="button"
+                  className="trigger-toast"
+                  onClick={() => api.toast("Deleted note", { label: "Undo", onClick: undoClick })}
+                >
+                  Delete
+                </button>
+                <button type="button" className="go-archive" onClick={() => api.openScreen("archive")}>
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  className="ask-agent"
+                  onClick={() => api.openChat({ prompt: "Summarize my notes", newThread: true })}
+                >
+                  Ask
+                </button>
+              </div>
+            );
+          },
+        },
+        {
+          id: "archive",
+          title: "Archive",
+          component: () => <div className="archive-screen">Archived notes</div>,
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[notesProduct]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+
+    // 1. Product toast action actually runs on click and dismisses the toast.
+    await act(async () => host.querySelector<HTMLButtonElement>(".trigger-toast")!.click());
+    const toastBtn = host.querySelector<HTMLButtonElement>(".toast button");
+    expect(toastBtn?.textContent?.trim()).toBe("Undo");
+    await act(async () => toastBtn!.click());
+    expect(undoClick).toHaveBeenCalledTimes(1);
+    expect(host.querySelector(".toast")).toBeNull();
+
+    // Rejected async action surfaces an error toast instead of unhandled rejection.
+    await act(async () => {
+      liveApi!.toast("Retryable", { label: "Retry", onClick: () => Promise.reject(new Error("boom")) });
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>(".toast button")!.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.querySelector(".toast")?.textContent).toContain("boom");
+
+    // 2. Canvas chat starts closed, opens via titlebar button or openChat({ prompt }), and closes on Escape.
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+    const chatToggle = host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Chat"]');
+    expect(chatToggle).not.toBeNull();
+    await act(async () => chatToggle!.click());
+    expect(host.querySelector('aside[aria-label="Chat"]')).not.toBeNull();
+    expect(host.querySelector('.app[data-right="1"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+
+    await act(async () => host.querySelector<HTMLButtonElement>(".ask-agent")!.click());
+    expect(host.querySelector('aside[aria-label="Chat"]')).not.toBeNull();
+    expect(host.querySelector<HTMLTextAreaElement>('aside[aria-label="Chat"] textarea')?.value).toBe("Summarize my notes");
+
+    // 3. openScreen navigates to another contributed screen.
+    await act(async () => host.querySelector<HTMLButtonElement>(".go-archive")!.click());
+    expect(host.querySelector(".archive-screen")?.textContent).toBe("Archived notes");
+
+    // 4. Product `chat: false` hides the titlebar toggle and ignores openChat; Safe Mode still keeps threads/chat.
+    const noChatProduct: Product = { ...notesProduct, chat: false };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[noChatProduct]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector('.titlebar button[aria-label="Chat"]')).toBeNull();
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        <Frame
+          bridge={bridge}
+          products={[noChatProduct]}
+          state={snap}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+          safeMode={true}
+        />,
+      );
+    });
+    expect(host.querySelector('[data-workspace="threads"]')).not.toBeNull();
+  });
 });

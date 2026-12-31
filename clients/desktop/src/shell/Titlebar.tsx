@@ -17,6 +17,8 @@ interface TitlebarProps {
   onNewThread?: () => void;
   /** Settings button in the titlebar when no sidebar is present. */
   onSettings?: () => void;
+  /** Toggleable agent chat button in canvas mode. */
+  chat?: { open: boolean; toggle: () => void } | null;
   /** Null: no thread is open, so no toggle shows. */
   inspector: { open: boolean; toggle: () => void } | null;
 }
@@ -37,6 +39,7 @@ export function Titlebar(p: TitlebarProps) {
         {p.signal}
       </div>
       <div className="tb-right" data-tauri-drag-region>
+        {p.chat && <IconButton icon="aside" label="Chat" shortcut="⌘J" pressed={p.chat.open} onClick={p.chat.toggle} />}
         {p.inspector && <IconButton icon="panel" label="Inspector" shortcut="⌘I" pressed={p.inspector.open} onClick={p.inspector.toggle} />}
         {p.onSettings && <IconButton icon="gear" label="Settings" shortcut="⌘," onClick={p.onSettings} />}
       </div>

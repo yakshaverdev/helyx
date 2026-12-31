@@ -11,7 +11,7 @@ import type { TurnSummary } from "../../../../../clients/mobile/src/lib/transcri
 import { checkpointOf } from "../checkpoints";
 import { codingOf, codingState } from "../codingStore";
 import { threadContributions } from "../thread";
-import { followTurnEnds, type Product, type ShellContext } from "../../../../../clients/mobile/src/shell/contributions";
+import { createShellContext, followTurnEnds, type Product, type ShellContext } from "../../../../../clients/mobile/src/shell/contributions";
 
 const NOW_MS = 1_800_000_000_000;
 const CODE: Product[] = [{ id: "coding_agent", word: "Code", ...threadContributions }];
@@ -37,7 +37,8 @@ async function connected() {
   return { bridge, store, origInvokeOp, invoke, opCalls };
 }
 
-const contextOf = (store: Store, id: string): ShellContext => ({ store, state: store.getState(), thread: store.threads().find((t) => t.id === id) ?? null });
+const contextOf = (store: Store, id: string): ShellContext =>
+  createShellContext(store, store.getState(), store.threads().find((t) => t.id === id) ?? null);
 
 /** What the thread screen does when a thread opens: the store follows it, and each product hears of it. */
 async function open(store: Store, products: Product[], id: string) {

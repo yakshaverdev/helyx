@@ -1,21 +1,30 @@
 // Progressive canvas shell for Mobile:
-// - 0 screens: calm blank canvas + top header with Settings gear (no tab bar).
+// - 0 screens: calm blank canvas + top header with Chat & Settings (no tab bar).
 // - 1 screen: full-screen product view wrapped in ErrorGuard + minimal header (no tab bar).
 // - 2–4 screens: bottom tab bar, one tab per screen.
 // - 5+ screens: 4 primary tabs + "More" sheet.
 
-import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { useEffect, useState } from "react";
+import { Modal, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useOta } from "../lib/otaRuntime";
 import { useAppState, useStore } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { TOUCH } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
-import { partitionMobileScreens, screensOf, useProducts, type ShellContext } from "./contributions";
+import {
+  chatEnabledOf,
+  createShellContext,
+  partitionMobileScreens,
+  screensOf,
+  useProducts,
+  type OpenChatOptions,
+} from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { Icon } from "./Icon";
 import { SettingsSheet } from "./SettingsSheet";
+import { ThreadScreen } from "./ThreadScreen";
+import { ThreadsScreen } from "./ThreadsScreen";
 import { Button, IconButton, Rule, Sheet, T, ToastView } from "./ui";
 
 export { partitionMobileScreens };
@@ -28,14 +37,47 @@ export function CanvasRoot() {
   const products = useProducts();
   const ota = useOta();
   const screens = screensOf(products);
+  const chatEnabled = chatEnabledOf(products);
   const [activeId, setActiveId] = useState<string | null>(() => screens[0]?.id ?? null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatThreadId, setChatThreadId] = useState<string | null>(null);
+
+  // Open the chat modal automatically when a handoff/scheduled-task draft arrives (e.g. from Settings).
+  useEffect(() => {
+    if (chatEnabled && state.handoff) {
+      setSettingsOpen(false);
+      setChatThreadId(null);
+      setChatOpen(true);
+    }
+  }, [chatEnabled, state.handoff]);
 
   const active = screens.find((s) => s.id === activeId) ?? screens[0] ?? null;
   const appName = products[0]?.word ? `Helyx ${products[0].word}` : "Helyx";
   const title = active?.title ?? appName;
-  const ctx: ShellContext = { store, state, thread: null };
+
+  const openScreen = (id: string) => {
+    if (!screens.some((s) => s.id === id)) return;
+    setActiveId(id);
+    setSettingsOpen(false);
+    setChatOpen(false);
+  };
+
+  const openChat = (opts?: OpenChatOptions) => {
+    if (!chatEnabled) return;
+    setSettingsOpen(false);
+    setChatOpen(true);
+    if (opts?.newThread) {
+      setChatThreadId(null);
+      store.draftNewThread(opts.prompt ?? "");
+    } else if (typeof opts?.prompt === "string") {
+      if (chatThreadId) store.setDraft(chatThreadId, opts.prompt);
+      else store.draftNewThread(opts.prompt);
+    }
+  };
+
+  const ctx = createShellContext(store, state, null, { openScreen, openChat });
   const { showTabs, tabs, overflow } = partitionMobileScreens(screens);
   const ScreenComp = active?.component;
 
@@ -60,7 +102,10 @@ export function CanvasRoot() {
             {title}
           </T>
         </View>
-        <IconButton name="gear" label="Settings" onPress={() => setSettingsOpen(true)} />
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          {chatEnabled ? <IconButton name="chat" label="Chat" onPress={() => openChat()} /> : null}
+          <IconButton name="gear" label="Settings" onPress={() => setSettingsOpen(true)} />
+        </View>
       </View>
 
       <View style={{ flex: 1 }}>
@@ -164,10 +209,32 @@ export function CanvasRoot() {
         </View>
       </Sheet>
 
+      {chatEnabled ? (
+        <Modal
+          visible={chatOpen}
+          onRequestClose={() => setChatOpen(false)}
+          animationType="slide"
+          presentationStyle="fullScreen"
+        >
+          {chatThreadId ? (
+            <ThreadScreen
+              route={{ params: { id: chatThreadId } }}
+              navigation={{ goBack: () => setChatThreadId(null) }}
+            />
+          ) : (
+            <ThreadsScreen
+              navigation={{ navigate: (_screen, params) => setChatThreadId(params.id) }}
+              onClose={() => setChatOpen(false)}
+            />
+          )}
+        </Modal>
+      ) : null}
+
       <SettingsSheet visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <ToastView
         toast={state.toast}
         onUndo={() => void store.undo()}
+        onAction={(t) => void store.runToastAction(t.id)}
         onDismiss={() => store.dismissToast()}
         bottom={insets.bottom + (showTabs ? 68 : 16)}
       />

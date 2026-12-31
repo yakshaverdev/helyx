@@ -1,7 +1,7 @@
 // Tests for #1175 on Mobile: progressive screen partitioning (0 / 1 / 2-4 / 5+
 // tabs + More), workspace mode defaults, and shared pluginConfig secret safety.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   filterRegistryPlugins,
   missingRequiredFields,
@@ -11,7 +11,18 @@ import {
   stripSecrets,
   type PluginDescriptor,
 } from "../../../shared/pluginConfig";
-import { partitionMobileScreens, pluginsOf, screensOf, workspaceOf, type Product, type ScreenContribution } from "../shell/contributions";
+import { Store } from "../lib/store";
+import {
+  chatEnabledOf,
+  createShellContext,
+  partitionMobileScreens,
+  pluginsOf,
+  screensOf,
+  workspaceOf,
+  type Product,
+  type ScreenContribution,
+} from "../shell/contributions";
+import { createFakeMobileBridge } from "./fakeTransport";
 
 const NoScreen = () => null;
 const makeScreen = (n: number): ScreenContribution => ({
@@ -45,8 +56,45 @@ describe("mobile canvas shell and plugin config", () => {
       plugins: [{ id: "cal", name: "Calendar", description: "Events", enabled: true }],
     };
     expect(workspaceOf([product])).toBe("canvas");
+    expect(chatEnabledOf([])).toBe(true);
+    expect(chatEnabledOf([product])).toBe(true);
+    expect(chatEnabledOf([{ ...product, chat: false }])).toBe(false);
     expect(screensOf([product]).map((s) => s.id)).toEqual(["s1", "s2"]);
     expect(pluginsOf([product]).map((p) => p.id)).toEqual(["cal"]);
+  });
+
+  it("runs mobile product toast actions once through ShellContext and surfaces async failures", async () => {
+    const store = new Store({
+      bridge: createFakeMobileBridge(),
+      storage: { get: async () => null, set: async () => {} },
+    });
+    const onRestore = vi.fn();
+    const openScreen = vi.fn();
+    const openChat = vi.fn();
+    const ctx = createShellContext(store, store.getState(), null, { openScreen, openChat });
+
+    ctx.openScreen("notes");
+    ctx.openChat({ prompt: "Summarize", newThread: true });
+    expect(openScreen).toHaveBeenCalledWith("notes");
+    expect(openChat).toHaveBeenCalledWith({ prompt: "Summarize", newThread: true });
+
+    ctx.toast("Deleted note", { label: "Undo", onClick: onRestore });
+    const toast = store.getState().toast;
+    expect(toast?.text).toBe("Deleted note");
+    expect(toast?.action?.label).toBe("Undo");
+    expect(toast?.undo).toBe(false);
+
+    expect(store.runToastAction(toast!.id)).toBe(true);
+    expect(store.runToastAction(toast!.id)).toBe(false);
+    expect(store.getState().toast).toBeNull();
+    await Promise.resolve();
+    expect(onRestore).toHaveBeenCalledTimes(1);
+
+    ctx.toast("Broken", { label: "Retry", onClick: () => Promise.reject(new Error("failed op")) });
+    const errToast = store.getState().toast!;
+    store.runToastAction(errToast.id);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getState().toast?.text).toContain("failed op");
   });
 
   it("never carries secret values in plain-text config and reports missing fields and removal blast radius", () => {

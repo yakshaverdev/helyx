@@ -1,22 +1,28 @@
-import type { Undoable } from "../lib/undo";
+import type { ToastAction } from "./regions";
 import { keys } from "./ui";
 
 export interface Toast {
   id: number;
   message: string;
-  undo?: Undoable;
+  action?: ToastAction;
 }
 
-/** The newest toast. An action that can go back offers Undo for 5 seconds. */
-export function Toasts({ toasts, onUndo }: { toasts: Toast[]; onUndo: (toast: Toast) => void }) {
+/** The newest toast, with an optional action button. */
+export function Toasts({ toasts, onAction }: { toasts: Toast[]; onAction: (toast: Toast) => void }) {
   const toast = toasts[toasts.length - 1];
   if (!toast) return null;
   return (
     <div className="toast" role="status" key={toast.id}>
       <span>{toast.message}</span>
-      {toast.undo ? (
-        <button type="button" onClick={() => onUndo(toast)}>
-          Undo <span className="k">{keys("⌘Z")}</span>
+      {toast.action ? (
+        <button type="button" onClick={() => onAction(toast)}>
+          {toast.action.label}
+          {toast.action.shortcut ? (
+            <>
+              {" "}
+              <span className="k">{keys(toast.action.shortcut)}</span>
+            </>
+          ) : null}
         </button>
       ) : (
         <span className="pad" />

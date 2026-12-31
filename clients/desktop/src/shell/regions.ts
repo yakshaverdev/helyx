@@ -16,7 +16,6 @@ import type { PluginDescriptor } from "../../../shared/pluginConfig";
 import type { Bridge } from "../lib/bridge";
 import type { Cite } from "../lib/cites";
 import type { TurnView } from "../lib/turns";
-import type { Undoable } from "../lib/undo";
 import type { DesktopState, MenuId, SessionView, StartRequest, Thread, UiBlock } from "../lib/types";
 import type { IconName } from "./icons";
 
@@ -25,6 +24,22 @@ export type Region = (typeof REGIONS)[number];
 
 /** Layout workspace of the shell: `"canvas"` (blank/screens-first default) or `"threads"` (opt-in thread inbox). */
 export type WorkspaceMode = "canvas" | "threads";
+
+/** Action button offered alongside a toast message. */
+export interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+  /** Optional shortcut hint rendered after the label (e.g. `"⌘Z"`). */
+  shortcut?: string;
+}
+
+/** Options for opening the shell's agent chat panel. */
+export interface OpenChatOptions {
+  /** Pre-fill the chat composer with this prompt. */
+  prompt?: string;
+  /** Start a fresh thread instead of reopening the active one. */
+  newThread?: boolean;
+}
 
 /** A top-level full-window screen contributed by a product. */
 export interface ScreenContribution {
@@ -51,7 +66,12 @@ export interface ShellApi {
   cite: (cite: Cite) => void;
   /** The refs of the cites that the composer holds now. */
   cited: ReadonlySet<string>;
-  toast: (message: string, undo?: Undoable) => void;
+  /** Shows a transient status toast with an optional action button. */
+  toast: (message: string, action?: ToastAction) => void;
+  /** Navigates to a contributed screen by `id` in canvas mode. */
+  openScreen: (id: string) => void;
+  /** Opens the agent chat panel (or focuses chat in threads mode), optionally seeding a prompt. */
+  openChat: (opts?: OpenChatOptions) => void;
   /** Opens the detail of an Inspector contribution in the pane. */
   openInspector: (id: string, arg?: unknown) => void;
   /**
@@ -301,6 +321,8 @@ export interface Product {
   name: string;
   /** `"canvas"` (default) renders screens directly with progressive chrome; `"threads"` opts into the thread inbox workspace. */
   workspace?: WorkspaceMode;
+  /** Toggleable agent chat panel in canvas mode (default `true`; set `false` to opt out). Safe mode always keeps chat available. */
+  chat?: boolean;
   /** First-class full-window screens of the product. 0–1 screens show no sidebar; 2+ show progressive navigation. */
   screens?: ScreenContribution[];
   /** Declarative plugins bundled or declared by the product, rendered in Settings → Plugins. */
@@ -333,6 +355,7 @@ export interface CommandGroup {
 export interface Registry {
   screens: ScreenContribution[];
   workspace: WorkspaceMode;
+  chat: boolean;
   plugins: PluginDescriptor[];
   stageView: StageViewContribution[];
   threadFacets: ThreadFacet[];
@@ -350,6 +373,7 @@ export function createRegistry(products: Product[]): Registry {
   return {
     screens: products.flatMap((p) => p.screens ?? []),
     workspace: products.some((p) => p.workspace === "threads") ? "threads" : "canvas",
+    chat: products.every((p) => p.chat !== false),
     plugins: products.flatMap((p) => p.plugins ?? []),
     stageView: products.flatMap((p) => p.stageView ?? []),
     threadFacets: products.flatMap((p) => p.threadFacets ?? []),

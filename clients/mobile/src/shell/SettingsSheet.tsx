@@ -15,7 +15,7 @@ import { useAppState, useStore, type Appearance } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
-import { pluginsOf, useProducts, workspaceOf, type ShellContext } from "./contributions";
+import { createShellContext, pluginsOf, useProducts, workspaceOf } from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { MobilePluginSettings } from "./PluginSettings";
 import { ProviderIcon } from "./ProviderIcon";
@@ -70,7 +70,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const ota = useOta();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
-  const ctx: ShellContext = { store, state, thread: null };
+  const ctx = createShellContext(store, state, null);
   const server = state.server;
   const providers = providerStates(state.snapshot.providers);
   const version = ota?.controller.currentVersion ?? Constants.expoConfig?.version ?? pkg.version;
