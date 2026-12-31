@@ -1094,9 +1094,20 @@ defmodule HelyxCLI.Scaffold do
         "skipLibCheck" => true,
         "types" => [],
         "paths" => %{
-          "react" => ["./node_modules/@types/react/index.d.ts" | type_paths.("react.d.ts")],
+          "react" => [
+            "./node_modules/@types/react/index.d.ts",
+            "../../node_modules/@types/react/index.d.ts"
+            | type_paths.("react.d.ts")
+          ],
           "react/jsx-runtime" => [
-            "./node_modules/@types/react/jsx-runtime.d.ts" | type_paths.("react-jsx-runtime.d.ts")
+            "./node_modules/@types/react/jsx-runtime.d.ts",
+            "../../node_modules/@types/react/jsx-runtime.d.ts"
+            | type_paths.("react-jsx-runtime.d.ts")
+          ],
+          "react-dom" => [
+            "./node_modules/@types/react-dom/index.d.ts",
+            "../../node_modules/@types/react-dom/index.d.ts"
+            | type_paths.("react-dom.d.ts")
           ],
           "@helyx/desktop-shell/shell/regions" => type_paths.("regions.d.ts"),
           "@helyx/desktop-shell/shell/icons" => type_paths.("icons.d.ts"),

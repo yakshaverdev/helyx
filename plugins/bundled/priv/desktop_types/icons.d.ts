@@ -1,6 +1,6 @@
 // Public Desktop shell ABI for `@helyx/desktop-shell/shell/icons`.
 
-import type { ReactElement } from "react";
+import type { JSX } from "react";
 
 export type IconName =
   | "search"
@@ -56,4 +56,4 @@ export type IconName =
   | "keyboard"
   | "gear";
 
-export declare function Icon(props: { name: IconName; small?: boolean; className?: string }): ReactElement;
+export declare function Icon(props: { name: IconName; small?: boolean; className?: string }): JSX.Element;

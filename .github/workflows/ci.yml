@@ -86,6 +86,17 @@ jobs:
           restore-keys: |
             mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ matrix.name }}-
 
+      - if: matrix.name == 'helyx_cli'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: clients/desktop/package-lock.json
+
+      - if: matrix.name == 'helyx_cli'
+        working-directory: clients/desktop
+        run: npm ci
+
       - run: mix deps.get --check-locked
       - run: mix format --check-formatted
       - run: mix compile --warnings-as-errors

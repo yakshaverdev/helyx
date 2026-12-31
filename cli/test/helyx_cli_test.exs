@@ -185,9 +185,16 @@ defmodule HelyxCLITest do
                ])
              )
 
-      # Verify real esbuild compiles and real tsc type-checks the starter screen when available.
+      assert is_list(get_in(desktop_tsconfig, ["compilerOptions", "paths", "react-dom"]))
+
+      # Verify real tsc type-checks the starter screen (required on CI) and esbuild bundles if present.
       real_esbuild = Path.expand("../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
       real_tsc = Path.expand("../../clients/desktop/node_modules/.bin/tsc", __DIR__)
+
+      if System.get_env("CI") == "true" do
+        assert File.regular?(real_tsc),
+               "CI must install clients/desktop/node_modules for tsc check"
+      end
 
       if File.regular?(real_tsc) do
         # Simulate `mix deps.get` GitHub checkout layout (`deps/helyx_plugins/plugins/bundled/priv/desktop_types`).

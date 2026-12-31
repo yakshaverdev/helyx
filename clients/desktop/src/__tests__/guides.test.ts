@@ -71,13 +71,11 @@ describe("ui_screens.md Desktop examples and shipped desktop_types", () => {
     }
   });
 
-  it("keeps shipped priv/desktop_types in exact sync with the real Desktop shell ABI", () => {
+  it("keeps shipped priv/desktop_types in strict exact sync with the real Desktop shell ABI", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "helyx-abi-drift-"));
     try {
       const checkFile = path.join(tmpDir, "abi-check.ts");
-      fs.writeFileSync(
-        checkFile,
-        `
+      const baseChecks = `
 import type * as RealRegions from "${path.join(DESKTOP_ROOT, "src/shell/regions")}";
 import type * as ShippedRegions from "${path.join(SHIPPED_TYPES_DIR, "regions")}";
 import type * as RealIcons from "${path.join(DESKTOP_ROOT, "src/shell/icons")}";
@@ -87,51 +85,65 @@ import type * as ShippedUi from "${path.join(SHIPPED_TYPES_DIR, "ui")}";
 import type * as RealInvoke from "${path.join(DESKTOP_ROOT, "src/lib/invoke")}";
 import type * as ShippedInvoke from "${path.join(SHIPPED_TYPES_DIR, "invoke")}";
 
-type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+declare function assertEq<T extends true>(): void;
 
-type _IconName = Exact<ShippedIcons.IconName, RealIcons.IconName>;
-type _IconFn = Exact<typeof ShippedIcons.Icon, typeof RealIcons.Icon>;
+assertEq<Eq<ShippedIcons.IconName, RealIcons.IconName>>();
+assertEq<Eq<typeof ShippedIcons.Icon, typeof RealIcons.Icon>>();
 
-type _InvokeErrorCtor = Exact<typeof ShippedInvoke.InvokeError, typeof RealInvoke.InvokeError>;
-type _InvokeErrorFn = Exact<typeof ShippedInvoke.invokeError, typeof RealInvoke.invokeError>;
+assertEq<Eq<typeof ShippedInvoke.InvokeError, typeof RealInvoke.InvokeError>>();
+assertEq<Eq<typeof ShippedInvoke.invokeError, typeof RealInvoke.invokeError>>();
 
-type _WorkspaceMode = Exact<ShippedRegions.WorkspaceMode, RealRegions.WorkspaceMode>;
-type _Region = Exact<ShippedRegions.Region, RealRegions.Region>;
-type _ToastAction = Exact<ShippedRegions.ToastAction, RealRegions.ToastAction>;
-type _OpenChatOptions = Exact<ShippedRegions.OpenChatOptions, RealRegions.OpenChatOptions>;
-type _ShellApi = Exact<ShippedRegions.ShellApi, RealRegions.ShellApi>;
-type _ScreenContribution = Exact<ShippedRegions.ScreenContribution, RealRegions.ScreenContribution>;
-type _Product = Exact<ShippedRegions.Product, RealRegions.Product>;
-type _Safely = Exact<typeof ShippedRegions.safely, typeof RealRegions.safely>;
+assertEq<Eq<ShippedRegions.WorkspaceMode, RealRegions.WorkspaceMode>>();
+assertEq<Eq<ShippedRegions.Region, RealRegions.Region>>();
+assertEq<Eq<typeof ShippedRegions.REGIONS, typeof RealRegions.REGIONS>>();
+assertEq<Eq<ShippedRegions.ToastAction, RealRegions.ToastAction>>();
+assertEq<Eq<ShippedRegions.OpenChatOptions, RealRegions.OpenChatOptions>>();
+assertEq<Eq<ShippedRegions.ShellApi, RealRegions.ShellApi>>();
+assertEq<Eq<ShippedRegions.ScreenContribution, RealRegions.ScreenContribution>>();
+assertEq<Eq<ShippedRegions.Product, RealRegions.Product>>();
+assertEq<Eq<ShippedRegions.Registry, RealRegions.Registry>>();
+assertEq<Eq<ShippedRegions.SettingsGroup, RealRegions.SettingsGroup>>();
+assertEq<Eq<ShippedRegions.CommandGroup, RealRegions.CommandGroup>>();
+assertEq<Eq<ShippedRegions.FacetFact, RealRegions.FacetFact>>();
+assertEq<Eq<ShippedRegions.Bridge, RealRegions.ShellApi["bridge"]>>();
+assertEq<Eq<ShippedRegions.DesktopState, RealRegions.ShellApi["state"]>>();
+assertEq<Eq<typeof ShippedRegions.INSPECTOR_ROWS, typeof RealRegions.INSPECTOR_ROWS>>();
+assertEq<Eq<typeof ShippedRegions.createRegistry, typeof RealRegions.createRegistry>>();
+assertEq<Eq<typeof ShippedRegions.isEmpty, typeof RealRegions.isEmpty>>();
+assertEq<Eq<typeof ShippedRegions.safely, typeof RealRegions.safely>>();
+assertEq<Eq<typeof ShippedRegions.threadFacts, typeof RealRegions.threadFacts>>();
+assertEq<Eq<typeof ShippedRegions.rowFacets, typeof RealRegions.rowFacets>>();
+assertEq<Eq<typeof ShippedRegions.initialStripValues, typeof RealRegions.initialStripValues>>();
+assertEq<Eq<typeof ShippedRegions.applyStrip, typeof RealRegions.applyStrip>>();
+assertEq<Eq<typeof ShippedRegions.stripModes, typeof RealRegions.stripModes>>();
+assertEq<Eq<typeof ShippedRegions.modesAt, typeof RealRegions.modesAt>>();
+assertEq<Eq<typeof ShippedRegions.currentOption, typeof RealRegions.currentOption>>();
+assertEq<Eq<typeof ShippedRegions.optionsOf, typeof RealRegions.optionsOf>>();
+assertEq<Eq<typeof ShippedRegions.turnFacts, typeof RealRegions.turnFacts>>();
+assertEq<Eq<typeof ShippedRegions.inspectorBlocks, typeof RealRegions.inspectorBlocks>>();
+assertEq<Eq<typeof ShippedRegions.pathOpener, typeof RealRegions.pathOpener>>();
+assertEq<Eq<typeof ShippedRegions.visibleCommands, typeof RealRegions.visibleCommands>>();
+assertEq<Eq<typeof ShippedRegions.prefDefaults, typeof RealRegions.prefDefaults>>();
+assertEq<Eq<typeof ShippedRegions.searchSettings, typeof RealRegions.searchSettings>>();
 
-type _UiKeys = Exact<typeof ShippedUi.keys, typeof RealUi.keys>;
-type _UiDot = Exact<typeof ShippedUi.Dot, typeof RealUi.Dot>;
-type _UiRing = Exact<typeof ShippedUi.Ring, typeof RealUi.Ring>;
-type _UiCopyText = Exact<typeof ShippedUi.copyText, typeof RealUi.copyText>;
-type _UiMenuItem = Exact<ShippedUi.MenuItem, RealUi.MenuItem>;
-
-export type _AllChecks = [
-  _IconName,
-  _IconFn,
-  _InvokeErrorCtor,
-  _InvokeErrorFn,
-  _WorkspaceMode,
-  _Region,
-  _ToastAction,
-  _OpenChatOptions,
-  _ShellApi,
-  _ScreenContribution,
-  _Product,
-  _Safely,
-  _UiKeys,
-  _UiDot,
-  _UiRing,
-  _UiCopyText,
-  _UiMenuItem,
-];
-`,
-        "utf8",
-      );
+assertEq<Eq<typeof ShippedUi.isMac, typeof RealUi.isMac>>();
+assertEq<Eq<typeof ShippedUi.keys, typeof RealUi.keys>>();
+assertEq<Eq<typeof ShippedUi.Dot, typeof RealUi.Dot>>();
+assertEq<Eq<typeof ShippedUi.Ring, typeof RealUi.Ring>>();
+assertEq<Eq<typeof ShippedUi.IconButton, typeof RealUi.IconButton>>();
+assertEq<Eq<typeof ShippedUi.useDismiss, typeof RealUi.useDismiss>>();
+assertEq<Eq<ShippedUi.MenuItem, RealUi.MenuItem>>();
+assertEq<Eq<typeof ShippedUi.MenuItems, typeof RealUi.MenuItems>>();
+assertEq<Eq<typeof ShippedUi.Menu, typeof RealUi.Menu>>();
+assertEq<Eq<InstanceType<typeof ShippedUi.Guard>["props"], InstanceType<typeof RealUi.Guard>["props"]>>();
+assertEq<Eq<InstanceType<typeof ShippedUi.Guard>["state"], InstanceType<typeof RealUi.Guard>["state"]>>();
+assertEq<Eq<typeof ShippedUi.Guard.getDerivedStateFromError, typeof RealUi.Guard.getDerivedStateFromError>>();
+assertEq<Eq<InstanceType<typeof ShippedUi.Guard>["componentDidCatch"], InstanceType<typeof RealUi.Guard>["componentDidCatch"]>>();
+assertEq<Eq<InstanceType<typeof ShippedUi.Guard>["render"], InstanceType<typeof RealUi.Guard>["render"]>>();
+assertEq<Eq<typeof ShippedUi.copyText, typeof RealUi.copyText>>();
+`;
+      fs.writeFileSync(checkFile, baseChecks, "utf8");
 
       const desktopConfig = JSON.parse(fs.readFileSync(path.join(DESKTOP_ROOT, "tsconfig.json"), "utf8"));
       const tmpConfig = {
@@ -152,6 +164,17 @@ export type _AllChecks = [
       const { result, output } = runTsc(tmpConfigPath, DESKTOP_ROOT);
       expect(result.error, output || result.error?.message).toBeUndefined();
       expect(result.status, output || "shipped desktop_types drifted from real Desktop shell ABI").toBe(0);
+
+      // Meta-check: prove `assertEq<Eq<...>>()` actually fails compilation on a mismatch (including optional fields).
+      fs.writeFileSync(
+        checkFile,
+        baseChecks +
+          `\nassertEq<Eq<{ a: string; b?: number }, { a: string }>>();\nassertEq<Eq<"canvas", "threads">>();\n`,
+        "utf8",
+      );
+      const neg = runTsc(tmpConfigPath, DESKTOP_ROOT);
+      expect(neg.result.status).not.toBe(0);
+      expect(neg.output).toContain("TS2344");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -174,6 +197,7 @@ export type _AllChecks = [
           paths: {
             react: [path.join(SHIPPED_TYPES_DIR, "react.d.ts")],
             "react/jsx-runtime": [path.join(SHIPPED_TYPES_DIR, "react-jsx-runtime.d.ts")],
+            "react-dom": [path.join(SHIPPED_TYPES_DIR, "react-dom.d.ts")],
             "@helyx/desktop-shell/shell/regions": [path.join(SHIPPED_TYPES_DIR, "regions.d.ts")],
             "@helyx/desktop-shell/shell/icons": [path.join(SHIPPED_TYPES_DIR, "icons.d.ts")],
             "@helyx/desktop-shell/shell/ui": [path.join(SHIPPED_TYPES_DIR, "ui.d.ts")],
@@ -185,42 +209,57 @@ export type _AllChecks = [
       const tsconfigPath = path.join(tmpDir, "tsconfig.json");
       fs.writeFileSync(tsconfigPath, JSON.stringify(tsconfig, null, 2), "utf8");
 
-      // Valid standalone screen using hooks, JSX, Icon, InvokeError, toast action, openScreen, and openChat.
+      // Valid standalone screen using hooks, nullable DOM ref, FC, IconButton, Guard, react-dom createPortal, CSS/PNG assets, InvokeError, and shell ABI.
+      fs.writeFileSync(path.join(tmpDir, "screen.css"), ".screen-pad { padding: 16px; }\n", "utf8");
       const indexPath = path.join(tmpDir, "index.tsx");
       fs.writeFileSync(
         indexPath,
         `
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, type FC } from "react";
+import { createPortal } from "react-dom";
 import { Icon } from "@helyx/desktop-shell/shell/icons";
-import { Dot, copyText } from "@helyx/desktop-shell/shell/ui";
+import { Dot, Guard, IconButton, copyText } from "@helyx/desktop-shell/shell/ui";
 import { InvokeError } from "@helyx/desktop-shell/lib/invoke";
-import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
+import { createRegistry, currentOption, type Product, type ScreenContribution, type ShellApi } from "@helyx/desktop-shell/shell/regions";
+import "./screen.css";
+import logoUrl from "./logo.png";
+
+const HeaderBadge: FC<{ label: string }> = ({ label }) => <span>{label}</span>;
 
 function NotesScreen({ api }: { api: ShellApi }) {
   const [text, setText] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
+    inputRef.current?.focus();
     void api.bridge.invoke<{ notes: string[] }>("notes.list").catch((err) => {
       if (err instanceof InvokeError) api.toast(err.code ?? err.message);
     });
   }, [api]);
 
+  const portal = typeof document !== "undefined" ? createPortal(<Dot />, document.body) : null;
+
   return (
-    <section className="screen-pad">
-      <h1><Icon name="check" small /> Notes</h1>
-      <Dot />
-      <input value={text} onChange={(e) => setText(e.target.value)} />
-      <button
-        type="button"
-        onClick={() => {
-          void copyText(text);
-          api.toast("Saved", { label: "Undo", onClick: () => setText("") });
-          api.openChat({ prompt: "Summarize notes", newThread: true });
-          api.openScreen("notes");
-        }}
-      >
-        Save
-      </button>
-    </section>
+    <Guard name="Notes">
+      <section className="screen-pad">
+        <h1>
+          <Icon name="check" small /> <HeaderBadge label="Notes" />
+        </h1>
+        <img src={logoUrl} alt="Logo" />
+        <input ref={inputRef} inputMode="text" value={text} onChange={(e) => setText(e.target.value)} />
+        <IconButton
+          icon="check"
+          label="Save"
+          onClick={() => {
+            void copyText(text);
+            api.toast("Saved", { label: "Undo", onClick: () => setText("") });
+            api.openChat({ prompt: "Summarize notes", newThread: true });
+            api.openScreen("notes");
+          }}
+        />
+        {portal}
+      </section>
+    </Guard>
   );
 }
 
@@ -233,6 +272,9 @@ export const product: Product = {
   chat: true,
   screens: [notesScreen],
 };
+
+export const _reg = createRegistry([product]);
+export const _opt = currentOption;
 `,
         "utf8",
       );

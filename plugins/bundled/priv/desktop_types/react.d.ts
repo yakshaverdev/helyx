@@ -1,5 +1,6 @@
 // Minimal React 19 + DOM JSX declarations shipped for zero-Node Helyx products.
-// If a product installs `@types/react`, tsconfig resolves that package first.
+// If a product installs `@types/react` (in the project root or `clients/desktop/`),
+// `tsconfig.json` resolves that package first.
 
 export type Key = string | number | bigint;
 export type ReactNode =
@@ -18,10 +19,15 @@ export interface ReactElement<P = any, T extends string | JSXElementConstructor<
   key: string | null;
 }
 
+export interface ReactPortal extends ReactElement {
+  children: ReactNode;
+}
+
 export type JSXElementConstructor<P> =
   | ((props: P) => ReactNode)
   | (new (props: P) => Component<P, any>);
 
+export type PropsWithChildren<P = unknown> = P & { children?: ReactNode };
 export type FC<P = {}> = (props: P) => ReactNode;
 export type FunctionComponent<P = {}> = FC<P>;
 export type ComponentType<P = {}> = ComponentClass<P> | FunctionComponent<P>;
@@ -45,12 +51,19 @@ export interface RefObject<T> {
 export type RefCallback<T> = (instance: T | null) => void | (() => void);
 export type Ref<T> = RefCallback<T> | RefObject<T | null> | null;
 
+export interface RefAttributes<T> {
+  key?: Key | null;
+  ref?: Ref<T>;
+}
+
 export interface ForwardRefExoticComponent<P> {
   (props: P): ReactNode;
 }
 
 export interface Context<T> {
+  (props: { value: T; children?: ReactNode }): ReactNode;
   Provider: ComponentType<{ value: T; children?: ReactNode }>;
+  Consumer: ComponentType<{ children: (value: T) => ReactNode }>;
   displayName?: string;
 }
 
@@ -58,6 +71,8 @@ export type Dispatch<A> = (value: A) => void;
 export type SetStateAction<S> = S | ((prevState: S) => S);
 export type DependencyList = readonly unknown[];
 export type EffectCallback = () => void | (() => void);
+export type TransitionStartFunction = (callback: () => void | Promise<void>) => void;
+export type Usable<T> = PromiseLike<T> | Context<T>;
 
 export interface CSSProperties {
   [key: string]: string | number | undefined;
@@ -107,6 +122,12 @@ export interface DragEvent<T = Element> extends MouseEvent<T> {
 export interface PointerEvent<T = Element> extends MouseEvent<T> {
   pointerId: number;
 }
+export interface WheelEvent<T = Element> extends MouseEvent<T> {
+  deltaMode: number;
+  deltaX: number;
+  deltaY: number;
+  deltaZ: number;
+}
 
 export interface DOMAttributes<T> {
   children?: ReactNode;
@@ -118,6 +139,8 @@ export interface DOMAttributes<T> {
   onCopy?: (e: ClipboardEvent<T>) => void;
   onDoubleClick?: (e: MouseEvent<T>) => void;
   onDragEnd?: (e: DragEvent<T>) => void;
+  onDragEnter?: (e: DragEvent<T>) => void;
+  onDragLeave?: (e: DragEvent<T>) => void;
   onDragOver?: (e: DragEvent<T>) => void;
   onDragStart?: (e: DragEvent<T>) => void;
   onDrop?: (e: DragEvent<T>) => void;
@@ -128,11 +151,15 @@ export interface DOMAttributes<T> {
   onMouseDown?: (e: MouseEvent<T>) => void;
   onMouseEnter?: (e: MouseEvent<T>) => void;
   onMouseLeave?: (e: MouseEvent<T>) => void;
+  onMouseMove?: (e: MouseEvent<T>) => void;
   onMouseUp?: (e: MouseEvent<T>) => void;
   onPaste?: (e: ClipboardEvent<T>) => void;
   onPointerDown?: (e: PointerEvent<T>) => void;
+  onPointerMove?: (e: PointerEvent<T>) => void;
+  onPointerUp?: (e: PointerEvent<T>) => void;
   onScroll?: (e: SyntheticEvent<T>) => void;
   onSubmit?: (e: FormEvent<T>) => void;
+  onWheel?: (e: WheelEvent<T>) => void;
 }
 
 export interface HTMLAttributes<T> extends DOMAttributes<T> {
@@ -147,6 +174,7 @@ export interface HTMLAttributes<T> extends DOMAttributes<T> {
   hidden?: boolean;
   draggable?: boolean;
   contentEditable?: boolean | "inherit" | "plaintext-only";
+  inputMode?: "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search";
   spellCheck?: boolean;
   dir?: string;
   lang?: string;
@@ -257,8 +285,45 @@ export interface ImgHTMLAttributes<T> extends HTMLAttributes<T> {
   width?: number | string;
 }
 
+export interface MediaHTMLAttributes<T> extends HTMLAttributes<T> {
+  autoPlay?: boolean;
+  controls?: boolean;
+  loop?: boolean;
+  muted?: boolean;
+  preload?: string;
+  src?: string;
+}
+
+export interface VideoHTMLAttributes<T> extends MediaHTMLAttributes<T> {
+  height?: number | string;
+  playsInline?: boolean;
+  poster?: string;
+  width?: number | string;
+}
+
+export interface IframeHTMLAttributes<T> extends HTMLAttributes<T> {
+  allow?: string;
+  height?: number | string;
+  name?: string;
+  sandbox?: string;
+  src?: string;
+  srcDoc?: string;
+  width?: number | string;
+}
+
+export interface DialogHTMLAttributes<T> extends HTMLAttributes<T> {
+  open?: boolean;
+}
+
+export interface ProgressHTMLAttributes<T> extends HTMLAttributes<T> {
+  max?: number | string;
+  value?: string | readonly string[] | number;
+}
+
 export interface SVGAttributes<T> extends DOMAttributes<T> {
   key?: Key | null;
+  ref?: Ref<T>;
+  id?: string;
   className?: string;
   style?: CSSProperties;
   width?: number | string;
@@ -269,38 +334,67 @@ export interface SVGAttributes<T> extends DOMAttributes<T> {
   strokeWidth?: number | string;
   strokeLinecap?: "inherit" | "butt" | "round" | "square";
   strokeLinejoin?: "inherit" | "miter" | "round" | "bevel";
+  opacity?: number | string;
+  offset?: number | string;
+  stopColor?: string;
+  stopOpacity?: number | string;
   d?: string;
   cx?: number | string;
   cy?: number | string;
   r?: number | string;
   x?: number | string;
   y?: number | string;
+  x1?: number | string;
+  y1?: number | string;
+  x2?: number | string;
+  y2?: number | string;
   rx?: number | string;
   ry?: number | string;
+  points?: string;
+  textAnchor?: string;
+  fontSize?: number | string;
   "aria-hidden"?: boolean | "true" | "false";
 }
 
 export declare const Fragment: ComponentType<{ children?: ReactNode; key?: Key | null }>;
+export declare const Suspense: ComponentType<{ fallback?: ReactNode; children?: ReactNode }>;
 
+export declare function createElement<P extends object>(
+  type: ComponentType<P> | string,
+  props?: P | null,
+  ...children: ReactNode[]
+): ReactElement<P>;
 export declare function useState<S>(initialState: S | (() => S)): [S, Dispatch<SetStateAction<S>>];
 export declare function useState<S = undefined>(): [S | undefined, Dispatch<SetStateAction<S | undefined>>];
 export declare function useEffect(effect: EffectCallback, deps?: DependencyList): void;
 export declare function useLayoutEffect(effect: EffectCallback, deps?: DependencyList): void;
 export declare function useRef<T>(initialValue: T): RefObject<T>;
+export declare function useRef<T>(initialValue: T | null): RefObject<T | null>;
 export declare function useRef<T = undefined>(initialValue?: undefined): RefObject<T | undefined>;
 export declare function useMemo<T>(factory: () => T, deps: DependencyList): T;
 export declare function useCallback<T extends (...args: any[]) => any>(callback: T, deps: DependencyList): T;
 export declare function useReducer<S, A>(reducer: (state: S, action: A) => S, initialState: S): [S, Dispatch<A>];
 export declare function useReducer<S, I, A>(reducer: (state: S, action: A) => S, initialArg: I, init: (arg: I) => S): [S, Dispatch<A>];
 export declare function useId(): string;
+export declare function useDeferredValue<T>(value: T, initialValue?: T): T;
+export declare function useTransition(): [boolean, TransitionStartFunction];
+export declare function useSyncExternalStore<Snapshot>(
+  subscribe: (onStoreChange: () => void) => () => void,
+  getSnapshot: () => Snapshot,
+  getServerSnapshot?: () => Snapshot,
+): Snapshot;
+export declare function useImperativeHandle<T, R extends T>(ref: Ref<T> | undefined, init: () => R, deps?: DependencyList): void;
+export declare function use<T>(usable: Usable<T>): T;
 export declare function createContext<T>(defaultValue: T): Context<T>;
 export declare function useContext<T>(context: Context<T>): T;
 export declare function memo<P extends object>(component: ComponentType<P>): ComponentType<P>;
+export declare function lazy<T extends ComponentType<any>>(factory: () => Promise<{ default: T }>): T;
 export declare function forwardRef<T, P = {}>(
   render: (props: P, ref: Ref<T>) => ReactNode,
 ): ForwardRefExoticComponent<P & { ref?: Ref<T> }>;
 
 export declare namespace JSX {
+  type ElementType<P = any> = keyof IntrinsicElements | JSXElementConstructor<P>;
   type Element = ReactElement<any, any>;
   interface ElementChildrenAttribute {
     children: {};
@@ -312,6 +406,7 @@ export declare namespace JSX {
     a: AnchorHTMLAttributes<HTMLAnchorElement>;
     article: HTMLAttributes<HTMLElement>;
     aside: HTMLAttributes<HTMLElement>;
+    audio: MediaHTMLAttributes<HTMLAudioElement>;
     b: HTMLAttributes<HTMLElement>;
     blockquote: HTMLAttributes<HTMLQuoteElement>;
     br: HTMLAttributes<HTMLBRElement>;
@@ -320,7 +415,9 @@ export declare namespace JSX {
     circle: SVGAttributes<SVGCircleElement>;
     code: HTMLAttributes<HTMLElement>;
     dd: HTMLAttributes<HTMLElement>;
+    defs: SVGAttributes<SVGDefsElement>;
     details: HTMLAttributes<HTMLDetailsElement> & { open?: boolean };
+    dialog: DialogHTMLAttributes<HTMLDialogElement>;
     div: HTMLAttributes<HTMLDivElement>;
     dl: HTMLAttributes<HTMLDListElement>;
     dt: HTMLAttributes<HTMLElement>;
@@ -340,6 +437,7 @@ export declare namespace JSX {
     header: HTMLAttributes<HTMLElement>;
     hr: HTMLAttributes<HTMLHRElement>;
     i: HTMLAttributes<HTMLElement>;
+    iframe: IframeHTMLAttributes<HTMLIFrameElement>;
     img: ImgHTMLAttributes<HTMLImageElement>;
     input: InputHTMLAttributes<HTMLInputElement>;
     kbd: HTMLAttributes<HTMLElement>;
@@ -347,6 +445,7 @@ export declare namespace JSX {
     legend: HTMLAttributes<HTMLLegendElement>;
     li: HTMLAttributes<HTMLLIElement>;
     line: SVGAttributes<SVGLineElement>;
+    linearGradient: SVGAttributes<SVGLinearGradientElement>;
     main: HTMLAttributes<HTMLElement>;
     mark: HTMLAttributes<HTMLElement>;
     nav: HTMLAttributes<HTMLElement>;
@@ -355,19 +454,24 @@ export declare namespace JSX {
     option: OptionHTMLAttributes<HTMLOptionElement>;
     p: HTMLAttributes<HTMLParagraphElement>;
     path: SVGAttributes<SVGPathElement>;
+    polygon: SVGAttributes<SVGPolygonElement>;
+    polyline: SVGAttributes<SVGPolylineElement>;
     pre: HTMLAttributes<HTMLPreElement>;
+    progress: ProgressHTMLAttributes<HTMLProgressElement>;
     rect: SVGAttributes<SVGRectElement>;
     s: HTMLAttributes<HTMLElement>;
     section: HTMLAttributes<HTMLElement>;
     select: SelectHTMLAttributes<HTMLSelectElement>;
     small: HTMLAttributes<HTMLElement>;
     span: HTMLAttributes<HTMLSpanElement>;
+    stop: SVGAttributes<SVGStopElement>;
     strong: HTMLAttributes<HTMLElement>;
     summary: HTMLAttributes<HTMLElement>;
     svg: SVGAttributes<SVGSVGElement>;
     table: HTMLAttributes<HTMLTableElement>;
     tbody: HTMLAttributes<HTMLTableSectionElement>;
     td: HTMLAttributes<HTMLTableCellElement> & { colSpan?: number; rowSpan?: number };
+    text: SVGAttributes<SVGTextElement>;
     textarea: TextareaHTMLAttributes<HTMLTextAreaElement>;
     tfoot: HTMLAttributes<HTMLTableSectionElement>;
     th: HTMLAttributes<HTMLTableCellElement> & { colSpan?: number; rowSpan?: number; scope?: string };
@@ -375,5 +479,6 @@ export declare namespace JSX {
     time: HTMLAttributes<HTMLTimeElement> & { dateTime?: string };
     tr: HTMLAttributes<HTMLTableRowElement>;
     ul: HTMLAttributes<HTMLUListElement>;
+    video: VideoHTMLAttributes<HTMLVideoElement>;
   }
 }

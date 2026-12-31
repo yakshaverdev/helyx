@@ -1,6 +1,8 @@
 // Public Desktop shell ABI for `@helyx/desktop-shell/shell/regions`.
 // Verified against `clients/desktop/src/shell/regions.ts` in CI.
 
+/// <reference path="./assets.d.ts" />
+
 import type { ComponentType, ReactNode } from "react";
 import type { IconName } from "./icons";
 
@@ -586,4 +588,69 @@ export interface Product {
   useSync?: (bridge: Bridge, state: DesktopState, notify: () => void) => void;
 }
 
+export interface SettingsGroup {
+  name: string;
+  pages: SettingsPage[];
+}
+
+export interface CommandGroup {
+  name: string;
+  commands: CommandContribution[];
+}
+
+export interface Registry {
+  screens: ScreenContribution[];
+  workspace: WorkspaceMode;
+  chat: boolean;
+  plugins: PluginDescriptor[];
+  stageView: StageViewContribution[];
+  threadFacets: ThreadFacet[];
+  contextStrip: StripContribution[];
+  inspector: InspectorContribution[];
+  settings: SettingsGroup[];
+  commands: CommandGroup[];
+  threadGroups: GroupSection | null;
+  heading: string | null;
+}
+
+export interface FacetFact {
+  key: string;
+  label: string;
+  icon?: IconName;
+  mono?: boolean;
+  value: string;
+}
+
+export declare const INSPECTOR_ROWS: 8;
+export declare function createRegistry(products: Product[]): Registry;
+export declare function isEmpty(registry: Registry, region: Region): boolean;
 export declare function safely<T>(run: () => T, fallback: T, onError?: (error: unknown) => void): T;
+export declare function threadFacts(registry: Registry, thread: Thread, state: DesktopState): FacetFact[];
+export declare function rowFacets(registry: Registry, thread: Thread, api: Pick<ShellApi, "state" | "pref">): FacetFact[];
+export declare function initialStripValues(
+  registry: Registry,
+  ctx: Omit<StripContext, "values">,
+  given?: Record<string, string>,
+): Record<string, string>;
+export declare function applyStrip(registry: Registry, ctx: StripContext, request: StartRequest): StartRequest;
+export declare function stripModes(registry: Registry): StripMode[];
+export declare function modesAt(
+  registry: Registry,
+  place: NonNullable<StripMode["show"]>,
+  modes: Record<string, string>,
+): StripMode[];
+export declare function currentOption(mode: StripMode, modes: Record<string, string>): ModeOption | undefined;
+export declare function optionsOf(item: StripPick, ctx: StripContext): StripOption[];
+export declare function turnFacts(
+  registry: Registry,
+  turn: TurnView,
+  api: ShellApi,
+): { id: string; text: string; arg?: unknown }[];
+export declare function inspectorBlocks(registry: Registry): ReadonlySet<string>;
+export declare function pathOpener(registry: Registry): InspectorContribution | null;
+export declare function visibleCommands(shell: CommandGroup, registry: Registry, api: ShellApi): CommandGroup[];
+export declare function prefDefaults(groups: { pages: { rows: { control: object }[] }[] }[]): Record<string, unknown>;
+export declare function searchSettings<
+  R extends { title: string; sentence: string },
+  P extends { name: string; rows: R[] },
+>(groups: { name: string; pages: P[] }[], query: string): { group: string; page: P; row: R }[];

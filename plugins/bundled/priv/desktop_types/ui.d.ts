@@ -1,12 +1,12 @@
 // Public Desktop shell ABI for `@helyx/desktop-shell/shell/ui`.
 
-import type { ButtonHTMLAttributes, Component, ForwardRefExoticComponent, ReactElement, ReactNode, Ref, RefObject } from "react";
+import type { ButtonHTMLAttributes, Component, ForwardRefExoticComponent, JSX, ReactNode, RefAttributes, RefObject } from "react";
 import type { IconName } from "./icons";
 
 export declare const isMac: boolean;
 export declare function keys(shortcut: string): string;
-export declare function Dot(): ReactElement;
-export declare function Ring(): ReactElement;
+export declare function Dot(): JSX.Element;
+export declare function Ring(): JSX.Element;
 
 export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   icon: IconName;
@@ -16,7 +16,7 @@ export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement>
   small?: boolean;
 }
 
-export declare const IconButton: ForwardRefExoticComponent<IconButtonProps & { ref?: Ref<HTMLButtonElement> }>;
+export declare const IconButton: ForwardRefExoticComponent<IconButtonProps & RefAttributes<HTMLButtonElement>>;
 
 export declare function useDismiss<T extends HTMLElement>(open: boolean, close: () => void): RefObject<T | null>;
 
@@ -39,21 +39,25 @@ export interface MenuProps {
   footer?: ReactNode;
 }
 
-export declare function MenuItems(props: Pick<MenuProps, "items" | "value" | "onPick">): ReactElement;
-export declare function Menu(props: MenuProps): ReactElement;
+export declare function MenuItems(props: Pick<MenuProps, "items" | "value" | "onPick">): JSX.Element;
+export declare function Menu(props: MenuProps): JSX.Element;
 
-export declare class Guard extends Component<
-  {
-    children: ReactNode;
-    name?: string;
-    fallback?: ReactNode;
-    silent?: boolean;
-    onError?: () => void;
-    onUndo?: () => void;
-    onSafeMode?: () => void;
-    onFix?: () => void;
-  },
-  { failed: boolean }
-> {}
+export interface GuardProps {
+  children: ReactNode;
+  name?: string;
+  fallback?: ReactNode;
+  silent?: boolean;
+  onError?: () => void;
+  onUndo?: () => void;
+  onSafeMode?: () => void;
+  onFix?: () => void;
+}
+
+export declare class Guard extends Component<GuardProps, { failed: boolean }> {
+  state: { failed: boolean };
+  static getDerivedStateFromError(): { failed: boolean };
+  componentDidCatch(error: unknown): void;
+  render(): ReactNode;
+}
 
 export declare function copyText(text: string): Promise<void>;
