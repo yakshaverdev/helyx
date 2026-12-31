@@ -63,8 +63,21 @@ defmodule Helyx.DB.Server do
   @spec same_db_path?(GenServer.server()) :: boolean()
   def same_db_path?(server) do
     case Process.get(:helyx_db_path) do
-      mine when is_binary(mine) -> path(server) == {:ok, mine}
+      mine when is_binary(mine) -> target_path(server) == {:ok, mine}
       _ -> false
+    end
+  end
+
+  defp target_path(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) and node(pid) == node() ->
+        case :erlang.process_info(pid, {:dictionary, :helyx_db_target_path}) do
+          {{:dictionary, :helyx_db_target_path}, path} when is_binary(path) -> {:ok, path}
+          _ -> path(pid)
+        end
+
+      _ ->
+        {:error, :not_found}
     end
   end
 
@@ -163,6 +176,9 @@ defmodule Helyx.DB.Server do
   @impl true
   def init({path, setup, owner, lock_path?}) do
     Process.flag(:trap_exit, true)
+    # Publish target path immediately so same-path callers reject before queueing during init/1,
+    # while `:helyx_db_path` is published only after open/migrations succeed (`path/1` readiness).
+    Process.put(:helyx_db_target_path, path)
     lock_key = if lock_path?, do: path_lock_key(path), else: nil
 
     with :ok <- check_owner_alive(owner),

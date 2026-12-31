@@ -756,12 +756,21 @@ defmodule Helyx.ProductDBTest do
       end)
 
     assert_receive {:live_in_init, live_init_pid}, 2_000
+
+    # Queue an independent transaction first while live server is still in init/1, then fire
+    # the nested same-path call from the fallback server; nested call must reject before queueing.
+    queued_other =
+      Task.async(fn ->
+        DB.transaction(startup_db, fn conn -> DB.run(conn, "INSERT INTO t (n) VALUES (101)") end)
+      end)
+
+    Process.sleep(20)
     send(startup_nested_pid, :startup_nested_go)
-    Process.sleep(30)
-    send(live_init_pid, :finish_init)
     assert {:calling_self, _} = Task.await(startup_nested_tx, 3_000)
+    send(live_init_pid, :finish_init)
     assert {:ok, startup_srv} = Task.await(live_starting, 3_000)
-    assert :ok = DB.transaction(startup_srv, fn _conn -> :ok end)
+    assert :ok = Task.await(queued_other, 3_000)
+    assert {:ok, [[99], [101]]} = DB.all(startup_srv, "SELECT n FROM t ORDER BY n", [])
     GenServer.stop(startup_srv, :normal, 5_000)
 
     # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
