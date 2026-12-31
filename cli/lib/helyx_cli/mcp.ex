@@ -16,7 +16,7 @@ defmodule HelyxCLI.MCP do
   @discover_allowed_keys ~w(query product data_dir)
   @run_allowed_keys ~w(action params)
   @target_allowed_keys ~w(product data_dir)
-  @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref)
+  @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref db)
 
   @doc "Runs the newline-delimited JSON-RPC 2.0 loop over raw UTF-8 stdin/stdout until EOF."
   @spec serve(keyword()) :: non_neg_integer()
@@ -166,6 +166,8 @@ defmodule HelyxCLI.MCP do
           "plugins" =>
             "optional string or array of plugin ids (valid: #{all_plugins}; default: #{default_plugins})",
           "intent" => "optional one-sentence app description",
+          "db" =>
+            "optional boolean (default true; set false to skip default SQLite DB and data_query/data_write)",
           "helyx_ref" => "optional git tag or commit SHA on yakshaverdev/helyx",
           "helyx_path" => "optional local Helyx checkout path (exclusive with helyx_ref)"
         }
@@ -444,7 +446,8 @@ defmodule HelyxCLI.MCP do
          {:ok, plugins} <- extract_optional_string_or_list(params, "plugins"),
          {:ok, intent} <- extract_optional_string(params, "intent"),
          {:ok, helyx_path} <- extract_optional_non_empty_string(params, "helyx_path"),
-         {:ok, helyx_ref} <- extract_optional_non_empty_string(params, "helyx_ref") do
+         {:ok, helyx_ref} <- extract_optional_non_empty_string(params, "helyx_ref"),
+         {:ok, db} <- extract_optional_boolean(params, "db", true) do
       detected = Catalog.detect_provider(opts)
       model = if detected, do: detected.model, else: "fake/echo"
 
@@ -456,6 +459,7 @@ defmodule HelyxCLI.MCP do
          intent: intent || "",
          helyx_path: helyx_path,
          helyx_ref: helyx_ref,
+         db: db,
          model: model
        ]}
     end
@@ -587,6 +591,14 @@ defmodule HelyxCLI.MCP do
 
       {:ok, _invalid} ->
         {:error, ~s|invalid "#{key}": expected string or array of strings|}
+    end
+  end
+
+  defp extract_optional_boolean(map, key, default) do
+    case Map.fetch(map, key) do
+      :error -> {:ok, default}
+      {:ok, val} when is_boolean(val) -> {:ok, val}
+      {:ok, _invalid} -> {:error, ~s|invalid "#{key}": expected boolean|}
     end
   end
 

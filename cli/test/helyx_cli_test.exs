@@ -145,13 +145,47 @@ defmodule HelyxCLITest do
       assert runtime_exs =~ "HELYX_SOURCE_DIR"
       refute runtime_exs =~ target
 
-      # Application configures path_boundary_hook and static product_tool metadata by default.
+      # Application configures path_boundary_hook, product_tool, and default product_db wiring.
       app_ex = File.read!(Path.join(target, "lib/crm/application.ex"))
       assert app_ex =~ "path_boundary_hook:"
+      assert app_ex =~ "product_db: [db: Crm.db_name(core_name), data_dir: data_dir]"
       assert app_ex =~ "app: :crm"
       assert app_ex =~ ~s|name: "Crm"|
       assert app_ex =~ "source_dir: source_dir"
-      assert File.read!(Path.join(target, "lib/crm.ex")) =~ "Helyx.Hook.PathBoundary"
+
+      crm_ex = File.read!(Path.join(target, "lib/crm.ex"))
+      assert crm_ex =~ "Helyx.Hook.PathBoundary"
+      assert crm_ex =~ "Helyx.Tool.DataQuery"
+      assert crm_ex =~ "Helyx.Tool.DataWrite"
+
+      assert crm_ex =~
+               "{Helyx.DB.Server, data_dir: data_dir, name: db_name(core), migrations: []}"
+
+      assert crm_ex =~ "def wire_extensions, do: []"
+
+      # --no-db omits Helyx.DB.Server, product_db config, and data tools; conflicts with product_db.
+      nodb_target = Path.join(dir, "crm_nodb")
+
+      assert {:ok, %{spec: nodb_spec}} =
+               Scaffold.generate("crm_nodb", dir: nodb_target, db: false)
+
+      refute nodb_spec.db
+      refute "product_db" in nodb_spec.plugins
+      nodb_mod = File.read!(Path.join(nodb_target, "lib/crm_nodb.ex"))
+      nodb_app = File.read!(Path.join(nodb_target, "lib/crm_nodb/application.ex"))
+      refute nodb_mod =~ "Helyx.DB.Server"
+      refute nodb_mod =~ "Helyx.Tool.DataQuery"
+      refute nodb_app =~ "product_db:"
+      assert nodb_mod =~ "def children(_ctx), do: []"
+
+      assert {:error, conflict_db} =
+               Scaffold.generate("crm_nodb_bad",
+                 dir: Path.join(dir, "crm_nodb_bad"),
+                 db: false,
+                 plugins: "read,product_db"
+               )
+
+      assert conflict_db =~ "--no-db"
 
       # Packaged manifest distinguishes generator version from framework requirements.
       manifest = target |> Path.join("priv/helyx_manifest.json") |> File.read!() |> JSON.decode!()

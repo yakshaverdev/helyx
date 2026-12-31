@@ -133,6 +133,12 @@ defmodule HelyxCLI.Catalog do
       default: true
     },
     %{
+      id: "product_db",
+      modules: ["Helyx.Tool.DataQuery", "Helyx.Tool.DataWrite"],
+      description: "Query and mutate product SQLite data with snapshots and live UI refresh",
+      default: true
+    },
+    %{
       id: "compaction",
       modules: ["Helyx.Compaction.Summary"],
       description: "Summarize long sessions automatically",

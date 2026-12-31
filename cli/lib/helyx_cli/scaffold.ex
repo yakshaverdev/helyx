@@ -28,6 +28,7 @@ defmodule HelyxCLI.Scaffold do
           dir: Path.t(),
           platforms: [String.t()],
           plugins: [String.t()],
+          db: boolean(),
           intent: String.t(),
           helyx_path: Path.t() | nil,
           helyx_ref: String.t() | nil,
@@ -56,7 +57,8 @@ defmodule HelyxCLI.Scaffold do
   def build_spec(name, opts \\ []) do
     with {:ok, app} <- validate_name(name),
          {:ok, platforms} <- resolve_platforms(Keyword.get(opts, :platforms)),
-         {:ok, plugins} <- resolve_plugins(Keyword.get(opts, :plugins)),
+         {:ok, db_opt} <- validate_db_opt(Keyword.get(opts, :db, true)),
+         {:ok, plugins, db} <- resolve_plugins_and_db(Keyword.get(opts, :plugins), db_opt),
          {:ok, helyx_path, helyx_ref} <-
            validate_helyx_source(Keyword.get(opts, :helyx_path), Keyword.get(opts, :helyx_ref)) do
       dir =
@@ -77,6 +79,7 @@ defmodule HelyxCLI.Scaffold do
          dir: dir,
          platforms: platforms,
          plugins: plugins,
+         db: db,
          intent: intent,
          helyx_path: helyx_path,
          helyx_ref: helyx_ref,
@@ -128,8 +131,35 @@ defmodule HelyxCLI.Scaffold do
   defp resolve_platforms(nil), do: {:ok, Catalog.supported_platforms()}
   defp resolve_platforms(value), do: Catalog.parse_platforms(value)
 
-  defp resolve_plugins(nil), do: {:ok, Catalog.default_plugins()}
-  defp resolve_plugins(value), do: Catalog.parse_plugins(value)
+  defp validate_db_opt(val) when is_boolean(val), do: {:ok, val}
+
+  defp validate_db_opt(other),
+    do: {:error, "invalid :db option #{inspect(other)}: expected boolean"}
+
+  defp resolve_plugins_and_db(nil, true) do
+    plugins = Catalog.default_plugins()
+    {:ok, plugins, "product_db" in plugins}
+  end
+
+  defp resolve_plugins_and_db(nil, false) do
+    {:ok, Enum.reject(Catalog.default_plugins(), &(&1 == "product_db")), false}
+  end
+
+  defp resolve_plugins_and_db(value, true) do
+    with {:ok, plugins} <- Catalog.parse_plugins(value) do
+      {:ok, plugins, "product_db" in plugins}
+    end
+  end
+
+  defp resolve_plugins_and_db(value, false) do
+    with {:ok, plugins} <- Catalog.parse_plugins(value) do
+      if "product_db" in plugins do
+        {:error, "cannot combine `--no-db` with the `product_db` plugin"}
+      else
+        {:ok, plugins, false}
+      end
+    end
+  end
 
   defp validate_helyx_source(path, ref) when not is_nil(path) and not is_nil(ref) do
     {:error, "pass either `--helyx-path` or `--helyx-ref`, not both"}
@@ -536,8 +566,8 @@ defmodule HelyxCLI.Scaffold do
       end
 
       @doc "Product-owned OTP children supervised under `Helyx.ProductSupervisor`."
-      @spec children(map()) :: [Supervisor.child_spec()]
-      def children(_ctx), do: []
+      @spec children(map()) :: [Supervisor.child_spec() | {module(), term()} | module()]
+    #{render_children_clause(spec)}#{render_db_name_helper(spec)}
 
       @doc "Product-owned WebSocket extensions managed live by `Helyx.ProductSupervisor`."
       @spec wire_extensions() :: [module() | {module(), term()}]
@@ -572,6 +602,40 @@ defmodule HelyxCLI.Scaffold do
     end
     """
   end
+
+  defp render_children_clause(%{db: true}) do
+    """
+      def children(%{data_dir: data_dir, core: core}) do
+        [
+          {Helyx.DB.Server, data_dir: data_dir, name: db_name(core), migrations: []}
+        ]
+      end
+    """
+    |> String.trim_trailing()
+  end
+
+  defp render_children_clause(_spec), do: "  def children(_ctx), do: []"
+
+  defp render_db_name_helper(%{db: true, module: mod}) do
+    """
+
+
+      @doc "Returns the `Helyx.DB.Server` process name scoped to `core`."
+      @spec db_name(Helyx.Core.name()) :: atom()
+      def db_name(core \\\\ #{mod}.Core)
+      def db_name(#{mod}.Core), do: #{mod}.DB
+      def db_name(core), do: Module.concat(core, DB)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp render_db_name_helper(_spec), do: ""
+
+  defp render_product_db_plugin_config(%{db: true, module: mod}) do
+    ",\n         product_db: [db: #{mod}.db_name(core_name), data_dir: data_dir]"
+  end
+
+  defp render_product_db_plugin_config(_spec), do: ""
 
   defp render_application(spec) do
     """
@@ -660,7 +724,7 @@ defmodule HelyxCLI.Scaffold do
                source_dir: source_dir
              ],
              coordinator_hubs: %{core_name => hub_name},
-             path_boundary_hook: path_boundary_cfg
+             path_boundary_hook: path_boundary_cfg#{render_product_db_plugin_config(spec)}
            },
            sessions_dir: data_dir,
            model: model},
