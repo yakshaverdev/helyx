@@ -123,8 +123,10 @@ defmodule HelyxCLI.Toolchain do
   @doc false
   @spec parse_elixir_version(String.t()) :: {:ok, String.t()} | :error
   def parse_elixir_version(output) when is_binary(output) do
-    case Regex.run(~r/(?:Mix|Elixir)\s+(\d+\.\d+\.\d+(?:-[^\s]+)?)/, output) do
-      [_, ver] -> {:ok, ver}
+    with [_, token] <- Regex.run(~r/(?:Mix|Elixir)\s+(\S+)/, output),
+         {:ok, %Version{}} <- Version.parse(token) do
+      {:ok, token}
+    else
       _ -> :error
     end
   end
@@ -135,12 +137,23 @@ defmodule HelyxCLI.Toolchain do
     mix_exs = Path.join(project_dir, "mix.exs")
 
     with {:ok, raw} <- File.read(mix_exs),
-         [_, req] <- Regex.run(~r/\belixir:\s*"([^"]+)"/, raw),
+         {:ok, ast} <- Code.string_to_quoted(raw),
+         req when is_binary(req) <- extract_elixir_req(ast),
          {:ok, _parsed} <- Version.parse_requirement(req) do
       req
     else
       _ -> nil
     end
+  end
+
+  defp extract_elixir_req(ast) do
+    {_ast, found} =
+      Macro.prewalk(ast, nil, fn
+        {:elixir, req} = node, nil when is_binary(req) -> {node, req}
+        node, acc -> {node, acc}
+      end)
+
+    found
   end
 
   defp run_cmd(exe, args, cmd_opts, opts) do

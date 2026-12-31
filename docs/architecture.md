@@ -30,6 +30,6 @@ Events (`Helyx.Event`) are plain data, not an interface.
 ## Terms
 
 - **Bare shell / bare server:** Core + bundled plugins + transport + recovery UI, without product-owned modules. Stays up in `:safe` mode.
-- **Product:** An Elixir OTP app depending on `helyx` and `helyx_plugins` that declares `plugins/0`, `children/0`, and optional client `screens`.
+- **Product:** An Elixir OTP app depending on `helyx` and `helyx_plugins` that declares `plugins/0`, `children/1` (or `children/0`), and optional client `screens`.
 - **Harness provider:** A CLI agent subprocess (`claude`, `codex`) managed per session; communicates custom Helyx tools back over local `/mcp`.
 - **UI block:** Structured JSON payload returned alongside a tool result (diffs, approvals, cards) bounded at 64 KiB.

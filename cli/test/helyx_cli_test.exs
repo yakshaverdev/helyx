@@ -2330,6 +2330,28 @@ defmodule HelyxCLITest do
 
       assert unparseable_err =~ "could not determine Elixir version"
 
+      assert :error = HelyxCLI.Toolchain.parse_elixir_version("Mix 1.20.5oops")
+      assert :error = HelyxCLI.Toolchain.parse_elixir_version("Mix 1.20.05")
+
+      commented_dir = Path.join(dir, "commented_mix_exs")
+      File.mkdir_p!(commented_dir)
+
+      File.write!(
+        Path.join(commented_dir, "mix.exs"),
+        """
+        defmodule Commented.MixProject do
+          def project do
+            [
+              # elixir: "~> 1.19.0",
+              elixir: ">= 1.20.5"
+            ]
+          end
+        end
+        """
+      )
+
+      assert ">= 1.20.5" == HelyxCLI.Toolchain.read_elixir_requirement(commented_dir)
+
       assert {:ok, %{mix: ^mise_mix, env: []}} =
                HelyxCLI.Toolchain.resolve_mix(proj_dir,
                  find_executable: fn

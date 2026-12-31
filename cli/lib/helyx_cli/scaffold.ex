@@ -1232,7 +1232,7 @@ defmodule HelyxCLI.Scaffold do
     ## Project layout
 
     - `priv/helyx_manifest.json` — product metadata and dependency requirements
-    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/0`, `wire_extensions/0`)
+    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/1`, `wire_extensions/0`)
     - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
 
     ## Versioned Helyx guides & live control (read before modifying this app)

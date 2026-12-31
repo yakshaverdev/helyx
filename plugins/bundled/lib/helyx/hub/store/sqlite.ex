@@ -22,6 +22,7 @@ defmodule Helyx.Hub.Store.SQLite do
          ) do
       :ok -> :ok
       {:error, {:version, n}} -> {:error, {:store_version, n}}
+      {:error, {:missing_tables, _}} -> {:error, {:store_version, @version}}
       {:error, reason} -> {:error, if(DB.busy_error?(reason), do: :busy, else: :failed)}
     end
   end
