@@ -468,15 +468,20 @@ defmodule Helyx.ProductDB do
   # snapshot -> mutation -> prune without blocking BEAM dirty I/O schedulers, and killing the
   # caller lets the server roll back, remove uncommitted snapshots, close, and release on `:DOWN`.
   defp with_ephemeral_server(path, deadline, fun) do
-    lock_key = {__MODULE__, Path.expand(path)}
-    acquire_ephemeral_server(path, lock_key, deadline, fun)
+    expanded = Path.expand(path)
+
+    if Process.get(:helyx_db_path) == expanded do
+      exit({:calling_self, {__MODULE__, :with_ephemeral_server, [expanded]}})
+    end
+
+    acquire_ephemeral_server(expanded, deadline, fun)
   end
 
-  defp acquire_ephemeral_server(path, lock_key, deadline, fun) do
+  defp acquire_ephemeral_server(path, deadline, fun) do
     if deadline_expired?(deadline) do
       {:error, :timeout}
     else
-      case DBServer.start(path: path, owner: self(), lock_key: lock_key) do
+      case DBServer.start(path: path, owner: self(), lock_path: true) do
         {:ok, pid} ->
           try do
             fun.(pid)
@@ -485,7 +490,7 @@ defmodule Helyx.ProductDB do
           end
 
         {:error, :locked} ->
-          wait_for_ephemeral_lock(path, lock_key, deadline, fun)
+          wait_for_ephemeral_lock(path, deadline, fun)
 
         {:error, reason} ->
           {:error, reason}
@@ -493,19 +498,19 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp wait_for_ephemeral_lock(path, lock_key, :infinity, fun) do
+  defp wait_for_ephemeral_lock(path, :infinity, fun) do
     Process.sleep(5)
-    acquire_ephemeral_server(path, lock_key, :infinity, fun)
+    acquire_ephemeral_server(path, :infinity, fun)
   end
 
-  defp wait_for_ephemeral_lock(path, lock_key, deadline, fun) do
+  defp wait_for_ephemeral_lock(path, deadline, fun) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
       {:error, :timeout}
     else
       Process.sleep(min(5, remaining))
-      acquire_ephemeral_server(path, lock_key, deadline, fun)
+      acquire_ephemeral_server(path, deadline, fun)
     end
   end
 

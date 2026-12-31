@@ -152,8 +152,9 @@ defmodule Helyx.DB.Server do
   end
 
   @impl true
-  def init({path, setup, owner, lock_key}) do
+  def init({path, setup, owner, lock_path?}) do
     Process.flag(:trap_exit, true)
+    lock_key = if lock_path?, do: path_lock_key(path), else: nil
 
     with :ok <- check_owner_alive(owner),
          :ok <- acquire_lock(lock_key) do
@@ -180,20 +181,35 @@ defmodule Helyx.DB.Server do
 
   @impl true
   def handle_call({:db_transaction, deadline, fun}, _from, %{conn: conn} = state) do
-    {:reply, DB.run_writer_transaction(conn, deadline, fun), state}
+    reply =
+      with_path_lock(state, deadline, fn ->
+        DB.run_writer_transaction(conn, deadline, fun)
+      end)
+
+    {:reply, reply, state}
   end
 
   def handle_call({:db_serialized, fun}, _from, %{conn: conn, path: path} = state) do
-    {:reply, run_serialized_fun(conn, path, fun), state}
+    reply =
+      with_path_lock(state, :infinity, fn ->
+        run_serialized_fun(conn, path, fun)
+      end)
+
+    {:reply, reply, state}
   end
 
   @impl true
   def handle_info(
-        {:db_serialized_bounded, ref, caller, state_ref, fun},
+        {:db_serialized_bounded, ref, caller, state_ref, deadline, fun},
         %{conn: conn, path: path} = state
       ) do
     if :atomics.compare_exchange(state_ref, 1, 0, 1) == :ok do
-      send(caller, {:db_serialized_result, ref, run_serialized_fun(conn, path, fun)})
+      reply =
+        with_path_lock(state, deadline, fn ->
+          run_serialized_fun(conn, path, fun)
+        end)
+
+      send(caller, {:db_serialized_result, ref, reply})
     end
 
     {:noreply, state}
@@ -254,7 +270,7 @@ defmodule Helyx.DB.Server do
       ref = make_ref()
       mon = Process.monitor(pid)
       state_ref = :atomics.new(1, [])
-      send(pid, {:db_serialized_bounded, ref, self(), state_ref, fun})
+      send(pid, {:db_serialized_bounded, ref, self(), state_ref, deadline, fun})
       await_bounded_result(ref, mon, pid, state_ref, wait_ms)
     end
   end
@@ -305,10 +321,12 @@ defmodule Helyx.DB.Server do
          {:ok, setup} <- resolve_setup(opts),
          {:ok, owner} <- resolve_owner(opts) do
       gen_opts = if opts[:name], do: [name: opts[:name]], else: []
-      lock_key = Keyword.get(opts, :lock_key)
-      {:ok, {path, setup, owner, lock_key}, gen_opts}
+      lock_path? = Keyword.get(opts, :lock_path, false) == true
+      {:ok, {path, setup, owner, lock_path?}, gen_opts}
     end
   end
+
+  defp path_lock_key(path), do: {__MODULE__, path}
 
   defp check_owner_alive(nil), do: :ok
   defp check_owner_alive(pid), do: if(Process.alive?(pid), do: :ok, else: {:error, :cancelled})
@@ -325,6 +343,56 @@ defmodule Helyx.DB.Server do
     _ = :global.del_lock({lock_key, self()}, [node()])
     :ok
   end
+
+  # Ephemeral servers hold the path lock for their whole lifetime; normal servers acquire the
+  # same key per operation so mode transitions from fallback never interleave snapshot/commit.
+  defp with_path_lock(%{lock_key: key}, _deadline, fun) when not is_nil(key), do: fun.()
+
+  defp with_path_lock(%{path: path}, deadline, fun) do
+    lock_key = path_lock_key(path)
+
+    case wait_for_lock(lock_key, deadline) do
+      :ok ->
+        try do
+          fun.()
+        after
+          release_lock(lock_key)
+        end
+
+      {:error, :timeout} ->
+        {:error, :timeout}
+    end
+  end
+
+  defp wait_for_lock(lock_key, deadline) do
+    if lock_expired?(deadline) do
+      {:error, :timeout}
+    else
+      case acquire_lock(lock_key) do
+        :ok -> :ok
+        {:error, :locked} -> sleep_and_retry_lock(lock_key, deadline)
+      end
+    end
+  end
+
+  defp sleep_and_retry_lock(lock_key, :infinity) do
+    Process.sleep(5)
+    wait_for_lock(lock_key, :infinity)
+  end
+
+  defp sleep_and_retry_lock(lock_key, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      Process.sleep(min(5, remaining))
+      wait_for_lock(lock_key, deadline)
+    end
+  end
+
+  defp lock_expired?(:infinity), do: false
+  defp lock_expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
 
   defp resolve_path(opts) do
     case {Keyword.fetch(opts, :path), Keyword.fetch(opts, :data_dir)} do

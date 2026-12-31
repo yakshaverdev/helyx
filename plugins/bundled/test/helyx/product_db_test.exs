@@ -581,6 +581,73 @@ defmodule Helyx.ProductDBTest do
     assert Map.get(Changes.snapshot(safe_core).revs, "app.data", 0) ==
              Map.get(tx_cursor.revs, "app.data", 0)
 
+    # Nested safe-mode transaction fails fast with :calling_self instead of hanging forever.
+    assert {:calling_self, _} =
+             catch_exit(
+               ProductDB.transaction(safe_core, fn _conn ->
+                 ProductDB.transaction(safe_core, fn _inner -> :ok end)
+               end)
+             )
+
+    assert {:ok, %{rows_affected: 1}} =
+             ProductDB.write(safe_core, "INSERT INTO nums(n) VALUES (777)", [], timeout_ms: 2_000)
+
+    # Starting the normal Helyx.DB.Server during an in-flight fallback transaction serializes
+    # snapshot/commit across the mode transition so the retained snapshot includes the first write.
+    mode_dir = Path.join(dir, "mode_switch")
+    mode_db = unique_name(:mode_switch_db)
+    mode_core = unique_name(:mode_switch_core)
+    mode_migs = ["CREATE TABLE t (n INT);"]
+
+    _ = start_supervised!({DBServer, data_dir: mode_dir, migrations: mode_migs}, id: :mode_init)
+    stop_supervised!(:mode_init)
+
+    start_supervised!(
+      {Core,
+       name: mode_core,
+       sessions_dir: mode_dir,
+       plugins: [Helyx.Provider.Fake],
+       plugin_config: %{product_db: [db: mode_db, data_dir: mode_dir]},
+       model: "fake/echo"},
+      id: :mode_core
+    )
+
+    fallback_tx =
+      Task.async(fn ->
+        ProductDB.transaction(mode_core, fn conn ->
+          :ok = DB.run(conn, "INSERT INTO t (n) VALUES (1)")
+          send(parent, {:mode_in_tx, self()})
+
+          receive do
+            :mode_commit -> :ok
+          after
+            2_000 -> :ok
+          end
+        end)
+      end)
+
+    assert_receive {:mode_in_tx, mode_tx_pid}, 2_000
+
+    start_supervised!(
+      {DBServer, data_dir: mode_dir, name: mode_db, migrations: mode_migs},
+      id: :mode_live
+    )
+
+    live_write =
+      Task.async(fn ->
+        ProductDB.write(mode_core, "INSERT INTO t (n) VALUES (2)", [],
+          timeout_ms: 3_000,
+          max_snapshots: 1
+        )
+      end)
+
+    Process.sleep(40)
+    send(mode_tx_pid, :mode_commit)
+    assert :ok = Task.await(fallback_tx, 3_000)
+    assert {:ok, %{rows_affected: 1, snapshot: mode_snap}} = Task.await(live_write, 3_000)
+    assert {:ok, [[1]]} = DB.all(mode_snap, "SELECT n FROM t ORDER BY n", [])
+    assert {:ok, %{rows: [[1], [2]]}} = ProductDB.query(mode_core, "SELECT n FROM t ORDER BY n")
+
     # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
 
     raw_holder =
