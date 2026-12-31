@@ -593,7 +593,14 @@ export function Frame({
     [inspector.feet, bundleKey],
   );
 
-  const threadStage = view ? (
+  const threadStage = activeFollowError ? (
+    <div className="gate">
+      <span>Could not open the thread: {activeFollowError}</span>
+      <button type="button" className="btn quiet" onClick={() => setFollowNonce((n) => n + 1)}>
+        Try again
+      </button>
+    </div>
+  ) : view ? (
     <>
       <Transcript
         session={view.session}
@@ -617,13 +624,6 @@ export function Frame({
         </div>
       </div>
     </>
-  ) : activeFollowError ? (
-    <div className="gate">
-      <span>Could not open the thread: {activeFollowError}</span>
-      <button type="button" className="btn quiet" onClick={() => setFollowNonce((n) => n + 1)}>
-        Try again
-      </button>
-    </div>
   ) : (
     <div className="gate"><span className="move agent"><Ring />Opening the thread</span></div>
   );

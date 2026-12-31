@@ -642,7 +642,7 @@ export function createWireBridge(
 
   function syncFromWire(): void {
     const snap = client.getSnapshot();
-    if (followError && followedId && snap.sessions.get(followedId)?.instance_id != null) {
+    if (followError && followedId && client.isSubscribed(followedId)) {
       followError = null;
     }
     if (deferredLocalHost && (snap.status.kind !== "connected" || snap.status.remote === null)) {

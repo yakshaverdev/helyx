@@ -354,7 +354,7 @@ describe("Shell onState subscription", () => {
           out.push({ type: "res", id: req.id, ok: true, result: { items: [], next: null } });
         } else if (req.op === "subscribe") {
           subscribeCalls += 1;
-          if (subscribeCalls === 1) {
+          if (subscribeCalls === 1 || subscribeCalls === 3) {
             out.push({ type: "res", id: req.id, ok: false, error: { code: "session_not_found", text: "session gone" } });
           } else {
             out.push({
@@ -362,18 +362,22 @@ describe("Shell onState subscription", () => {
               id: req.id,
               ok: true,
               result: {
-                sub: "sub-1",
+                sub: `sub-${subscribeCalls}`,
                 snapshot: {
-                  session_id: "s-flaky",
-                  instance_id: "i1",
+                  instance_id: "inst-1",
                   seq: 1,
-                  status: "idle",
+                  messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "Recovered message" }] }],
+                  older: 0,
+                  turn: null,
                   model: "kestrel/large-4",
-                  cwd: null,
-                  messages: [],
-                  partial: null,
+                  permission_mode: "supervised",
+                  interaction_mode: "default",
+                  queue: { steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0 },
+                  persisting: true,
                   asks: [],
-                  queue: { steers: 0, follow_ups: 0 },
+                  activated: [],
+                  usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0, unknown: false, list: false },
+                  context: { tokens: 100, window: 200_000, model: "kestrel/large-4", bytes: 0 },
                 },
               },
             });
@@ -405,18 +409,31 @@ describe("Shell onState subscription", () => {
     });
     await tick(50);
 
-    // Click the thread row; server refuses `subscribe` -> Shell shows error + Retry instead of spinning forever.
+    // 1. Initial subscribe refused -> Shell shows error + Retry instead of spinning forever.
     const row = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Flaky thread"))!;
     await act(async () => row.click());
     await tick(50);
     expect(subscribeCalls).toBe(1);
     expect(host.textContent).toContain("session gone");
 
-    // Click Try again -> re-sends `subscribe`, server accepts, and error clears.
+    // 2. Try again -> valid snapshot accepted, tunnel stays healthy, and transcript renders.
     const retryBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Try again")!;
     await act(async () => retryBtn.click());
     await tick(50);
     expect(subscribeCalls).toBe(2);
+    expect(tunnel.broken).toEqual([]);
+    expect(host.textContent).toContain("Recovered message");
     expect(host.textContent).not.toContain("session gone");
+
+    // 3. Reconnect refusal on a previously opened thread (cached view present) still surfaces retry UI.
+    await act(async () => {
+      tunnel.emitStatus({ kind: "reconnecting" }, tunnel.epoch);
+      tunnel.connect([], null);
+    });
+    await tick(50);
+    expect(subscribeCalls).toBe(3);
+    expect(tunnel.broken).toEqual([]);
+    expect(host.textContent).toContain("session gone");
+    expect(host.textContent).toContain("Try again");
   });
 });
