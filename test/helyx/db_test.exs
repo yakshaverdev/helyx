@@ -177,7 +177,18 @@ defmodule Helyx.DBTest do
 
     snaps_before_fail = Server.list_snapshots(mig_path)
 
-    # Multi-step migration failure rolls back earlier pending steps atomically without losing data or snapshots.
+    # Multi-step migration failure (including explicit COMMIT escape) rolls back atomically without losing data or snapshots.
+    assert {:error, {{:migration_failed, 3, _reason}, _}} =
+             start_supervised(
+               {Server,
+                data_dir: mig_dir,
+                migrations: [mig1, mig2, "DELETE FROM items; COMMIT;", "NOT VALID SQL"]},
+               id: :mig_commit_escape
+             )
+
+    assert Server.list_snapshots(mig_path) == snaps_before_fail
+    assert {:ok, [["alpha", "none"]]} = DB.all(mig_path, "SELECT name, tag FROM items", [])
+
     assert {:error, {{:migration_failed, 4, _reason}, _}} =
              start_supervised(
                {Server,

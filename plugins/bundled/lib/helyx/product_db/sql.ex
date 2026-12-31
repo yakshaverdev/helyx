@@ -107,10 +107,11 @@ defmodule Helyx.ProductDB.SQL do
   @spec default_write_timeout_ms() :: pos_integer()
   def default_write_timeout_ms, do: @default_write_timeout_ms
 
-  @doc "Extracts the first uppercase SQL keyword after leading whitespace and comments."
+  @doc "Extracts the first uppercase SQL keyword after optional UTF-8 BOM, whitespace, and comments."
   @spec leading_keyword(String.t()) :: String.t() | nil
   def leading_keyword(sql) when is_binary(sql) do
     sql
+    |> strip_bom()
     |> skip_ws_and_comments()
     |> take_word("")
     |> case do
@@ -123,8 +124,10 @@ defmodule Helyx.ProductDB.SQL do
   @spec single_statement(term()) ::
           {:ok, String.t()} | {:error, :empty_sql | :multiple_statements | :invalid_sql}
   def single_statement(sql) when is_binary(sql) do
-    case scan_sql(sql, :normal, false, false) do
-      {:ok, true} -> {:ok, String.trim(sql)}
+    clean = strip_bom(sql)
+
+    case scan_sql(clean, :normal, false, false) do
+      {:ok, true} -> {:ok, String.trim(clean)}
       {:ok, false} -> {:error, :empty_sql}
       {:error, reason} -> {:error, reason}
     end
@@ -426,7 +429,10 @@ defmodule Helyx.ProductDB.SQL do
   defp min_encoded_bytes(val) when is_binary(val), do: byte_size(val) + 2
   defp min_encoded_bytes(_val), do: 2
 
-  defp skip_ws_and_comments(<<c, rest::binary>>) when c in [?\s, ?\t, ?\r, ?\n],
+  defp strip_bom(<<0xEF, 0xBB, 0xBF, rest::binary>>), do: rest
+  defp strip_bom(bin), do: bin
+
+  defp skip_ws_and_comments(<<c, rest::binary>>) when c in [?\s, ?\t, ?\r, ?\n, ?\f, ?\v],
     do: skip_ws_and_comments(rest)
 
   defp skip_ws_and_comments(<<"--", rest::binary>>),
@@ -454,7 +460,7 @@ defmodule Helyx.ProductDB.SQL do
   defp scan_sql(<<>>, _state, has_token?, _terminated?), do: {:ok, has_token?}
 
   defp scan_sql(<<c, rest::binary>>, :normal, has_token?, terminated?)
-       when c in [?\s, ?\t, ?\r, ?\n],
+       when c in [?\s, ?\t, ?\r, ?\n, ?\f, ?\v],
        do: scan_sql(rest, :normal, has_token?, terminated?)
 
   defp scan_sql(<<"--", rest::binary>>, :normal, has_token?, terminated?),

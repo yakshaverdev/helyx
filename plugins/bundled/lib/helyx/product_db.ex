@@ -138,7 +138,7 @@ defmodule Helyx.ProductDB do
   def transaction(target, fun, opts \\ []) when is_function(fun, 1) do
     case resolve_target(target) do
       {:ok, {:sqlite_server, server, core}} ->
-        result = DB.transaction(server, fun, opts)
+        result = run_server_tx(server, fun, opts)
         maybe_touch_tx(core, result)
         result
 
@@ -152,6 +152,14 @@ defmodule Helyx.ProductDB do
 
       {:error, _} = err ->
         err
+    end
+  end
+
+  defp run_server_tx(server, fun, opts) do
+    deadline = Keyword.get(opts, :deadline, :infinity)
+
+    with {:ok, path} <- DBServer.path(server) do
+      with_path_lock(path, deadline, fn -> DB.transaction(server, fun, opts) end)
     end
   end
 
@@ -404,18 +412,19 @@ defmodule Helyx.ProductDB do
   # -- Write path --
 
   defp write_via_server(server, core, sql, params, ddl, opts) do
-    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
-      DBServer.exec_serialized(server, &execute_locked_write(&1, &2, req), timeout: :infinity)
+    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts),
+         {:ok, path} <- DBServer.path(server) do
+      with_path_lock(path, req.deadline, fn -> exec_server_write(server, req) end)
     end
   end
 
-  defp execute_locked_write(conn, path, req) do
-    with_path_lock(path, fn -> run_guarded_write(conn, path, req) end)
+  defp exec_server_write(server, req) do
+    DBServer.exec_serialized(server, &run_guarded_write(&1, &2, req), timeout: :infinity)
   end
 
   defp write_via_path(path, core, sql, params, ddl, opts) do
     with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
-      with_path_lock(path, fn -> execute_direct_write(path, req) end)
+      with_path_lock(path, req.deadline, fn -> execute_direct_write(path, req) end)
     end
   end
 
@@ -522,16 +531,22 @@ defmodule Helyx.ProductDB do
   end
 
   defp run_with_snapshot_cleanup(conn, path, req, snapshot) do
+    guard = start_snapshot_guard(snapshot)
     tx = Map.put(req, :conn, conn)
-    result = execute_guarded_tx(tx)
-    finish_guarded_write(result, path, req, snapshot)
-  catch
-    kind, reason ->
-      if is_binary(snapshot), do: _ = File.rm(snapshot)
-      :erlang.raise(kind, reason, __STACKTRACE__)
+
+    try do
+      result = execute_guarded_tx(tx)
+      finish_guarded_write(result, path, req, snapshot, guard)
+    catch
+      kind, reason ->
+        release_snapshot_guard(guard, :discard)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
   end
 
-  defp finish_guarded_write({:ok, rows_affected}, path, req, snapshot) do
+  defp finish_guarded_write({:ok, rows_affected}, path, req, snapshot, guard) do
+    release_snapshot_guard(guard, :keep)
+
     if is_binary(snapshot) do
       DBServer.prune_snapshots(path, req.max_snapshots)
     end
@@ -540,9 +555,49 @@ defmodule Helyx.ProductDB do
     {:ok, %{rows_affected: rows_affected, snapshot: snapshot}}
   end
 
-  defp finish_guarded_write({:error, reason}, _path, _req, snapshot) do
-    if is_binary(snapshot), do: _ = File.rm(snapshot)
+  defp finish_guarded_write({:error, reason}, _path, _req, _snapshot, guard) do
+    release_snapshot_guard(guard, :discard)
     {:error, reason}
+  end
+
+  # Surviving monitor deletes the uncommitted snapshot if the executing process is `:brutal_kill`ed.
+  defp start_snapshot_guard(nil), do: nil
+
+  defp start_snapshot_guard(snapshot) when is_binary(snapshot) do
+    owner = self()
+    token = make_ref()
+
+    {pid, mon} =
+      spawn_monitor(fn ->
+        owner_mon = Process.monitor(owner)
+
+        receive do
+          {^token, :keep} ->
+            Process.demonitor(owner_mon, [:flush])
+            :ok
+
+          {^token, :discard} ->
+            Process.demonitor(owner_mon, [:flush])
+            _ = File.rm(snapshot)
+            :ok
+
+          {:DOWN, ^owner_mon, :process, ^owner, _reason} ->
+            _ = File.rm(snapshot)
+            :ok
+        end
+      end)
+
+    {pid, mon, token}
+  end
+
+  defp release_snapshot_guard(nil, _action), do: :ok
+
+  defp release_snapshot_guard({pid, mon, token}, action) do
+    send(pid, {token, action})
+
+    receive do
+      {:DOWN, ^mon, :process, ^pid, _reason} -> :ok
+    end
   end
 
   # Verify the statement is not read-only and passes write authorization & param count
@@ -660,22 +715,28 @@ defmodule Helyx.ProductDB do
   end
 
   defp read_helyx_meta(conn) do
-    case DB.one(
-           conn,
-           "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_helyx_meta'",
-           []
-         ) do
-      {:ok, [0]} ->
-        {:ok, :absent}
+    with {:ok, schema_rows} <-
+           DB.all(
+             conn,
+             "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE lower(name) = '_helyx_meta' OR lower(tbl_name) = '_helyx_meta' ORDER BY type, name",
+             []
+           ),
+         {:ok, data_rows} <- read_helyx_meta_rows(conn, schema_rows) do
+      {:ok, {schema_rows, data_rows}}
+    end
+  end
 
-      {:ok, [1]} ->
-        DB.all(conn, "SELECT component, version FROM _helyx_meta ORDER BY component", [])
+  defp read_helyx_meta_rows(conn, schema_rows) do
+    has_table? =
+      Enum.any?(schema_rows, fn
+        ["table", name, _tbl, _sql] when is_binary(name) -> String.downcase(name) == "_helyx_meta"
+        _ -> false
+      end)
 
-      {:ok, other} ->
-        {:error, {:unexpected_meta_state, other}}
-
-      {:error, reason} ->
-        {:error, reason}
+    if has_table? do
+      DB.all(conn, "SELECT component, version FROM _helyx_meta ORDER BY component", [])
+    else
+      {:ok, :absent}
     end
   end
 
@@ -771,15 +832,35 @@ defmodule Helyx.ProductDB do
   defp run_direct_tx(path, fun, opts) do
     deadline = Keyword.get(opts, :deadline, :infinity)
 
-    with_path_lock(path, fn ->
+    with_path_lock(path, deadline, fn ->
       with_direct_write_conn(path, fn conn ->
         DB.transaction(conn, fun, deadline: deadline)
       end)
     end)
   end
 
-  defp with_path_lock(path, fun) do
-    :global.trans({{__MODULE__, path}, self()}, fun, [node()])
+  defp with_path_lock(path, deadline, fun) do
+    lock_id = {{__MODULE__, path}, self()}
+    acquire_path_lock(lock_id, deadline, fun)
+  end
+
+  defp acquire_path_lock(lock_id, :infinity, fun) do
+    :global.trans(lock_id, fun, [node()])
+  end
+
+  defp acquire_path_lock(lock_id, deadline, fun) when is_integer(deadline) do
+    if SQL.expired?(deadline) do
+      {:error, :timeout}
+    else
+      case :global.trans(lock_id, fun, [node()], 0) do
+        :aborted ->
+          Process.sleep(15)
+          acquire_path_lock(lock_id, deadline, fun)
+
+        result ->
+          result
+      end
+    end
   end
 
   defp maybe_touch_tx(core, :ok), do: touch_changes(core)

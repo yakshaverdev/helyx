@@ -254,6 +254,8 @@ defmodule Helyx.ProductDBTest do
 
     for {bad_write, params} <- [
           {"SELECT 1", []},
+          {<<0xEF, 0xBB, 0xBF>> <> "SELECT 1", []},
+          {"-- c\n\fSELECT 1", []},
           {"EXPLAIN DELETE FROM green_lots", []},
           {"EXPLAIN QUERY PLAN UPDATE green_lots SET stock_kg = 99", []},
           {"WITH c(x) AS (SELECT 1) SELECT x FROM c", []},
@@ -267,6 +269,7 @@ defmodule Helyx.ProductDBTest do
           {"ALTER TABLE green_lots ADD COLUMN bad TEXT", []},
           {"DROP TABLE roast_batches", []},
           {"CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END", []},
+          {"CREATE UNIQUE INDEX idx_meta_v ON _helyx_meta(version)", []},
           {"UPDATE _helyx_meta SET version = 99 WHERE component = 'helyx.migrations'", []},
           {"UPDATE green_lots SET stock_kg = ?1", []},
           {"UPDATE green_lots SET stock_kg = ?1", [Bitwise.bsl(1, 70)]},
@@ -512,31 +515,37 @@ defmodule Helyx.ProductDBTest do
     assert {:ok, _} = ProductDB.db_path(global_name)
     assert {:ok, %{rows: [["ok"]]}} = ProductDB.query(global_name, "SELECT v FROM g")
 
-    # Killing a direct-path INSERT...RETURNING mid-stream must NOT leak the watchdog or leave the DB locked.
+    # Killing a direct-path INSERT...RETURNING mid-stream must NOT leak watchdogs, locks, or orphan snapshots.
     kill_path = Path.join(dir, "kill_write.db")
     assert {:ok, _} = ProductDB.write(kill_path, "CREATE TABLE nums (n INT)", [], ddl: :all)
+    assert ProductDB.snapshots(kill_path) == []
 
-    victim =
-      spawn(fn ->
-        ProductDB.write(
-          kill_path,
-          "INSERT INTO nums(n) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 2000000) SELECT n FROM c RETURNING n",
-          [],
-          timeout_ms: 5_000
-        )
-      end)
+    for delay <- [40, 150] do
+      victim =
+        spawn(fn ->
+          ProductDB.write(
+            kill_path,
+            "INSERT INTO nums(n) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) SELECT n FROM c RETURNING n",
+            [],
+            timeout_ms: 5_000,
+            max_snapshots: 1
+          )
+        end)
 
-    Process.sleep(40)
-    Process.exit(victim, :kill)
-    Process.sleep(60)
+      Process.sleep(delay)
+      Process.exit(victim, :kill)
+      Process.sleep(50)
+    end
+
     :erlang.garbage_collect()
+    assert ProductDB.snapshots(kill_path) == []
 
     assert {:ok, %{rows_affected: 1}} =
              ProductDB.write(kill_path, "INSERT INTO nums(n) VALUES (?1)", [7], timeout_ms: 2_000)
 
     assert {:ok, %{rows: [[7]]}} = ProductDB.query(kill_path, "SELECT n FROM nums")
 
-    # Server writes and direct-path writes on the same DB file share one serialization lock.
+    # Path lock wait obeys timeout_ms without blocking indefinitely; server transactions share the same path lock.
     mix_path = Path.join(dir, "mixed_lock.db")
 
     mix_srv =
@@ -547,14 +556,52 @@ defmodule Helyx.ProductDBTest do
         id: :mix_srv
       )
 
-    tasks = [
-      Task.async(fn -> ProductDB.write(mix_srv, "UPDATE counter SET v = v + 10") end),
-      Task.async(fn -> ProductDB.write(mix_path, "UPDATE counter SET v = v + 1") end)
-    ]
+    tx_holder =
+      Task.async(fn ->
+        ProductDB.transaction(mix_srv, fn conn ->
+          send(parent, {:holding_mix, self()})
+          DB.run(conn, "UPDATE counter SET v = 10", [])
 
-    results = Enum.map(tasks, &Task.await(&1, 5_000))
-    assert Enum.all?(results, &match?({:ok, _}, &1))
-    assert {:ok, %{rows: [[12]]}} = ProductDB.query(mix_srv, "SELECT v FROM counter")
+          receive do
+            :release_mix -> :ok
+          after
+            2_000 -> :ok
+          end
+        end)
+      end)
+
+    assert_receive {:holding_mix, mix_writer_pid}, 1_000
+
+    # Direct write with short timeout times out promptly instead of waiting for the lock holder.
+    t_lock = System.monotonic_time(:millisecond)
+
+    assert {:error, :timeout} =
+             ProductDB.write(mix_path, "UPDATE counter SET v = v + 1", [], timeout_ms: 60)
+
+    assert System.monotonic_time(:millisecond) - t_lock < 400
+
+    # Direct write queued behind server transaction sees the committed value 10 in its snapshot.
+    queued_direct =
+      Task.async(fn ->
+        ProductDB.write(mix_path, "UPDATE counter SET v = v + 1", [], timeout_ms: 2_000)
+      end)
+
+    Process.sleep(30)
+    send(mix_writer_pid, :release_mix)
+    assert :ok = Task.await(tx_holder, 2_000)
+    assert {:ok, %{snapshot: mix_snap}} = Task.await(queued_direct, 2_000)
+    assert {:ok, [[10]]} = DB.all(mix_snap, "SELECT v FROM counter", [])
+    assert {:ok, %{rows: [[11]]}} = ProductDB.query(mix_srv, "SELECT v FROM counter")
+
+    # Creating a view named _helyx_meta when the table is absent is also blocked.
+    empty_meta_path = Path.join(dir, "empty_meta.db")
+    assert {:ok, _} = ProductDB.write(empty_meta_path, "CREATE TABLE ok_t (x INT)", [], ddl: :all)
+
+    assert {:error, :protected_metadata} =
+             ProductDB.write(
+               empty_meta_path,
+               "CREATE VIEW _helyx_meta AS SELECT 'a' AS component, 1 AS version"
+             )
   end
 
   test "supports pluggable per-session resolver (multi-tenant SQLite) and custom store adapters",

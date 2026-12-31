@@ -413,7 +413,7 @@ defmodule Helyx.DB.Server do
   end
 
   defp apply_single_migration(conn, sql, version) do
-    with :ok <- Sqlite3.execute(conn, sql),
+    with :ok <- exec_migration_sql(conn, sql),
          :ok <-
            Sqlite3.execute(
              conn,
@@ -425,6 +425,15 @@ defmodule Helyx.DB.Server do
         ["helyx.migrations", version]
       )
     end
+  end
+
+  # Block explicit transaction/savepoint control so migration SQL cannot commit the outer batch.
+  defp exec_migration_sql(conn, sql) do
+    with :ok <- Sqlite3.set_authorizer(conn, [:transaction, :savepoint]) do
+      Sqlite3.execute(conn, sql)
+    end
+  after
+    _ = Sqlite3.set_authorizer(conn, [])
   end
 
   defp vacuum_into(conn, dest) do
