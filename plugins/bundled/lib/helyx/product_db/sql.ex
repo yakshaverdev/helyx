@@ -2,7 +2,7 @@ defmodule Helyx.ProductDB.SQL do
   @moduledoc false
   # SQLite safety helpers for `Helyx.ProductDB`: single-statement validation,
   # parameter/value normalization, Exqlite authorizer deny lists, streaming row
-  # & byte caps, and `Sqlite3.cancel/1` deadline watchdogs.
+  # & byte caps, and repeating `Sqlite3.cancel/1` deadline watchdogs.
 
   alias Exqlite.Sqlite3
 
@@ -12,6 +12,9 @@ defmodule Helyx.ProductDB.SQL do
   @default_max_bytes 48 * 1024
   @default_query_timeout_ms 5_000
   @default_write_timeout_ms 15_000
+  @cancel_retry_ms 25
+  @min_i64 -9_223_372_036_854_775_808
+  @max_i64 9_223_372_036_854_775_807
 
   @read_deny_actions [
     :attach,
@@ -45,6 +48,9 @@ defmodule Helyx.ProductDB.SQL do
     :drop_vtable
   ]
 
+  # Shared writer connections always deny cross-DB, transaction/savepoint escape,
+  # virtual tables, triggers, and temp objects (which would shadow real tables
+  # for subsequent trusted Elixir transactions).
   @write_base_deny_actions [
     :attach,
     :detach,
@@ -52,31 +58,31 @@ defmodule Helyx.ProductDB.SQL do
     :transaction,
     :savepoint,
     :create_vtable,
-    :drop_vtable
+    :drop_vtable,
+    :create_trigger,
+    :drop_trigger,
+    :create_temp_table,
+    :drop_temp_table,
+    :create_temp_view,
+    :drop_temp_view,
+    :create_temp_index,
+    :drop_temp_index,
+    :create_temp_trigger,
+    :drop_temp_trigger
   ]
 
   @write_table_ddl_deny_actions [
     :create_table,
     :drop_table,
-    :alter_table,
-    :create_temp_table,
-    :drop_temp_table,
-    :create_trigger,
-    :drop_trigger,
-    :create_temp_trigger,
-    :drop_temp_trigger
+    :alter_table
   ]
 
   @write_all_ddl_deny_actions @write_table_ddl_deny_actions ++
                                 [
                                   :create_view,
                                   :drop_view,
-                                  :create_temp_view,
-                                  :drop_temp_view,
                                   :create_index,
                                   :drop_index,
-                                  :create_temp_index,
-                                  :drop_temp_index,
                                   :reindex,
                                   :analyze
                                 ]
@@ -133,6 +139,32 @@ defmodule Helyx.ProductDB.SQL do
 
   def validate_params(_other), do: {:error, :invalid_params}
 
+  @doc "Checks parameter count and binds safely without raising `ArgumentError`."
+  @spec safe_bind(Sqlite3.statement(), [term()]) :: :ok | {:error, :invalid_params | term()}
+  def safe_bind(stmt, params) do
+    case Sqlite3.bind_parameter_count(stmt) do
+      expected when is_integer(expected) and expected == length(params) ->
+        Sqlite3.bind(stmt, params)
+
+      {:ok, expected} when is_integer(expected) and expected == length(params) ->
+        Sqlite3.bind(stmt, params)
+
+      _other ->
+        {:error, :invalid_params}
+    end
+  rescue
+    ArgumentError -> {:error, :invalid_params}
+  end
+
+  @doc "Steps a statement without letting non-finite float `ArgumentError` crash the caller."
+  @spec safe_step(Sqlite3.db(), Sqlite3.statement()) ::
+          :done | {:row, [term()]} | {:error, :invalid_result_value | term()}
+  def safe_step(conn, stmt) do
+    Sqlite3.step(conn, stmt)
+  rescue
+    ArgumentError -> {:error, :invalid_result_value}
+  end
+
   @doc "Validates `:max_rows`, `:max_bytes`, and `:timeout_ms` query options."
   @spec query_limits(keyword()) ::
           {:ok, %{max_rows: pos_integer(), max_bytes: pos_integer(), timeout_ms: pos_integer()}}
@@ -151,59 +183,71 @@ defmodule Helyx.ProductDB.SQL do
     end
   end
 
-  @doc "Streams rows from a prepared statement under row and encoded byte caps."
-  @spec stream_rows(Sqlite3.db(), Sqlite3.statement(), pos_integer(), pos_integer()) ::
+  @doc "Streams rows from a prepared statement under row, byte, and deadline caps."
+  @spec stream_rows(Sqlite3.db(), Sqlite3.statement(), pos_integer(), pos_integer(), integer()) ::
           {:ok, %{columns: [String.t()], rows: [[term()]], truncated: boolean()}}
           | {:error, term()}
-  def stream_rows(conn, stmt, max_rows, max_bytes) do
+  def stream_rows(conn, stmt, max_rows, max_bytes, deadline) do
     with {:ok, columns} <- Sqlite3.columns(conn, stmt) do
       base_bytes =
         IO.iodata_length(
           JSON.encode_to_iodata!(%{"columns" => columns, "rows" => [], "truncated" => false})
         )
 
-      ctx = %{
-        conn: conn,
-        stmt: stmt,
-        columns: columns,
-        max_rows: max_rows,
-        max_bytes: max_bytes
-      }
+      if base_bytes > max_bytes do
+        {:error, :result_too_large}
+      else
+        ctx = %{
+          conn: conn,
+          stmt: stmt,
+          columns: columns,
+          max_rows: max_rows,
+          max_bytes: max_bytes,
+          deadline: deadline
+        }
 
-      step_rows(ctx, [], 0, base_bytes)
+        step_rows(ctx, [], 0, base_bytes)
+      end
     end
   end
 
-  @doc "Runs `fun.()` with a synchronized watchdog that calls `Sqlite3.cancel/1` on deadline or caller death."
-  @spec with_cancel_watchdog(Sqlite3.db(), pos_integer(), (-> result)) ::
-          result | {:error, :timeout}
+  @doc "Returns true when a monotonic millisecond deadline has elapsed."
+  @spec expired?(integer()) :: boolean()
+  def expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+
+  @doc """
+  Runs `fun.()` with a synchronized watchdog monitoring `requester` and
+  `deadline`. Repeats `Sqlite3.cancel/1` until `fun.()` finishes so a cancel
+  fired before the first `step/2` cannot be lost.
+  """
+  @spec with_cancel_watchdog(Sqlite3.db(), pid(), integer(), (-> result)) ::
+          result | {:error, :timeout | :cancelled}
         when result: var
-  def with_cancel_watchdog(conn, timeout_ms, fun)
-      when is_reference(conn) and is_integer(timeout_ms) and timeout_ms >= 1 and
+  def with_cancel_watchdog(conn, requester, deadline, fun)
+      when is_reference(conn) and is_pid(requester) and is_integer(deadline) and
              is_function(fun, 0) do
-    caller = self()
+    cond do
+      not Process.alive?(requester) ->
+        {:error, :cancelled}
+
+      expired?(deadline) ->
+        {:error, :timeout}
+
+      true ->
+        run_with_watchdog(conn, requester, deadline, fun)
+    end
+  end
+
+  defp run_with_watchdog(conn, requester, deadline, fun) do
     done_ref = make_ref()
-    timed_out = :atomics.new(1, [])
+    # 0 = active, 1 = timeout, 2 = requester died
+    cancel_state = :atomics.new(1, [])
 
     {watchdog, w_mon} =
       spawn_monitor(fn ->
-        c_mon = Process.monitor(caller)
-
-        receive do
-          ^done_ref ->
-            Process.demonitor(c_mon, [:flush])
-            :ok
-
-          {:DOWN, ^c_mon, :process, ^caller, _reason} ->
-            _ = Sqlite3.cancel(conn)
-            :ok
-        after
-          timeout_ms ->
-            Process.demonitor(c_mon, [:flush])
-            :atomics.put(timed_out, 1, 1)
-            _ = Sqlite3.cancel(conn)
-            :ok
-        end
+        r_mon = Process.monitor(requester)
+        wait_ms = max(deadline - System.monotonic_time(:millisecond), 0)
+        watchdog_wait(conn, requester, r_mon, done_ref, cancel_state, wait_ms)
       end)
 
     result =
@@ -217,12 +261,39 @@ defmodule Helyx.ProductDB.SQL do
         end
       end
 
-    if :atomics.get(timed_out, 1) == 1 and match?({:error, _}, result) do
-      {:error, :timeout}
-    else
-      result
+    map_cancel_result(result, :atomics.get(cancel_state, 1))
+  end
+
+  defp watchdog_wait(conn, requester, r_mon, done_ref, cancel_state, wait_ms) do
+    receive do
+      ^done_ref ->
+        Process.demonitor(r_mon, [:flush])
+        :ok
+
+      {:DOWN, ^r_mon, :process, ^requester, _reason} ->
+        :atomics.put(cancel_state, 1, 2)
+        watchdog_cancel_loop(conn, done_ref)
+    after
+      wait_ms ->
+        Process.demonitor(r_mon, [:flush])
+        :atomics.put(cancel_state, 1, 1)
+        watchdog_cancel_loop(conn, done_ref)
     end
   end
+
+  defp watchdog_cancel_loop(conn, done_ref) do
+    _ = Sqlite3.cancel(conn)
+
+    receive do
+      ^done_ref -> :ok
+    after
+      @cancel_retry_ms -> watchdog_cancel_loop(conn, done_ref)
+    end
+  end
+
+  defp map_cancel_result({:error, _}, 1), do: {:error, :timeout}
+  defp map_cancel_result({:error, _}, 2), do: {:error, :cancelled}
+  defp map_cancel_result(result, _state), do: result
 
   @doc "Normalizes a single SQLite column value so `JSON.encode!` never raises on binary blobs."
   @spec normalize_value(term()) :: term()
@@ -239,14 +310,22 @@ defmodule Helyx.ProductDB.SQL do
   defp normalize_param(true), do: {:ok, 1}
   defp normalize_param(false), do: {:ok, 0}
 
-  defp normalize_param(val)
-       when is_binary(val) or is_integer(val) or is_float(val) or is_nil(val),
-       do: {:ok, val}
+  defp normalize_param(val) when is_integer(val) and val >= @min_i64 and val <= @max_i64,
+    do: {:ok, val}
 
+  defp normalize_param(val) when is_binary(val) or is_float(val) or is_nil(val), do: {:ok, val}
   defp normalize_param(_other), do: :error
 
   defp step_rows(ctx, acc, count, bytes) do
-    case Sqlite3.step(ctx.conn, ctx.stmt) do
+    if expired?(ctx.deadline) do
+      {:error, :timeout}
+    else
+      do_step_row(ctx, acc, count, bytes)
+    end
+  end
+
+  defp do_step_row(ctx, acc, count, bytes) do
+    case safe_step(ctx.conn, ctx.stmt) do
       :done ->
         {:ok, %{columns: ctx.columns, rows: Enum.reverse(acc), truncated: false}}
 
@@ -262,6 +341,16 @@ defmodule Helyx.ProductDB.SQL do
   end
 
   defp append_row(ctx, acc, count, bytes, raw_row) do
+    remaining = ctx.max_bytes - bytes
+
+    if raw_row_exceeds_budget?(raw_row, remaining) do
+      {:ok, %{columns: ctx.columns, rows: Enum.reverse(acc), truncated: true}}
+    else
+      encode_and_append_row(ctx, acc, count, bytes, raw_row)
+    end
+  end
+
+  defp encode_and_append_row(ctx, acc, count, bytes, raw_row) do
     row = Enum.map(raw_row, &normalize_value/1)
     row_bytes = IO.iodata_length(JSON.encode_to_iodata!(row)) + 1
 
@@ -271,6 +360,17 @@ defmodule Helyx.ProductDB.SQL do
       step_rows(ctx, [row | acc], count + 1, bytes + row_bytes)
     end
   end
+
+  # Pre-check raw binary cell sizes before UTF-8/base64/JSON encoding to bound memory and CPU.
+  defp raw_row_exceeds_budget?(raw_row, remaining) do
+    Enum.reduce_while(raw_row, 0, fn cell, sum ->
+      next = sum + min_encoded_bytes(cell)
+      if next > remaining, do: {:halt, :exceeded}, else: {:cont, next}
+    end) == :exceeded
+  end
+
+  defp min_encoded_bytes(val) when is_binary(val), do: byte_size(val) + 2
+  defp min_encoded_bytes(_val), do: 2
 
   # Quote- and comment-aware SQL scanner rejecting multiple statements.
   defp scan_sql(<<>>, _state, has_token?, _terminated?), do: {:ok, has_token?}

@@ -81,6 +81,15 @@ defmodule Helyx.Tool.DataQuery do
   defp format_error(:no_product_db), do: "no product database is configured"
   defp format_error(:multiple_statements), do: "only a single SQL statement is allowed"
   defp format_error(:empty_sql), do: "sql must not be empty"
+  defp format_error(:invalid_params), do: "invalid SQL parameters or parameter count"
+
+  defp format_error(:invalid_result_value),
+    do: "query returned a value that cannot be represented (e.g. non-finite float)"
+
+  defp format_error(:result_too_large),
+    do: "query column metadata exceeds the response byte limit"
+
   defp format_error(:timeout), do: "query timed out"
+  defp format_error(:cancelled), do: "query was cancelled"
   defp format_error(reason), do: "query failed: #{inspect(reason)}"
 end

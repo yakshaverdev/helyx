@@ -11,8 +11,9 @@ defmodule Helyx.DB.Server do
   - `:path` — SQLite file path (mutually exclusive with `:data_dir`)
   - `:data_dir` — directory where `app.db` is created
   - `:name` — optional `GenServer.name()`
-  - `:migrations` — optional ordered list of SQL migration strings tracked by
-    `PRAGMA user_version` (snapshots existing databases before applying pending steps)
+  - `:migrations` — optional ordered list of SQL migration strings tracked in
+    `_helyx_meta` (`"helyx.migrations"`); snapshots existing databases before
+    applying pending steps, and passing `migrations: []` enforces version `0`
   - `:init` — optional `fn conn -> :ok | {:error, term()} end` run once at startup
     (after `:migrations` if both are given)
   """
@@ -24,7 +25,6 @@ defmodule Helyx.DB.Server do
 
   @busy_ms 5_000
   @reserved_basename "helyx.db"
-  @snapshots_dirname "app_db_snapshots"
   @default_max_snapshots 20
 
   @doc "Starts an isolated SQLite WAL server for product state."
@@ -94,7 +94,7 @@ defmodule Helyx.DB.Server do
 
   @doc false
   def snapshots_dir(db_path) when is_binary(db_path) do
-    Path.join(Path.dirname(db_path), @snapshots_dirname)
+    Path.join(Path.dirname(db_path), Path.basename(db_path) <> ".snapshots")
   end
 
   @doc false
@@ -231,14 +231,14 @@ defmodule Helyx.DB.Server do
   defp resolve_migrations(opts) do
     case Keyword.fetch(opts, :migrations) do
       :error ->
-        {:ok, []}
+        {:ok, :none}
 
       {:ok, nil} ->
-        {:ok, []}
+        {:ok, :none}
 
       {:ok, list} when is_list(list) ->
         if Enum.all?(list, &(is_binary(&1) and String.trim(&1) != "")) do
-          {:ok, list}
+          {:ok, {:list, list}}
         else
           {:error, {:invalid_option, :migrations}}
         end
@@ -320,10 +320,10 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp run_migrations(_conn, _path, []), do: :ok
+  defp run_migrations(_conn, _path, :none), do: :ok
 
-  defp run_migrations(conn, path, migrations) do
-    with {:ok, current} <- read_user_version(conn) do
+  defp run_migrations(conn, path, {:list, migrations}) do
+    with {:ok, current} <- read_migration_version(conn) do
       apply_migrations_from(conn, path, migrations, current)
     end
   end
@@ -338,31 +338,64 @@ defmodule Helyx.DB.Server do
   defp apply_migrations_from(conn, path, migrations, current) do
     pending = migrations |> Enum.with_index(1) |> Enum.drop(current)
 
-    with :ok <- maybe_snapshot_before_migrate(conn, path, current) do
-      apply_pending_migrations(conn, pending)
+    with {:ok, snapshot} <- maybe_snapshot_before_migrate(conn, path, current) do
+      finish_migrations(apply_pending_migrations(conn, pending), path, snapshot)
     end
   end
 
-  defp read_user_version(conn) do
-    case DB.one(conn, "PRAGMA user_version", []) do
-      {:ok, [version]} when is_integer(version) and version >= 0 -> {:ok, version}
-      {:ok, other} -> {:error, {:invalid_user_version, other}}
+  defp finish_migrations(:ok, path, snapshot) do
+    if is_binary(snapshot), do: prune_snapshots(path)
+    :ok
+  end
+
+  defp finish_migrations({:error, _} = err, _path, snapshot) do
+    if is_binary(snapshot), do: _ = File.rm(snapshot)
+    err
+  end
+
+  defp read_migration_version(conn) do
+    case DB.one(
+           conn,
+           "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_helyx_meta'",
+           []
+         ) do
+      {:ok, [0]} -> {:ok, 0}
+      {:ok, [1]} -> read_meta_migration_version(conn)
+      {:ok, other} -> {:error, {:invalid_migration_version, other}}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp maybe_snapshot_before_migrate(conn, path, current) do
-    has_existing? =
-      current > 0 or
-        match?(
-          {:ok, [count]} when is_integer(count) and count > 0,
-          DB.one(conn, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'", [])
-        )
+  defp read_meta_migration_version(conn) do
+    case DB.one(conn, "SELECT version FROM _helyx_meta WHERE component = ?1", ["helyx.migrations"]) do
+      {:ok, nil} -> {:ok, 0}
+      {:ok, [version]} when is_integer(version) and version >= 0 -> {:ok, version}
+      {:ok, other} -> {:error, {:invalid_migration_version, other}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
-    if has_existing? do
-      with {:ok, _snap} <- create_snapshot(conn, path), do: :ok
-    else
-      :ok
+  defp maybe_snapshot_before_migrate(conn, path, current) when current > 0 do
+    create_snapshot(conn, path, prune: false)
+  end
+
+  defp maybe_snapshot_before_migrate(conn, path, 0) do
+    case DB.one(
+           conn,
+           "SELECT count(*) FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_' AND name != '_helyx_meta'",
+           []
+         ) do
+      {:ok, [count]} when is_integer(count) and count > 0 ->
+        create_snapshot(conn, path, prune: false)
+
+      {:ok, [0]} ->
+        {:ok, nil}
+
+      {:ok, other} ->
+        {:error, {:unexpected_schema_count, other}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -377,8 +410,17 @@ defmodule Helyx.DB.Server do
 
   defp apply_single_migration(conn, sql, version) do
     DB.run_writer_transaction(conn, :infinity, fn c ->
-      with :ok <- Sqlite3.execute(c, sql) do
-        Sqlite3.execute(c, "PRAGMA user_version = #{version};")
+      with :ok <- Sqlite3.execute(c, sql),
+           :ok <-
+             Sqlite3.execute(
+               c,
+               "CREATE TABLE IF NOT EXISTS _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL);"
+             ) do
+        DB.run(
+          c,
+          "INSERT INTO _helyx_meta (component, version) VALUES (?1, ?2) ON CONFLICT(component) DO UPDATE SET version = excluded.version",
+          ["helyx.migrations", version]
+        )
       end
     end)
   end

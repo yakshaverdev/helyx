@@ -66,6 +66,16 @@ defmodule Helyx.Tool.DataWrite do
   defp format_error(:no_product_db), do: "no product database is configured"
   defp format_error(:multiple_statements), do: "only a single SQL statement is allowed"
   defp format_error(:empty_sql), do: "sql must not be empty"
+
+  defp format_error(:read_only_statement),
+    do: "read-only SQL statements must use data_query, not data_write"
+
+  defp format_error(:invalid_params), do: "invalid SQL parameters or parameter count"
+
+  defp format_error(:invalid_result_value),
+    do: "statement produced a value that cannot be represented"
+
   defp format_error(:timeout), do: "write timed out"
+  defp format_error(:cancelled), do: "write was cancelled"
   defp format_error(reason), do: "write failed: #{inspect(reason)}"
 end

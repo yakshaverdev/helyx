@@ -566,7 +566,7 @@ defmodule HelyxCLI.Scaffold do
       end
 
       @doc "Product-owned OTP children supervised under `Helyx.ProductSupervisor`."
-      @spec children(map()) :: [Supervisor.child_spec()]
+      @spec children(map()) :: [Supervisor.child_spec() | {module(), term()} | module()]
     #{render_children_clause(spec)}#{render_db_name_helper(spec)}
 
       @doc "Product-owned WebSocket extensions managed live by `Helyx.ProductSupervisor`."

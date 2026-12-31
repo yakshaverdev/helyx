@@ -6,25 +6,32 @@ defmodule Helyx.ProductDB do
 
   - **Reads (`schema/2`, `query/4`):** run concurrently on `:readonly` WAL
     connections guarded by `Exqlite.Sqlite3.set_authorizer/2` (blocking `ATTACH`,
-    `VACUUM INTO`, `PRAGMA`, and writes), `Sqlite3.cancel/1` deadline watchdogs,
-    and streaming row/byte limits.
+    `VACUUM INTO`, `PRAGMA`, and writes), repeating `Sqlite3.cancel/1` deadline
+    watchdogs, and streaming row/byte limits.
   - **Trusted Elixir writes (`transaction/3`):** serialize through
     `Helyx.DB.Server` and notify open screens via `Helyx.Changes.touch(core, "app.data")`.
-  - **Agent writes (`write/4`):** serialize with `Helyx.DB.Server`, take a
-    bounded pre-write `VACUUM INTO` snapshot, enforce configurable DDL policy
-    (`:views_and_indexes` default, `:none`, or `:all`) plus authorizer isolation,
-    and touch `"app.data"` on commit.
+  - **Agent writes (`write/4`):** serialize with `Helyx.DB.Server`, reject
+    read-only statements, take a bounded pre-write `VACUUM INTO` snapshot,
+    enforce configurable DDL policy (`:views_and_indexes` default, `:none`, or
+    `:all` for table/view/index DDL — triggers, temp objects, and virtual tables
+    stay denied on shared connections), and touch `"app.data"` on commit.
+
+  Virtual tables whose queries require write or pragma authorizer actions (such
+  as FTS5 and R-Tree) are not supported through `data_query`/`data_write`; expose
+  dedicated Elixir operations using `Helyx.DB` instead.
 
   ### Configuration (`plugin_config: %{product_db: ...}`)
 
-  - `:db` — `Helyx.DB.Server` name or pid (recommended; serialized with Elixir writes)
+  - `:db` — `Helyx.DB.Server` name, pid, or `{:global, _}` / `{:via, _, _}` ref
   - `:data_dir` or `:path` — SQLite location fallback used during `:safe` mode
     when `:db` is stopped (defaults to `<sessions_dir>/app.db`)
   - `:ddl` — `:views_and_indexes` (default), `:all`, or `:none`
   - `:store` — `{module, target}` custom store adapter implementing `schema/2`,
     `query/4`, and `write/4`
   - `:resolver` — `fn ctx -> {:ok, target} | {:ok, {mod, target}} | {:error, term()} end`
-    for per-session routing (e.g. multi-tenant SQLite files or external databases)
+    for per-session routing (`Helyx.Tool.DataQuery`/`DataWrite` pass the active
+    tool call context including `:core` and `:session_id`; `Helyx.ProductDB.Extension`
+    passes `%{core: core}`)
   """
 
   alias Exqlite.Sqlite3
@@ -37,7 +44,7 @@ defmodule Helyx.ProductDB do
   @change_topic "app.data"
   @busy_ms 5_000
   @reserved_basename "helyx.db"
-  @schema_sql "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+  @schema_sql "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_' ORDER BY type, name"
 
   @type ddl_policy :: :none | :views_and_indexes | :all
   @type query_result :: %{columns: [String.t()], rows: [[term()]], truncated: boolean()}
@@ -47,10 +54,11 @@ defmodule Helyx.ProductDB do
   @spec change_topic() :: String.t()
   def change_topic, do: @change_topic
 
-  @doc "Returns the SQLite database path resolved for `core` (or `{:error, reason}`)."
-  @spec db_path(Helyx.Core.name() | map()) :: {:ok, Path.t()} | {:error, term()}
-  def db_path(core_or_ctx) do
-    case resolve_target(core_or_ctx) do
+  @doc "Returns the SQLite database path resolved for `core_or_target` (or `{:error, reason}`)."
+  @spec db_path(Helyx.Core.name() | map() | GenServer.server() | Path.t()) ::
+          {:ok, Path.t()} | {:error, term()}
+  def db_path(core_or_target) do
+    case resolve_target(core_or_target) do
       {:ok, {:sqlite_server, server, _core}} -> DBServer.path(server)
       {:ok, {:sqlite_path, path, _core}} -> {:ok, path}
       {:ok, {:adapter, _mod, _target, _core}} -> {:error, :custom_store}
@@ -58,12 +66,12 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  @doc "Lists existing pre-write snapshots for `core_or_ctx`, newest first."
-  @spec snapshots(Helyx.Core.name() | map() | Path.t()) :: [Path.t()]
+  @doc "Lists existing pre-write snapshots for `core_or_target`, newest first."
+  @spec snapshots(Helyx.Core.name() | map() | GenServer.server() | Path.t()) :: [Path.t()]
   def snapshots(path) when is_binary(path), do: DBServer.list_snapshots(path)
 
-  def snapshots(core_or_ctx) do
-    case db_path(core_or_ctx) do
+  def snapshots(core_or_target) do
+    case db_path(core_or_target) do
       {:ok, path} -> DBServer.list_snapshots(path)
       {:error, _} -> []
     end
@@ -96,8 +104,7 @@ defmodule Helyx.ProductDB do
           String.t(),
           [term()],
           keyword()
-        ) ::
-          {:ok, query_result()} | {:error, term()}
+        ) :: {:ok, query_result()} | {:error, term()}
   def query(target, sql, params \\ [], opts \\ []) do
     with {:ok, clean_sql} <- SQL.single_statement(sql),
          {:ok, clean_params} <- SQL.validate_params(params),
@@ -157,8 +164,7 @@ defmodule Helyx.ProductDB do
           String.t(),
           [term()],
           keyword()
-        ) ::
-          {:ok, write_result()} | {:error, term()}
+        ) :: {:ok, write_result()} | {:error, term()}
   def write(target, sql, params \\ [], opts \\ []) do
     with {:ok, clean_sql} <- SQL.single_statement(sql),
          {:ok, clean_params} <- SQL.validate_params(params),
@@ -199,13 +205,6 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp resolve_target(pid) when is_pid(pid) do
-    case DBServer.path(pid) do
-      {:ok, _} -> {:ok, {:sqlite_server, pid, nil}}
-      {:error, _} -> {:error, :db_not_running}
-    end
-  end
-
   defp resolve_target(%{core: core} = ctx) do
     resolve_for_core(core, ctx)
   end
@@ -218,7 +217,22 @@ defmodule Helyx.ProductDB do
   end
 
   defp resolve_target(nil), do: resolve_for_core(nil, %{core: nil})
-  defp resolve_target(_other), do: {:error, :invalid_target}
+
+  defp resolve_target(target) do
+    if server_ref?(target) do
+      case DBServer.path(target) do
+        {:ok, _} -> {:ok, {:sqlite_server, target, nil}}
+        {:error, _} -> {:error, :db_not_running}
+      end
+    else
+      {:error, :invalid_target}
+    end
+  end
+
+  defp server_ref?(pid) when is_pid(pid), do: true
+  defp server_ref?({:global, _}), do: true
+  defp server_ref?({:via, mod, _}) when is_atom(mod), do: true
+  defp server_ref?(_other), do: false
 
   defp resolve_for_core(core, ctx) do
     cfg = product_db_config(core)
@@ -239,8 +253,9 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp resolve_custom({:ok, {mod, store_target}}, core) when is_atom(mod),
-    do: {:ok, {:adapter, mod, store_target, core}}
+  defp resolve_custom({:ok, {mod, store_target}}, core)
+       when is_atom(mod) and mod not in [:global, :via],
+       do: {:ok, {:adapter, mod, store_target, core}}
 
   defp resolve_custom({:ok, path}, core) when is_binary(path) do
     expanded = Path.expand(path)
@@ -250,10 +265,14 @@ defmodule Helyx.ProductDB do
       else: {:ok, {:sqlite_path, expanded, core}}
   end
 
-  defp resolve_custom({:ok, server}, core) when is_pid(server) or is_atom(server) do
-    case DBServer.path(server) do
-      {:ok, _} -> {:ok, {:sqlite_server, server, core}}
-      {:error, _} -> {:error, :db_not_running}
+  defp resolve_custom({:ok, server}, core) do
+    if is_atom(server) or server_ref?(server) do
+      case DBServer.path(server) do
+        {:ok, _} -> {:ok, {:sqlite_server, server, core}}
+        {:error, _} -> {:error, :db_not_running}
+      end
+    else
+      {:error, :invalid_resolver_result}
     end
   end
 
@@ -349,12 +368,15 @@ defmodule Helyx.ProductDB do
     do: {:ok, %{columns: [], rows: [], truncated: false}}
 
   defp run_readonly_query(path, sql, params, limits) do
+    requester = self()
+    deadline = System.monotonic_time(:millisecond) + limits.timeout_ms
+
     with {:ok, conn} <- Sqlite3.open(path, mode: :readonly) do
       try do
         with :ok <- Sqlite3.set_busy_timeout(conn, @busy_ms),
              :ok <- Sqlite3.set_authorizer(conn, SQL.read_deny_actions()) do
-          SQL.with_cancel_watchdog(conn, limits.timeout_ms, fn ->
-            execute_readonly_stmt(conn, sql, params, limits)
+          SQL.with_cancel_watchdog(conn, requester, deadline, fn ->
+            execute_readonly_stmt(conn, sql, params, limits, deadline)
           end)
         end
       after
@@ -363,12 +385,12 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp execute_readonly_stmt(conn, sql, params, limits) do
+  defp execute_readonly_stmt(conn, sql, params, limits, deadline) do
     case Sqlite3.prepare(conn, sql) do
       {:ok, stmt} ->
         try do
-          with :ok <- Sqlite3.bind(stmt, params) do
-            SQL.stream_rows(conn, stmt, limits.max_rows, limits.max_bytes)
+          with :ok <- SQL.safe_bind(stmt, params) do
+            SQL.stream_rows(conn, stmt, limits.max_rows, limits.max_bytes, deadline)
           end
         after
           _ = Sqlite3.release(conn, stmt)
@@ -382,47 +404,43 @@ defmodule Helyx.ProductDB do
   # -- Write path --
 
   defp write_via_server(server, core, sql, params, ddl, opts) do
-    with {:ok, deny_actions} <- SQL.write_deny_actions(ddl),
-         timeout_ms when is_integer(timeout_ms) and timeout_ms >= 1 <-
-           Keyword.get(opts, :timeout_ms, SQL.default_write_timeout_ms()) do
-      result =
-        DBServer.exec_serialized(
-          server,
-          fn conn, path ->
-            run_guarded_write(conn, path, sql, params, deny_actions, timeout_ms, opts)
-          end,
-          timeout: :infinity
-        )
-
-      with {:ok, _} <- result, do: touch_changes(core)
-      result
-    else
-      {:error, _} = err -> err
-      _ -> {:error, :invalid_options}
+    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
+      DBServer.exec_serialized(
+        server,
+        fn conn, path -> run_guarded_write(conn, path, req) end,
+        timeout: :infinity
+      )
     end
   end
 
   defp write_via_path(path, core, sql, params, ddl, opts) do
+    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
+      with_path_lock(path, fn -> execute_direct_write(path, req) end)
+    end
+  end
+
+  defp execute_direct_write(path, req) do
+    with_direct_write_conn(path, fn conn -> run_guarded_write(conn, path, req) end)
+  end
+
+  defp build_write_req(core, sql, params, ddl, opts) do
     with {:ok, deny_actions} <- SQL.write_deny_actions(ddl),
          timeout_ms when is_integer(timeout_ms) and timeout_ms >= 1 <-
            Keyword.get(opts, :timeout_ms, SQL.default_write_timeout_ms()) do
-      result =
-        with_path_lock(path, fn ->
-          open_and_write_path(path, sql, params, deny_actions, timeout_ms, opts)
-        end)
-
-      with {:ok, _} <- result, do: touch_changes(core)
-      result
+      {:ok,
+       %{
+         core: core,
+         sql: sql,
+         params: params,
+         deny_actions: deny_actions,
+         requester: self(),
+         deadline: System.monotonic_time(:millisecond) + timeout_ms,
+         opts: opts
+       }}
     else
       {:error, _} = err -> err
       _ -> {:error, :invalid_options}
     end
-  end
-
-  defp open_and_write_path(path, sql, params, deny_actions, timeout_ms, opts) do
-    with_direct_write_conn(path, fn conn ->
-      run_guarded_write(conn, path, sql, params, deny_actions, timeout_ms, opts)
-    end)
   end
 
   defp with_direct_write_conn(path, fun) do
@@ -492,63 +510,152 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp run_guarded_write(conn, path, sql, params, deny_actions, timeout_ms, opts) do
-    with {:ok, snapshot} <- maybe_snapshot_before_write(conn, path, opts) do
-      finish_guarded_write(
-        execute_guarded_tx(conn, sql, params, deny_actions, timeout_ms),
-        path,
-        snapshot,
-        opts
-      )
+  defp run_guarded_write(conn, path, req) do
+    with :ok <- check_requester_and_deadline(req.requester, req.deadline),
+         :ok <- preflight_write(conn, req.sql, req.params, req.deny_actions),
+         {:ok, snapshot} <- maybe_snapshot_before_write(conn, path, req.opts) do
+      run_with_snapshot_cleanup(conn, path, req, snapshot)
     end
   end
 
-  defp finish_guarded_write({:ok, rows_affected}, path, snapshot, opts) do
+  defp run_with_snapshot_cleanup(conn, path, req, snapshot) do
+    tx = Map.put(req, :conn, conn)
+    result = execute_guarded_tx(tx)
+    finish_guarded_write(result, path, req.core, snapshot, req.opts)
+  catch
+    kind, reason ->
+      if is_binary(snapshot), do: _ = File.rm(snapshot)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp finish_guarded_write({:ok, rows_affected}, path, core, snapshot, opts) do
     if is_binary(snapshot) do
       DBServer.prune_snapshots(path, Keyword.get(opts, :max_snapshots, 20))
     end
 
+    touch_changes(core)
     {:ok, %{rows_affected: rows_affected, snapshot: snapshot}}
   end
 
-  defp finish_guarded_write({:error, reason}, _path, snapshot, _opts) do
-    # Discard unused snapshot on failure so retries cannot evict good snapshots.
+  defp finish_guarded_write({:error, reason}, _path, _core, snapshot, _opts) do
     if is_binary(snapshot), do: _ = File.rm(snapshot)
     {:error, reason}
   end
 
+  # Verify the statement is not read-only and passes write authorization & param count
+  # before taking a `VACUUM INTO` snapshot.
+  defp preflight_write(conn, sql, params, deny_actions) do
+    with :ok <- reject_readonly_stmt(conn, sql) do
+      check_write_prepare(conn, sql, params, deny_actions)
+    end
+  end
+
+  defp reject_readonly_stmt(conn, sql) do
+    with :ok <- Sqlite3.set_authorizer(conn, SQL.read_deny_actions()) do
+      case Sqlite3.prepare(conn, sql) do
+        {:ok, stmt} ->
+          _ = Sqlite3.release(conn, stmt)
+          {:error, :read_only_statement}
+
+        {:error, _reason} ->
+          :ok
+      end
+    end
+  after
+    _ = Sqlite3.set_authorizer(conn, [])
+  end
+
+  defp check_write_prepare(conn, sql, params, deny_actions) do
+    with :ok <- Sqlite3.set_authorizer(conn, deny_actions) do
+      case Sqlite3.prepare(conn, sql) do
+        {:ok, stmt} ->
+          try do
+            verify_param_count(stmt, params)
+          after
+            _ = Sqlite3.release(conn, stmt)
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  after
+    _ = Sqlite3.set_authorizer(conn, [])
+  end
+
+  defp verify_param_count(stmt, params) do
+    case Sqlite3.bind_parameter_count(stmt) do
+      expected when is_integer(expected) and expected == length(params) -> :ok
+      {:ok, expected} when is_integer(expected) and expected == length(params) -> :ok
+      _other -> {:error, :invalid_params}
+    end
+  rescue
+    ArgumentError -> {:error, :invalid_params}
+  end
+
   defp maybe_snapshot_before_write(conn, path, opts) do
-    case DB.one(conn, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'", []) do
+    case DB.one(
+           conn,
+           "SELECT count(*) FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_'",
+           []
+         ) do
       {:ok, [count]} when is_integer(count) and count > 0 ->
         DBServer.create_snapshot(conn, path, Keyword.put(opts, :prune, false))
 
-      {:ok, _} ->
+      {:ok, [0]} ->
         {:ok, nil}
+
+      {:ok, other} ->
+        {:error, {:unexpected_schema_count, other}}
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  defp execute_guarded_tx(conn, sql, params, deny_actions, timeout_ms) do
-    with :ok <- Sqlite3.execute(conn, "BEGIN IMMEDIATE") do
-      conn
-      |> run_authorized_write(sql, params, deny_actions, timeout_ms)
-      |> finalize_guarded_tx(conn)
+  defp execute_guarded_tx(tx) do
+    with :ok <- Sqlite3.execute(tx.conn, "BEGIN IMMEDIATE") do
+      tx
+      |> run_authorized_write()
+      |> finalize_guarded_tx(tx)
     end
   end
 
-  defp run_authorized_write(conn, sql, params, deny_actions, timeout_ms) do
-    with :ok <- Sqlite3.set_authorizer(conn, deny_actions) do
-      SQL.with_cancel_watchdog(conn, timeout_ms, fn ->
-        execute_write_stmt(conn, sql, params)
+  defp run_authorized_write(tx) do
+    with {:ok, before_total} <- read_total_changes(tx.conn),
+         :ok <- run_write_under_authorizer(tx),
+         {:ok, after_total} <- read_total_changes(tx.conn) do
+      {:ok, max(after_total - before_total, 0)}
+    end
+  end
+
+  defp run_write_under_authorizer(tx) do
+    with :ok <- Sqlite3.set_authorizer(tx.conn, tx.deny_actions) do
+      SQL.with_cancel_watchdog(tx.conn, tx.requester, tx.deadline, fn ->
+        execute_write_stmt(tx.conn, tx.sql, tx.params, tx.deadline)
       end)
     end
   after
-    _ = Sqlite3.set_authorizer(conn, [])
+    _ = Sqlite3.set_authorizer(tx.conn, [])
   end
 
-  defp finalize_guarded_tx({:ok, rows_affected}, conn) do
+  defp finalize_guarded_tx({:ok, rows_affected}, tx) do
+    case check_requester_and_deadline(tx.requester, tx.deadline) do
+      :ok ->
+        commit_guarded_tx(tx.conn, rows_affected)
+
+      {:error, reason} ->
+        _ = Sqlite3.execute(tx.conn, "ROLLBACK")
+        {:error, reason}
+    end
+  end
+
+  defp finalize_guarded_tx({:error, reason}, tx) do
+    _ = Sqlite3.execute(tx.conn, "ROLLBACK")
+    {:error, reason}
+  end
+
+  defp commit_guarded_tx(conn, rows_affected) do
     case Sqlite3.execute(conn, "COMMIT") do
       :ok ->
         {:ok, rows_affected}
@@ -559,18 +666,20 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp finalize_guarded_tx({:error, reason}, conn) do
-    _ = Sqlite3.execute(conn, "ROLLBACK")
-    {:error, reason}
+  defp read_total_changes(conn) do
+    case DB.one(conn, "SELECT total_changes()", []) do
+      {:ok, [count]} when is_integer(count) -> {:ok, count}
+      {:ok, other} -> {:error, {:unexpected_total_changes, other}}
+      {:error, reason} -> {:error, reason}
+    end
   end
 
-  defp execute_write_stmt(conn, sql, params) do
+  defp execute_write_stmt(conn, sql, params, deadline) do
     case Sqlite3.prepare(conn, sql) do
       {:ok, stmt} ->
         try do
-          with :ok <- Sqlite3.bind(stmt, params),
-               :ok <- drain_statement(conn, stmt) do
-            Sqlite3.changes(conn)
+          with :ok <- SQL.safe_bind(stmt, params) do
+            drain_statement(conn, stmt, deadline)
           end
         after
           _ = Sqlite3.release(conn, stmt)
@@ -581,11 +690,23 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp drain_statement(conn, stmt) do
-    case Sqlite3.step(conn, stmt) do
-      :done -> :ok
-      {:row, _} -> drain_statement(conn, stmt)
-      {:error, reason} -> {:error, reason}
+  defp drain_statement(conn, stmt, deadline) do
+    if SQL.expired?(deadline) do
+      {:error, :timeout}
+    else
+      case SQL.safe_step(conn, stmt) do
+        :done -> :ok
+        {:row, _} -> drain_statement(conn, stmt, deadline)
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  defp check_requester_and_deadline(requester, deadline) do
+    cond do
+      not Process.alive?(requester) -> {:error, :cancelled}
+      SQL.expired?(deadline) -> {:error, :timeout}
+      true -> :ok
     end
   end
 
@@ -600,7 +721,7 @@ defmodule Helyx.ProductDB do
   end
 
   defp with_path_lock(path, fun) do
-    :global.trans({__MODULE__, path}, fun, [node()])
+    :global.trans({{__MODULE__, path}, self()}, fun, [node()])
   end
 
   defp maybe_touch_tx(core, :ok), do: touch_changes(core)

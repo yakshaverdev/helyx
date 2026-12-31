@@ -216,6 +216,23 @@ defmodule Helyx.ProductDBTest do
                max_bytes: 256
              )
 
+    # Invalid param count, out-of-range int64, and non-finite float return errors without raising.
+    assert {:error, :invalid_params} = ProductDB.query(core_name, "SELECT ?1", [])
+
+    assert {:error, :invalid_params} =
+             ProductDB.query(core_name, "SELECT ?1", [Bitwise.bsl(1, 70)])
+
+    assert {:error, :invalid_result_value} = ProductDB.query(core_name, "SELECT 9e999")
+
+    # Oversized column headers fail with :result_too_large; huge raw blobs truncate fast without OOM.
+    long_alias = String.duplicate("c", 300)
+
+    assert {:error, :result_too_large} =
+             ProductDB.query(core_name, "SELECT 1 AS #{long_alias}", [], max_bytes: 256)
+
+    assert {:ok, %{rows: [], truncated: true}} =
+             ProductDB.query(core_name, "SELECT zeroblob(10000000)", [], max_bytes: 1024)
+
     # Runaway recursive CTE is cancelled within timeout by Sqlite3.cancel/1.
     runaway_sql =
       "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c"
@@ -224,28 +241,41 @@ defmodule Helyx.ProductDBTest do
     assert {:error, :timeout} = ProductDB.query(core_name, runaway_sql, [], timeout_ms: 80)
     assert System.monotonic_time(:millisecond) - t0 < 2_000
 
-    # Write authorizer + DDL policies: default :views_and_indexes blocks table DDL & transaction escape.
-    for bad_write <- [
-          "ATTACH DATABASE '#{helyx_db}' AS k",
-          "PRAGMA user_version = 99",
-          "COMMIT",
-          "ROLLBACK",
-          "SAVEPOINT s1",
-          "CREATE TABLE rogue (id INTEGER)",
-          "ALTER TABLE green_lots ADD COLUMN bad TEXT",
-          "DROP TABLE roast_batches",
-          "CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END",
-          "UPDATE green_lots SET stock_kg = 0; DELETE FROM green_lots"
+    # Write authorizer + DDL policies: read-only statements, temp views, triggers, and invalid binds are rejected before snapshotting.
+    for {bad_write, params} <- [
+          {"SELECT 1", []},
+          {"ATTACH DATABASE '#{helyx_db}' AS k", []},
+          {"PRAGMA user_version = 99", []},
+          {"COMMIT", []},
+          {"ROLLBACK", []},
+          {"SAVEPOINT s1", []},
+          {"CREATE TEMP VIEW green_lots AS SELECT 'fake' AS id", []},
+          {"CREATE TABLE rogue (id INTEGER)", []},
+          {"ALTER TABLE green_lots ADD COLUMN bad TEXT", []},
+          {"DROP TABLE roast_batches", []},
+          {"CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END", []},
+          {"UPDATE green_lots SET stock_kg = ?1", []},
+          {"UPDATE green_lots SET stock_kg = ?1", [Bitwise.bsl(1, 70)]},
+          {"UPDATE green_lots SET stock_kg = 0; DELETE FROM green_lots", []}
         ] do
-      assert {:error, _} = ProductDB.write(core_name, bad_write),
+      assert {:error, _} = ProductDB.write(core_name, bad_write, params),
              "expected write rejection under :views_and_indexes for: #{bad_write}"
     end
+
+    # Even under :all, temp views remain denied so shared writer connections cannot be shadowed.
+    assert {:error, _} =
+             ProductDB.write(
+               core_name,
+               "CREATE TEMP VIEW green_lots AS SELECT 'fake' AS id",
+               [],
+               ddl: :all
+             )
 
     # Failed/rejected writes must not leave junk snapshots or touch "app.data".
     assert ProductDB.snapshots(core_name) == []
     assert Changes.snapshot(core_name).revs == cursor1.revs
 
-    # :none blocks even CREATE VIEW; :views_and_indexes allows CREATE VIEW & CREATE INDEX.
+    # :none blocks even CREATE VIEW; :views_and_indexes allows CREATE VIEW & reports 0 rows_affected.
     assert {:error, _} =
              ProductDB.write(
                core_name,
@@ -254,7 +284,7 @@ defmodule Helyx.ProductDBTest do
                ddl: :none
              )
 
-    assert {:ok, %{rows_affected: _, snapshot: snap1}} =
+    assert {:ok, %{rows_affected: 0, snapshot: snap1}} =
              ProductDB.write(
                core_name,
                "CREATE VIEW IF NOT EXISTS top_lots_view AS SELECT b.id, l.origin, b.cupping_score FROM roast_batches b JOIN green_lots l ON l.id = b.lot_id WHERE b.cupping_score > 87"
@@ -262,11 +292,19 @@ defmodule Helyx.ProductDBTest do
 
     assert is_binary(snap1) and File.regular?(snap1)
 
-    # Pre-write snapshot captures state BEFORE the mutation; pruning caps snapshot count; failed write preserves existing snapshots.
+    # Pre-write snapshot captures state BEFORE the mutation; DDL right after a 2-row UPDATE reports 0 rows_affected.
     assert {:ok, %{rows_affected: 2, snapshot: snap2}} =
              ProductDB.write(
                core_name,
                "UPDATE roast_batches SET meta = json_set(meta, '$.roast_level', CASE WHEN drop_temp_c < 205 THEN 'light' ELSE 'dark' END)",
+               [],
+               max_snapshots: 2
+             )
+
+    assert {:ok, %{rows_affected: 0}} =
+             ProductDB.write(
+               core_name,
+               "CREATE INDEX IF NOT EXISTS idx_batches_lot ON roast_batches(lot_id)",
                [],
                max_snapshots: 2
              )
@@ -332,6 +370,115 @@ defmodule Helyx.ProductDBTest do
     end)
 
     assert {:ok, %{rows: [[11]]}} = ProductDB.query(core_name, "SELECT count(*) FROM scratch")
+
+    # Queued write whose requester dies while waiting on the writer must NOT commit.
+    parent = self()
+
+    blocker =
+      Task.async(fn ->
+        DB.transaction(db_name, fn _conn ->
+          send(parent, :writer_locked)
+
+          receive do
+            :release_writer -> :ok
+          after
+            2_000 -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :writer_locked, 1_000
+
+    doomed =
+      spawn(fn ->
+        ProductDB.write(core_name, "INSERT INTO scratch(n) VALUES (?1)", [999], timeout_ms: 2_000)
+      end)
+
+    Process.sleep(30)
+    Process.exit(doomed, :kill)
+    Process.sleep(20)
+    send(blocker.pid, :release_writer)
+    assert :ok = Task.await(blocker, 2_000)
+
+    assert {:ok, %{rows: [[0]]}} =
+             ProductDB.query(core_name, "SELECT count(*) FROM scratch WHERE n = 999")
+  end
+
+  test "isolates direct-path locks & snapshots, matches literal sqlite_ prefix, and supports {:global, name}",
+       %{tmp_dir: dir} do
+    # Literal `sqlite_` prefix does not hide tables like `sqlitecache` or skip snapshots.
+    cache_path = Path.join(dir, "cache.db")
+
+    assert {:ok, _} =
+             ProductDB.write(cache_path, "CREATE TABLE sqlitecache (v INT)", [], ddl: :all)
+
+    assert {:ok, %{rows: rows}} = ProductDB.schema(cache_path)
+    assert Enum.any?(rows, fn [_t, name | _] -> name == "sqlitecache" end)
+
+    assert {:ok, %{snapshot: cache_snap}} =
+             ProductDB.write(cache_path, "INSERT INTO sqlitecache VALUES (1)")
+
+    assert is_binary(cache_snap) and File.regular?(cache_snap)
+
+    # Direct-path lock serializes same-path writes without cross-path blocking, and keeps snapshots separate.
+    path_a = Path.join(dir, "a.db")
+    path_b = Path.join(dir, "b.db")
+    assert {:ok, _} = ProductDB.write(path_a, "CREATE TABLE t (n INT)", [], ddl: :all)
+    assert {:ok, _} = ProductDB.write(path_b, "CREATE TABLE t (n INT)", [], ddl: :all)
+
+    parent = self()
+
+    holder =
+      Task.async(fn ->
+        ProductDB.transaction(path_a, fn conn ->
+          send(parent, :holding_a)
+          DB.run(conn, "INSERT INTO t VALUES (1)", [])
+
+          receive do
+            :release_a -> :ok
+          after
+            2_000 -> :ok
+          end
+        end)
+      end)
+
+    assert_receive :holding_a, 1_000
+
+    # Writing to path_b must succeed immediately while path_a is locked.
+    t0 = System.monotonic_time(:millisecond)
+
+    assert {:ok, %{snapshot: snap_b}} =
+             ProductDB.write(path_b, "INSERT INTO t VALUES (2)", [], max_snapshots: 1)
+
+    assert System.monotonic_time(:millisecond) - t0 < 500
+
+    # Writing to path_a waits for holder to commit, so its snapshot sees row 1.
+    waiter_a =
+      Task.async(fn ->
+        ProductDB.write(path_a, "INSERT INTO t VALUES (3)", [], max_snapshots: 1)
+      end)
+
+    Process.sleep(40)
+    send(holder.pid, :release_a)
+    assert :ok = Task.await(holder, 2_000)
+    assert {:ok, %{snapshot: snap_a}} = Task.await(waiter_a, 2_000)
+    assert {:ok, [[1]]} = DB.all(snap_a, "SELECT n FROM t", [])
+    assert ProductDB.snapshots(path_a) == [snap_a]
+    assert ProductDB.snapshots(path_b) == [snap_b]
+
+    # {:global, name} GenServer.server() refs work directly in ProductDB.
+    global_name = {:global, unique_name(:pdb_global)}
+
+    start_supervised!(
+      {DBServer,
+       data_dir: Path.join(dir, "global_db"),
+       name: global_name,
+       migrations: ["CREATE TABLE g (v TEXT); INSERT INTO g VALUES ('ok');"]},
+      id: :global_srv
+    )
+
+    assert {:ok, _} = ProductDB.db_path(global_name)
+    assert {:ok, %{rows: [["ok"]]}} = ProductDB.query(global_name, "SELECT v FROM g")
   end
 
   test "supports pluggable per-session resolver (multi-tenant SQLite) and custom store adapters",

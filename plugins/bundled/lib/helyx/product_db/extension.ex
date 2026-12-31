@@ -87,6 +87,8 @@ defmodule Helyx.ProductDB.Extension do
   defp format_error(:multiple_statements, _core), do: "only a single SQL statement is allowed"
   defp format_error(:empty_sql, _core), do: "sql must not be empty"
   defp format_error(:invalid_options, _core), do: "max_rows must be an integer between 1 and 500"
-  defp format_error(:invalid_params, _core), do: "invalid SQL parameters"
+  defp format_error(:invalid_params, _core), do: "invalid SQL parameters or parameter count"
+  defp format_error(:invalid_result_value, _core), do: "query returned an unrepresentable value"
+  defp format_error(:result_too_large, _core), do: "query column metadata exceeds response limit"
   defp format_error(reason, _core), do: "query failed: #{inspect(reason)}"
 end
