@@ -241,9 +241,22 @@ defmodule Helyx.ProductDBTest do
     assert {:error, :timeout} = ProductDB.query(core_name, runaway_sql, [], timeout_ms: 80)
     assert System.monotonic_time(:millisecond) - t0 < 2_000
 
-    # Write authorizer + DDL policies: read-only statements, temp views, triggers, and invalid binds are rejected before snapshotting.
+    # Write authorizer + DDL policies: read-only/EXPLAIN statements, temp views, triggers, _helyx_meta, invalid binds/options are rejected.
+    assert {:error, :invalid_options} =
+             ProductDB.write(core_name, "UPDATE green_lots SET stock_kg = 1", [],
+               max_snapshots: -1
+             )
+
+    assert {:error, :invalid_options} =
+             ProductDB.write(core_name, "UPDATE green_lots SET stock_kg = 1", [],
+               max_snapshots: 0
+             )
+
     for {bad_write, params} <- [
           {"SELECT 1", []},
+          {"EXPLAIN DELETE FROM green_lots", []},
+          {"EXPLAIN QUERY PLAN UPDATE green_lots SET stock_kg = 99", []},
+          {"WITH c(x) AS (SELECT 1) SELECT x FROM c", []},
           {"ATTACH DATABASE '#{helyx_db}' AS k", []},
           {"PRAGMA user_version = 99", []},
           {"COMMIT", []},
@@ -254,6 +267,7 @@ defmodule Helyx.ProductDBTest do
           {"ALTER TABLE green_lots ADD COLUMN bad TEXT", []},
           {"DROP TABLE roast_batches", []},
           {"CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END", []},
+          {"UPDATE _helyx_meta SET version = 99 WHERE component = 'helyx.migrations'", []},
           {"UPDATE green_lots SET stock_kg = ?1", []},
           {"UPDATE green_lots SET stock_kg = ?1", [Bitwise.bsl(1, 70)]},
           {"UPDATE green_lots SET stock_kg = 0; DELETE FROM green_lots", []}
@@ -261,6 +275,18 @@ defmodule Helyx.ProductDBTest do
       assert {:error, _} = ProductDB.write(core_name, bad_write, params),
              "expected write rejection under :views_and_indexes for: #{bad_write}"
     end
+
+    # Even under :none and :all, _helyx_meta is protected from DML and DDL.
+    assert {:error, :protected_metadata} =
+             ProductDB.write(
+               core_name,
+               "UPDATE _helyx_meta SET version = 99",
+               [],
+               ddl: :none
+             )
+
+    assert {:error, :protected_metadata} =
+             ProductDB.write(core_name, "DROP TABLE _helyx_meta", [], ddl: :all)
 
     # Even under :all, temp views remain denied so shared writer connections cannot be shadowed.
     assert {:error, _} =
@@ -274,6 +300,10 @@ defmodule Helyx.ProductDBTest do
     # Failed/rejected writes must not leave junk snapshots or touch "app.data".
     assert ProductDB.snapshots(core_name) == []
     assert Changes.snapshot(core_name).revs == cursor1.revs
+
+    # No-op DDL (`DROP VIEW IF EXISTS` on missing view) succeeds cleanly with 0 rows_affected.
+    assert {:ok, %{rows_affected: 0}} =
+             ProductDB.write(core_name, "DROP VIEW IF EXISTS does_not_exist_view")
 
     # :none blocks even CREATE VIEW; :views_and_indexes allows CREATE VIEW & reports 0 rows_affected.
     assert {:error, _} =
@@ -377,7 +407,7 @@ defmodule Helyx.ProductDBTest do
     blocker =
       Task.async(fn ->
         DB.transaction(db_name, fn _conn ->
-          send(parent, :writer_locked)
+          send(parent, {:writer_locked, self()})
 
           receive do
             :release_writer -> :ok
@@ -387,7 +417,7 @@ defmodule Helyx.ProductDBTest do
         end)
       end)
 
-    assert_receive :writer_locked, 1_000
+    assert_receive {:writer_locked, writer_pid}, 1_000
 
     doomed =
       spawn(fn ->
@@ -397,8 +427,10 @@ defmodule Helyx.ProductDBTest do
     Process.sleep(30)
     Process.exit(doomed, :kill)
     Process.sleep(20)
-    send(blocker.pid, :release_writer)
+    send(writer_pid, :release_writer)
     assert :ok = Task.await(blocker, 2_000)
+    # Flush writer queue before asserting the killed requester's write was skipped.
+    assert :ok = DB.transaction(db_name, fn _conn -> :ok end)
 
     assert {:ok, %{rows: [[0]]}} =
              ProductDB.query(core_name, "SELECT count(*) FROM scratch WHERE n = 999")
@@ -479,6 +511,50 @@ defmodule Helyx.ProductDBTest do
 
     assert {:ok, _} = ProductDB.db_path(global_name)
     assert {:ok, %{rows: [["ok"]]}} = ProductDB.query(global_name, "SELECT v FROM g")
+
+    # Killing a direct-path INSERT...RETURNING mid-stream must NOT leak the watchdog or leave the DB locked.
+    kill_path = Path.join(dir, "kill_write.db")
+    assert {:ok, _} = ProductDB.write(kill_path, "CREATE TABLE nums (n INT)", [], ddl: :all)
+
+    victim =
+      spawn(fn ->
+        ProductDB.write(
+          kill_path,
+          "INSERT INTO nums(n) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 2000000) SELECT n FROM c RETURNING n",
+          [],
+          timeout_ms: 5_000
+        )
+      end)
+
+    Process.sleep(40)
+    Process.exit(victim, :kill)
+    Process.sleep(60)
+    :erlang.garbage_collect()
+
+    assert {:ok, %{rows_affected: 1}} =
+             ProductDB.write(kill_path, "INSERT INTO nums(n) VALUES (?1)", [7], timeout_ms: 2_000)
+
+    assert {:ok, %{rows: [[7]]}} = ProductDB.query(kill_path, "SELECT n FROM nums")
+
+    # Server writes and direct-path writes on the same DB file share one serialization lock.
+    mix_path = Path.join(dir, "mixed_lock.db")
+
+    mix_srv =
+      start_supervised!(
+        {DBServer,
+         path: mix_path,
+         migrations: ["CREATE TABLE counter (v INT); INSERT INTO counter VALUES (1);"]},
+        id: :mix_srv
+      )
+
+    tasks = [
+      Task.async(fn -> ProductDB.write(mix_srv, "UPDATE counter SET v = v + 10") end),
+      Task.async(fn -> ProductDB.write(mix_path, "UPDATE counter SET v = v + 1") end)
+    ]
+
+    results = Enum.map(tasks, &Task.await(&1, 5_000))
+    assert Enum.all?(results, &match?({:ok, _}, &1))
+    assert {:ok, %{rows: [[12]]}} = ProductDB.query(mix_srv, "SELECT v FROM counter")
   end
 
   test "supports pluggable per-session resolver (multi-tenant SQLite) and custom store adapters",

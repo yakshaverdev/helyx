@@ -107,6 +107,18 @@ defmodule Helyx.ProductDB.SQL do
   @spec default_write_timeout_ms() :: pos_integer()
   def default_write_timeout_ms, do: @default_write_timeout_ms
 
+  @doc "Extracts the first uppercase SQL keyword after leading whitespace and comments."
+  @spec leading_keyword(String.t()) :: String.t() | nil
+  def leading_keyword(sql) when is_binary(sql) do
+    sql
+    |> skip_ws_and_comments()
+    |> take_word("")
+    |> case do
+      "" -> nil
+      word -> String.upcase(word)
+    end
+  end
+
   @doc "Validates that `sql` contains exactly one non-empty SQL statement."
   @spec single_statement(term()) ::
           {:ok, String.t()} | {:error, :empty_sql | :multiple_statements | :invalid_sql}
@@ -239,15 +251,28 @@ defmodule Helyx.ProductDB.SQL do
   end
 
   defp run_with_watchdog(conn, requester, deadline, fun) do
+    executor = self()
     done_ref = make_ref()
     # 0 = active, 1 = timeout, 2 = requester died
     cancel_state = :atomics.new(1, [])
 
     {watchdog, w_mon} =
       spawn_monitor(fn ->
-        r_mon = Process.monitor(requester)
+        exec_mon = Process.monitor(executor)
+        req_mon = if requester == executor, do: exec_mon, else: Process.monitor(requester)
         wait_ms = max(deadline - System.monotonic_time(:millisecond), 0)
-        watchdog_wait(conn, requester, r_mon, done_ref, cancel_state, wait_ms)
+
+        ctx = %{
+          conn: conn,
+          executor: executor,
+          requester: requester,
+          exec_mon: exec_mon,
+          req_mon: req_mon,
+          done_ref: done_ref,
+          cancel_state: cancel_state
+        }
+
+        watchdog_wait(ctx, wait_ms)
       end)
 
     result =
@@ -264,31 +289,60 @@ defmodule Helyx.ProductDB.SQL do
     map_cancel_result(result, :atomics.get(cancel_state, 1))
   end
 
-  defp watchdog_wait(conn, requester, r_mon, done_ref, cancel_state, wait_ms) do
+  defp watchdog_wait(ctx, wait_ms) do
+    %{
+      conn: conn,
+      executor: executor,
+      requester: requester,
+      exec_mon: exec_mon,
+      req_mon: req_mon,
+      done_ref: done_ref,
+      cancel_state: cancel_state
+    } = ctx
+
     receive do
       ^done_ref ->
-        Process.demonitor(r_mon, [:flush])
+        demonitor_all(exec_mon, req_mon)
         :ok
 
-      {:DOWN, ^r_mon, :process, ^requester, _reason} ->
+      {:DOWN, ^exec_mon, :process, ^executor, _reason} ->
+        if req_mon != exec_mon, do: Process.demonitor(req_mon, [:flush])
         :atomics.put(cancel_state, 1, 2)
-        watchdog_cancel_loop(conn, done_ref)
+        _ = Sqlite3.cancel(conn)
+        :ok
+
+      {:DOWN, ^req_mon, :process, ^requester, _reason} ->
+        :atomics.put(cancel_state, 1, 2)
+        watchdog_cancel_loop(conn, done_ref, exec_mon, executor)
     after
       wait_ms ->
-        Process.demonitor(r_mon, [:flush])
+        if req_mon != exec_mon, do: Process.demonitor(req_mon, [:flush])
         :atomics.put(cancel_state, 1, 1)
-        watchdog_cancel_loop(conn, done_ref)
+        watchdog_cancel_loop(conn, done_ref, exec_mon, executor)
     end
   end
 
-  defp watchdog_cancel_loop(conn, done_ref) do
+  defp watchdog_cancel_loop(conn, done_ref, exec_mon, executor) do
     _ = Sqlite3.cancel(conn)
 
     receive do
-      ^done_ref -> :ok
+      ^done_ref ->
+        Process.demonitor(exec_mon, [:flush])
+        :ok
+
+      {:DOWN, ^exec_mon, :process, ^executor, _reason} ->
+        _ = Sqlite3.cancel(conn)
+        :ok
     after
-      @cancel_retry_ms -> watchdog_cancel_loop(conn, done_ref)
+      @cancel_retry_ms -> watchdog_cancel_loop(conn, done_ref, exec_mon, executor)
     end
+  end
+
+  defp demonitor_all(exec_mon, exec_mon), do: Process.demonitor(exec_mon, [:flush])
+
+  defp demonitor_all(exec_mon, req_mon) do
+    Process.demonitor(exec_mon, [:flush])
+    Process.demonitor(req_mon, [:flush])
   end
 
   defp map_cancel_result({:error, _}, 1), do: {:error, :timeout}
@@ -371,6 +425,30 @@ defmodule Helyx.ProductDB.SQL do
 
   defp min_encoded_bytes(val) when is_binary(val), do: byte_size(val) + 2
   defp min_encoded_bytes(_val), do: 2
+
+  defp skip_ws_and_comments(<<c, rest::binary>>) when c in [?\s, ?\t, ?\r, ?\n],
+    do: skip_ws_and_comments(rest)
+
+  defp skip_ws_and_comments(<<"--", rest::binary>>),
+    do: rest |> drop_line_comment() |> skip_ws_and_comments()
+
+  defp skip_ws_and_comments(<<"/*", rest::binary>>),
+    do: rest |> drop_block_comment() |> skip_ws_and_comments()
+
+  defp skip_ws_and_comments(rest), do: rest
+
+  defp drop_line_comment(<<>>), do: <<>>
+  defp drop_line_comment(<<"\n", rest::binary>>), do: rest
+  defp drop_line_comment(<<_c, rest::binary>>), do: drop_line_comment(rest)
+
+  defp drop_block_comment(<<>>), do: <<>>
+  defp drop_block_comment(<<"*/", rest::binary>>), do: rest
+  defp drop_block_comment(<<_c, rest::binary>>), do: drop_block_comment(rest)
+
+  defp take_word(<<c, rest::binary>>, acc) when c in ?a..?z or c in ?A..?Z or c == ?_,
+    do: take_word(rest, <<acc::binary, c>>)
+
+  defp take_word(_rest, acc), do: acc
 
   # Quote- and comment-aware SQL scanner rejecting multiple statements.
   defp scan_sql(<<>>, _state, has_token?, _terminated?), do: {:ok, has_token?}

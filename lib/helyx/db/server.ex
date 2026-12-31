@@ -400,6 +400,10 @@ defmodule Helyx.DB.Server do
   end
 
   defp apply_pending_migrations(conn, pending) do
+    DB.run_writer_transaction(conn, :infinity, &run_migration_steps(&1, pending))
+  end
+
+  defp run_migration_steps(conn, pending) do
     Enum.reduce_while(pending, :ok, fn {sql, version}, :ok ->
       case apply_single_migration(conn, sql, version) do
         :ok -> {:cont, :ok}
@@ -409,20 +413,18 @@ defmodule Helyx.DB.Server do
   end
 
   defp apply_single_migration(conn, sql, version) do
-    DB.run_writer_transaction(conn, :infinity, fn c ->
-      with :ok <- Sqlite3.execute(c, sql),
-           :ok <-
-             Sqlite3.execute(
-               c,
-               "CREATE TABLE IF NOT EXISTS _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL);"
-             ) do
-        DB.run(
-          c,
-          "INSERT INTO _helyx_meta (component, version) VALUES (?1, ?2) ON CONFLICT(component) DO UPDATE SET version = excluded.version",
-          ["helyx.migrations", version]
-        )
-      end
-    end)
+    with :ok <- Sqlite3.execute(conn, sql),
+         :ok <-
+           Sqlite3.execute(
+             conn,
+             "CREATE TABLE IF NOT EXISTS _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL);"
+           ) do
+      DB.run(
+        conn,
+        "INSERT INTO _helyx_meta (component, version) VALUES (?1, ?2) ON CONFLICT(component) DO UPDATE SET version = excluded.version",
+        ["helyx.migrations", version]
+      )
+    end
   end
 
   defp vacuum_into(conn, dest) do

@@ -70,6 +70,9 @@ defmodule Helyx.Tool.DataWrite do
   defp format_error(:read_only_statement),
     do: "read-only SQL statements must use data_query, not data_write"
 
+  defp format_error(:protected_metadata),
+    do: "cannot modify internal _helyx_meta metadata table via data_write"
+
   defp format_error(:invalid_params), do: "invalid SQL parameters or parameter count"
 
   defp format_error(:invalid_result_value),

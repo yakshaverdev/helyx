@@ -177,13 +177,16 @@ defmodule Helyx.DBTest do
 
     snaps_before_fail = Server.list_snapshots(mig_path)
 
-    assert {:error, {{:migration_failed, 3, _reason}, _}} =
+    # Multi-step migration failure rolls back earlier pending steps atomically without losing data or snapshots.
+    assert {:error, {{:migration_failed, 4, _reason}, _}} =
              start_supervised(
-               {Server, data_dir: mig_dir, migrations: [mig1, mig2, "NOT VALID SQL"]},
+               {Server,
+                data_dir: mig_dir, migrations: [mig1, mig2, "DELETE FROM items;", "NOT VALID SQL"]},
                id: :mig_bad_sql
              )
 
     assert Server.list_snapshots(mig_path) == snaps_before_fail
+    assert {:ok, [["alpha", "none"]]} = DB.all(mig_path, "SELECT name, tag FROM items", [])
 
     # :migrations and :init ensure_schema coexist cleanly in both directions.
     m2_again =

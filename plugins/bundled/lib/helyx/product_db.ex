@@ -405,12 +405,12 @@ defmodule Helyx.ProductDB do
 
   defp write_via_server(server, core, sql, params, ddl, opts) do
     with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
-      DBServer.exec_serialized(
-        server,
-        fn conn, path -> run_guarded_write(conn, path, req) end,
-        timeout: :infinity
-      )
+      DBServer.exec_serialized(server, &execute_locked_write(&1, &2, req), timeout: :infinity)
     end
+  end
+
+  defp execute_locked_write(conn, path, req) do
+    with_path_lock(path, fn -> run_guarded_write(conn, path, req) end)
   end
 
   defp write_via_path(path, core, sql, params, ddl, opts) do
@@ -426,7 +426,9 @@ defmodule Helyx.ProductDB do
   defp build_write_req(core, sql, params, ddl, opts) do
     with {:ok, deny_actions} <- SQL.write_deny_actions(ddl),
          timeout_ms when is_integer(timeout_ms) and timeout_ms >= 1 <-
-           Keyword.get(opts, :timeout_ms, SQL.default_write_timeout_ms()) do
+           Keyword.get(opts, :timeout_ms, SQL.default_write_timeout_ms()),
+         max_snapshots when is_integer(max_snapshots) and max_snapshots >= 1 <-
+           Keyword.get(opts, :max_snapshots, 20) do
       {:ok,
        %{
          core: core,
@@ -435,6 +437,7 @@ defmodule Helyx.ProductDB do
          deny_actions: deny_actions,
          requester: self(),
          deadline: System.monotonic_time(:millisecond) + timeout_ms,
+         max_snapshots: max_snapshots,
          opts: opts
        }}
     else
@@ -513,7 +516,7 @@ defmodule Helyx.ProductDB do
   defp run_guarded_write(conn, path, req) do
     with :ok <- check_requester_and_deadline(req.requester, req.deadline),
          :ok <- preflight_write(conn, req.sql, req.params, req.deny_actions),
-         {:ok, snapshot} <- maybe_snapshot_before_write(conn, path, req.opts) do
+         {:ok, snapshot} <- maybe_snapshot_before_write(conn, path, req) do
       run_with_snapshot_cleanup(conn, path, req, snapshot)
     end
   end
@@ -521,23 +524,23 @@ defmodule Helyx.ProductDB do
   defp run_with_snapshot_cleanup(conn, path, req, snapshot) do
     tx = Map.put(req, :conn, conn)
     result = execute_guarded_tx(tx)
-    finish_guarded_write(result, path, req.core, snapshot, req.opts)
+    finish_guarded_write(result, path, req, snapshot)
   catch
     kind, reason ->
       if is_binary(snapshot), do: _ = File.rm(snapshot)
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp finish_guarded_write({:ok, rows_affected}, path, core, snapshot, opts) do
+  defp finish_guarded_write({:ok, rows_affected}, path, req, snapshot) do
     if is_binary(snapshot) do
-      DBServer.prune_snapshots(path, Keyword.get(opts, :max_snapshots, 20))
+      DBServer.prune_snapshots(path, req.max_snapshots)
     end
 
-    touch_changes(core)
+    touch_changes(req.core)
     {:ok, %{rows_affected: rows_affected, snapshot: snapshot}}
   end
 
-  defp finish_guarded_write({:error, reason}, _path, _core, snapshot, _opts) do
+  defp finish_guarded_write({:error, reason}, _path, _req, snapshot) do
     if is_binary(snapshot), do: _ = File.rm(snapshot)
     {:error, reason}
   end
@@ -551,6 +554,19 @@ defmodule Helyx.ProductDB do
   end
 
   defp reject_readonly_stmt(conn, sql) do
+    case SQL.leading_keyword(sql) do
+      kw when kw in ["SELECT", "VALUES", "EXPLAIN", "PRAGMA", "VACUUM"] ->
+        {:error, :read_only_statement}
+
+      "WITH" ->
+        reject_readonly_with(conn, sql)
+
+      _other ->
+        :ok
+    end
+  end
+
+  defp reject_readonly_with(conn, sql) do
     with :ok <- Sqlite3.set_authorizer(conn, SQL.read_deny_actions()) do
       case Sqlite3.prepare(conn, sql) do
         {:ok, stmt} ->
@@ -593,10 +609,16 @@ defmodule Helyx.ProductDB do
     ArgumentError -> {:error, :invalid_params}
   end
 
-  defp maybe_snapshot_before_write(conn, path, opts) do
+  defp maybe_snapshot_before_write(conn, path, req) do
+    SQL.with_cancel_watchdog(conn, req.requester, req.deadline, fn ->
+      do_snapshot_before_write(conn, path, req.opts)
+    end)
+  end
+
+  defp do_snapshot_before_write(conn, path, opts) do
     case DB.one(
            conn,
-           "SELECT count(*) FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_'",
+           "SELECT count(*) FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_' AND name != '_helyx_meta'",
            []
          ) do
       {:ok, [count]} when is_integer(count) and count > 0 ->
@@ -614,18 +636,54 @@ defmodule Helyx.ProductDB do
   end
 
   defp execute_guarded_tx(tx) do
-    with :ok <- Sqlite3.execute(tx.conn, "BEGIN IMMEDIATE") do
+    with :ok <- begin_immediate_guarded(tx) do
       tx
       |> run_authorized_write()
       |> finalize_guarded_tx(tx)
     end
   end
 
+  defp begin_immediate_guarded(tx) do
+    SQL.with_cancel_watchdog(tx.conn, tx.requester, tx.deadline, fn ->
+      Sqlite3.execute(tx.conn, "BEGIN IMMEDIATE")
+    end)
+  end
+
   defp run_authorized_write(tx) do
-    with {:ok, before_total} <- read_total_changes(tx.conn),
+    with {:ok, meta_before} <- read_helyx_meta(tx.conn),
+         {:ok, before_total} <- read_total_changes(tx.conn),
          :ok <- run_write_under_authorizer(tx),
+         :ok <- verify_helyx_meta_unchanged(tx.conn, meta_before),
          {:ok, after_total} <- read_total_changes(tx.conn) do
       {:ok, max(after_total - before_total, 0)}
+    end
+  end
+
+  defp read_helyx_meta(conn) do
+    case DB.one(
+           conn,
+           "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_helyx_meta'",
+           []
+         ) do
+      {:ok, [0]} ->
+        {:ok, :absent}
+
+      {:ok, [1]} ->
+        DB.all(conn, "SELECT component, version FROM _helyx_meta ORDER BY component", [])
+
+      {:ok, other} ->
+        {:error, {:unexpected_meta_state, other}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp verify_helyx_meta_unchanged(conn, meta_before) do
+    case read_helyx_meta(conn) do
+      {:ok, ^meta_before} -> :ok
+      {:ok, _changed} -> {:error, :protected_metadata}
+      {:error, _reason} -> {:error, :protected_metadata}
     end
   end
 
