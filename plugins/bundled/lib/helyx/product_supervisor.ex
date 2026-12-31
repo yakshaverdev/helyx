@@ -399,6 +399,11 @@ defmodule Helyx.ProductSupervisor do
       app = Keyword.get(opts, :app) || infer_app(product_module)
       build_dir = Keyword.get(opts, :build_dir) || default_build_dir(project_dir)
       state_file = Keyword.get(opts, :state_file)
+
+      data_dir =
+        Keyword.get(opts, :data_dir) ||
+          if(is_binary(state_file), do: Path.dirname(state_file), else: nil)
+
       module_hashes = Reloader.initial_hashes(app, namespace, build_dir)
 
       state = %{
@@ -408,6 +413,7 @@ defmodule Helyx.ProductSupervisor do
         static_children: Keyword.get(opts, :children, []),
         static_wire_extensions: Keyword.get(opts, :wire_extensions, []),
         project_dir: project_dir,
+        data_dir: data_dir,
         app: app,
         build_dir: build_dir,
         mix_env: Keyword.get_lazy(opts, :mix_env, &default_mix_env/0),
@@ -1201,22 +1207,28 @@ defmodule Helyx.ProductSupervisor do
     kind, reason -> {:error, {:plugins_callback_failed, "#{kind}: #{summarize_exit(reason)}"}}
   end
 
-  defp resolve_children(%{product_module: mod, static_children: fallback}) do
-    cond do
-      is_atom(mod) and mod != nil and function_exported?(mod, :children, 0) ->
-        check_children(mod.children())
-
-      is_function(fallback, 0) ->
-        check_children(fallback.())
-
-      true ->
-        check_children(fallback)
-    end
+  defp resolve_children(%{product_module: mod, static_children: fallback} = state) do
+    ctx = %{data_dir: state.data_dir, core: state.core, app: state.app}
+    check_children(invoke_children(mod, fallback, ctx))
   rescue
     e -> {:error, {:children_callback_failed, summarize_exit(e)}}
   catch
     kind, reason -> {:error, {:children_callback_failed, "#{kind}: #{summarize_exit(reason)}"}}
   end
+
+  defp invoke_children(mod, fallback, ctx) when is_atom(mod) and not is_nil(mod) do
+    cond do
+      function_exported?(mod, :children, 1) -> mod.children(ctx)
+      function_exported?(mod, :children, 0) -> mod.children()
+      true -> invoke_fallback_children(fallback, ctx)
+    end
+  end
+
+  defp invoke_children(_mod, fallback, ctx), do: invoke_fallback_children(fallback, ctx)
+
+  defp invoke_fallback_children(fun, ctx) when is_function(fun, 1), do: fun.(ctx)
+  defp invoke_fallback_children(fun, _ctx) when is_function(fun, 0), do: fun.()
+  defp invoke_fallback_children(list, _ctx), do: list
 
   defp check_children(list) when is_list(list), do: {:ok, list}
   defp check_children(other), do: {:error, {:invalid_product_children, safe_tag(other)}}

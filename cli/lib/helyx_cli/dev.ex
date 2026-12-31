@@ -316,7 +316,11 @@ defmodule HelyxCLI.Dev do
   defp spawn_server(project_dir, mix_exe, toolchain_env, data_dir, opts) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
     sh = System.find_executable("sh") || "/bin/sh"
-    erl_opts = append_erl_opt(get_env.("ELIXIR_ERL_OPTIONS"), "+Bi")
+
+    base_erl_opts =
+      env_value(toolchain_env, "ELIXIR_ERL_OPTIONS") || get_env.("ELIXIR_ERL_OPTIONS")
+
+    erl_opts = append_erl_opt(base_erl_opts, "+Bi")
 
     extra_env =
       toolchain_env ++
@@ -841,25 +845,99 @@ defmodule HelyxCLI.Dev do
   defp merge_scopes(_, _), do: :all
 
   defp ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
-    cmd_env = CodeBridge.clean_cmd_env_opts(toolchain_env, opts)
+    with :ok <- ensure_hex_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+      case run_mix_step(
+             project_dir,
+             mix_exe,
+             ["deps.loadpaths", "--no-compile"],
+             toolchain_env,
+             opts,
+             "helyx-deps-check"
+           ) do
+        :ok ->
+          :ok
 
-    case System.cmd(
-           mix_exe,
-           ["deps.loadpaths", "--no-compile"],
-           [cd: project_dir, stderr_to_stdout: true] ++ cmd_env
-         ) do
-      {_out, 0} ->
-        :ok
+        {:error, _needs_fetch} ->
+          write.("Fetching dependencies (`mix deps.get`)...")
 
-      _needs_fetch ->
-        run_deps_get(project_dir, mix_exe, toolchain_env, opts, write)
+          run_mix_step(
+            project_dir,
+            mix_exe,
+            ["deps.get"],
+            toolchain_env,
+            opts,
+            "helyx-deps-get"
+          )
+      end
     end
   end
 
-  defp run_deps_get(project_dir, mix_exe, toolchain_env, opts, write) do
-    write.("Fetching dependencies (`mix deps.get`)...")
+  defp ensure_hex_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+    if hex_installed?(toolchain_env, opts) do
+      :ok
+    else
+      write.("Installing Hex and Rebar (`mix local.hex --force --if-missing`)...")
+
+      with :ok <-
+             run_mix_step(
+               project_dir,
+               mix_exe,
+               ["local.hex", "--force", "--if-missing"],
+               toolchain_env,
+               opts,
+               "helyx-local-hex"
+             ) do
+        run_mix_step(
+          project_dir,
+          mix_exe,
+          ["local.rebar", "--force", "--if-missing"],
+          toolchain_env,
+          opts,
+          "helyx-local-rebar"
+        )
+      end
+    end
+  end
+
+  defp hex_installed?(toolchain_env, opts) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+    archives_dir = resolve_mix_archives_dir(toolchain_env, get_env)
+
+    is_binary(archives_dir) and
+      Path.wildcard(Path.join(archives_dir, "hex-*")) != []
+  end
+
+  defp resolve_mix_archives_dir(toolchain_env, get_env) do
+    non_empty(env_value(toolchain_env, "MIX_ARCHIVES") || get_env.("MIX_ARCHIVES")) ||
+      case resolve_mix_home(toolchain_env, get_env) do
+        nil -> nil
+        mix_home -> Path.join(mix_home, "archives")
+      end
+  end
+
+  defp resolve_mix_home(toolchain_env, get_env) do
+    non_empty(env_value(toolchain_env, "MIX_HOME") || get_env.("MIX_HOME")) ||
+      case non_empty(get_env.("HOME") || System.user_home()) do
+        nil -> nil
+        home -> Path.join(home, ".mix")
+      end
+  end
+
+  defp non_empty(val) when is_binary(val) and val != "", do: val
+  defp non_empty(_), do: nil
+
+  defp env_value(env_list, key) do
+    env_list
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      {^key, val} when is_binary(val) and val != "" -> val
+      _ -> nil
+    end)
+  end
+
+  defp run_mix_step(project_dir, mix_exe, mix_args, toolchain_env, opts, label) do
     sh = System.find_executable("sh") || "/bin/sh"
-    args = ["-c", CodeBridge.child_wrapper(), "helyx-deps-get", System.pid(), mix_exe, "deps.get"]
+    args = ["-c", CodeBridge.child_wrapper(), label, System.pid(), mix_exe | mix_args]
     env = CodeBridge.clean_env_opts(toolchain_env, opts)
 
     port =
@@ -868,20 +946,20 @@ defmodule HelyxCLI.Dev do
         [:binary, :exit_status, :stderr_to_stdout, {:cd, project_dir}, {:args, args}] ++ env
       )
 
-    collect_deps_port(port, [])
+    collect_mix_port(port, Enum.join(mix_args, " "), [])
   end
 
-  defp collect_deps_port(port, chunks) do
+  defp collect_mix_port(port, cmd_label, chunks) do
     receive do
       {^port, {:data, chunk}} ->
-        collect_deps_port(port, [chunk | chunks])
+        collect_mix_port(port, cmd_label, [chunk | chunks])
 
       {^port, {:exit_status, 0}} ->
         :ok
 
       {^port, {:exit_status, status}} ->
         out = chunks |> Enum.reverse() |> IO.iodata_to_binary() |> String.replace_invalid()
-        {:error, "`mix deps.get` failed (exit #{status}):\n#{String.trim(out)}"}
+        {:error, "`mix #{cmd_label}` failed (exit #{status}):\n#{String.trim(out)}"}
     end
   end
 

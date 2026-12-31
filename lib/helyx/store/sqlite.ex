@@ -190,6 +190,7 @@ defmodule Helyx.Store.Sqlite do
 
     case result do
       {:error, {:version, n}} -> {:error, {:unknown_version, n}}
+      {:error, {:missing_tables, _}} -> {:error, {:unknown_version, @schema_version}}
       other -> other
     end
   end

@@ -101,26 +101,29 @@ defmodule HelyxCLI.Toolchain do
            opts
          ) do
       {out, 0} ->
-        check_parsed_version(parse_elixir_version(out), mix_exe, req, mise)
+        check_parsed_version(parse_elixir_version(out), project_dir, mix_exe, req, mise)
 
       {out, _status} ->
         {:error,
-         "failed to run `#{mix_exe} --version`: #{String.trim(out)}\n#{upgrade_hint(mise)}"}
+         "failed to run `#{mix_exe} --version`: #{String.trim(out)}\n#{upgrade_hint(project_dir, mise)}"}
     end
   end
 
-  defp check_parsed_version({:ok, ver}, mix_exe, req, mise) do
+  defp check_parsed_version({:ok, ver}, project_dir, mix_exe, req, mise) do
     if Version.match?(ver, req),
       do: :ok,
-      else: {:error, version_mismatch_hint(ver, mix_exe, req, mise)}
+      else: {:error, version_mismatch_hint(ver, project_dir, mix_exe, req, mise)}
   end
 
-  defp check_parsed_version(:error, _mix_exe, _req, _mise), do: :ok
+  defp check_parsed_version(:error, project_dir, mix_exe, _req, mise) do
+    {:error,
+     "could not determine Elixir version from `#{mix_exe} --version`.\n#{upgrade_hint(project_dir, mise)}"}
+  end
 
   @doc false
   @spec parse_elixir_version(String.t()) :: {:ok, String.t()} | :error
   def parse_elixir_version(output) when is_binary(output) do
-    case Regex.run(~r/Elixir\s+(\d+\.\d+\.\d+(?:-[^\s]+)?)/, output) do
+    case Regex.run(~r/(?:Mix|Elixir)\s+(\d+\.\d+\.\d+(?:-[^\s]+)?)/, output) do
       [_, ver] -> {:ok, ver}
       _ -> :error
     end
@@ -239,12 +242,12 @@ defmodule HelyxCLI.Toolchain do
     |> String.trim_trailing()
   end
 
-  defp version_mismatch_hint(actual, mix_exe, req, mise) do
-    "found Elixir #{actual} at #{mix_exe}, but mix.exs requires #{req}.\n#{upgrade_hint(mise)}"
+  defp version_mismatch_hint(actual, project_dir, mix_exe, req, mise) do
+    "found Elixir #{actual} at #{mix_exe}, but mix.exs requires #{req}.\n#{upgrade_hint(project_dir, mise)}"
   end
 
-  defp upgrade_hint(mise) do
-    if is_binary(mise) do
+  defp upgrade_hint(project_dir, mise) do
+    if use_mise?(project_dir, mise) do
       "Run `mise install` to install the version pinned in .tool-versions, then re-run `helyx dev`."
     else
       "Install Elixir #{Catalog.elixir_version()} / OTP #{Catalog.erlang_version()} (via mise or `brew upgrade elixir`), then re-run `helyx dev`."

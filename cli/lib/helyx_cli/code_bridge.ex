@@ -355,13 +355,13 @@ defmodule HelyxCLI.CodeBridge do
     ppid="$1"
     shift
     if command -v setsid >/dev/null 2>&1; then
-      setsid "$@" &
+      setsid "$@" </dev/null &
     elif command -v perl >/dev/null 2>&1; then
-      perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' -- "$@" &
+      perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' -- "$@" </dev/null &
     elif command -v python3 >/dev/null 2>&1; then
-      python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" &
+      python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" </dev/null &
     else
-      "$@" &
+      "$@" </dev/null &
     fi
     child=$!
     kill_group() {

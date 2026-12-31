@@ -171,7 +171,7 @@ defmodule Helyx.DB do
           pos_integer(),
           String.t(),
           (Sqlite3.db() -> :ok | {:error, term()}) | nil
-        ) :: :ok | {:error, {:version, integer()} | term()}
+        ) :: :ok | {:error, {:version, integer()} | {:missing_tables, [String.t()]} | term()}
   def ensure_schema(store, component, required_tables, version, schema_sql, post_fun \\ nil)
       when is_binary(component) and component != "" and is_list(required_tables) and
              required_tables != [] and is_integer(version) and version > 0 and
@@ -411,7 +411,7 @@ defmodule Helyx.DB do
         {:ok, :init}
 
       {:ok, [[0, _, 1, present]]} ->
-        check_meta_component(conn, component, present, length(required_tables), expected_version)
+        check_meta_component(conn, component, required_tables, present, expected_version)
 
       {:ok, [[version, _, _, _]]} ->
         {:error, {:version, version}}
@@ -421,13 +421,44 @@ defmodule Helyx.DB do
     end
   end
 
-  defp check_meta_component(conn, component, present, required, expected_version) do
+  defp check_meta_component(conn, component, required_tables, present, expected_version) do
+    required = length(required_tables)
+
     case all(conn, "SELECT version FROM _helyx_meta WHERE component = ?1", [component]) do
-      {:ok, [[version]]} when version == expected_version and present == required -> {:ok, :ready}
-      {:ok, [[version]]} when is_integer(version) -> {:error, {:version, version}}
-      {:ok, []} when present == 0 -> {:ok, :init}
-      {:ok, _other} -> {:error, {:version, 0}}
-      {:error, _} = error -> error
+      {:ok, [[version]]} when version == expected_version and present == required ->
+        {:ok, :ready}
+
+      {:ok, [[version]]} when version == expected_version ->
+        {:error, {:missing_tables, find_missing_tables(conn, required_tables)}}
+
+      {:ok, [[version]]} when is_integer(version) ->
+        {:error, {:version, version}}
+
+      {:ok, []} when present == 0 ->
+        {:ok, :init}
+
+      {:ok, _other} ->
+        {:error, {:version, 0}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp find_missing_tables(conn, required_tables) do
+    placeholders = Enum.map_join(1..length(required_tables), ", ", &"?#{&1}")
+
+    case all(
+           conn,
+           "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (#{placeholders})",
+           required_tables
+         ) do
+      {:ok, rows} ->
+        present = MapSet.new(rows, fn [name] -> name end)
+        Enum.reject(required_tables, &MapSet.member?(present, &1))
+
+      {:error, _} ->
+        required_tables
     end
   end
 

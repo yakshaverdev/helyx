@@ -1099,12 +1099,20 @@ defmodule Helyx.ProductSupervisorTest do
                "guide #{topic}.md snippet produced diagnostics: #{inspect(diagnostics)}"
       end
 
-      # Register the compiled guide tool, hook, product DB, and wire extension against a live Core.
+      # Boot the compiled guide product through a real ProductSupervisor (`children/1`,
+      # `plugins/0`, `wire_extensions/0`) so app.db is created inside the test `dir`.
       guide_core = :"guide_core_#{uid}"
-      guide_db = Module.concat(ns, "DB")
+      guide_sup = :"guide_sup_#{uid}"
       start_supervised!({Core, name: guide_core, plugins: [Fake]}, id: :guide_core)
-      start_supervised!({Helyx.DB.Server, data_dir: dir, name: guide_db}, id: :guide_db)
-      assert :ok = Core.set_product_plugins(guide_core, [follow_ups_mod, audit_hook_mod])
+
+      start_supervised!(
+        {ProductSupervisor,
+         name: guide_sup, core: guide_core, product_module: registry_mod, data_dir: dir},
+        id: :guide_sup
+      )
+
+      assert %{mode: :full, running: true} = ProductSupervisor.status(guide_sup)
+      assert File.regular?(Path.join(dir, "app.db"))
 
       assert {:ok, indexed} =
                Helyx.Transport.WebSocket.Extension.index_product(registry_mod.wire_extensions())
