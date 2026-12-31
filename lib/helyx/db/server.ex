@@ -204,6 +204,8 @@ defmodule Helyx.DB.Server do
     {:noreply, state}
   end
 
+  def handle_info(_msg, state), do: {:noreply, state}
+
   defp run_serialized_fun(conn, path, fun) do
     fun.(conn, path)
   catch

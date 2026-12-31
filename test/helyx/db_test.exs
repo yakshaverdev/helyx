@@ -261,5 +261,25 @@ defmodule Helyx.DBTest do
 
     assert Server.list_snapshots(a_path) == [a_snap]
     assert Server.list_snapshots(b_path) == [b_snap]
+
+    # Server traps exits without crashing on Task.async/await {:EXIT, pid, :normal}, and bounded
+    # exec_serialized delivers the true result once an operation has started even past its queue deadline.
+    assert :ok =
+             DB.transaction(a_pid, fn _conn ->
+               assert :done == Task.await(Task.async(fn -> :done end), 1_000)
+               :ok
+             end)
+
+    deadline = System.monotonic_time(:millisecond) + 30
+
+    assert {:ok, :committed_after_deadline} =
+             Server.exec_serialized(
+               a_pid,
+               fn _conn, _path ->
+                 Process.sleep(80)
+                 {:ok, :committed_after_deadline}
+               end,
+               deadline: deadline
+             )
   end
 end
