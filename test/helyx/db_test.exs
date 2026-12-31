@@ -247,16 +247,14 @@ defmodule Helyx.DBTest do
 
     race_tasks =
       for _ <- 1..2 do
-        Task.async(fn -> Server.start(data_dir: fts_dir, migrations: [fts_mig1, fts_mig2]) end)
+        Task.async(fn ->
+          {:ok, pid} = Server.start_link(data_dir: fts_dir, migrations: [fts_mig1, fts_mig2])
+          GenServer.stop(pid, :normal, 5_000)
+          :ok
+        end)
       end
 
-    race_pids =
-      for task <- race_tasks do
-        assert {:ok, pid} = Task.await(task, 5_000)
-        pid
-      end
-
-    Enum.each(race_pids, &GenServer.stop(&1, :normal, 5_000))
+    Enum.each(race_tasks, fn task -> assert :ok = Task.await(task, 5_000) end)
     fts_path = Path.join(fts_dir, "app.db")
     assert {:ok, [2]} = DB.one(fts_path, "PRAGMA user_version", [])
     assert {:ok, [[2]]} = DB.all(fts_path, "SELECT n FROM counter", [])

@@ -17,8 +17,10 @@ defmodule Helyx.ProductDB do
     virtual tables stay denied), and touch `"app.data"` on commit.
 
   In `:safe` mode (when `ProductSupervisor` stops `children/1` including
-  `Helyx.DB.Server`), writes fall back to a short-lived unlinked `Helyx.DB.Server`
-  so bare `data_query`/`data_write` tools can still inspect and repair `app.db`.
+  `Helyx.DB.Server`), read-only inspection (`schema/2`, `query/4`, `snapshots/1`,
+  and `data_query`) continues to work over a `:readonly` WAL connection, while
+  writes (`write/4`, `transaction/3`, `data_write`) return `{:error, :db_not_running}`
+  so only one `Helyx.DB.Server` writer ever owns `app.db`.
 
   Virtual tables whose queries require write or pragma authorizer actions (such
   as FTS5 and R-Tree) are not supported through `data_query`/`data_write`; expose
@@ -64,6 +66,7 @@ defmodule Helyx.ProductDB do
   def db_path(core_or_target) do
     case resolve_target(core_or_target) do
       {:ok, {:sqlite_server, server, _core}} -> DBServer.path(server)
+      {:ok, {:sqlite_fallback, path, _core}} -> {:ok, path}
       {:ok, {:sqlite_path, path, _core}} -> {:ok, path}
       {:ok, {:adapter, _mod, _target, _core}} -> {:error, :custom_store}
       {:error, _} = err -> err
@@ -93,6 +96,9 @@ defmodule Helyx.ProductDB do
         with {:ok, path} <- DBServer.path(server) do
           query_sqlite_path(path, @schema_sql, [], opts, true)
         end
+
+      {:ok, {:sqlite_fallback, path, _core}} ->
+        query_sqlite_path(path, @schema_sql, [], opts, true)
 
       {:ok, {:sqlite_path, path, _core}} ->
         query_sqlite_path(path, @schema_sql, [], opts, true)
@@ -126,6 +132,9 @@ defmodule Helyx.ProductDB do
     end
   end
 
+  defp dispatch_query({:sqlite_fallback, path, _core}, sql, params, opts),
+    do: query_sqlite_path(path, sql, params, opts, false)
+
   defp dispatch_query({:sqlite_path, path, _core}, sql, params, opts),
     do: query_sqlite_path(path, sql, params, opts, false)
 
@@ -157,9 +166,11 @@ defmodule Helyx.ProductDB do
   defp dispatch_transaction({:sqlite_server, server, core}, fun, deadline),
     do: run_transaction_on_server(server, core, fun, deadline)
 
-  defp dispatch_transaction({:sqlite_path, path, core}, fun, deadline) do
-    with_ephemeral_server(path, deadline, &run_transaction_on_server(&1, core, fun, deadline))
-  end
+  defp dispatch_transaction({:sqlite_fallback, _path, _core}, _fun, _deadline),
+    do: {:error, :db_not_running}
+
+  defp dispatch_transaction({:sqlite_path, _path, _core}, _fun, _deadline),
+    do: {:error, :requires_db_server}
 
   defp dispatch_transaction({:adapter, _mod, _target, _core}, _fun, _deadline),
     do: {:error, :custom_store}
@@ -242,14 +253,11 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp dispatch_write({:sqlite_path, path, core}, sql, params, opts) do
-    with :ok <- reject_readonly_keyword(sql),
-         {:ok, req} <- build_write_req(core, sql, params, resolve_ddl(core, opts), opts) do
-      with_ephemeral_server(path, req.deadline, fn server ->
-        DBServer.exec_serialized(server, &run_guarded_write(&1, &2, req), deadline: req.deadline)
-      end)
-    end
-  end
+  defp dispatch_write({:sqlite_fallback, _path, _core}, _sql, _params, _opts),
+    do: {:error, :db_not_running}
+
+  defp dispatch_write({:sqlite_path, _path, _core}, _sql, _params, _opts),
+    do: {:error, :requires_db_server}
 
   @doc false
   def tool_context do
@@ -346,18 +354,19 @@ defmodule Helyx.ProductDB do
         {:ok, {:sqlite_server, server, core}}
 
       # In :safe mode, `ProductSupervisor` stops `children/1` (including `Helyx.DB.Server`).
+      # Reads fall back to `:readonly` WAL; writes return `{:error, :db_not_running}`.
       {:error, :not_found} ->
-        resolve_fallback_path(cfg, core)
+        resolve_fallback_path(cfg, core, :sqlite_fallback)
     end
   end
 
-  defp resolve_fallback_path(cfg, core) do
+  defp resolve_fallback_path(cfg, core, tag \\ :sqlite_path) do
     path = pick_fallback_path(cfg, core)
 
     cond do
       is_nil(path) -> {:error, :no_product_db}
       reserved_db_path?(path) -> {:error, :reserved_database_name}
-      true -> {:ok, {:sqlite_path, path, core}}
+      true -> {:ok, {tag, path, core}}
     end
   end
 
@@ -462,66 +471,6 @@ defmodule Helyx.ProductDB do
   end
 
   # -- Single writer path (always inside Helyx.DB.Server) --
-
-  # Unlinked ephemeral server used only when the configured server is stopped (e.g. :safe mode).
-  # Acquires a per-path lock inside the server itself so concurrent safe-mode callers serialize
-  # snapshot -> mutation -> prune without blocking BEAM dirty I/O schedulers, and killing the
-  # caller lets the server roll back, remove uncommitted snapshots, close, and release on `:DOWN`.
-  defp with_ephemeral_server(path, deadline, fun) do
-    expanded = Path.expand(path)
-
-    if Process.get(:helyx_db_path) == expanded do
-      exit({:calling_self, {__MODULE__, :with_ephemeral_server, [expanded]}})
-    end
-
-    acquire_ephemeral_server(expanded, deadline, fun)
-  end
-
-  defp acquire_ephemeral_server(path, deadline, fun) do
-    if deadline_expired?(deadline) do
-      {:error, :timeout}
-    else
-      case DBServer.start(path: path, owner: self(), lock_path: true) do
-        {:ok, pid} ->
-          try do
-            fun.(pid)
-          after
-            stop_quietly(pid)
-          end
-
-        {:error, :locked} ->
-          wait_for_ephemeral_lock(path, deadline, fun)
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    end
-  end
-
-  defp wait_for_ephemeral_lock(path, :infinity, fun) do
-    Process.sleep(5)
-    acquire_ephemeral_server(path, :infinity, fun)
-  end
-
-  defp wait_for_ephemeral_lock(path, deadline, fun) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, :timeout}
-    else
-      Process.sleep(min(5, remaining))
-      acquire_ephemeral_server(path, deadline, fun)
-    end
-  end
-
-  defp deadline_expired?(:infinity), do: false
-  defp deadline_expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
-
-  defp stop_quietly(pid) do
-    GenServer.stop(pid, :normal, 5_000)
-  catch
-    :exit, _ -> :ok
-  end
 
   defp build_write_req(core, sql, params, ddl, opts) do
     with {:ok, deny_actions} <- SQL.write_deny_actions(ddl),

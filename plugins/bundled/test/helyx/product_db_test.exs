@@ -472,27 +472,33 @@ defmodule Helyx.ProductDBTest do
     assert {:ok, _} = ProductDB.db_path(global_name)
     assert {:ok, %{rows: [["ok"]]}} = ProductDB.query(global_name, "SELECT v FROM g")
 
-    # Killing a safe-mode (ephemeral server) INSERT...RETURNING mid-stream cleans up locks and snapshots.
-    safe_core = unique_name(:safe_kill_core)
-    safe_dir = Path.join(dir, "safe_kill")
+    # Killing a live-server INSERT...RETURNING requester mid-stream cleans up locks and snapshots.
+    live_dir = Path.join(dir, "live_kill")
+    live_db = unique_name(:live_kill_db)
+    live_core = unique_name(:live_kill_core)
+
+    start_supervised!(
+      {DBServer, data_dir: live_dir, name: live_db, migrations: ["CREATE TABLE nums (n INT);"]},
+      id: :live_kill_db
+    )
 
     start_supervised!(
       {Core,
-       name: safe_core,
-       sessions_dir: safe_dir,
+       name: live_core,
+       sessions_dir: live_dir,
        plugins: [Helyx.Provider.Fake],
-       plugin_config: %{product_db: [db: unique_name(:stopped_db), data_dir: safe_dir]},
-       model: "fake/echo"}
+       plugin_config: %{product_db: [db: live_db, data_dir: live_dir]},
+       model: "fake/echo"},
+      id: :live_kill_core
     )
 
-    assert {:ok, _} = ProductDB.write(safe_core, "CREATE TABLE nums (n INT)", [], ddl: :all)
-    assert ProductDB.snapshots(safe_core) == []
+    assert ProductDB.snapshots(live_core) == []
 
     for delay <- [40, 150] do
       victim =
         spawn(fn ->
           ProductDB.write(
-            safe_core,
+            live_core,
             "INSERT INTO nums(n) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200000) SELECT n FROM c RETURNING n",
             [],
             timeout_ms: 5_000,
@@ -505,38 +511,19 @@ defmodule Helyx.ProductDBTest do
       Process.sleep(80)
     end
 
-    assert ProductDB.snapshots(safe_core) == []
+    assert ProductDB.snapshots(live_core) == []
 
     assert {:ok, %{rows_affected: 1}} =
-             ProductDB.write(safe_core, "INSERT INTO nums(n) VALUES (?1)", [7], timeout_ms: 2_000)
+             ProductDB.write(live_core, "INSERT INTO nums(n) VALUES (?1)", [7], timeout_ms: 2_000)
 
-    assert {:ok, %{rows: [[7]]}} = ProductDB.query(safe_core, "SELECT n FROM nums")
+    assert {:ok, %{rows: [[7]]}} = ProductDB.query(live_core, "SELECT n FROM nums")
 
-    # Read-only preflight rejects without creating a missing app.db in :safe mode.
-    empty_safe_dir = Path.join(dir, "empty_safe_preflight")
-    empty_safe_core = unique_name(:empty_safe_core)
-
-    start_supervised!(
-      {Core,
-       name: empty_safe_core,
-       sessions_dir: empty_safe_dir,
-       plugins: [Helyx.Provider.Fake],
-       plugin_config: %{
-         product_db: [db: unique_name(:stopped_empty_db), data_dir: empty_safe_dir]
-       },
-       model: "fake/echo"},
-      id: :empty_safe_core
-    )
-
-    assert {:error, :read_only_statement} = ProductDB.write(empty_safe_core, "SELECT 1")
-    refute File.exists?(Path.join(empty_safe_dir, "app.db"))
-
-    # Concurrent safe-mode writes serialize snapshot + commit + prune without scheduler stalls.
+    # Concurrent live-server writes serialize snapshot + commit + prune cleanly.
     conc_results =
       1..12
       |> Enum.map(fn i ->
         Task.async(fn ->
-          ProductDB.write(safe_core, "INSERT INTO nums(n) VALUES (?1)", [100 + i],
+          ProductDB.write(live_core, "INSERT INTO nums(n) VALUES (?1)", [100 + i],
             timeout_ms: 5_000,
             max_snapshots: 20
           )
@@ -558,13 +545,13 @@ defmodule Helyx.ProductDBTest do
 
     # Killing a ProductDB.transaction caller before commit rolls back and leaves app.data untouched.
     parent = self()
-    tx_cursor = Changes.snapshot(safe_core)
+    tx_cursor = Changes.snapshot(live_core)
 
     tx_victim =
       spawn(fn ->
         victim = self()
 
-        ProductDB.transaction(safe_core, fn conn ->
+        ProductDB.transaction(live_core, fn conn ->
           :ok = DB.run(conn, "INSERT INTO nums(n) VALUES (9999)")
           send(parent, {:tx_inserted, victim})
           Process.sleep(150)
@@ -576,202 +563,29 @@ defmodule Helyx.ProductDBTest do
     Process.exit(tx_victim, :kill)
     Process.sleep(200)
 
-    assert {:ok, %{rows: []}} = ProductDB.query(safe_core, "SELECT n FROM nums WHERE n = 9999")
+    assert {:ok, %{rows: []}} = ProductDB.query(live_core, "SELECT n FROM nums WHERE n = 9999")
 
-    assert Map.get(Changes.snapshot(safe_core).revs, "app.data", 0) ==
+    assert Map.get(Changes.snapshot(live_core).revs, "app.data", 0) ==
              Map.get(tx_cursor.revs, "app.data", 0)
 
-    # Nested safe-mode transaction fails fast with :calling_self instead of hanging forever.
+    # Nested ProductDB.transaction fails fast with :calling_self.
     assert {:calling_self, _} =
              catch_exit(
-               ProductDB.transaction(safe_core, fn _conn ->
-                 ProductDB.transaction(safe_core, fn _inner -> :ok end)
+               ProductDB.transaction(live_core, fn _conn ->
+                 ProductDB.transaction(live_core, fn _inner -> :ok end)
                end)
              )
 
-    assert {:ok, %{rows_affected: 1}} =
-             ProductDB.write(safe_core, "INSERT INTO nums(n) VALUES (777)", [], timeout_ms: 2_000)
+    # Stopped DB server (:safe mode) keeps reads & snapshots available while rejecting writes.
+    stop_supervised!(:live_kill_db)
+    assert {:ok, %{rows: [[13]]}} = ProductDB.query(live_core, "SELECT count(*) FROM nums")
+    assert ProductDB.snapshots(live_core) != []
 
-    # Starting the normal Helyx.DB.Server during an in-flight fallback transaction serializes
-    # snapshot/commit across the mode transition so the retained snapshot includes the first write.
-    mode_dir = Path.join(dir, "mode_switch")
-    mode_db = unique_name(:mode_switch_db)
-    mode_core = unique_name(:mode_switch_core)
-    mode_migs = ["CREATE TABLE t (n INT);"]
+    assert {:error, :db_not_running} =
+             ProductDB.write(live_core, "INSERT INTO nums(n) VALUES (99)")
 
-    _ = start_supervised!({DBServer, data_dir: mode_dir, migrations: mode_migs}, id: :mode_init)
-    stop_supervised!(:mode_init)
-
-    start_supervised!(
-      {Core,
-       name: mode_core,
-       sessions_dir: mode_dir,
-       plugins: [Helyx.Provider.Fake],
-       plugin_config: %{product_db: [db: mode_db, data_dir: mode_dir]},
-       model: "fake/echo"},
-      id: :mode_core
-    )
-
-    fallback_tx =
-      Task.async(fn ->
-        ProductDB.transaction(mode_core, fn conn ->
-          :ok = DB.run(conn, "INSERT INTO t (n) VALUES (1)")
-          send(parent, {:mode_in_tx, self()})
-
-          receive do
-            :mode_commit -> :ok
-          after
-            2_000 -> :ok
-          end
-        end)
-      end)
-
-    assert_receive {:mode_in_tx, mode_tx_pid}, 2_000
-
-    start_supervised!(
-      {DBServer, data_dir: mode_dir, name: mode_db, migrations: mode_migs},
-      id: :mode_live
-    )
-
-    live_write =
-      Task.async(fn ->
-        ProductDB.write(mode_core, "INSERT INTO t (n) VALUES (2)", [],
-          timeout_ms: 3_000,
-          max_snapshots: 1
-        )
-      end)
-
-    Process.sleep(40)
-    send(mode_tx_pid, :mode_commit)
-    assert :ok = Task.await(fallback_tx, 3_000)
-    assert {:ok, %{rows_affected: 1, snapshot: mode_snap}} = Task.await(live_write, 3_000)
-    assert {:ok, [[1]]} = DB.all(mode_snap, "SELECT n FROM t ORDER BY n", [])
-    assert {:ok, %{rows: [[1], [2]]}} = ProductDB.query(mode_core, "SELECT n FROM t ORDER BY n")
-
-    # Pending startup migration during an in-flight fallback transaction waits for the path lock
-    # so the pre-migration snapshot captures the committed fallback write.
-    stop_supervised!(:mode_live)
-
-    fallback_mig_tx =
-      Task.async(fn ->
-        ProductDB.transaction(mode_core, fn conn ->
-          :ok = DB.run(conn, "INSERT INTO t (n) VALUES (10)")
-          send(parent, {:mode_mig_in_tx, self()})
-
-          receive do
-            :mode_mig_commit -> :ok
-          after
-            2_000 -> :ok
-          end
-        end)
-      end)
-
-    assert_receive {:mode_mig_in_tx, mode_mig_pid}, 2_000
-
-    live_mig_start =
-      Task.async(fn ->
-        DBServer.start(
-          data_dir: mode_dir,
-          name: mode_db,
-          migrations: mode_migs ++ ["DELETE FROM t;"]
-        )
-      end)
-
-    Process.sleep(40)
-    send(mode_mig_pid, :mode_mig_commit)
-    assert :ok = Task.await(fallback_mig_tx, 3_000)
-    assert {:ok, mode_mig_srv} = Task.await(live_mig_start, 3_000)
-    GenServer.stop(mode_mig_srv, :normal, 5_000)
-
-    [latest_mig_snap | _] = DBServer.list_snapshots(Path.join(mode_dir, "app.db"))
-    assert {:ok, [[1], [2], [10]]} = DB.all(latest_mig_snap, "SELECT n FROM t ORDER BY n", [])
-    assert {:ok, %{rows: []}} = ProductDB.query(mode_core, "SELECT n FROM t")
-
-    # Nested transaction fails fast with :calling_self even when live server starts mid-callback.
-    nested_tx =
-      Task.async(fn ->
-        catch_exit(
-          ProductDB.transaction(mode_core, fn _conn ->
-            send(parent, {:nested_ready, self()})
-
-            receive do
-              :nested_go -> ProductDB.transaction(mode_core, fn _inner -> :ok end)
-            after
-              2_000 -> :ok
-            end
-          end)
-        )
-      end)
-
-    assert_receive {:nested_ready, nested_pid}, 2_000
-
-    start_supervised!(
-      {DBServer, data_dir: mode_dir, name: mode_db, migrations: mode_migs ++ ["DELETE FROM t;"]},
-      id: :mode_live_nested
-    )
-
-    send(nested_pid, :nested_go)
-    assert {:calling_self, _} = Task.await(nested_tx, 3_000)
-
-    assert {:ok, %{rows_affected: 1}} =
-             ProductDB.write(mode_core, "INSERT INTO t (n) VALUES (99)", [], timeout_ms: 2_000)
-
-    # Nested DB.transaction arriving while the live server is still in init/1 (registered name
-    # exists before :helyx_db_path is published) also rejects with :calling_self instead of deadlocking.
-    stop_supervised!(:mode_live_nested)
-    startup_db = unique_name(:mode_startup_db)
-
-    startup_nested_tx =
-      Task.async(fn ->
-        catch_exit(
-          ProductDB.transaction(mode_core, fn _conn ->
-            send(parent, {:startup_nested_ready, self()})
-
-            receive do
-              :startup_nested_go -> DB.transaction(startup_db, fn _inner -> :ok end)
-            after
-              2_000 -> :ok
-            end
-          end)
-        )
-      end)
-
-    assert_receive {:startup_nested_ready, startup_nested_pid}, 2_000
-
-    live_starting =
-      Task.async(fn ->
-        DBServer.start(
-          data_dir: mode_dir,
-          name: startup_db,
-          init: fn _conn ->
-            send(parent, {:live_in_init, self()})
-
-            receive do
-              :finish_init -> :ok
-            after
-              2_000 -> :ok
-            end
-          end
-        )
-      end)
-
-    assert_receive {:live_in_init, live_init_pid}, 2_000
-
-    # Queue an independent transaction first while live server is still in init/1, then fire
-    # the nested same-path call from the fallback server; nested call must reject before queueing.
-    queued_other =
-      Task.async(fn ->
-        DB.transaction(startup_db, fn conn -> DB.run(conn, "INSERT INTO t (n) VALUES (101)") end)
-      end)
-
-    Process.sleep(20)
-    send(startup_nested_pid, :startup_nested_go)
-    assert {:calling_self, _} = Task.await(startup_nested_tx, 3_000)
-    send(live_init_pid, :finish_init)
-    assert {:ok, startup_srv} = Task.await(live_starting, 3_000)
-    assert :ok = Task.await(queued_other, 3_000)
-    assert {:ok, [[99], [101]]} = DB.all(startup_srv, "SELECT n FROM t ORDER BY n", [])
-    GenServer.stop(startup_srv, :normal, 5_000)
+    assert {:error, :db_not_running} =
+             ProductDB.transaction(live_core, fn _conn -> :ok end)
 
     # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
 
@@ -999,13 +813,19 @@ defmodule Helyx.ProductDBTest do
     assert {:ok, api_doc} = ProductControl.read_guide("Helyx.ProductDB")
     assert api_doc =~ "Helyx.ProductDB"
 
-    # Enter :safe mode: wire_extensions/0 and Helyx.DB.Server child stop, while bare data_query/data_write still repair app.db.
+    # Enter :safe mode: wire_extensions/0 and Helyx.DB.Server child stop; data_query stays
+    # available read-only while data_write refuses until the product DB server restarts.
     assert :ok = ProductSupervisor.enter_safe_mode(sup_name)
     assert ProductSupervisor.status(sup_name).mode == :safe
     assert ProductSupervisor.status(sup_name).wire_extensions == []
     assert {:error, :not_found} = DBServer.path(RoastProduct.db_name(core_name))
 
-    assert {:ok, repaired_json} =
+    assert {:ok, check_json} =
+             DataQuery.run(%{"sql" => "SELECT stock_kg FROM green_lots WHERE id = 'lot1'"}, ".")
+
+    assert %{"rows" => [[18.5]]} = JSON.decode!(check_json)
+
+    assert {:error, err_msg} =
              DataWrite.run(
                %{
                  "sql" => "UPDATE green_lots SET stock_kg = 20.0 WHERE id = ?1",
@@ -1014,11 +834,6 @@ defmodule Helyx.ProductDBTest do
                "."
              )
 
-    assert %{"rows_affected" => 1} = JSON.decode!(repaired_json)
-
-    assert {:ok, check_json} =
-             DataQuery.run(%{"sql" => "SELECT stock_kg FROM green_lots WHERE id = 'lot1'"}, ".")
-
-    assert %{"rows" => [[20.0]]} = JSON.decode!(check_json)
+    assert err_msg =~ "safe mode"
   end
 end

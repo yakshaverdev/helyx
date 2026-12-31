@@ -61,6 +61,12 @@ defmodule Helyx.Tool.DataWrite do
 
   defp format_error(reason) when is_binary(reason), do: reason
   defp format_error(:no_product_db), do: "no product database is configured"
+
+  defp format_error(:db_not_running),
+    do:
+      "product database server is not running (safe mode); fix the app or restart to enable writes"
+
+  defp format_error(:requires_db_server), do: "writes require a running Helyx.DB.Server"
   defp format_error(:multiple_statements), do: "only a single SQL statement is allowed"
   defp format_error(:empty_sql), do: "sql must not be empty"
 
