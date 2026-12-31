@@ -306,4 +306,134 @@ describe("Shell onState subscription", () => {
     expect(starts).toHaveLength(1);
     expect(starts[0].cwd).toBe("/local/project");
   });
+
+  it("propagates WireClient subscribe refusals to Shell's retry UI and recovers on Try again", async () => {
+    const tunnel = new FakeTunnel();
+    let subscribeCalls = 0;
+    tunnel.onSend = (epoch, frames) => {
+      const out: JsonObject[] = [];
+      for (const raw of frames) {
+        const req = JSON.parse(raw) as { type: string; id?: string; op?: string; params?: JsonObject };
+        if (req.type !== "req" || !req.id || !req.op) continue;
+        if (req.op === "records.subscribe") {
+          out.push({
+            type: "res",
+            id: req.id,
+            ok: true,
+            result: {
+              records: [
+                {
+                  session: "s-flaky",
+                  project: null,
+                  title: "Flaky thread",
+                  labels: [],
+                  archived: false,
+                  created_at: 1_800_000_000,
+                  updated_at: 1_800_000_000,
+                  cwd: null,
+                  model: "kestrel/large-4",
+                  prompt: "Flaky thread",
+                  active_at: 1_800_000_000,
+                  parent: null,
+                  status: "idle",
+                  pinned: false,
+                  snoozed_until: null,
+                  settled_at: null,
+                  archived_at: null,
+                  last_read_seq: 0,
+                  inbox: "active",
+                  unread: false,
+                },
+              ],
+              more: false,
+            },
+          });
+        } else if (req.op === "providers.list") {
+          out.push({ type: "res", id: req.id, ok: true, result: { providers: [] } });
+        } else if (req.op === "sessions.saved") {
+          out.push({ type: "res", id: req.id, ok: true, result: { items: [], next: null } });
+        } else if (req.op === "subscribe") {
+          subscribeCalls += 1;
+          if (subscribeCalls === 1 || subscribeCalls === 3) {
+            out.push({ type: "res", id: req.id, ok: false, error: { code: "session_not_found", text: "session gone" } });
+          } else {
+            out.push({
+              type: "res",
+              id: req.id,
+              ok: true,
+              result: {
+                sub: `sub-${subscribeCalls}`,
+                snapshot: {
+                  instance_id: "inst-1",
+                  seq: 1,
+                  messages: [{ id: "u1", role: "user", content: [{ type: "text", text: "Recovered message" }] }],
+                  older: 0,
+                  turn: null,
+                  model: "kestrel/large-4",
+                  permission_mode: "supervised",
+                  interaction_mode: "default",
+                  queue: { steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0 },
+                  persisting: true,
+                  asks: [],
+                  activated: [],
+                  usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0, unknown: false, list: false },
+                  context: { tokens: 100, window: 200_000, model: "kestrel/large-4", bytes: 0 },
+                },
+              },
+            });
+          }
+        } else {
+          out.push({ type: "res", id: req.id, ok: true, result: {} });
+        }
+      }
+      if (out.length > 0) queueMicrotask(() => tunnel.emitFrames(out, epoch));
+    };
+
+    const hostAdapter: HostAdapter = {
+      preview: true,
+      getHostInfo: async () => ({ dataDir: "/tmp/helyx", initialCwd: null, activeServer: { kind: "local" }, pairedServers: [] }),
+      onMenu: async () => () => {},
+      connectPair: async () => ({ name: "vps", address: "100.64.0.2:4443" }),
+      selectServer: async () => {},
+      removePairedServer: async () => {},
+      saveLargePaste: async () => "/tmp/p",
+      openInFinder: async () => {},
+      pickFolder: async () => null,
+      pickFiles: async () => [],
+    };
+    const bridge = createWireBridge(tunnel, hostAdapter);
+    tunnel.connect([], null);
+
+    await act(async () => {
+      root.render(<Shell bridge={bridge} products={[threadProduct]} />);
+    });
+    await tick(50);
+
+    // 1. Initial subscribe refused -> Shell shows error + Retry instead of spinning forever.
+    const row = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Flaky thread"))!;
+    await act(async () => row.click());
+    await tick(50);
+    expect(subscribeCalls).toBe(1);
+    expect(host.textContent).toContain("session gone");
+
+    // 2. Try again -> valid snapshot accepted, tunnel stays healthy, and transcript renders.
+    const retryBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Try again")!;
+    await act(async () => retryBtn.click());
+    await tick(50);
+    expect(subscribeCalls).toBe(2);
+    expect(tunnel.broken).toEqual([]);
+    expect(host.textContent).toContain("Recovered message");
+    expect(host.textContent).not.toContain("session gone");
+
+    // 3. Reconnect refusal on a previously opened thread (cached view present) still surfaces retry UI.
+    await act(async () => {
+      tunnel.emitStatus({ kind: "reconnecting" }, tunnel.epoch);
+      tunnel.connect([], null);
+    });
+    await tick(50);
+    expect(subscribeCalls).toBe(3);
+    expect(tunnel.broken).toEqual([]);
+    expect(host.textContent).toContain("session gone");
+    expect(host.textContent).toContain("Try again");
+  });
 });

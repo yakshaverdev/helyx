@@ -10,7 +10,7 @@ import { useAppState, useStore } from "../lib/store";
 import type { StartRequest } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { TOUCH } from "../theme/tokens";
-import { groupingOf, useProducts, type ShellContext } from "./contributions";
+import { createShellContext, groupingOf, useProducts } from "./contributions";
 import { ModelSheet } from "./ModelSheet";
 import { ProviderIcon } from "./ProviderIcon";
 import { Button, Chip, Field, SectionLabel, Sheet, T } from "./ui";
@@ -37,7 +37,7 @@ export function NewThreadSheet({ visible, cwd: preset, onClose, onStarted }: { v
   const [effort, setEffort] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
-  const ctx: ShellContext = { store, state, thread: null };
+  const ctx = createShellContext(store, state, null);
 
   useEffect(() => {
     if (!visible) return;

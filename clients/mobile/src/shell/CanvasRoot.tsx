@@ -1,21 +1,32 @@
 // Progressive canvas shell for Mobile:
-// - 0 screens: calm blank canvas + top header with Settings gear (no tab bar).
+// - 0 screens: calm blank canvas + top header with Chat & Settings (no tab bar).
 // - 1 screen: full-screen product view wrapped in ErrorGuard + minimal header (no tab bar).
 // - 2–4 screens: bottom tab bar, one tab per screen.
 // - 5+ screens: 4 primary tabs + "More" sheet.
 
-import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { useEffect, useReducer, useRef } from "react";
+import { Modal, Pressable, View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useOta } from "../lib/otaRuntime";
 import { useAppState, useStore } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { TOUCH } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
-import { partitionMobileScreens, screensOf, useProducts, type ShellContext } from "./contributions";
+import { canvasNavReducer, initialCanvasNav } from "./canvasNav";
+import {
+  chatEnabledOf,
+  createShellContext,
+  partitionMobileScreens,
+  screensOf,
+  useProducts,
+  type OpenChatOptions,
+} from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { Icon } from "./Icon";
 import { SettingsSheet } from "./SettingsSheet";
+import { ThreadScreen } from "./ThreadScreen";
+import { ThreadsScreen } from "./ThreadsScreen";
 import { Button, IconButton, Rule, Sheet, T, ToastView } from "./ui";
 
 export { partitionMobileScreens };
@@ -28,14 +39,59 @@ export function CanvasRoot() {
   const products = useProducts();
   const ota = useOta();
   const screens = screensOf(products);
-  const [activeId, setActiveId] = useState<string | null>(() => screens[0]?.id ?? null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
+  const screenIds = screens.map((s) => s.id);
+  const chatEnabled = chatEnabledOf(products);
+  const [nav, dispatch] = useReducer(canvasNavReducer, screens[0]?.id ?? null, initialCanvasNav);
+  const navRef = useRef(nav);
+  navRef.current = nav;
 
-  const active = screens.find((s) => s.id === activeId) ?? screens[0] ?? null;
+  // Open the chat modal when a handoff or scheduled-task draft arrives.
+  useEffect(() => {
+    if (chatEnabled && state.handoff) {
+      dispatch({ type: "handoff_received", enabled: true });
+    }
+  }, [chatEnabled, state.handoff]);
+
+  const openScreen = (id: string) => {
+    dispatch({ type: "open_screen", id, screenIds });
+  };
+
+  const openChat = (opts?: OpenChatOptions) => {
+    if (!chatEnabled) return;
+    dispatch({ type: "open_chat", enabled: true, newThread: opts?.newThread });
+    const currentThread = opts?.newThread ? null : navRef.current.chatThreadId;
+    if (opts?.newThread) {
+      store.draftNewThread(opts.prompt ?? "");
+    } else if (typeof opts?.prompt === "string") {
+      if (currentThread) {
+        if (!store.getState().drafts[currentThread]) store.setDraft(currentThread, opts.prompt);
+      } else {
+        store.draftNewThread(opts.prompt);
+      }
+    }
+  };
+
+  const openScreenRef = useRef(openScreen);
+  openScreenRef.current = openScreen;
+  const openChatRef = useRef(openChat);
+  openChatRef.current = openChat;
+
+  useEffect(() => {
+    store.setShellNav({
+      openScreen: (id) => openScreenRef.current(id),
+      openChat: (opts) => openChatRef.current(opts),
+    });
+    return () => store.setShellNav(null);
+  }, [store]);
+
+  const active = screens.find((s) => s.id === nav.activeScreenId) ?? screens[0] ?? null;
   const appName = products[0]?.word ? `Helyx ${products[0].word}` : "Helyx";
   const title = active?.title ?? appName;
-  const ctx: ShellContext = { store, state, thread: null };
+
+  const ctx = createShellContext(store, state, null, {
+    openScreen: (id) => openScreenRef.current(id),
+    openChat: (opts) => openChatRef.current(opts),
+  });
   const { showTabs, tabs, overflow } = partitionMobileScreens(screens);
   const ScreenComp = active?.component;
 
@@ -60,7 +116,10 @@ export function CanvasRoot() {
             {title}
           </T>
         </View>
-        <IconButton name="gear" label="Settings" onPress={() => setSettingsOpen(true)} />
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          {chatEnabled ? <IconButton name="chat" label="Chat" onPress={() => openChat()} /> : null}
+          <IconButton name="gear" label="Settings" onPress={() => dispatch({ type: "set_settings", open: true })} />
+        </View>
       </View>
 
       <View style={{ flex: 1 }}>
@@ -76,7 +135,7 @@ export function CanvasRoot() {
                     })
                 : undefined
             }
-            onFix={() => setSettingsOpen(true)}
+            onFix={() => dispatch({ type: "set_settings", open: true })}
           >
             <ScreenComp ctx={ctx} />
           </ErrorGuard>
@@ -87,7 +146,7 @@ export function CanvasRoot() {
             <T variant="body" tone="ink2" style={{ textAlign: "center" }}>
               Your app is ready. Add a screen, or open Settings to configure providers and plugins.
             </T>
-            <Button label="Settings" icon="gear" kind="quiet" onPress={() => setSettingsOpen(true)} />
+            <Button label="Settings" icon="gear" kind="quiet" onPress={() => dispatch({ type: "set_settings", open: true })} />
           </View>
         )}
       </View>
@@ -118,7 +177,7 @@ export function CanvasRoot() {
                 key={screen.id}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
-                onPress={() => setActiveId(screen.id)}
+                onPress={() => openScreen(screen.id)}
                 style={{ flex: 1, minHeight: TOUCH + 6, alignItems: "center", justifyContent: "center", gap: 2, paddingHorizontal: 4 }}
               >
                 {screen.icon ? <Icon name={screen.icon} color={selected ? c.ink : c.ink3} /> : null}
@@ -132,7 +191,7 @@ export function CanvasRoot() {
             <Pressable
               accessibilityRole="tab"
               accessibilityLabel="More screens"
-              onPress={() => setMoreOpen(true)}
+              onPress={() => dispatch({ type: "set_more", open: true })}
               style={{ flex: 1, minHeight: TOUCH + 6, alignItems: "center", justifyContent: "center", gap: 2, paddingHorizontal: 4 }}
             >
               <Icon name="more" color={overflow.some((s) => s.id === active?.id) ? c.ink : c.ink3} />
@@ -144,16 +203,13 @@ export function CanvasRoot() {
         </View>
       ) : null}
 
-      <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} title="More">
+      <Sheet visible={nav.moreOpen} onClose={() => dispatch({ type: "set_more", open: false })} title="More">
         <View style={{ paddingHorizontal: 16 }}>
           {overflow.map((screen, idx) => (
             <View key={screen.id}>
               {idx > 0 ? <Rule /> : null}
               <Pressable
-                onPress={() => {
-                  setActiveId(screen.id);
-                  setMoreOpen(false);
-                }}
+                onPress={() => openScreen(screen.id)}
                 style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 10 }}
               >
                 {screen.icon ? <Icon name={screen.icon} /> : null}
@@ -164,10 +220,34 @@ export function CanvasRoot() {
         </View>
       </Sheet>
 
-      <SettingsSheet visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      {chatEnabled ? (
+        <Modal
+          visible={nav.chatOpen}
+          onRequestClose={() => dispatch({ type: "chat_back" })}
+          animationType="slide"
+          presentationStyle="fullScreen"
+        >
+          <GestureHandlerRootView style={{ flex: 1 }}>
+            {nav.chatThreadId ? (
+              <ThreadScreen
+                route={{ params: { id: nav.chatThreadId } }}
+                navigation={{ goBack: () => dispatch({ type: "chat_back" }) }}
+              />
+            ) : (
+              <ThreadsScreen
+                navigation={{ navigate: (_screen, params) => dispatch({ type: "select_thread", id: params.id }) }}
+                onClose={() => dispatch({ type: "close_chat" })}
+              />
+            )}
+          </GestureHandlerRootView>
+        </Modal>
+      ) : null}
+
+      <SettingsSheet visible={nav.settingsOpen} onClose={() => dispatch({ type: "set_settings", open: false })} />
       <ToastView
         toast={state.toast}
         onUndo={() => void store.undo()}
+        onAction={(t) => void store.runToastAction(t.id)}
         onDismiss={() => store.dismissToast()}
         bottom={insets.bottom + (showTabs ? 68 : 16)}
       />

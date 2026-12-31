@@ -98,7 +98,15 @@ cd /path/to/helyx/clients/mobile
 HELYX_APP_ENTRY=/path/to/<app>/clients/mobile/App.tsx npx expo export
 ```
 
-## 3. Calling product ops and subscribing to live changes
+## 3. Shell chrome primitives & canvas chat
+
+Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same thin shell primitives so screens stay declarative without touching shell chrome:
+
+- **Toasts with actions:** `api.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })` (Mobile: `ctx.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })`). Action callbacks run once on click and dismiss the toast.
+- **Screen navigation:** `api.openScreen("people")` / `ctx.openScreen("people")` switches to another contributed screen by `id`.
+- **Agent chat:** Canvas products include a toggleable agent chat panel by default (Desktop: titlebar chat icon or `⌘J`; Mobile: header chat icon). Open it programmatically with `api.openChat({ prompt: "Summarize my notes", newThread: true })` / `ctx.openChat(...)` (`prompt` only fills an empty draft so unsent user text is preserved). Set `chat: false` on `Product` to hide the canvas chat button (Safe Mode always keeps chat available for recovery).
+
+## 4. Calling product ops and subscribing to live changes
 
 - **Desktop:** `const res = await api.bridge.invoke<MyResult>("op_name", params);` (resolves with the parsed server reply; rejects with `InvokeError`).
 - **Mobile:** `const send = await ctx.store.bridge.invokeOp("op_name", JSON.stringify(params));` (returns a send ID; read replies via `ctx.store.onReplies(...)` or `ctx.state.snapshot.replies`).

@@ -15,7 +15,7 @@ import { radius, TOUCH } from "../theme/tokens";
 import { AsideSheet } from "./AsideSheet";
 import { AskCard } from "./AskCard";
 import { Composer } from "./Composer";
-import { inspectorsOf, useProducts, type ShellContext } from "./contributions";
+import { createShellContext, inspectorsOf, useProducts } from "./contributions";
 import { Icon } from "./Icon";
 import { AgentRing, YouDot } from "./Marks";
 import { ModelSheet } from "./ModelSheet";
@@ -26,7 +26,13 @@ import { useNow } from "./useNow";
 
 type SheetState = { kind: "model" } | { kind: "aside" } | { kind: "inspector"; id: string; focus: string | null } | { kind: "menu"; title?: string; items: MenuItem[] } | null;
 
-export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
+export function ThreadScreen({
+  route,
+  navigation,
+}: {
+  route: { params: { id: string } };
+  navigation: Pick<ScreenProps<"Thread">["navigation"], "goBack">;
+}) {
   const { id } = route.params;
   const { c } = useTheme();
   const store = useStore();
@@ -42,7 +48,7 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
   const session = followed ? state.snapshot.session : null;
   const running = !!session?.running;
   const now = useNow(running ? 1000 : 60_000);
-  const ctx: ShellContext = { store, state, thread };
+  const ctx = createShellContext(store, state, thread);
 
   useEffect(() => {
     if (state.snapshot.followed !== id) void store.openThread(id);
@@ -209,7 +215,7 @@ export function ThreadScreen({ route, navigation }: ScreenProps<"Thread">) {
         </View>
       </KeyboardAvoidingView>
 
-      <ToastView toast={state.toast} bottom={insets.bottom + 140} onUndo={() => store.undo()} onDismiss={() => store.dismissToast()} />
+      <ToastView toast={state.toast} bottom={insets.bottom + 140} onUndo={() => store.undo()} onAction={(t) => store.runToastAction(t.id)} onDismiss={() => store.dismissToast()} />
       <ModelSheet
         visible={sheet?.kind === "model"}
         onClose={() => setSheet(null)}

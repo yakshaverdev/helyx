@@ -542,13 +542,17 @@ export function createWireBridge(
   let lastFollowedInstance: string | null = null;
   let lastPermMode: string | null = null;
   let lastInterMode: string | null = null;
+  let followError: { session: string; message: string } | null = null;
   let nextInvokeSend = 1;
 
   const client = new WireClient(tunnel, {
-    onReconcileFailed: (_session, op, code) => {
+    onReconcileFailed: (session, op, code, text) => {
       if (op === "records.subscribe" && code === "unknown_op") {
         hasRecords = false;
         void fetchLiveFallback();
+      } else if (op === "subscribe" && session && session === followedId) {
+        followError = { session, message: text || code };
+        emit();
       }
     },
   });
@@ -564,18 +568,21 @@ export function createWireBridge(
     const wire = client.getSnapshot();
     const fold = followedId ? wire.sessions.get(followedId) ?? null : null;
     observeWireTurn(followedId, fold, memory, Date.now());
-    return mapWireState(
-      {
-        wire,
-        host: hostInfo,
-        hasRecords,
-        providers,
-        live,
-        saved,
-        followedId,
-      },
-      memory,
-    );
+    return {
+      ...mapWireState(
+        {
+          wire,
+          host: hostInfo,
+          hasRecords,
+          providers,
+          live,
+          saved,
+          followedId,
+        },
+        memory,
+      ),
+      follow_error: followError,
+    };
   }
 
   function emit(): void {
@@ -624,6 +631,7 @@ export function createWireBridge(
   }
 
   function clearFollowedSession(): void {
+    followError = null;
     if (!followedId) return;
     followSeq++;
     const prev = followedId;
@@ -634,6 +642,9 @@ export function createWireBridge(
 
   function syncFromWire(): void {
     const snap = client.getSnapshot();
+    if (followError && followedId && client.isSubscribed(followedId)) {
+      followError = null;
+    }
     if (deferredLocalHost && (snap.status.kind !== "connected" || snap.status.remote === null)) {
       hostInfo = deferredLocalHost;
       deferredLocalHost = null;
@@ -743,6 +754,7 @@ export function createWireBridge(
 
   function followInternal(session: string): void {
     followSeq++;
+    followError = null;
     if (followedId && followedId !== session) {
       client.unsubscribe(followedId);
     }

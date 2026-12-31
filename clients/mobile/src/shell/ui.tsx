@@ -273,7 +273,19 @@ export function Menu({ visible, onClose, items, title }: { visible: boolean; onC
 }
 
 /** The toast: a floating surface above the foot. Undo shows a countdown in tabular figures. */
-export function ToastView({ toast, onUndo, onDismiss, bottom }: { toast: Toast | null; onUndo: () => void; onDismiss: () => void; bottom: number }) {
+export function ToastView({
+  toast,
+  onUndo,
+  onAction,
+  onDismiss,
+  bottom,
+}: {
+  toast: Toast | null;
+  onUndo: () => void;
+  onAction?: (toast: Toast) => void;
+  onDismiss: () => void;
+  bottom: number;
+}) {
   const { c, floatShadow } = useTheme();
   const fade = useRef(new Animated.Value(0)).current;
   const [left, setLeft] = useState(5);
@@ -305,6 +317,15 @@ export function ToastView({ toast, onUndo, onDismiss, bottom }: { toast: Toast |
           <T variant="meta" tone="ink3">
             {left}
           </T>
+        </Pressable>
+      ) : toast.action ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={toast.action.label}
+          onPress={() => onAction?.(toast)}
+          style={{ minHeight: TOUCH, paddingHorizontal: 16, flexDirection: "row", alignItems: "center" }}
+        >
+          <T variant="label">{toast.action.label}</T>
         </Pressable>
       ) : null}
     </Animated.View>

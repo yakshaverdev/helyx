@@ -15,7 +15,7 @@ import { useAppState, useStore, type Appearance } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
-import { pluginsOf, useProducts, workspaceOf, type ShellContext } from "./contributions";
+import { chatEnabledOf, createShellContext, pluginsOf, useProducts, workspaceOf } from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { MobilePluginSettings } from "./PluginSettings";
 import { ProviderIcon } from "./ProviderIcon";
@@ -70,13 +70,23 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const ota = useOta();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
-  const ctx: ShellContext = { store, state, thread: null };
+  const ctx = createShellContext(store, state, null, {
+    openScreen: (id) => {
+      onClose();
+      store.getShellNav()?.openScreen(id);
+    },
+    openChat: (opts) => {
+      onClose();
+      store.getShellNav()?.openChat(opts);
+    },
+  });
   const server = state.server;
   const providers = providerStates(state.snapshot.providers);
   const version = ota?.controller.currentVersion ?? Constants.expoConfig?.version ?? pkg.version;
   const ProductSettings = products.find((p) => p.Settings)?.Settings;
   const declaredPlugins = useMemo(() => pluginsOf(products), [products]);
   const isThreads = workspaceOf(products) === "threads";
+  const canDraftChat = isThreads || chatEnabledOf(products);
   const threads = visible ? store.threads() : [];
   const activeCount = visible ? threads.filter((t) => t.status === "running" || t.status === "waiting").length : 0;
 
@@ -192,7 +202,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
           title="Scheduled tasks"
           sentence="Recurring runs execute on your server automatically."
           control={
-            isThreads ? (
+            canDraftChat ? (
               <Button
                 label="Draft"
                 kind="quiet"

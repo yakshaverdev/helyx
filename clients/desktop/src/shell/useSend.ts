@@ -3,7 +3,7 @@
 // commands with the cards that show their answers. A send that fails puts
 // the draft back.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { composeMessage } from "../lib/cites";
 import { parseComposerCommand } from "../lib/commands";
@@ -29,8 +29,10 @@ interface Input {
 }
 
 export function useSend({ bridge, registry, state, pref, selected, setSelected, running, model, effort, stripValues, drafts, toast, fail }: Input) {
-  const [sideChat, setSideChat] = useState<{ question: string; answer: string | null } | null>(null);
+  const [sideChat, setSideChat] = useState<{ session: string; question: string; answer: string | null } | null>(null);
   const [handoff, setHandoff] = useState<{ prompt: string; source: string } | null>(null);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
 
   // The cards belong to the thread that asked.
   useEffect(() => {
@@ -63,13 +65,18 @@ export function useSend({ bridge, registry, state, pref, selected, setSelected, 
     const savedCites = drafts.cites;
     drafts.setDraft("");
     if (command.kind === "btw") {
-      setSideChat({ question: command.question, answer: null });
+      const origin = selected!;
+      setSideChat({ session: origin, question: command.question, answer: null });
       bridge
-        .sendMessage(selected!, command.question, "aside")
+        .sendMessage(origin, command.question, "aside")
         .then(
-          (r) => r.kind === "aside" && setSideChat({ question: command.question, answer: r.answer }),
+          (r) => {
+            if (r.kind === "aside" && selectedRef.current === origin) {
+              setSideChat({ session: origin, question: command.question, answer: r.answer });
+            }
+          },
           (e) => {
-            setSideChat(null);
+            if (selectedRef.current === origin) setSideChat(null);
             drafts.restore(key, text, savedCites);
             fail(e);
           },
@@ -77,10 +84,15 @@ export function useSend({ bridge, registry, state, pref, selected, setSelected, 
       return;
     }
     if (command.kind === "handoff") {
+      const origin = selected!;
       bridge
-        .sendMessage(selected!, command.goal, "handoff")
+        .sendMessage(origin, command.goal, "handoff")
         .then(
-          (r) => r.kind === "handoff" && setHandoff({ prompt: r.prompt, source: r.source_session }),
+          (r) => {
+            if (r.kind === "handoff" && selectedRef.current === origin) {
+              setHandoff({ prompt: r.prompt, source: r.source_session });
+            }
+          },
           (e) => {
             drafts.restore(key, text, savedCites);
             fail(e);
@@ -114,5 +126,16 @@ export function useSend({ bridge, registry, state, pref, selected, setSelected, 
     void startThread(prompt, { model: model.ref, effort });
   };
 
-  return { submit, abort, sideChat, closeSideChat: () => setSideChat(null), handoff, closeHandoff: () => setHandoff(null), startHandoff };
+  const activeSideChat = sideChat && sideChat.session === selected ? sideChat : null;
+  const activeHandoff = handoff && handoff.source === selected ? handoff : null;
+
+  return {
+    submit,
+    abort,
+    sideChat: activeSideChat,
+    closeSideChat: () => setSideChat(null),
+    handoff: activeHandoff,
+    closeHandoff: () => setHandoff(null),
+    startHandoff,
+  };
 }

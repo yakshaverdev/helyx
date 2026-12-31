@@ -635,8 +635,11 @@ button.frow:not(:disabled):hover { color: var(--ink); }
 
 /* Stage view, and the thread that docks on its right. */
 .threaddock { grid-column: 3; width: 340px; min-height: 0; display: flex; flex-direction: column; background: var(--shell); }
-.td-head { height: 40px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 14px; }
+.td-head { height: 40px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px 0 14px; }
 .td-head b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.td-select { flex: 1; min-width: 0; font: inherit; font-weight: 600; color: var(--ink); background: transparent; border: none; border-radius: 6px; padding: 4px 6px; margin-left: -6px; cursor: pointer; text-overflow: ellipsis; }
+.td-select:hover { background: var(--hover); }
+.td-acts { flex: none; display: flex; align-items: center; gap: 2px; }
 .threaddock .transcript { padding: 6px 14px 8px; }
 .threaddock .prose, .threaddock .msg-user { font-size: 13.5px; }
 .threaddock .dock { padding: 0 10px 10px; }

@@ -7,11 +7,13 @@
 import { createContext, useContext, type ComponentType } from "react";
 import type { PluginDescriptor } from "../../../shared/pluginConfig";
 import type { Grouping, Thread } from "../lib/attention";
-import type { AppState, Store } from "../lib/store";
+import type { AppState, OpenChatOptions, ShellNav, Store, ToastAction } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
 import type { BlockView, StartRequest } from "../lib/types";
 import type { IconName } from "./Icon";
 import type { MenuItem } from "./ui";
+
+export type { OpenChatOptions, ShellNav, ToastAction };
 
 /** Layout workspace of the mobile shell: `"canvas"` (default blank/screens) or `"threads"` (opt-in thread inbox). */
 export type WorkspaceMode = "canvas" | "threads";
@@ -25,11 +27,31 @@ export interface ScreenContribution {
   component: ComponentType<{ ctx: ShellContext }>;
 }
 
-/** What a contribution reads: the store, its state, and the open thread. */
+/** What a contribution reads and invokes: store, state, active thread, and shell chrome primitives. */
 export interface ShellContext {
   store: Store;
   state: AppState;
   thread: Thread | null;
+  toast: (message: string, action?: ToastAction) => void;
+  openScreen: (id: string) => void;
+  openChat: (opts?: OpenChatOptions) => void;
+}
+
+/** Builds a ShellContext wired to `store` and active shell navigation callbacks. */
+export function createShellContext(
+  store: Store,
+  state: AppState,
+  thread: Thread | null,
+  nav?: Partial<ShellNav>,
+): ShellContext {
+  return {
+    store,
+    state,
+    thread,
+    toast: (message, action) => store.showToast(message, action ?? false),
+    openScreen: (id) => (nav?.openScreen ?? store.getShellNav()?.openScreen)?.(id),
+    openChat: (opts) => (nav?.openChat ?? store.getShellNav()?.openChat)?.(opts),
+  };
 }
 
 /** A pill in the bar of a thread that opens a sheet of the product. */
@@ -64,6 +86,8 @@ export interface Product {
   word: string;
   /** `"canvas"` (default) renders screens directly with progressive tabs; `"threads"` opts into the thread inbox stack. */
   workspace?: WorkspaceMode;
+  /** Toggleable agent chat button in canvas mode (default `true`; set `false` to opt out). Safe mode always keeps chat available. */
+  chat?: boolean;
   /** First-class full-screen views. 0–1 screens show no tab bar; 2–4 show bottom tabs; 5+ show 4 tabs + More. */
   screens?: ScreenContribution[];
   /** Declarative plugins rendered automatically in Settings → Plugins. */
@@ -101,7 +125,7 @@ export function useProducts(): Product[] {
  */
 export function followTurnEnds(store: Store, products: Product[]): () => void {
   return store.onTurnEnd((session) => {
-    const ctx: ShellContext = { store, state: store.getState(), thread: store.threads().find((t) => t.id === session) ?? null };
+    const ctx = createShellContext(store, store.getState(), store.threads().find((t) => t.id === session) ?? null);
     products.forEach((p) => p.onTurnEnd?.(ctx));
   });
 }
@@ -131,6 +155,11 @@ export function screensOf(products: Product[]): ScreenContribution[] {
 /** Workspace mode: `"threads"` only when a product explicitly opts in; otherwise `"canvas"`. */
 export function workspaceOf(products: Product[]): WorkspaceMode {
   return products.some((p) => p.workspace === "threads") ? "threads" : "canvas";
+}
+
+/** Whether the toggleable canvas chat sheet is enabled (default `true` unless opted out). */
+export function chatEnabledOf(products: Product[]): boolean {
+  return products.every((p) => p.chat !== false);
 }
 
 /** Declarative plugins contributed by products. */

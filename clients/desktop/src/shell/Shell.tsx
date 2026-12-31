@@ -41,7 +41,7 @@ import { useToasts } from "./useToasts";
 import { InspectorPane, InspectorProbes, InspectorRail } from "./Inspector";
 import { Palette } from "./Palette";
 import { RemoteServers } from "./RemoteServers";
-import { applyStrip, createRegistry, inspectorBlocks, pathOpener, rowFacets, safely, threadFacts, turnFacts, visibleCommands, type Product, type ShellApi, type TurnFoot } from "./regions";
+import { applyStrip, createRegistry, inspectorBlocks, pathOpener, rowFacets, safely, threadFacts, turnFacts, visibleCommands, type OpenChatOptions, type Product, type ShellApi, type TurnFoot } from "./regions";
 import { Settings } from "./Settings";
 import { Sidebar } from "./Sidebar";
 import { ThemePreviews } from "./ThemePreviews";
@@ -228,6 +228,9 @@ export function Frame({
   const [selected, setSelected] = useState<string | null>(boot.thread ?? null);
   const [stageView, setStageView] = useState<string | null>(null);
   const [activeScreenId, setActiveScreenId] = useState<string | null>(() => registry.screens[0]?.id ?? null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [followError, setFollowError] = useState<string | null>(null);
+  const [followNonce, setFollowNonce] = useState(0);
   /** Null: the sidebar follows the width of the window. */
   const [sidebar, setSidebar] = useState<boolean | null>(null);
   const [palette, setPalette] = useState(boot.open === "palette");
@@ -242,10 +245,6 @@ export function Frame({
   /** At 1100 px or less, the window has no room for the Inspector rail. */
   const tight = useMedia("(max-width: 1100px)");
   const composer = useRef<ComposerHandle>(null);
-
-  useEffect(() => {
-    if (selected) bridge.followSession(selected).catch(() => {});
-  }, [selected, bridge]);
 
   // --- Derived state ---
 
@@ -274,8 +273,23 @@ export function Frame({
 
   // --- The parts that own state ---
 
-  const { toasts, toast, fail, dropToasts } = useToasts();
-  const { mark, undoLast, onToastUndo } = useMarks({ bridge, selected, deselect: () => setSelected(null), toast, dropToasts, fail });
+  const { toasts, toast, fail, dropToasts, runAction } = useToasts();
+
+  useEffect(() => {
+    setFollowError(null);
+    if (!selected) return;
+    let cancelled = false;
+    bridge.followSession(selected).catch((e) => {
+      if (cancelled) return;
+      setFollowError(String(e instanceof Error ? e.message : e));
+      fail(e);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected, bridge, followNonce, fail]);
+
+  const { mark, undoLast } = useMarks({ bridge, selected, deselect: () => setSelected(null), toast, dropToasts, fail });
   const { pref, setPref, settingsGroups } = usePrefs({ boot, bridge, state, catalog, registry, isThreads, selected, toast, fail });
   const { model, effort, memory, pickModel, pickEffort, pin } = useModelChoice({ bridge, state, catalog, selected, thread, view, pref, fail });
   const strip = useTargetStrip({ bridge, registry, state, pref, selected, view, fail });
@@ -349,9 +363,53 @@ export function Frame({
     setStageView(null);
   };
 
+  const chatEnabled = registry.chat;
+
+  const activeFollowError =
+    followError ?? (state.follow_error && state.follow_error.session === selected ? state.follow_error.message : null);
+
+  const toggleChat = () => {
+    const next = !chatOpen;
+    setChatOpen(next);
+    if (next) {
+      if (activeFollowError && selected) setFollowNonce((n) => n + 1);
+      requestAnimationFrame(() => composer.current?.focus());
+    }
+  };
+
+  const openScreen = (id: string) => {
+    if (!registry.screens.some((s) => s.id === id)) return;
+    setActiveScreenId(id);
+    setSettings(null);
+  };
+
+  const openChat = (opts?: OpenChatOptions) => {
+    if (!isThreads && !chatEnabled) return;
+    if (!isThreads) setChatOpen(true);
+    setSettings(null);
+    setStageView(null);
+    const activeSession = opts?.newThread ? null : selected;
+    if (opts?.newThread) {
+      setSelected(null);
+      inspector.close();
+      strip.reset();
+      drafts.clearCites(NEW);
+    } else if (activeFollowError && activeSession) {
+      setFollowNonce((n) => n + 1);
+    }
+    if (typeof opts?.prompt === "string") {
+      drafts.editDraft(activeSession ?? NEW, (text) => text || opts.prompt!);
+    }
+    requestAnimationFrame(() => composer.current?.focus());
+  };
+
   // --- The API that each contribution gets ---
 
   const runRef = useRef<(id: string) => void>(() => {});
+  const openScreenRef = useRef(openScreen);
+  openScreenRef.current = openScreen;
+  const openChatRef = useRef(openChat);
+  openChatRef.current = openChat;
   const api: ShellApi = {
     bridge,
     state,
@@ -363,6 +421,8 @@ export function Frame({
     cite: addCiteNow,
     cited,
     toast,
+    openScreen: (id) => openScreenRef.current(id),
+    openChat: (opts) => openChatRef.current(opts),
     openInspector,
     newThread,
     setStripValue: strip.setValue,
@@ -380,13 +440,15 @@ export function Frame({
   // In canvas mode (0–1 screens): no sidebar at all. 2+ screens earn a screen nav sidebar.
   // In threads mode (opt-in thread-centric products): full thread sidebar + Inspector.
   const hasScreenNav = !isThreads && registry.screens.length >= 2;
+  const showCanvasChat = !isThreads && chatEnabled && chatOpen && connected;
+  const chatVisible = isThreads || showCanvasChat;
   const inThread = isThreads && !!thread && connected && !openView;
   const showPane = inThread && !!inspector.pane;
   const showRail = inThread && !showPane && inspector.railOn && !tight;
-  const hasRight = showPane || showRail || (isThreads && !!openView);
+  const hasRight = showPane || showRail || (isThreads && !!openView) || showCanvasChat;
   const sidebarMode: "1" | "0" | "overlay" = !isThreads && !hasScreenNav
     ? "0"
-    : narrow && (showPane || !!openView)
+    : narrow && (showPane || !!openView || showCanvasChat)
       ? (sidebar ? "overlay" : "0")
       : sidebar === false
         ? "0"
@@ -401,6 +463,10 @@ export function Frame({
       commands: shellCommands({
         isThreads,
         hasSidebar: isThreads || hasScreenNav,
+        connected,
+        chatEnabled,
+        chatActive: showCanvasChat,
+        toggleChat,
         thread,
         running,
         inView: !!openView,
@@ -433,12 +499,13 @@ export function Frame({
     run,
     escapes: [
       [palette, () => setPalette(false)],
-      [!!sideChat, send.closeSideChat],
-      [!!handoff, send.closeHandoff],
+      [chatVisible && !!sideChat, send.closeSideChat],
+      [chatVisible && !!handoff, send.closeHandoff],
       [!!inspector.pane, inspector.close],
       [sidebarMode === "overlay", () => setSidebar(null)],
-      [!!ask && !!view, () => void bridge.answerAsk(view!.session, ask!.ask_id, null).catch(fail)],
-      [running, () => void abort()],
+      [chatVisible && !!ask && !!view, () => void bridge.answerAsk(view!.session, ask!.ask_id, null).catch(fail)],
+      [chatVisible && running, () => void abort()],
+      [showCanvasChat, () => setChatOpen(false)],
     ],
     togglePalette: (open) => setPalette(open ?? ((o) => !o)),
     canCycleMode: strip.canCycle,
@@ -526,7 +593,14 @@ export function Frame({
     [inspector.feet, bundleKey],
   );
 
-  const threadStage = view ? (
+  const threadStage = activeFollowError ? (
+    <div className="gate">
+      <span>Could not open the thread: {activeFollowError}</span>
+      <button type="button" className="btn quiet" onClick={() => setFollowNonce((n) => n + 1)}>
+        Try again
+      </button>
+    </div>
+  ) : view ? (
     <>
       <Transcript
         session={view.session}
@@ -559,6 +633,17 @@ export function Frame({
   const hero = <Hero heading={registry.heading ?? HEADING} composer={composerEl(true)} links={quickLinks} onRun={run} />;
   const gate = <ServerGate server={state.server} onRetry={() => bridge.getSnapshot().then(onState, fail)} onShowLog={(path) => bridge.openInFinder(path).catch(fail)} />;
 
+  const chatThreads = useMemo(
+    () =>
+      showCanvasChat
+        ? state.threads.filter(
+            (t) =>
+              (t.parent?.kind !== "child" && t.inbox.state !== "archived" && t.inbox.archived_at === null) ||
+              t.session === selected,
+          )
+        : [],
+    [showCanvasChat, state.threads, selected],
+  );
   const sections = isThreads ? sidebarSections(state.threads, state.projects, nowSeconds) : null;
   const project = thread ? state.projects.find((p) => p.id === thread.project)?.name ?? null : null;
   const appName = products[0]?.name ?? SHELL_NAME;
@@ -587,6 +672,7 @@ export function Frame({
         onToggleSidebar={isThreads || hasScreenNav ? toggleSidebar : undefined}
         onNewThread={isThreads ? () => newThread() : undefined}
         onSettings={!isThreads && !hasScreenNav ? () => setSettings("appearance") : undefined}
+        chat={!isThreads && chatEnabled && connected ? { open: chatOpen, toggle: toggleChat } : null}
         inspector={inThread && (!tight || showPane) ? { open: showPane || showRail, toggle: inspector.toggle } : null}
       />
       {safeMode && (
@@ -672,6 +758,35 @@ export function Frame({
             hero
           )}
         </main>
+        {showCanvasChat && (
+          <aside className="threaddock" aria-label="Chat">
+            <div className="td-head">
+              {chatThreads.length > 0 ? (
+                <select
+                  className="td-select"
+                  aria-label="Conversation"
+                  value={selected ?? ""}
+                  onChange={(e) => (e.target.value ? openThread(e.target.value) : newThread())}
+                >
+                  <option value="">New conversation</option>
+                  {chatThreads.map((t) => (
+                    <option key={t.session} value={t.session}>
+                      {t.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <b>Chat</b>
+              )}
+              <div className="td-acts">
+                {attention === "needs" ? <Dot /> : attention === "working" ? <Ring /> : null}
+                <IconButton icon="plus" label="New conversation" onClick={() => newThread()} />
+                <IconButton icon="x" label="Close chat" shortcut="esc" onClick={() => setChatOpen(false)} />
+              </div>
+            </div>
+            {selected ? threadStage : <><div className="transcript" /><div className="dock"><div className="col">{composerEl(false)}</div></div></>}
+          </aside>
+        )}
         {isThreads && connected && openView && (
           <aside className="threaddock" aria-label="Thread">
             <div className="td-head">
@@ -727,7 +842,7 @@ export function Frame({
           onClose={() => setPalette(false)}
         />
       )}
-      <Toasts toasts={toasts} onUndo={onToastUndo} />
+      <Toasts toasts={toasts} onAction={runAction} />
     </div>
   );
 }

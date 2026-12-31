@@ -23,7 +23,8 @@ export type IconName =
   | "shield"
   | "camera"
   | "paste"
-  | "file";
+  | "file"
+  | "chat";
 
 const PATHS: { [K in IconName]: string } = {
   back: "M10 3.5 5.5 8l4.5 4.5",
@@ -45,6 +46,7 @@ const PATHS: { [K in IconName]: string } = {
   camera: "M2.25 5.25h2.5l1.25-1.75h4l1.25 1.75h2.5v7.5H2.25zM8 6.75a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5z",
   paste: "M5.75 2.75h4.5v2h-4.5zM10.25 3.75h1.5v9.5h-7.5v-9.5h1.5",
   file: "M4 1.75h5l3 3v9.5H4zM9 1.75v3h3",
+  chat: "M2.5 4.5A1.5 1.5 0 0 1 4 3h8a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 12 11H7.5l-3 2.5V11H4a1.5 1.5 0 0 1-1.5-1.5z",
 };
 
 export function Icon({ name, size = 16, color, filled = false }: { name: IconName; size?: number; color?: string; filled?: boolean }) {

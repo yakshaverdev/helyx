@@ -24,7 +24,7 @@ import type { MenuId } from "../lib/types";
 import { PluginSettings } from "../shell/PluginSettings";
 import type { Product } from "../shell/regions";
 import { Frame } from "../shell/Shell";
-import { NOW, state, thread } from "./fixtures";
+import { NOW, state, thread, view as makeView } from "./fixtures";
 
 const CATALOG = modelCatalog([
   { id: "kestrel", name: "Kestrel", harness: true, available: true, models: ["large-4"] },
@@ -519,5 +519,292 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  it("runs product toast actions once, navigates with openScreen, and toggles canvas chat with opt-out and Safe Mode override", async () => {
+    const bridge = createMockBridge();
+    const snap = state({ threads: [thread({ session: "s-1", title: "Tidy notes" })] });
+    const undoClick = vi.fn();
+    let liveApi: import("../shell/regions").ShellApi | null = null;
+
+    const notesProduct: Product = {
+      id: "notes",
+      name: "Notes",
+      screens: [
+        {
+          id: "list",
+          title: "Notes",
+          component: ({ api }) => {
+            liveApi = api;
+            return (
+              <div className="notes-screen">
+                <button
+                  type="button"
+                  className="trigger-toast"
+                  onClick={() => api.toast("Deleted note", { label: "Undo", onClick: undoClick })}
+                >
+                  Delete
+                </button>
+                <button type="button" className="go-archive" onClick={() => api.openScreen("archive")}>
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  className="ask-agent"
+                  onClick={() => api.openChat({ prompt: "Summarize my notes", newThread: true })}
+                >
+                  Ask
+                </button>
+              </div>
+            );
+          },
+        },
+        {
+          id: "archive",
+          title: "Archive",
+          component: () => <div className="archive-screen">Archived notes</div>,
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[notesProduct]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+
+    // 1. Product toast action actually runs on click and dismisses the toast.
+    await act(async () => host.querySelector<HTMLButtonElement>(".trigger-toast")!.click());
+    const toastBtn = host.querySelector<HTMLButtonElement>(".toast button");
+    expect(toastBtn?.textContent?.trim()).toBe("Undo");
+    await act(async () => toastBtn!.click());
+    expect(undoClick).toHaveBeenCalledTimes(1);
+    expect(host.querySelector(".toast")).toBeNull();
+
+    // Rejected async action surfaces an error toast instead of unhandled rejection.
+    await act(async () => {
+      liveApi!.toast("Retryable", { label: "Retry", onClick: () => Promise.reject(new Error("boom")) });
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>(".toast button")!.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.querySelector(".toast")?.textContent).toContain("boom");
+
+    // 2. Canvas chat starts closed, opens via titlebar button or openChat({ prompt }), and closes on Escape.
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+    const chatToggle = host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Chat"]');
+    expect(chatToggle).not.toBeNull();
+    await act(async () => chatToggle!.click());
+    expect(host.querySelector('aside[aria-label="Chat"]')).not.toBeNull();
+    expect(host.querySelector('.app[data-right="1"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+
+    await act(async () => host.querySelector<HTMLButtonElement>(".ask-agent")!.click());
+    expect(host.querySelector('aside[aria-label="Chat"]')).not.toBeNull();
+    expect(host.querySelector<HTMLTextAreaElement>('aside[aria-label="Chat"] textarea')?.value).toBe("Summarize my notes");
+
+    // 3. openScreen navigates to another contributed screen.
+    await act(async () => host.querySelector<HTMLButtonElement>(".go-archive")!.click());
+    expect(host.querySelector(".archive-screen")?.textContent).toBe("Archived notes");
+
+    // 4. Product `chat: false` hides the titlebar toggle and ignores openChat; Safe Mode still keeps threads/chat.
+    const noChatProduct: Product = { ...notesProduct, chat: false };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[noChatProduct]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector('.titlebar button[aria-label="Chat"]')).toBeNull();
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        <Frame
+          bridge={bridge}
+          products={[noChatProduct]}
+          state={snap}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+          safeMode={true}
+        />,
+      );
+    });
+    expect(host.querySelector('[data-workspace="threads"]')).not.toBeNull();
+  });
+
+  it("gates Escape on visible chat, isolates late /btw replies, resolves openChat against latest selection, clears cites on newThread, and recovers failed followSession", async () => {
+    let resolveAside: ((v: { kind: "aside"; answer: string }) => void) | null = null;
+    const abortTurn = vi.fn(async () => {});
+    const answerAsk = vi.fn(async () => {});
+    const followSession = vi.fn(async (id: string) => {
+      if (id === "s-bad") throw new Error("session unavailable");
+    });
+    const sendMessage = vi.fn(async (_session: string, _text: string, mode: string) => {
+      if (mode === "aside") {
+        return await new Promise<{ kind: "aside"; answer: string }>((resolve) => {
+          resolveAside = resolve;
+        });
+      }
+      return { kind: "sent" as const };
+    });
+
+    const bridge: Bridge = {
+      ...createMockBridge(),
+      abortTurn,
+      answerAsk,
+      followSession,
+      sendMessage: sendMessage as Bridge["sendMessage"],
+    };
+
+    const tA = thread({ session: "s-a", title: "Thread A" });
+    const tB = thread({ session: "s-b", title: "Thread B" });
+    const tBad = thread({ session: "s-bad", title: "Broken Thread" });
+    const makeSnap = (followedId: string, opts?: { running?: boolean; ask?: boolean }) =>
+      state({
+        threads: [tA, tB, tBad],
+        followed: makeView([], {
+          session: followedId,
+          turn: opts?.running ? { id: "t1", elapsed_ms: 1000, partial: null } : null,
+          asks: opts?.ask
+            ? [{ ask_id: "ask-1", call_id: "c1", tool: "bash", request: { kind: "approval", text: "Proceed?", tool: "bash", provider: null, arguments: "{}" } }]
+            : [],
+        }),
+      });
+
+    let liveApi: import("../shell/regions").ShellApi | null = null;
+    const prod: Product = {
+      id: "edge",
+      name: "Edge",
+      screens: [
+        {
+          id: "home",
+          title: "Home",
+          component: ({ api }) => {
+            liveApi = api;
+            return <div className="edge-home">Home</div>;
+          },
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <Frame
+          bridge={bridge}
+          products={[prod]}
+          state={makeSnap("s-a", { running: true, ask: true })}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+        />,
+      );
+    });
+
+    // Open chat, select Thread A, close chat, then press Escape -> must NOT abort or answerAsk while closed.
+    await act(async () => host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Chat"]')!.click());
+    const select = host.querySelector<HTMLSelectElement>('aside[aria-label="Chat"] select')!;
+    await act(async () => {
+      select.value = "s-a";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Close chat"]')!.click());
+    expect(host.querySelector('aside[aria-label="Chat"]')).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(abortTurn).not.toHaveBeenCalled();
+    expect(answerAsk).not.toHaveBeenCalled();
+
+    // Reopen chat on Thread A (idle), send /btw, switch to Thread B before reply arrives -> reply must NOT appear in B.
+    await act(async () => {
+      root.render(
+        <Frame
+          bridge={bridge}
+          products={[prod]}
+          state={makeSnap("s-a")}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+        />,
+      );
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Chat"]')!.click());
+    const area = host.querySelector<HTMLTextAreaElement>('aside[aria-label="Chat"] textarea')!;
+    const setVal = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setVal.call(area, "/btw quick question");
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      area.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(resolveAside).not.toBeNull();
+
+    // Capture a delayed toast callback from Thread A, switch to Thread B, and resolve /btw + delayed openChat.
+    const delayedApi = liveApi!;
+    await act(async () => {
+      const sel = host.querySelector<HTMLSelectElement>('aside[aria-label="Chat"] select')!;
+      sel.value = "s-b";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      root.render(
+        <Frame
+          bridge={bridge}
+          products={[prod]}
+          state={makeSnap("s-b")}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      resolveAside!({ kind: "aside", answer: "Answer meant for Thread A" });
+      await Promise.resolve();
+    });
+    expect(host.textContent).not.toContain("Answer meant for Thread A");
+
+    // Delayed openChat({ prompt }) must target active Thread B (not stale A) and preserve existing draft.
+    await act(async () => {
+      delayedApi.openChat({ prompt: "Prompt for B" });
+    });
+    expect(host.querySelector<HTMLTextAreaElement>('aside[aria-label="Chat"] textarea')!.value).toBe("Prompt for B");
+    await act(async () => {
+      delayedApi.openChat({ prompt: "Should not overwrite" });
+    });
+    expect(host.querySelector<HTMLTextAreaElement>('aside[aria-label="Chat"] textarea')!.value).toBe("Prompt for B");
+
+    // openChat({ newThread: true, prompt }) clears prior citations on NEW.
+    await act(async () => {
+      liveApi!.openChat({ newThread: true });
+    });
+    await act(async () => {
+      liveApi!.cite({ ref: "file:a.ts", text: "code" });
+    });
+    expect(liveApi!.cited.has("file:a.ts")).toBe(true);
+    await act(async () => {
+      liveApi!.openChat({ newThread: true, prompt: "Fresh start" });
+    });
+    expect(liveApi!.cited.size).toBe(0);
+
+    // Failed followSession surfaces error + Retry button instead of stuck loading gate.
+    await act(async () => {
+      const sel = host.querySelector<HTMLSelectElement>('aside[aria-label="Chat"] select')!;
+      sel.value = "s-bad";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.querySelector('aside[aria-label="Chat"]')?.textContent).toContain("session unavailable");
+    expect(host.querySelector('aside[aria-label="Chat"]')?.textContent).toContain("Try again");
   });
 });

@@ -201,6 +201,8 @@ export interface DesktopState {
   projects: Project[];
   threads: Thread[];
   followed: SessionView | null;
+  /** Error reported when subscribing to `followed` fails (e.g. `session_not_found`). */
+  follow_error?: { session: string; message: string } | null;
   /** Local folder path of each project, by project id. */
   folders: Record<string, string>;
   /** Initial local folder/project when launched from a directory. */

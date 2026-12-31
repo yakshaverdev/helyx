@@ -6,6 +6,7 @@ import { useRef } from "react";
 import type { Bridge } from "../lib/bridge";
 import type { OrganizeAction, Thread } from "../lib/types";
 import { UndoStack, type Undoable } from "../lib/undo";
+import type { ToastAction } from "./regions";
 import type { Toast } from "./Toasts";
 
 const MARK_LABEL: Record<OrganizeAction["action"], string> = {
@@ -42,38 +43,47 @@ interface Input {
   selected: string | null;
   /** Leaves the open thread: a thread that is settled, archived, or snoozed goes out of view. */
   deselect: () => void;
-  toast: (message: string, undo?: Undoable) => void;
+  toast: (message: string, action?: ToastAction) => void;
   dropToasts: (keep: (toast: Toast) => boolean) => void;
   fail: (e: unknown) => void;
 }
 
 export function useMarks({ bridge, selected, deselect, toast, dropToasts, fail }: Input) {
   const undo = useRef(new UndoStack());
+  const actionsByEntry = useRef(new WeakMap<Undoable, ToastAction>());
+
+  const runUndo = (entry: Undoable | undefined) => {
+    if (!entry) return toast("Nothing to undo");
+    const action = actionsByEntry.current.get(entry);
+    if (action) dropToasts((t) => t.action !== action);
+    Promise.resolve(entry.undo()).then(() => toast(`Undone: ${entry.label}`), fail);
+  };
 
   const mark = (t: Thread, action: OrganizeAction) => {
     const back = inverse(t, action);
     bridge.organizeSession(t.session, action).then(() => {
-      const entry: Undoable | undefined = back ? { label: MARK_LABEL[action.action], undo: () => bridge.organizeSession(t.session, back) } : undefined;
-      if (entry) undo.current.push(entry);
-      toast(`${MARK_LABEL[action.action]}: ${t.title}`, entry);
+      const entry: Undoable | undefined = back
+        ? { label: MARK_LABEL[action.action], undo: () => bridge.organizeSession(t.session, back) }
+        : undefined;
+      let toastAction: ToastAction | undefined;
+      if (entry) {
+        undo.current.push(entry);
+        toastAction = {
+          label: "Undo",
+          shortcut: "⌘Z",
+          onClick: () => {
+            if (undo.current.remove(entry)) runUndo(entry);
+          },
+        };
+        actionsByEntry.current.set(entry, toastAction);
+      }
+      toast(`${MARK_LABEL[action.action]}: ${t.title}`, toastAction);
       if ((action.action === "settle" || action.action === "archive" || action.action === "snooze") && selected === t.session) deselect();
     }, fail);
-  };
-
-  const runUndo = (entry: Undoable | undefined) => {
-    if (!entry) return toast("Nothing to undo");
-    dropToasts((t) => t.undo !== entry);
-    Promise.resolve(entry.undo()).then(() => toast(`Undone: ${entry.label}`), fail);
   };
 
   /** ⌘Z: the undo of the newest mark. */
   const undoLast = () => runUndo(undo.current.pop());
 
-  /** The Undo button of a toast. */
-  const onToastUndo = (t: Toast) => {
-    if (t.undo && undo.current.remove(t.undo)) runUndo(t.undo);
-    dropToasts((x) => x.id !== t.id);
-  };
-
-  return { mark, undoLast, onToastUndo };
+  return { mark, undoLast };
 }

@@ -18,7 +18,6 @@ import { ROW, TOUCH, type as typeRoles } from "../theme/tokens";
 import { groupingOf, useProducts, type Product } from "./contributions";
 import { Icon } from "./Icon";
 import { AttentionMark } from "./Marks";
-import type { ScreenProps } from "./navigation";
 import { NewThreadSheet } from "./NewThreadSheet";
 import { SettingsSheet } from "./SettingsSheet";
 import { Menu, SectionLabel, T, ToastView, type MenuItem } from "./ui";
@@ -26,7 +25,13 @@ import { useNow } from "./useNow";
 
 const HOUR = 3600;
 
-export function ThreadsScreen({ navigation }: ScreenProps<"Threads">) {
+export function ThreadsScreen({
+  navigation,
+  onClose,
+}: {
+  navigation: { navigate: (screen: "Thread", params: { id: string }) => void };
+  onClose?: () => void;
+}) {
   const { c } = useTheme();
   const store = useStore();
   const state = useAppState();
@@ -105,9 +110,14 @@ export function ThreadsScreen({ navigation }: ScreenProps<"Threads">) {
             {badge}
           </T>
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="Settings" onPress={() => setSheet({ kind: "settings" })} style={{ width: TOUCH, height: TOUCH, alignItems: "center", justifyContent: "center", marginRight: -10 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Settings" onPress={() => setSheet({ kind: "settings" })} style={{ width: TOUCH, height: TOUCH, alignItems: "center", justifyContent: "center", marginRight: onClose ? 0 : -10 }}>
           <Icon name="gear" />
         </Pressable>
+        {onClose ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Close chat" onPress={onClose} style={{ width: TOUCH, height: TOUCH, alignItems: "center", justifyContent: "center", marginRight: -10 }}>
+            <Icon name="close" />
+          </Pressable>
+        ) : null}
       </View>
 
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
@@ -220,7 +230,7 @@ export function ThreadsScreen({ navigation }: ScreenProps<"Threads">) {
         </View>
       </KeyboardAvoidingView>
 
-      <ToastView toast={state.toast} bottom={insets.bottom + 64} onUndo={() => store.undo()} onDismiss={() => store.dismissToast()} />
+      <ToastView toast={state.toast} bottom={insets.bottom + 64} onUndo={() => store.undo()} onAction={(t) => store.runToastAction(t.id)} onDismiss={() => store.dismissToast()} />
       <Menu visible={menuFor !== null} onClose={() => setMenuFor(null)} title={menuFor?.title} items={menuFor ? menuItems(menuFor) : []} />
       <NewThreadSheet
         visible={sheet?.kind === "new"}
