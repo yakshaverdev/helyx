@@ -189,18 +189,18 @@ defmodule Helyx.DB.Server do
   end
 
   @impl true
-  def handle_call({:db_transaction, deadline, fun}, _from, %{conn: conn} = state) do
+  def handle_call({:db_transaction, deadline, fun}, {caller, _tag}, %{conn: conn} = state) do
     reply =
-      with_path_lock(state, deadline, fn ->
+      dispatch_locked(caller, :transaction, state, deadline, fn ->
         DB.run_writer_transaction(conn, deadline, fun)
       end)
 
     {:reply, reply, state}
   end
 
-  def handle_call({:db_serialized, fun}, _from, %{conn: conn, path: path} = state) do
+  def handle_call({:db_serialized, fun}, {caller, _tag}, %{conn: conn, path: path} = state) do
     reply =
-      with_path_lock(state, :infinity, fn ->
+      dispatch_locked(caller, :exec_serialized, state, :infinity, fn ->
         run_serialized_fun(conn, path, fun)
       end)
 
@@ -214,7 +214,7 @@ defmodule Helyx.DB.Server do
       ) do
     if :atomics.compare_exchange(state_ref, 1, 0, 1) == :ok do
       reply =
-        with_path_lock(state, deadline, fn ->
+        dispatch_locked(caller, :exec_serialized, state, deadline, fn ->
           run_serialized_fun(conn, path, fun)
         end)
 
@@ -236,6 +236,14 @@ defmodule Helyx.DB.Server do
     _ = Sqlite3.close(conn)
     release_lock(lock_key)
     :ok
+  end
+
+  defp dispatch_locked(caller, op, %{path: path} = state, deadline, fun) do
+    if caller_same_db_path?(caller, path) do
+      {:__helyx_db_raise__, :exit, {:calling_self, {__MODULE__, op, [self()]}}, []}
+    else
+      with_path_lock(state, deadline, fun)
+    end
   end
 
   defp run_serialized_fun(conn, path, fun) do
@@ -344,6 +352,15 @@ defmodule Helyx.DB.Server do
   end
 
   defp path_lock_key(path), do: {__MODULE__, path}
+
+  defp caller_same_db_path?(caller, path) when is_pid(caller) and node(caller) == node() do
+    case :erlang.process_info(caller, {:dictionary, :helyx_db_path}) do
+      {{:dictionary, :helyx_db_path}, ^path} -> true
+      _ -> false
+    end
+  end
+
+  defp caller_same_db_path?(_caller, _path), do: false
 
   defp check_owner_alive(nil), do: :ok
   defp check_owner_alive(pid), do: if(Process.alive?(pid), do: :ok, else: {:error, :cancelled})

@@ -716,6 +716,54 @@ defmodule Helyx.ProductDBTest do
     assert {:ok, %{rows_affected: 1}} =
              ProductDB.write(mode_core, "INSERT INTO t (n) VALUES (99)", [], timeout_ms: 2_000)
 
+    # Nested DB.transaction arriving while the live server is still in init/1 (registered name
+    # exists before :helyx_db_path is published) also rejects with :calling_self instead of deadlocking.
+    stop_supervised!(:mode_live_nested)
+    startup_db = unique_name(:mode_startup_db)
+
+    startup_nested_tx =
+      Task.async(fn ->
+        catch_exit(
+          ProductDB.transaction(mode_core, fn _conn ->
+            send(parent, {:startup_nested_ready, self()})
+
+            receive do
+              :startup_nested_go -> DB.transaction(startup_db, fn _inner -> :ok end)
+            after
+              2_000 -> :ok
+            end
+          end)
+        )
+      end)
+
+    assert_receive {:startup_nested_ready, startup_nested_pid}, 2_000
+
+    live_starting =
+      Task.async(fn ->
+        DBServer.start(
+          data_dir: mode_dir,
+          name: startup_db,
+          init: fn _conn ->
+            send(parent, {:live_in_init, self()})
+
+            receive do
+              :finish_init -> :ok
+            after
+              2_000 -> :ok
+            end
+          end
+        )
+      end)
+
+    assert_receive {:live_in_init, live_init_pid}, 2_000
+    send(startup_nested_pid, :startup_nested_go)
+    Process.sleep(30)
+    send(live_init_pid, :finish_init)
+    assert {:calling_self, _} = Task.await(startup_nested_tx, 3_000)
+    assert {:ok, startup_srv} = Task.await(live_starting, 3_000)
+    assert :ok = DB.transaction(startup_srv, fn _conn -> :ok end)
+    GenServer.stop(startup_srv, :normal, 5_000)
+
     # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
 
     raw_holder =
