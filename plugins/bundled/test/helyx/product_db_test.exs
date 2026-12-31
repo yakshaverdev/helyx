@@ -648,6 +648,74 @@ defmodule Helyx.ProductDBTest do
     assert {:ok, [[1]]} = DB.all(mode_snap, "SELECT n FROM t ORDER BY n", [])
     assert {:ok, %{rows: [[1], [2]]}} = ProductDB.query(mode_core, "SELECT n FROM t ORDER BY n")
 
+    # Pending startup migration during an in-flight fallback transaction waits for the path lock
+    # so the pre-migration snapshot captures the committed fallback write.
+    stop_supervised!(:mode_live)
+
+    fallback_mig_tx =
+      Task.async(fn ->
+        ProductDB.transaction(mode_core, fn conn ->
+          :ok = DB.run(conn, "INSERT INTO t (n) VALUES (10)")
+          send(parent, {:mode_mig_in_tx, self()})
+
+          receive do
+            :mode_mig_commit -> :ok
+          after
+            2_000 -> :ok
+          end
+        end)
+      end)
+
+    assert_receive {:mode_mig_in_tx, mode_mig_pid}, 2_000
+
+    live_mig_start =
+      Task.async(fn ->
+        DBServer.start(
+          data_dir: mode_dir,
+          name: mode_db,
+          migrations: mode_migs ++ ["DELETE FROM t;"]
+        )
+      end)
+
+    Process.sleep(40)
+    send(mode_mig_pid, :mode_mig_commit)
+    assert :ok = Task.await(fallback_mig_tx, 3_000)
+    assert {:ok, mode_mig_srv} = Task.await(live_mig_start, 3_000)
+    GenServer.stop(mode_mig_srv, :normal, 5_000)
+
+    [latest_mig_snap | _] = DBServer.list_snapshots(Path.join(mode_dir, "app.db"))
+    assert {:ok, [[1], [2], [10]]} = DB.all(latest_mig_snap, "SELECT n FROM t ORDER BY n", [])
+    assert {:ok, %{rows: []}} = ProductDB.query(mode_core, "SELECT n FROM t")
+
+    # Nested transaction fails fast with :calling_self even when live server starts mid-callback.
+    nested_tx =
+      Task.async(fn ->
+        catch_exit(
+          ProductDB.transaction(mode_core, fn _conn ->
+            send(parent, {:nested_ready, self()})
+
+            receive do
+              :nested_go -> ProductDB.transaction(mode_core, fn _inner -> :ok end)
+            after
+              2_000 -> :ok
+            end
+          end)
+        )
+      end)
+
+    assert_receive {:nested_ready, nested_pid}, 2_000
+
+    start_supervised!(
+      {DBServer, data_dir: mode_dir, name: mode_db, migrations: mode_migs ++ ["DELETE FROM t;"]},
+      id: :mode_live_nested
+    )
+
+    send(nested_pid, :nested_go)
+    assert {:calling_self, _} = Task.await(nested_tx, 3_000)
+
+    assert {:ok, %{rows_affected: 1}} =
+             ProductDB.write(mode_core, "INSERT INTO t (n) VALUES (99)", [], timeout_ms: 2_000)
+
     # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
 
     raw_holder =

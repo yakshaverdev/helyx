@@ -142,6 +142,10 @@ defmodule Helyx.DB do
   end
 
   defp call_writer(store, deadline, fun) do
+    if Helyx.DB.Server.same_db_path?(store) do
+      exit({:calling_self, {__MODULE__, :transaction, [store]}})
+    end
+
     timeout =
       case deadline do
         :infinity -> :infinity

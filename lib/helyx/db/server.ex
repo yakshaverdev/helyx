@@ -59,6 +59,15 @@ defmodule Helyx.DB.Server do
     end
   end
 
+  @doc false
+  @spec same_db_path?(GenServer.server()) :: boolean()
+  def same_db_path?(server) do
+    case Process.get(:helyx_db_path) do
+      mine when is_binary(mine) -> path(server) == {:ok, mine}
+      _ -> false
+    end
+  end
+
   @doc """
   Runs `fun.(conn, path)` serialized on the single writer process outside any
   transaction.
@@ -169,7 +178,7 @@ defmodule Helyx.DB.Server do
     with :ok <- DB.mkdir(Path.dirname(path)),
          :ok <- check_unlinked(path),
          {:ok, readonly?} <- DB.prepare_private_file(path),
-         {:ok, conn} <- open_and_configure(path, readonly?, setup) do
+         {:ok, conn} <- open_and_configure(path, readonly?, setup, lock_key) do
       Process.put(:helyx_db_path, path)
       {:ok, %{conn: conn, path: path, owner_mon: owner_mon, lock_key: lock_key}}
     else
@@ -239,6 +248,10 @@ defmodule Helyx.DB.Server do
   end
 
   defp call_serialized(server, fun, timeout) do
+    if same_db_path?(server) do
+      exit({:calling_self, {__MODULE__, :exec_serialized, [server]}})
+    end
+
     GenServer.call(server, {:db_serialized, fun}, timeout)
   catch
     :exit, {:calling_self, _} = reason -> exit(reason)
@@ -254,6 +267,10 @@ defmodule Helyx.DB.Server do
         exit({:calling_self, {__MODULE__, :exec_serialized, [server]}})
 
       pid when is_pid(pid) ->
+        if same_db_path?(pid) do
+          exit({:calling_self, {__MODULE__, :exec_serialized, [server]}})
+        end
+
         dispatch_bounded(pid, fun, deadline)
 
       _ ->
@@ -466,17 +483,17 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp open_and_configure(path, readonly?, setup) do
+  defp open_and_configure(path, readonly?, setup, lock_key) do
     with {:ok, conn} <- Sqlite3.open(path) do
-      prepare_connection(conn, path, readonly?, setup)
+      prepare_connection(conn, path, readonly?, setup, lock_key)
     end
   end
 
-  defp prepare_connection(conn, path, readonly?, setup) do
+  defp prepare_connection(conn, path, readonly?, setup, lock_key) do
     with :ok <- configure_pragmas(conn),
          {:ok, restored?} <- DB.restrict_db_files(path),
          {:ok, conn} <- maybe_reopen(conn, path, readonly? or restored?) do
-      finish_configure(conn, path, setup)
+      finish_configure(conn, path, setup, lock_key)
     else
       {:error, reason} ->
         _ = Sqlite3.close(conn)
@@ -507,10 +524,10 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp finish_configure(conn, path, setup) do
+  defp finish_configure(conn, path, setup, lock_key) do
     with :ok <- DB.set_wal(conn),
          :ok <- Sqlite3.execute(conn, "PRAGMA synchronous = NORMAL;"),
-         :ok <- run_setup(conn, path, setup),
+         :ok <- run_setup(conn, path, setup, lock_key),
          {:ok, _} <- DB.restrict_db_files(path) do
       {:ok, conn}
     else
@@ -520,22 +537,22 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp run_setup(_conn, _path, :none), do: :ok
-  defp run_setup(conn, _path, {:init, fun}), do: fun.(conn)
+  defp run_setup(_conn, _path, :none, _lock_key), do: :ok
+  defp run_setup(conn, _path, {:init, fun}, _lock_key), do: fun.(conn)
 
-  defp run_setup(conn, path, {:migrations, migrations}),
-    do: run_migrations(conn, path, migrations)
+  defp run_setup(conn, path, {:migrations, migrations}, lock_key),
+    do: run_migrations(conn, path, migrations, lock_key)
 
-  defp run_migrations(conn, _path, []) do
+  defp run_migrations(conn, _path, [], _lock_key) do
     with {:ok, current} <- read_user_version(conn) do
       if current == 0, do: :ok, else: {:error, {:schema_version_ahead, current, 0}}
     end
   end
 
-  defp run_migrations(conn, path, migrations) do
+  defp run_migrations(conn, path, migrations, lock_key) do
     with :ok <- ensure_no_helyx_meta(conn),
          {:ok, current} <- read_user_version(conn) do
-      apply_migrations_from(conn, path, migrations, current)
+      apply_migrations_from(conn, path, migrations, current, lock_key)
     end
   end
 
@@ -567,14 +584,34 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp apply_migrations_from(_conn, _path, migrations, current) when current > length(migrations),
-    do: {:error, {:schema_version_ahead, current, length(migrations)}}
+  defp apply_migrations_from(_conn, _path, migrations, current, _lock_key)
+       when current > length(migrations),
+       do: {:error, {:schema_version_ahead, current, length(migrations)}}
 
-  defp apply_migrations_from(_conn, _path, migrations, current)
+  defp apply_migrations_from(_conn, _path, migrations, current, _lock_key)
        when current == length(migrations),
        do: :ok
 
-  defp apply_migrations_from(conn, path, migrations, current) do
+  defp apply_migrations_from(conn, path, migrations, _current, lock_key) do
+    deadline = System.monotonic_time(:millisecond) + @busy_ms
+
+    with_path_lock(%{path: path, lock_key: lock_key}, deadline, fn ->
+      with :ok <- ensure_no_helyx_meta(conn),
+           {:ok, current} <- read_user_version(conn) do
+        apply_migrations_locked(conn, path, migrations, current)
+      end
+    end)
+  end
+
+  defp apply_migrations_locked(_conn, _path, migrations, current)
+       when current > length(migrations),
+       do: {:error, {:schema_version_ahead, current, length(migrations)}}
+
+  defp apply_migrations_locked(_conn, _path, migrations, current)
+       when current == length(migrations),
+       do: :ok
+
+  defp apply_migrations_locked(conn, path, migrations, current) do
     with {:ok, snapshot} <- maybe_snapshot_before_migrate(conn, path, current) do
       finish_migrations(
         apply_pending_migrations(conn, migrations),
