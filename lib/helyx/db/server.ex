@@ -146,15 +146,26 @@ defmodule Helyx.DB.Server do
   @impl true
   def init({path, setup}) do
     Process.flag(:trap_exit, true)
+    lock_id = {{__MODULE__, path}, self()}
 
+    if :global.set_lock(lock_id, [node()], 0) do
+      init_owned(path, setup, lock_id)
+    else
+      {:stop, :already_open}
+    end
+  end
+
+  defp init_owned(path, setup, lock_id) do
     with :ok <- DB.mkdir(Path.dirname(path)),
          :ok <- check_unlinked(path),
          {:ok, readonly?} <- DB.prepare_private_file(path),
          {:ok, conn} <- open_and_configure(path, readonly?, setup) do
       Process.put(:helyx_db_path, path)
-      {:ok, %{conn: conn, path: path}}
+      {:ok, %{conn: conn, path: path, lock_id: lock_id}}
     else
-      {:error, reason} -> {:stop, reason}
+      {:error, reason} ->
+        _ = :global.del_lock(lock_id, [node()])
+        {:stop, reason}
     end
   end
 
@@ -182,8 +193,9 @@ defmodule Helyx.DB.Server do
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, %{conn: conn}) do
+  def terminate(_reason, %{conn: conn, lock_id: lock_id}) do
     _ = Sqlite3.close(conn)
+    _ = :global.del_lock(lock_id, [node()])
     :ok
   end
 

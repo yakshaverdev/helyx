@@ -235,8 +235,13 @@ defmodule Helyx.DBTest do
     PRAGMA user_version = 99;
     """
 
+    # Exclusive per-path ownership: a second Helyx.DB.Server on the same path is rejected
+    # immediately with :already_open, and releases cleanly on stop.
     f1 = start_supervised!({Server, data_dir: fts_dir, migrations: [fts_mig1]}, id: :fts_v1)
     assert {:ok, [1]} = DB.one(f1, "PRAGMA user_version", [])
+
+    assert {:error, {:already_open, _}} =
+             start_supervised({Server, data_dir: fts_dir, migrations: [fts_mig1]}, id: :fts_dup)
 
     assert {:ok, [["hello world"]]} =
              DB.all(f1, "SELECT body FROM docs_fts WHERE docs_fts MATCH 'hello'", [])
@@ -245,16 +250,37 @@ defmodule Helyx.DBTest do
 
     fts_mig2 = "UPDATE counter SET n = n + 1;"
 
+    parent = self()
+
     race_tasks =
       for _ <- 1..2 do
         Task.async(fn ->
-          {:ok, pid} = Server.start_link(data_dir: fts_dir, migrations: [fts_mig1, fts_mig2])
-          GenServer.stop(pid, :normal, 5_000)
-          :ok
+          Process.flag(:trap_exit, true)
+
+          case Server.start_link(data_dir: fts_dir, migrations: [fts_mig1, fts_mig2]) do
+            {:ok, pid} ->
+              send(parent, :fts_started)
+
+              receive do
+                :release_fts -> GenServer.stop(pid, :normal, 5_000)
+              after
+                2_000 -> GenServer.stop(pid, :normal, 5_000)
+              end
+
+              :ok
+
+            {:error, :already_open} ->
+              send(parent, :fts_rejected)
+              :already_open
+          end
         end)
       end
 
-    Enum.each(race_tasks, fn task -> assert :ok = Task.await(task, 5_000) end)
+    assert_receive :fts_started, 2_000
+    assert_receive :fts_rejected, 2_000
+    Enum.each(race_tasks, &send(&1.pid, :release_fts))
+    race_results = Enum.map(race_tasks, &Task.await(&1, 5_000))
+    assert Enum.sort(race_results) == [:already_open, :ok]
     fts_path = Path.join(fts_dir, "app.db")
     assert {:ok, [2]} = DB.one(fts_path, "PRAGMA user_version", [])
     assert {:ok, [[2]]} = DB.all(fts_path, "SELECT n FROM counter", [])

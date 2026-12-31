@@ -635,6 +635,8 @@ defmodule Helyx.ProductDBTest do
 
     core_name = unique_name(:mt_core)
 
+    {:ok, tenant_a_path} = DBServer.path(tenant_a)
+
     start_supervised!(
       {Core,
        name: core_name,
@@ -645,6 +647,7 @@ defmodule Helyx.ProductDBTest do
            resolver: fn
              %{session_id: "sess_a"} -> {:ok, tenant_a}
              %{session_id: "sess_b"} -> {:ok, tenant_b}
+             %{session_id: "sess_path"} -> {:ok, tenant_a_path}
              %{session_id: "sess_pg"} -> {:ok, {FakeAdapter, {:fake, "pg_tenant"}}}
              _ -> {:error, :unknown_tenant}
            end
@@ -658,6 +661,23 @@ defmodule Helyx.ProductDBTest do
 
     assert {:ok, %{rows: [["Bob"]]}} =
              ProductDB.query(%{core: core_name, session_id: "sess_b"}, "SELECT name FROM leads")
+
+    assert {:ok, %{rows: [["Alice"]]}} =
+             ProductDB.query(
+               %{core: core_name, session_id: "sess_path"},
+               "SELECT name FROM leads"
+             )
+
+    assert {:error, :requires_db_server} =
+             ProductDB.write(
+               %{core: core_name, session_id: "sess_path"},
+               "INSERT INTO leads VALUES ('Carol')"
+             )
+
+    assert {:error, :requires_db_server} =
+             ProductDB.transaction(%{core: core_name, session_id: "sess_path"}, fn _conn ->
+               :ok
+             end)
 
     assert {:ok, %{rows: [["pg_tenant"]]}} =
              ProductDB.schema(%{core: core_name, session_id: "sess_pg"})
