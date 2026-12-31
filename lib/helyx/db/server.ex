@@ -68,11 +68,14 @@ defmodule Helyx.DB.Server do
         ) :: result | {:error, :timeout | :failed}
         when result: var
   def exec_serialized(server, fun, opts \\ []) when is_function(fun, 2) do
-    timeout = Keyword.get(opts, :timeout, :infinity)
+    case Keyword.get(opts, :deadline, :infinity) do
+      :infinity ->
+        timeout = Keyword.get(opts, :timeout, :infinity)
+        server |> call_serialized(fun, timeout) |> unwrap_serialized()
 
-    server
-    |> call_serialized(fun, timeout)
-    |> unwrap_serialized()
+      deadline when is_integer(deadline) ->
+        exec_serialized_bounded(server, fun, deadline)
+    end
   end
 
   @doc "Lists existing snapshot files for `db_path`, newest first."
@@ -186,17 +189,28 @@ defmodule Helyx.DB.Server do
   end
 
   def handle_call({:db_serialized, fun}, _from, %{conn: conn, path: path} = state) do
-    reply =
-      try do
-        fun.(conn, path)
-      catch
-        kind, reason ->
-          _ = Sqlite3.set_authorizer(conn, [])
-          _ = Sqlite3.execute(conn, "ROLLBACK")
-          {:__helyx_db_raise__, kind, reason, __STACKTRACE__}
-      end
+    {:reply, run_serialized_fun(conn, path, fun), state}
+  end
 
-    {:reply, reply, state}
+  @impl true
+  def handle_info(
+        {:db_serialized_bounded, ref, caller, state_ref, fun},
+        %{conn: conn, path: path} = state
+      ) do
+    if :atomics.compare_exchange(state_ref, 1, 0, 1) == :ok do
+      send(caller, {:db_serialized_result, ref, run_serialized_fun(conn, path, fun)})
+    end
+
+    {:noreply, state}
+  end
+
+  defp run_serialized_fun(conn, path, fun) do
+    fun.(conn, path)
+  catch
+    kind, reason ->
+      _ = Sqlite3.set_authorizer(conn, [])
+      _ = Sqlite3.execute(conn, "ROLLBACK")
+      {:__helyx_db_raise__, kind, reason, __STACKTRACE__}
   end
 
   @impl true
@@ -211,6 +225,71 @@ defmodule Helyx.DB.Server do
     :exit, {:calling_self, _} = reason -> exit(reason)
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, _reason -> {:error, :failed}
+  end
+
+  # Bound only the queue wait via atomic 0->1 (started) vs 0->2 (timed out) handoff so
+  # an already-started operation always delivers its true commit/rollback outcome.
+  defp exec_serialized_bounded(server, fun, deadline) do
+    case GenServer.whereis(server) do
+      pid when pid == self() ->
+        exit({:calling_self, {__MODULE__, :exec_serialized, [server]}})
+
+      pid when is_pid(pid) ->
+        dispatch_bounded(pid, fun, deadline)
+
+      _ ->
+        {:error, :failed}
+    end
+  end
+
+  defp dispatch_bounded(pid, fun, deadline) do
+    wait_ms = deadline - System.monotonic_time(:millisecond)
+
+    if wait_ms <= 0 do
+      {:error, :timeout}
+    else
+      ref = make_ref()
+      mon = Process.monitor(pid)
+      state_ref = :atomics.new(1, [])
+      send(pid, {:db_serialized_bounded, ref, self(), state_ref, fun})
+      await_bounded_result(ref, mon, pid, state_ref, wait_ms)
+    end
+  end
+
+  defp await_bounded_result(ref, mon, pid, state_ref, wait_ms) do
+    receive do
+      {:db_serialized_result, ^ref, reply} ->
+        Process.demonitor(mon, [:flush])
+        unwrap_serialized(reply)
+
+      {:DOWN, ^mon, :process, ^pid, _reason} ->
+        {:error, :failed}
+    after
+      wait_ms ->
+        claim_bounded_timeout(ref, mon, pid, state_ref)
+    end
+  end
+
+  defp claim_bounded_timeout(ref, mon, pid, state_ref) do
+    case :atomics.compare_exchange(state_ref, 1, 0, 2) do
+      :ok ->
+        Process.demonitor(mon, [:flush])
+        {:error, :timeout}
+
+      _started ->
+        await_started_result(ref, mon, pid)
+    end
+  end
+
+  defp await_started_result(ref, mon, pid) do
+    receive do
+      {:db_serialized_result, ^ref, reply} ->
+        Process.demonitor(mon, [:flush])
+        unwrap_serialized(reply)
+
+      {:DOWN, ^mon, :process, ^pid, _reason} ->
+        {:error, :failed}
+    end
   end
 
   defp unwrap_serialized({:__helyx_db_raise__, kind, reason, stacktrace}),

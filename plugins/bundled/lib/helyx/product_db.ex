@@ -157,21 +157,15 @@ defmodule Helyx.ProductDB do
 
   defp run_server_tx(server, fun, opts) do
     deadline = Keyword.get(opts, :deadline, :infinity)
-    call_timeout = call_timeout_for(deadline)
 
     DBServer.exec_serialized(
       server,
       fn conn, path ->
         with_path_lock(path, deadline, fn -> DB.transaction(conn, fun, deadline: deadline) end)
       end,
-      timeout: call_timeout
+      deadline: deadline
     )
   end
-
-  defp call_timeout_for(:infinity), do: :infinity
-
-  defp call_timeout_for(deadline) when is_integer(deadline),
-    do: max(deadline - System.monotonic_time(:millisecond) + 100, 100)
 
   @doc """
   Runs a single snapshotted SQL write or DDL statement under the configured DDL
@@ -426,7 +420,7 @@ defmodule Helyx.ProductDB do
       DBServer.exec_serialized(
         server,
         &exec_locked_server_write(&1, &2, req),
-        timeout: call_timeout_for(req.deadline)
+        deadline: req.deadline
       )
     end
   end
@@ -558,36 +552,33 @@ defmodule Helyx.ProductDB do
   end
 
   defp create_guarded_snapshot_and_run(conn, path, req, dest, guard) do
+    result =
+      try do
+        run_snapshot_then_tx(conn, path, req, dest)
+      catch
+        kind, reason ->
+          release_snapshot_guard(guard, :discard)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    finish_guarded_write(result, path, req, dest, guard)
+  end
+
+  defp run_snapshot_then_tx(conn, path, req, dest) do
     snap_res =
       SQL.with_cancel_watchdog(conn, req.requester, req.deadline, fn ->
         DBServer.create_snapshot(conn, path, Keyword.merge(req.opts, prune: false, dest: dest))
       end)
 
-    case snap_res do
-      {:ok, ^dest} ->
-        run_with_snapshot_cleanup(conn, path, req, dest, guard)
-
-      {:error, reason} ->
-        release_snapshot_guard(guard, :discard)
-        {:error, reason}
+    with {:ok, ^dest} <- snap_res do
+      execute_guarded_tx(Map.put(req, :conn, conn))
     end
-  catch
-    kind, reason ->
-      release_snapshot_guard(guard, :discard)
-      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp run_with_snapshot_cleanup(conn, path, req, snapshot, guard) do
     tx = Map.put(req, :conn, conn)
-
-    try do
-      result = execute_guarded_tx(tx)
-      finish_guarded_write(result, path, req, snapshot, guard)
-    catch
-      kind, reason ->
-        release_snapshot_guard(guard, :discard)
-        :erlang.raise(kind, reason, __STACKTRACE__)
-    end
+    result = execute_guarded_tx(tx)
+    finish_guarded_write(result, path, req, snapshot, guard)
   end
 
   defp finish_guarded_write({:ok, rows_affected}, path, req, snapshot, guard) do
@@ -773,11 +764,15 @@ defmodule Helyx.ProductDB do
       end)
 
     if has_table? do
-      DB.all(
-        conn,
-        "SELECT typeof(component), component, typeof(version), version FROM _helyx_meta ORDER BY typeof(component), component",
-        []
-      )
+      try do
+        DB.all(
+          conn,
+          "SELECT typeof(component), component, typeof(version), version FROM _helyx_meta ORDER BY typeof(component), component",
+          []
+        )
+      rescue
+        ArgumentError -> {:error, :protected_metadata}
+      end
     else
       {:ok, :absent}
     end

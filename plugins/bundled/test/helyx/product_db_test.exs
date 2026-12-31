@@ -272,6 +272,7 @@ defmodule Helyx.ProductDBTest do
           {"CREATE TRIGGER tr AFTER INSERT ON green_lots BEGIN SELECT 1; END", []},
           {"CREATE UNIQUE INDEX idx_meta_v ON _helyx_meta(version)", []},
           {"UPDATE _helyx_meta SET component = CAST(component AS BLOB)", []},
+          {"UPDATE _helyx_meta SET version = 1e999", []},
           {"UPDATE _helyx_meta SET version = 99 WHERE component = 'helyx.migrations'", []},
           {"UPDATE green_lots SET stock_kg = ?1", []},
           {"UPDATE green_lots SET stock_kg = ?1", [Bitwise.bsl(1, 70)]},
@@ -633,6 +634,21 @@ defmodule Helyx.ProductDBTest do
     assert System.monotonic_time(:millisecond) - t_srv_q < 400
     send(raw_srv_pid, :release_raw_srv)
     assert :ok = Task.await(raw_holder, 2_000)
+
+    # A timed-out write must never commit silently; an already-started commit returns its true outcome.
+    assert {:ok, _} = ProductDB.write(mix_srv, "CREATE TABLE big_blobs (b BLOB)", [], ddl: :all)
+
+    big_res =
+      ProductDB.write(mix_srv, "INSERT INTO big_blobs (b) VALUES (zeroblob(4000000))", [],
+        timeout_ms: 40
+      )
+
+    {:ok, %{rows: [[big_count]]}} = ProductDB.query(mix_srv, "SELECT count(*) FROM big_blobs")
+
+    case big_res do
+      {:ok, %{rows_affected: 1}} -> assert big_count == 1
+      {:error, :timeout} -> assert big_count == 0
+    end
 
     # Creating a view named _helyx_meta when the table is absent is also blocked.
     empty_meta_path = Path.join(dir, "empty_meta.db")
