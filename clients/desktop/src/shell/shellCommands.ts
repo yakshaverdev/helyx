@@ -10,6 +10,7 @@ import { isMac } from "./ui";
 export interface CommandDeps {
   isThreads?: boolean;
   hasSidebar?: boolean;
+  connected?: boolean;
   chatEnabled?: boolean;
   chatActive?: boolean;
   toggleChat?: () => void;
@@ -44,7 +45,7 @@ export function shellCommands(d: CommandDeps): CommandContribution[] {
   return [
     { id: "thread.new", title: "New thread", shortcut: "⌘N", menu: ["new_thread"], when: () => threadsOn, run: () => d.newThread() },
     { id: "sidebar.toggle", title: "Show or hide the sidebar", shortcut: "⌘B", menu: ["toggle_sidebar"], when: () => sidebarOn, run: () => d.toggleSidebar() },
-    { id: "chat.toggle", title: "Show or hide Chat", shortcut: "⌘J", when: () => !threadsOn && !!d.chatEnabled, run: () => d.toggleChat?.() },
+    { id: "chat.toggle", title: "Show or hide Chat", shortcut: "⌘J", when: () => !threadsOn && !!d.chatEnabled && d.connected !== false, run: () => d.toggleChat?.() },
     { id: "inspector.toggle", title: "Show or hide the Inspector", shortcut: "⌘I", when: () => threadsOn && !!thread && !d.inView, run: () => d.toggleInspector() },
     { id: "settings.open", title: "Settings", shortcut: "⌘,", menu: ["settings"], run: () => d.settings() },
     { id: "settings.plugins", title: "Plugins", run: () => d.settings("plugins") },

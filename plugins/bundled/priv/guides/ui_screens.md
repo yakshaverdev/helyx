@@ -104,7 +104,7 @@ Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same 
 
 - **Toasts with actions:** `api.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })` (Mobile: `ctx.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })`). Action callbacks run once on click and dismiss the toast.
 - **Screen navigation:** `api.openScreen("people")` / `ctx.openScreen("people")` switches to another contributed screen by `id`.
-- **Agent chat:** Canvas products include a toggleable agent chat panel by default (Desktop: titlebar chat icon or `⌘J`; Mobile: header chat icon). Open it programmatically with `api.openChat({ prompt: "Summarize my notes", newThread: true })` / `ctx.openChat(...)`. Set `chat: false` on `Product` to hide the canvas chat button (Safe Mode always keeps chat available for recovery).
+- **Agent chat:** Canvas products include a toggleable agent chat panel by default (Desktop: titlebar chat icon or `⌘J`; Mobile: header chat icon). Open it programmatically with `api.openChat({ prompt: "Summarize my notes", newThread: true })` / `ctx.openChat(...)` (`prompt` only fills an empty draft so unsent user text is preserved). Set `chat: false` on `Product` to hide the canvas chat button (Safe Mode always keeps chat available for recovery).
 
 ## 4. Calling product ops and subscribing to live changes
 

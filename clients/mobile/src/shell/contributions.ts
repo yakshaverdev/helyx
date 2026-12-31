@@ -7,19 +7,13 @@
 import { createContext, useContext, type ComponentType } from "react";
 import type { PluginDescriptor } from "../../../shared/pluginConfig";
 import type { Grouping, Thread } from "../lib/attention";
-import type { AppState, Store, ToastAction } from "../lib/store";
+import type { AppState, OpenChatOptions, ShellNav, Store, ToastAction } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
 import type { BlockView, StartRequest } from "../lib/types";
 import type { IconName } from "./Icon";
 import type { MenuItem } from "./ui";
 
-export type { ToastAction };
-
-/** Options for opening the agent chat sheet from a product screen. */
-export interface OpenChatOptions {
-  prompt?: string;
-  newThread?: boolean;
-}
+export type { OpenChatOptions, ShellNav, ToastAction };
 
 /** Layout workspace of the mobile shell: `"canvas"` (default blank/screens) or `"threads"` (opt-in thread inbox). */
 export type WorkspaceMode = "canvas" | "threads";
@@ -43,20 +37,20 @@ export interface ShellContext {
   openChat: (opts?: OpenChatOptions) => void;
 }
 
-/** Builds a ShellContext wired to `store` and optional navigation callbacks. */
+/** Builds a ShellContext wired to `store` and active shell navigation callbacks. */
 export function createShellContext(
   store: Store,
   state: AppState,
   thread: Thread | null,
-  nav?: { openScreen?: (id: string) => void; openChat?: (opts?: OpenChatOptions) => void },
+  nav?: Partial<ShellNav>,
 ): ShellContext {
   return {
     store,
     state,
     thread,
     toast: (message, action) => store.showToast(message, action ?? false),
-    openScreen: nav?.openScreen ?? (() => {}),
-    openChat: nav?.openChat ?? (() => {}),
+    openScreen: (id) => (nav?.openScreen ?? store.getShellNav()?.openScreen)?.(id),
+    openChat: (opts) => (nav?.openChat ?? store.getShellNav()?.openChat)?.(opts),
   };
 }
 

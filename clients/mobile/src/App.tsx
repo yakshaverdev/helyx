@@ -268,6 +268,26 @@ function Root({ ready }: { ready: boolean }) {
   // Safe mode always keeps the thread stack so "Ask to fix" repair chat works.
   const isThreads = Boolean(ota?.boot.safeMode) || workspaceOf(products) === "threads";
 
+  useEffect(() => {
+    if (!isThreads) return;
+    store.setShellNav({
+      openScreen: () => {},
+      openChat: (opts) => {
+        const followed = opts?.newThread ? null : store.getState().snapshot.followed;
+        if (opts?.newThread || !followed) {
+          store.draftNewThread(opts?.prompt ?? "");
+          if (navigation.isReady()) navigation.navigate("Threads");
+          return;
+        }
+        if (typeof opts?.prompt === "string" && !store.getState().drafts[followed]) {
+          store.setDraft(followed, opts.prompt);
+        }
+        if (navigation.isReady()) navigation.navigate("Thread", { id: followed });
+      },
+    });
+    return () => store.setShellNav(null);
+  }, [isThreads, store]);
+
   return (
     <View style={{ flex: 1, backgroundColor: c.shell }}>
       <StatusBar style={dark ? "light" : "dark"} />

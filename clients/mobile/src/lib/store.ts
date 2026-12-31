@@ -46,6 +46,16 @@ export interface ToastAction {
   onClick: () => void | Promise<void>;
 }
 
+export interface OpenChatOptions {
+  prompt?: string;
+  newThread?: boolean;
+}
+
+export interface ShellNav {
+  openScreen: (id: string) => void;
+  openChat: (opts?: OpenChatOptions) => void;
+}
+
 export interface Toast {
   id: number;
   text: string;
@@ -140,6 +150,7 @@ export class Store {
   private undoEntry: UndoEntry | null = null;
   private toastTimer: unknown = null;
   private toastId = 0;
+  private shellNav: ShellNav | null = null;
   /** The optimistic mark of each organize send, cleared at its outcome. */
   private organizeSends = new Map<number, string>();
   private turnKey: string | null = null;
@@ -265,6 +276,15 @@ export class Store {
       this.commandsSends.clear();
       this.mobileSends.clear();
       this.earlyOutcomes.clear();
+      if (this.toastTimer !== null) {
+        this.deps.clearTimer(this.toastTimer);
+        this.toastTimer = null;
+      }
+      if (this.undoEntry) {
+        this.deps.clearTimer(this.undoEntry.timer);
+        this.undoEntry = null;
+      }
+      if (this.state.toast !== null) this.state = { ...this.state, toast: null };
     }
     if (this.state.commands.length > 0) this.state = { ...this.state, commands: [] };
     this.resets.forEach((l) => l(scope));
@@ -882,6 +902,15 @@ export class Store {
       this.toastTimer = null;
     }
     this.set({ toast: null });
+  }
+
+  /** Registers active shell navigation callbacks so every ShellContext (including turn-end hooks and sheets) can navigate. */
+  setShellNav(nav: ShellNav | null): void {
+    this.shellNav = nav;
+  }
+
+  getShellNav(): ShellNav | null {
+    return this.shellNav;
   }
 
   // Preferences.

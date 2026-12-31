@@ -1,4 +1,4 @@
-// The toasts of the frame. Each toast shows for the undo window, and the frame
+// The toasts of the frame. A toast shows for the undo window, and the frame
 // keeps the three newest.
 
 import { useCallback, useEffect, useRef, useState } from "react";

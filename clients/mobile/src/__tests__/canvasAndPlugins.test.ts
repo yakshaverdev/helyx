@@ -12,6 +12,7 @@ import {
   type PluginDescriptor,
 } from "../../../shared/pluginConfig";
 import { Store } from "../lib/store";
+import { canvasNavReducer, initialCanvasNav } from "../shell/canvasNav";
 import {
   chatEnabledOf,
   createShellContext,
@@ -22,7 +23,7 @@ import {
   type Product,
   type ScreenContribution,
 } from "../shell/contributions";
-import { createFakeMobileBridge } from "./fakeTransport";
+import { createFakeMobileBridge, MOCK_LINK } from "./fakeTransport";
 
 const NoScreen = () => null;
 const makeScreen = (n: number): ScreenContribution => ({
@@ -95,6 +96,70 @@ describe("mobile canvas shell and plugin config", () => {
     store.runToastAction(errToast.id);
     await new Promise((r) => setTimeout(r, 0));
     expect(store.getState().toast?.text).toContain("failed op");
+
+    // Store-registered shell navigation reaches every ShellContext (including turn-end hooks and sheets).
+    const registeredOpenScreen = vi.fn();
+    const registeredOpenChat = vi.fn();
+    store.setShellNav({ openScreen: registeredOpenScreen, openChat: registeredOpenChat });
+    const bareCtx = createShellContext(store, store.getState(), null);
+    bareCtx.openScreen("people");
+    bareCtx.openChat({ prompt: "Check inbox" });
+    expect(registeredOpenScreen).toHaveBeenCalledWith("people");
+    expect(registeredOpenChat).toHaveBeenCalledWith({ prompt: "Check inbox" });
+
+    // Pairing a new server clears pending toast actions so server A callbacks never run on server B.
+    const staleUndo = vi.fn();
+    bareCtx.toast("Deleted on server A", { label: "Undo", onClick: staleUndo });
+    const staleId = store.getState().toast!.id;
+    await store.pair(MOCK_LINK);
+    expect(store.getState().toast).toBeNull();
+    expect(store.runToastAction(staleId)).toBe(false);
+    expect(staleUndo).not.toHaveBeenCalled();
+  });
+
+  it("handles mobile canvas modal, thread selection, Back, handoff, openScreen, and chat opt-out transitions", () => {
+    const ids = ["notes", "archive"];
+    let nav = initialCanvasNav("notes");
+    expect(nav).toEqual({
+      activeScreenId: "notes",
+      settingsOpen: false,
+      moreOpen: false,
+      chatOpen: false,
+      chatThreadId: null,
+    });
+
+    // chat: false blocks both open_chat and handoff_received.
+    expect(canvasNavReducer(nav, { type: "open_chat", enabled: false })).toEqual(nav);
+    expect(canvasNavReducer(nav, { type: "handoff_received", enabled: false })).toEqual(nav);
+
+    // Open chat -> select thread -> Back returns to list -> second Back closes modal.
+    nav = canvasNavReducer(nav, { type: "set_settings", open: true });
+    nav = canvasNavReducer(nav, { type: "open_chat", enabled: true });
+    expect(nav.chatOpen).toBe(true);
+    expect(nav.settingsOpen).toBe(false);
+
+    nav = canvasNavReducer(nav, { type: "select_thread", id: "s-1" });
+    expect(nav.chatThreadId).toBe("s-1");
+
+    nav = canvasNavReducer(nav, { type: "chat_back" });
+    expect(nav.chatOpen).toBe(true);
+    expect(nav.chatThreadId).toBeNull();
+
+    nav = canvasNavReducer(nav, { type: "chat_back" });
+    expect(nav.chatOpen).toBe(false);
+
+    // Handoff opens chat at the list (to present NewThreadSheet); openScreen switches screen and closes chat.
+    nav = canvasNavReducer(nav, { type: "select_thread", id: "s-1" });
+    nav = canvasNavReducer(nav, { type: "handoff_received", enabled: true });
+    expect(nav.chatOpen).toBe(true);
+    expect(nav.chatThreadId).toBeNull();
+
+    nav = canvasNavReducer(nav, { type: "open_screen", id: "archive", screenIds: ids });
+    expect(nav.activeScreenId).toBe("archive");
+    expect(nav.chatOpen).toBe(false);
+
+    // Unknown screen ID is a safe no-op.
+    expect(canvasNavReducer(nav, { type: "open_screen", id: "missing", screenIds: ids })).toEqual(nav);
   });
 
   it("never carries secret values in plain-text config and reports missing fields and removal blast radius", () => {
