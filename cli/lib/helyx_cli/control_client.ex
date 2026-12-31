@@ -242,8 +242,7 @@ defmodule HelyxCLI.ControlClient do
         end
 
       {:error, :econnrefused} ->
-        {:error, :not_running,
-         "product #{target.app} is not running (start it with `mix run --no-halt`)"}
+        {:error, :not_running, "product #{target.app} is not running (start it with `helyx dev`)"}
 
       {:error, :timeout} ->
         {:error, :timeout,
@@ -322,7 +321,7 @@ defmodule HelyxCLI.ControlClient do
     else
       {:error, :enoent} ->
         {:error, :not_running,
-         "product #{app} is not running (no #{path}; start it with `mix run --no-halt`)"}
+         "product #{app} is not running (no #{path}; start it with `helyx dev`)"}
 
       _ ->
         {:error, :invalid, "invalid server discovery file at #{path}"}
@@ -387,7 +386,7 @@ defmodule HelyxCLI.ControlClient do
     case candidates do
       [] ->
         {:error,
-         "no running Helyx product found. Run `helyx new <app>` to create one, or start an existing product with `mix run --no-halt`."}
+         "no running Helyx product found. Run `helyx new <app>` to create one, or start an existing product with `helyx dev`."}
 
       [{app, dir}] ->
         {:ok, %{app: app, data_dir: dir}}

@@ -67,11 +67,51 @@ defmodule MyProduct.Hooks.AuditTool do
 end
 ```
 
-## 3. Add a `Helyx.Transport.WebSocket.Extension` (live wire ops)
+## 3. Persist product data (`Helyx.DB.Server` or any external DB)
+
+Helyx keeps Core/Hub state in `<data_dir>/helyx.db`. Store your product's own data separately so app migrations never interfere with Core or `:safe` mode:
+
+- **Default (zero-setup SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB}` in `children/0` (writes `<data_dir>/app.db`) and use `Helyx.DB.ensure_schema/5`, `transaction/2`, `read/2`, `run/3`, `all/3`, `one/3`. `ensure_schema/5` records `_helyx_meta` automatically.
+- **External DBs (Postgres/Ecto, ClickHouse, Mongo, Redis, etc.):** add the Hex client to `mix.exs` and supervise its Repo/pool in `children/0`.
+
+## 4. Add a `Helyx.Transport.WebSocket.Extension` (live wire ops)
 
 Expose custom WebSocket operations to Desktop/Mobile screens and MCP (`helyx_discover` / `helyx_run`) without restarting the server. Never use reserved prefixes (`product.`, `changes.`, `mobile.`, `pair.`, `hub.`, `push.`, `records.`). Call `Helyx.Changes.touch(core, "app.<topic>")` after mutations so subscribed screens refresh immediately.
 
 ```elixir
+defmodule MyProduct.NotesStore do
+  alias Helyx.DB
+
+  @schema """
+  CREATE TABLE app_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL
+  );
+  """
+
+  def ensure_schema(db \\ MyProduct.DB) do
+    DB.ensure_schema(db, "app.notes", ["app_notes"], 1, @schema)
+  end
+
+  def list(db \\ MyProduct.DB) do
+    with :ok <- ensure_schema(db),
+         {:ok, rows} <- DB.all(db, "SELECT id, text FROM app_notes ORDER BY id DESC", []) do
+      {:ok, Enum.map(rows, fn [id, text] -> %{"id" => id, "text" => text} end)}
+    end
+  end
+
+  def add(text, db \\ MyProduct.DB) do
+    with :ok <- ensure_schema(db) do
+      DB.transaction(db, fn conn ->
+        with :ok <- DB.run(conn, "INSERT INTO app_notes (text) VALUES (?1)", [text]),
+             {:ok, [id]} <- DB.one(conn, "SELECT last_insert_rowid()", []) do
+          {:ok, %{"id" => id, "text" => text}}
+        end
+      end)
+    end
+  end
+end
+
 defmodule MyProduct.Extensions.Notes do
   @behaviour Helyx.Transport.WebSocket.Extension
 
@@ -91,30 +131,25 @@ defmodule MyProduct.Extensions.Notes do
 
   @impl true
   def run("notes.list", _params, _env, _opts) do
-    {:ok, %{"notes" => []}}
+    with {:ok, notes} <- MyProduct.NotesStore.list() do
+      {:ok, %{"notes" => notes}}
+    end
   end
 
   def run("notes.add", %{"text" => text}, %{core: core}, _opts) do
-    _ = Helyx.Changes.touch(core, "app.notes")
-    {:ok, %{"note" => %{"text" => text}}}
+    with {:ok, note} <- MyProduct.NotesStore.add(text) do
+      _ = Helyx.Changes.touch(core, "app.notes")
+      {:ok, %{"note" => note}}
+    end
   end
 end
 ```
 
-## 4. Register plugins, children, and wire extensions in `lib/<app>.ex`
+## 5. Register plugins, children, and wire extensions in `lib/<app>.ex`
 
 `Helyx.ProductSupervisor` calls `plugins/0`, `children/0`, and optional `wire_extensions/0` on boot and after every `product` `reload`.
 
 ```elixir
-defmodule MyProduct.Worker do
-  use GenServer
-
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
-
-  @impl true
-  def init(opts), do: {:ok, opts}
-end
-
 defmodule MyProduct.RegistryExample do
   def plugins do
     [
@@ -124,8 +159,10 @@ defmodule MyProduct.RegistryExample do
   end
 
   def children do
+    data_dir = Application.get_env(:my_product, :data_dir, "~/.helyx/products/my_product")
+
     [
-      MyProduct.Worker
+      {Helyx.DB.Server, data_dir: Path.expand(data_dir), name: MyProduct.DB}
     ]
   end
 
@@ -137,7 +174,7 @@ defmodule MyProduct.RegistryExample do
 end
 ```
 
-## 5. Verify with ExUnit
+## 6. Verify with ExUnit
 
 Write a focused test for each new tool, hook, or wire extension (e.g. `test/<app>_test.exs`) and run `mix test` before or after reloading:
 

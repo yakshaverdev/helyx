@@ -1,11 +1,13 @@
 defmodule Helyx.DB do
   @moduledoc """
-  Shared SQLite WAL access backed by `Helyx.Core`'s single `Helyx.Store` writer.
+  SQLite WAL helper API shared by Core (`Helyx.Store`), bundled components
+  (`Helyx.Hub`), and product databases (`Helyx.DB.Server`).
 
-  All writes serialize through `transaction/3` on Core's writer connection so
-  Core and bundled components (such as `Helyx.Hub`) share one `helyx.db` with
-  no competing write connections. Reads run concurrently in the caller process
-  on short-lived `:readonly` WAL connections via `read/2` and `read_transaction/2`.
+  Writes serialize through `transaction/3` on the target server's writer
+  connection. Reads run concurrently in the caller process on short-lived
+  `:readonly` WAL connections via `read/2`, `read_transaction/2`, `all/3`, and
+  `one/3`. Products should start their own `Helyx.DB.Server` on
+  `<data_dir>/app.db` so app tables remain isolated from Core's `helyx.db`.
   """
 
   alias Exqlite.Sqlite3
@@ -36,22 +38,29 @@ defmodule Helyx.DB do
   @doc """
   Runs `fun.(conn)` against a read-only WAL connection in the caller process.
 
-  Accepts an open connection reference, a `Helyx.Store` server, or a sessions
-  directory path. Returns `fun.(conn)` directly, or `{:error, :failed}` when
-  the store process or database file cannot be opened.
+  Accepts an open connection reference, a `Helyx.Store` or `Helyx.DB.Server`
+  server, a sessions directory path, or a direct SQLite file path. Returns
+  `fun.(conn)` directly, or `{:error, :failed}` when the store process or
+  database file cannot be opened.
   """
   @spec read(target(), (Sqlite3.db() -> result)) :: result | {:error, :failed} when result: var
   def read(conn, fun) when is_reference(conn) and is_function(fun, 1), do: fun.(conn)
 
-  def read(sessions_dir, fun) when is_binary(sessions_dir) and is_function(fun, 1) do
-    case with_readonly(sessions_dir, fun) do
+  def read(path, fun) when is_binary(path) and is_function(fun, 1) do
+    case with_readonly_path(resolve_read_path(path), fun) do
       {:ok, result} -> result
       {:error, _reason} -> {:error, :failed}
     end
   end
 
-  def read(store, fun) when is_function(fun, 1),
-    do: read_with_dir(store, fn conn, _dir -> fun.(conn) end)
+  def read(store, fun) when is_function(fun, 1) do
+    with path when is_binary(path) <- readonly_path(store),
+         {:ok, result} <- with_readonly_path(path, fun) do
+      result
+    else
+      _ -> {:error, :failed}
+    end
+  end
 
   @doc false
   def read_with_dir(store, fun) when is_function(fun, 2) do
@@ -65,7 +74,11 @@ defmodule Helyx.DB do
 
   @doc false
   def with_readonly(sessions_dir, fun) when is_binary(sessions_dir) and is_function(fun, 1) do
-    with {:ok, conn} <- open_readonly(sessions_dir) do
+    with_readonly_path(db_path(sessions_dir), fun)
+  end
+
+  defp with_readonly_path(path, fun) when is_binary(path) and is_function(fun, 1) do
+    with {:ok, conn} <- open_readonly_path(path) do
       try do
         {:ok, fun.(conn)}
       after
@@ -146,8 +159,10 @@ defmodule Helyx.DB do
   Checks or initializes a component schema in `_helyx_meta` inside one writer
   transaction.
 
-  When `post_fun` is given, it runs inside the same transaction after the schema
-  is confirmed ready or freshly initialized.
+  On first initialization, executes `schema_sql`, ensures `_helyx_meta` records
+  `{component, version}`, and verifies all `required_tables` exist before
+  committing. When `post_fun` is given, it runs inside the same transaction
+  after the schema is confirmed ready or freshly initialized.
   """
   @spec ensure_schema(
           GenServer.server() | Sqlite3.db(),
@@ -157,7 +172,10 @@ defmodule Helyx.DB do
           String.t(),
           (Sqlite3.db() -> :ok | {:error, term()}) | nil
         ) :: :ok | {:error, {:version, integer()} | term()}
-  def ensure_schema(store, component, required_tables, version, schema_sql, post_fun \\ nil) do
+  def ensure_schema(store, component, required_tables, version, schema_sql, post_fun \\ nil)
+      when is_binary(component) and component != "" and is_list(required_tables) and
+             required_tables != [] and is_integer(version) and version > 0 and
+             is_binary(schema_sql) do
     transaction(
       store,
       &apply_schema(&1, component, required_tables, version, schema_sql, post_fun)
@@ -170,10 +188,28 @@ defmodule Helyx.DB do
         run_post(conn, post_fun)
 
       {:ok, :init} ->
-        with :ok <- exec(conn, schema_sql), do: run_post(conn, post_fun)
+        with :ok <- exec(conn, schema_sql),
+             :ok <- record_meta(conn, component, version),
+             {:ok, :ready} <- check_component_schema(conn, component, required_tables, version) do
+          run_post(conn, post_fun)
+        end
 
       {:error, _} = error ->
         error
+    end
+  end
+
+  defp record_meta(conn, component, version) do
+    with :ok <-
+           exec(
+             conn,
+             "CREATE TABLE IF NOT EXISTS _helyx_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL);"
+           ) do
+      run(
+        conn,
+        "INSERT OR IGNORE INTO _helyx_meta (component, version) VALUES (?1, ?2)",
+        [component, version]
+      )
     end
   end
 
@@ -299,9 +335,11 @@ defmodule Helyx.DB do
   defp expired?(:infinity), do: false
   defp expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
 
-  defp open_readonly(sessions_dir) do
-    path = db_path(sessions_dir)
+  defp resolve_read_path(path) do
+    if File.dir?(path), do: db_path(path), else: path
+  end
 
+  defp open_readonly_path(path) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :regular}} ->
         case Sqlite3.open(path, mode: :readonly) do
@@ -321,6 +359,30 @@ defmodule Helyx.DB do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp readonly_path(store) do
+    case GenServer.whereis(store) do
+      pid when is_pid(pid) and node(pid) == node() ->
+        process_db_path(pid) || process_store_db_path(pid)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp process_db_path(pid) do
+    case :erlang.process_info(pid, {:dictionary, :helyx_db_path}) do
+      {{:dictionary, :helyx_db_path}, path} when is_binary(path) -> path
+      _ -> nil
+    end
+  end
+
+  defp process_store_db_path(pid) do
+    case :erlang.process_info(pid, {:dictionary, :helyx_store_dir}) do
+      {{:dictionary, :helyx_store_dir}, dir} when is_binary(dir) -> db_path(dir)
+      _ -> nil
     end
   end
 

@@ -1099,9 +1099,11 @@ defmodule Helyx.ProductSupervisorTest do
                "guide #{topic}.md snippet produced diagnostics: #{inspect(diagnostics)}"
       end
 
-      # Register the compiled guide tool, hook, and wire extension against a live Core.
+      # Register the compiled guide tool, hook, product DB, and wire extension against a live Core.
       guide_core = :"guide_core_#{uid}"
+      guide_db = Module.concat(ns, "DB")
       start_supervised!({Core, name: guide_core, plugins: [Fake]}, id: :guide_core)
+      start_supervised!({Helyx.DB.Server, data_dir: dir, name: guide_db}, id: :guide_db)
       assert :ok = Core.set_product_plugins(guide_core, [follow_ups_mod, audit_hook_mod])
 
       assert {:ok, indexed} =
@@ -1111,8 +1113,11 @@ defmodule Helyx.ProductSupervisorTest do
       assert Map.has_key?(indexed.ops, "notes.list")
       assert Map.has_key?(indexed.ops, "notes.add")
 
-      assert {:ok, %{"note" => %{"text" => "hello"}}} =
+      assert {:ok, %{"note" => %{"id" => note_id, "text" => "hello"}}} =
                notes_ext_mod.run("notes.add", %{"text" => "hello"}, %{core: guide_core}, [])
+
+      assert {:ok, %{"notes" => [%{"id" => ^note_id, "text" => "hello"}]}} =
+               notes_ext_mod.run("notes.list", %{}, %{core: guide_core}, [])
 
       assert Helyx.Changes.snapshot(guide_core).revs["app.notes"] == 1
 

@@ -336,7 +336,10 @@ defmodule HelyxCLI.CodeBridge do
         []
       end
 
-    base ++ extra_env
+    (base ++ extra_env)
+    |> Enum.reverse()
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.reverse()
   end
 
   @doc false

@@ -1006,6 +1006,10 @@ defmodule HelyxCLITest do
       assert crm_disc["ops_target"] == "crm"
       refute Map.has_key?(crm_disc, "guide_topics")
       refute Map.has_key?(crm_disc, "api_modules")
+      new_action = Enum.find(crm_disc["actions"], &(&1["name"] == "new"))
+      assert new_action["params"]["platforms"] =~ "server"
+      assert new_action["params"]["plugins"] =~ "compaction"
+      assert new_action["params"]["plugins"] =~ "web_fetch"
 
       assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
       assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 9)
@@ -1855,6 +1859,7 @@ defmodule HelyxCLITest do
         #!/bin/sh
         echo "$@" >> "#{mix_log}"
         case "$1" in
+          --version) echo "Elixir 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
           deps.loadpaths) exit 0 ;;
           *) exit 9 ;;
         esac
@@ -2089,6 +2094,7 @@ defmodule HelyxCLITest do
         """
         #!/bin/sh
         case "$1" in
+          --version) echo "Elixir 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
           deps.loadpaths) exit 0 ;;
           *) sleep 30 ;;
         esac
@@ -2240,6 +2246,82 @@ defmodule HelyxCLITest do
                )
 
       assert_receive {:pinned_reload_url, "http://127.0.0.1:41993/control"}
+
+      # Toolchain resolves `.tool-versions` via `mise -q env --json`, overriding a stale PATH `mix`,
+      # and rejects incompatible Elixir versions with an actionable hint.
+      mise_mix_dir = Path.join(dir, "mise_elixir_bin")
+      File.mkdir_p!(mise_mix_dir)
+      mise_mix = Path.join(mise_mix_dir, "mix")
+      File.write!(mise_mix, "#!/bin/sh\necho 'Elixir 1.20.5 (compiled with Erlang/OTP 28)'\n")
+      File.chmod!(mise_mix, 0o755)
+
+      old_mix_dir = Path.join(dir, "old_elixir_bin")
+      File.mkdir_p!(old_mix_dir)
+      old_mix = Path.join(old_mix_dir, "mix")
+      File.write!(old_mix, "#!/bin/sh\necho 'Elixir 1.19.5 (compiled with Erlang/OTP 27)'\n")
+      File.chmod!(old_mix, 0o755)
+
+      assert {:ok, %{mix: ^mise_mix, env: mise_env}} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mise" -> "/usr/local/bin/mise"
+                   "mix" -> old_mix
+                 end,
+                 run_cmd: fn
+                   "/usr/local/bin/mise", ["-q", "env", "--json"], _opts ->
+                     {JSON.encode!(%{"PATH" => "#{mise_mix_dir}:/usr/bin"}), 0}
+
+                   ^mise_mix, ["--version"], _opts ->
+                     {"Elixir 1.20.5 (compiled with Erlang/OTP 28)\n", 0}
+                 end
+               )
+
+      assert {"PATH", "#{mise_mix_dir}:/usr/bin"} in mise_env
+
+      # When `mise` fails and PATH `mix` is too old, returns a clear version mismatch + mise hint.
+      assert {:error, ver_err} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mise" -> "/usr/local/bin/mise"
+                   "mix" -> old_mix
+                 end,
+                 run_cmd: fn
+                   "/usr/local/bin/mise", ["-q", "env", "--json"], _opts ->
+                     {"not installed", 1}
+
+                   ^old_mix, ["--version"], _opts ->
+                     {"Elixir 1.19.5 (compiled with Erlang/OTP 27)\n", 0}
+                 end
+               )
+
+      assert ver_err =~ "found Elixir 1.19.5"
+      assert ver_err =~ "mise install"
+
+      # When `mise` fails (e.g. user uses Homebrew Elixir 1.20.5), fallback to valid PATH `mix` succeeds.
+      assert {:ok, %{mix: ^mise_mix, env: []}} =
+               HelyxCLI.Toolchain.resolve_mix(proj_dir,
+                 find_executable: fn
+                   "mise" -> "/usr/local/bin/mise"
+                   "mix" -> mise_mix
+                 end,
+                 run_cmd: fn
+                   "/usr/local/bin/mise", ["-q", "env", "--json"], _opts ->
+                     {"not installed", 1}
+
+                   ^mise_mix, ["--version"], _opts ->
+                     {"Elixir 1.20.5 (compiled with Erlang/OTP 28)\n", 0}
+                 end
+               )
+
+      # ControlClient "not running" error points users to `helyx dev`.
+      missing_data_dir = Path.join(dir, "never_started_data")
+      File.mkdir_p!(missing_data_dir)
+
+      assert {:error, not_running_err} =
+               ControlClient.call("status", %{}, data_dir: missing_data_dir)
+
+      assert not_running_err =~ "helyx dev"
+      refute not_running_err =~ "mix run --no-halt"
     end
   end
 
