@@ -264,6 +264,7 @@ defmodule Helyx.ProductDBTest do
           {"ROLLBACK", []},
           {"SAVEPOINT s1", []},
           {"CREATE TEMP VIEW green_lots AS SELECT 'fake' AS id", []},
+          {"CREATE VIEW temp.green_lots AS SELECT 'fake' AS id", []},
           {"CREATE TABLE rogue (id INTEGER)", []},
           {"ALTER TABLE green_lots ADD COLUMN bad TEXT", []},
           {"DROP TABLE roast_batches", []},
@@ -276,14 +277,16 @@ defmodule Helyx.ProductDBTest do
              "expected write rejection under :views_and_indexes for: #{bad_write}"
     end
 
-    # Even under :all, temp views remain denied so shared writer connections cannot be shadowed.
-    assert {:error, _} =
-             ProductDB.write(
-               core_name,
-               "CREATE TEMP VIEW green_lots AS SELECT 'fake' AS id",
-               [],
-               ddl: :all
-             )
+    # Even under :all, temp views and schema-qualified temp objects remain denied so shared
+    # writer connections cannot be shadowed.
+    for temp_sql <- [
+          "CREATE TEMP VIEW green_lots AS SELECT 'fake' AS id",
+          "CREATE VIEW temp.green_lots AS SELECT 'fake' AS id",
+          "CREATE TABLE temp.green_lots (id TEXT)"
+        ] do
+      assert {:error, _} = ProductDB.write(core_name, temp_sql, [], ddl: :all),
+             "expected temp rejection under :all for: #{temp_sql}"
+    end
 
     # Raw file paths are rejected for writes (must go through Helyx.DB.Server or Core).
     assert {:error, :requires_db_server} =
@@ -295,6 +298,12 @@ defmodule Helyx.ProductDBTest do
     # Failed/rejected writes must not leave junk snapshots or touch "app.data".
     assert ProductDB.snapshots(core_name) == []
     assert Changes.snapshot(core_name).revs == cursor1.revs
+
+    # Trusted write still hits the real green_lots table (not shadowed by any temp object).
+    assert :ok =
+             ProductDB.transaction(core_name, fn conn ->
+               DB.run(conn, "UPDATE green_lots SET stock_kg = stock_kg WHERE id = 'lot1'")
+             end)
 
     # No-op DDL (`DROP VIEW IF EXISTS` on missing view) succeeds cleanly with 0 rows_affected.
     assert {:ok, %{rows_affected: 0}} =
@@ -503,8 +512,76 @@ defmodule Helyx.ProductDBTest do
 
     assert {:ok, %{rows: [[7]]}} = ProductDB.query(safe_core, "SELECT n FROM nums")
 
-    # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
+    # Read-only preflight rejects without creating a missing app.db in :safe mode.
+    empty_safe_dir = Path.join(dir, "empty_safe_preflight")
+    empty_safe_core = unique_name(:empty_safe_core)
+
+    start_supervised!(
+      {Core,
+       name: empty_safe_core,
+       sessions_dir: empty_safe_dir,
+       plugins: [Helyx.Provider.Fake],
+       plugin_config: %{
+         product_db: [db: unique_name(:stopped_empty_db), data_dir: empty_safe_dir]
+       },
+       model: "fake/echo"},
+      id: :empty_safe_core
+    )
+
+    assert {:error, :read_only_statement} = ProductDB.write(empty_safe_core, "SELECT 1")
+    refute File.exists?(Path.join(empty_safe_dir, "app.db"))
+
+    # Concurrent safe-mode writes serialize snapshot + commit + prune without scheduler stalls.
+    conc_results =
+      1..12
+      |> Enum.map(fn i ->
+        Task.async(fn ->
+          ProductDB.write(safe_core, "INSERT INTO nums(n) VALUES (?1)", [100 + i],
+            timeout_ms: 5_000,
+            max_snapshots: 20
+          )
+        end)
+      end)
+      |> Enum.map(&Task.await(&1, 6_000))
+
+    assert Enum.all?(conc_results, &match?({:ok, %{rows_affected: 1}}, &1))
+
+    snap_counts =
+      conc_results
+      |> Enum.map(fn {:ok, %{snapshot: snap}} ->
+        {:ok, [cnt]} = DB.one(snap, "SELECT count(*) FROM nums", [])
+        cnt
+      end)
+      |> Enum.sort()
+
+    assert snap_counts == Enum.to_list(1..12)
+
+    # Killing a ProductDB.transaction caller before commit rolls back and leaves app.data untouched.
     parent = self()
+    tx_cursor = Changes.snapshot(safe_core)
+
+    tx_victim =
+      spawn(fn ->
+        victim = self()
+
+        ProductDB.transaction(safe_core, fn conn ->
+          :ok = DB.run(conn, "INSERT INTO nums(n) VALUES (9999)")
+          send(parent, {:tx_inserted, victim})
+          Process.sleep(150)
+          :ok
+        end)
+      end)
+
+    assert_receive {:tx_inserted, ^tx_victim}, 2_000
+    Process.exit(tx_victim, :kill)
+    Process.sleep(200)
+
+    assert {:ok, %{rows: []}} = ProductDB.query(safe_core, "SELECT n FROM nums WHERE n = 9999")
+
+    assert Map.get(Changes.snapshot(safe_core).revs, "app.data", 0) ==
+             Map.get(tx_cursor.revs, "app.data", 0)
+
+    # Server write behind a busy Helyx.DB.transaction/3 times out promptly within timeout_ms.
 
     raw_holder =
       Task.async(fn ->

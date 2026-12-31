@@ -14,7 +14,7 @@ defmodule Helyx.DB.Server do
   - `:migrations` — optional ordered list of SQL migration strings tracked by
     `PRAGMA user_version` (mutually exclusive with `:init`; snapshots existing
     databases before applying pending steps atomically; `migrations: []`
-    enforces `user_version == 0`)
+    enforces `user_version == 0` while allowing `ensure_schema/6`)
   - `:init` — optional `fn conn -> :ok | {:error, term()} end` run once at
     startup (mutually exclusive with `:migrations`)
   """
@@ -112,15 +112,18 @@ defmodule Helyx.DB.Server do
     max_keep = Keyword.get(opts, :max_snapshots, @default_max_snapshots)
     prune? = Keyword.get(opts, :prune, true)
     dest = next_snapshot_path(db_path)
+    tmp = dest <> ".tmp"
     dir = Path.dirname(dest)
 
     with :ok <- DB.mkdir(dir),
-         :ok <- vacuum_into(conn, dest),
-         :ok <- restrict_snapshot(dest) do
+         :ok <- vacuum_into(conn, tmp),
+         :ok <- restrict_snapshot(tmp),
+         :ok <- File.rename(tmp, dest) do
       if prune?, do: prune_snapshots_dir(dir, max_keep)
       {:ok, dest}
     else
       {:error, reason} ->
+        remove_snapshot_files(tmp)
         remove_snapshot_files(dest)
         {:error, reason}
     end
@@ -134,7 +137,7 @@ defmodule Helyx.DB.Server do
 
   @doc false
   def remove_snapshot_files(path) when is_binary(path) do
-    Enum.each(["", "-journal", "-wal", "-shm"], fn suffix ->
+    Enum.each(["", ".tmp", "-journal", "-wal", "-shm"], fn suffix ->
       _ = File.rm(path <> suffix)
     end)
   end
@@ -149,18 +152,29 @@ defmodule Helyx.DB.Server do
   end
 
   @impl true
-  def init({path, setup, owner}) do
+  def init({path, setup, owner, lock_key}) do
     Process.flag(:trap_exit, true)
-    owner_mon = if is_pid(owner), do: Process.monitor(owner), else: nil
 
+    with :ok <- check_owner_alive(owner),
+         :ok <- acquire_lock(lock_key) do
+      owner_mon = if is_pid(owner), do: Process.monitor(owner), else: nil
+      init_with_lock(path, setup, owner_mon, lock_key)
+    else
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp init_with_lock(path, setup, owner_mon, lock_key) do
     with :ok <- DB.mkdir(Path.dirname(path)),
          :ok <- check_unlinked(path),
          {:ok, readonly?} <- DB.prepare_private_file(path),
          {:ok, conn} <- open_and_configure(path, readonly?, setup) do
       Process.put(:helyx_db_path, path)
-      {:ok, %{conn: conn, path: path, owner_mon: owner_mon}}
+      {:ok, %{conn: conn, path: path, owner_mon: owner_mon, lock_key: lock_key}}
     else
-      {:error, reason} -> {:stop, reason}
+      {:error, reason} ->
+        release_lock(lock_key)
+        {:stop, reason}
     end
   end
 
@@ -193,8 +207,9 @@ defmodule Helyx.DB.Server do
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, %{conn: conn}) do
+  def terminate(_reason, %{conn: conn, lock_key: lock_key}) do
     _ = Sqlite3.close(conn)
+    release_lock(lock_key)
     :ok
   end
 
@@ -290,8 +305,25 @@ defmodule Helyx.DB.Server do
          {:ok, setup} <- resolve_setup(opts),
          {:ok, owner} <- resolve_owner(opts) do
       gen_opts = if opts[:name], do: [name: opts[:name]], else: []
-      {:ok, {path, setup, owner}, gen_opts}
+      lock_key = Keyword.get(opts, :lock_key)
+      {:ok, {path, setup, owner, lock_key}, gen_opts}
     end
+  end
+
+  defp check_owner_alive(nil), do: :ok
+  defp check_owner_alive(pid), do: if(Process.alive?(pid), do: :ok, else: {:error, :cancelled})
+
+  defp acquire_lock(nil), do: :ok
+
+  defp acquire_lock(lock_key) do
+    if :global.set_lock({lock_key, self()}, [node()], 0), do: :ok, else: {:error, :locked}
+  end
+
+  defp release_lock(nil), do: :ok
+
+  defp release_lock(lock_key) do
+    _ = :global.del_lock({lock_key, self()}, [node()])
+    :ok
   end
 
   defp resolve_path(opts) do
@@ -426,6 +458,12 @@ defmodule Helyx.DB.Server do
   defp run_setup(conn, path, {:migrations, migrations}),
     do: run_migrations(conn, path, migrations)
 
+  defp run_migrations(conn, _path, []) do
+    with {:ok, current} <- read_user_version(conn) do
+      if current == 0, do: :ok, else: {:error, {:schema_version_ahead, current, 0}}
+    end
+  end
+
   defp run_migrations(conn, path, migrations) do
     with :ok <- ensure_no_helyx_meta(conn),
          {:ok, current} <- read_user_version(conn) do
@@ -436,7 +474,7 @@ defmodule Helyx.DB.Server do
   defp ensure_no_helyx_meta(conn) do
     case DB.one(
            conn,
-           "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = '_helyx_meta'",
+           "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND LOWER(name) = '_helyx_meta'",
            []
          ) do
       {:ok, [0]} ->
@@ -469,19 +507,22 @@ defmodule Helyx.DB.Server do
        do: :ok
 
   defp apply_migrations_from(conn, path, migrations, current) do
-    pending = migrations |> Enum.with_index(1) |> Enum.drop(current)
-
     with {:ok, snapshot} <- maybe_snapshot_before_migrate(conn, path, current) do
       finish_migrations(
-        apply_pending_migrations(conn, pending, length(migrations)),
+        apply_pending_migrations(conn, migrations),
         path,
         snapshot
       )
     end
   end
 
-  defp finish_migrations(:ok, path, snapshot) do
+  defp finish_migrations({:ok, :migrated}, path, snapshot) do
     if is_binary(snapshot), do: prune_snapshots(path)
+    :ok
+  end
+
+  defp finish_migrations(:noop, _path, snapshot) do
+    if is_binary(snapshot), do: remove_snapshot_files(snapshot)
     :ok
   end
 
@@ -514,12 +555,31 @@ defmodule Helyx.DB.Server do
     end
   end
 
-  defp apply_pending_migrations(conn, pending, target_version) do
+  # Re-read `user_version` inside `BEGIN IMMEDIATE` so concurrent startups never apply a step twice.
+  defp apply_pending_migrations(conn, migrations) do
+    total = length(migrations)
+
     DB.run_writer_transaction(conn, :infinity, fn c ->
-      with :ok <- run_migration_steps(c, pending) do
-        Sqlite3.execute(c, "PRAGMA user_version = #{target_version};")
+      with :ok <- ensure_no_helyx_meta(c),
+           {:ok, current} <- read_user_version(c) do
+        apply_pending_locked(c, migrations, current, total)
       end
     end)
+  end
+
+  defp apply_pending_locked(_conn, _migrations, current, total) when current > total,
+    do: {:error, {:schema_version_ahead, current, total}}
+
+  defp apply_pending_locked(_conn, _migrations, current, total) when current == total,
+    do: :noop
+
+  defp apply_pending_locked(conn, migrations, current, total) do
+    pending = migrations |> Enum.with_index(1) |> Enum.drop(current)
+
+    with :ok <- run_migration_steps(conn, pending),
+         :ok <- Sqlite3.execute(conn, "PRAGMA user_version = #{total};") do
+      {:ok, :migrated}
+    end
   end
 
   defp run_migration_steps(conn, pending) do
@@ -531,10 +591,10 @@ defmodule Helyx.DB.Server do
     end)
   end
 
-  # Block transaction/savepoint/pragma control so migration SQL cannot commit the outer batch
-  # or spoof PRAGMA user_version.
+  # Block transaction/savepoint control so migration SQL cannot commit the outer batch;
+  # `PRAGMA user_version` is written last inside the same transaction.
   defp exec_migration_sql(conn, sql) do
-    with :ok <- Sqlite3.set_authorizer(conn, [:transaction, :savepoint, :pragma]) do
+    with :ok <- Sqlite3.set_authorizer(conn, [:transaction, :savepoint]) do
       Sqlite3.execute(conn, sql)
     end
   after

@@ -182,19 +182,84 @@ defmodule Helyx.DBTest do
     assert Server.list_snapshots(mig_path) == snaps_before_fail
     assert {:ok, [["alpha", "none"]]} = DB.all(mig_path, "SELECT name, tag FROM items", [])
 
-    # Refuses :migrations on an existing _helyx_meta DB instead of silently conflicting.
+    # Refuses non-empty :migrations on _helyx_meta (case-insensitive), while migrations: []
+    # stays compatible with DB.ensure_schema across restarts.
     meta_dir = Path.join(dir, "ensure_schema_db")
 
-    init_meta = fn conn ->
-      DB.ensure_schema(conn, "app.legacy", ["legacy_t"], 1, "CREATE TABLE legacy_t (id INT);")
-    end
+    u0 = start_supervised!({Server, data_dir: meta_dir, migrations: []}, id: :u0)
 
-    u1 = start_supervised!({Server, data_dir: meta_dir, init: init_meta}, id: :u1)
+    assert :ok =
+             DB.ensure_schema(
+               u0,
+               "app.legacy",
+               ["legacy_t"],
+               1,
+               "CREATE TABLE legacy_t (id INT);"
+             )
+
+    stop_supervised!(:u0)
+
+    u1 = start_supervised!({Server, data_dir: meta_dir, migrations: []}, id: :u1)
     assert {:ok, []} = DB.all(u1, "SELECT id FROM legacy_t", [])
     stop_supervised!(:u1)
 
     assert {:error, {:incompatible_schema_metadata, _}} =
              start_supervised({Server, data_dir: meta_dir, migrations: [mig1]}, id: :u2_reject)
+
+    upper_dir = Path.join(dir, "upper_meta_db")
+
+    _ =
+      start_supervised!(
+        {Server,
+         data_dir: upper_dir,
+         init: fn conn -> DB.run(conn, "CREATE TABLE _HELYX_META (component TEXT)") end},
+        id: :u_up
+      )
+
+    stop_supervised!(:u_up)
+
+    assert {:error, {:incompatible_schema_metadata, _}} =
+             start_supervised({Server, data_dir: upper_dir, migrations: [mig1]}, id: :u_up_reject)
+
+    # Migrations allow PRAGMA/FTS5 while still enforcing authoritative user_version, and
+    # concurrent startups re-check user_version inside BEGIN IMMEDIATE so steps run once.
+    fts_dir = Path.join(dir, "fts_race_db")
+
+    fts_mig1 = """
+    PRAGMA defer_foreign_keys = ON;
+    CREATE TABLE counter (n INTEGER NOT NULL);
+    INSERT INTO counter (n) VALUES (1);
+    CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+    INSERT INTO docs_fts (body) VALUES ('hello world');
+    INSERT INTO docs_fts (docs_fts) VALUES ('rebuild');
+    PRAGMA user_version = 99;
+    """
+
+    f1 = start_supervised!({Server, data_dir: fts_dir, migrations: [fts_mig1]}, id: :fts_v1)
+    assert {:ok, [1]} = DB.one(f1, "PRAGMA user_version", [])
+
+    assert {:ok, [["hello world"]]} =
+             DB.all(f1, "SELECT body FROM docs_fts WHERE docs_fts MATCH 'hello'", [])
+
+    stop_supervised!(:fts_v1)
+
+    fts_mig2 = "UPDATE counter SET n = n + 1;"
+
+    race_tasks =
+      for _ <- 1..2 do
+        Task.async(fn -> Server.start(data_dir: fts_dir, migrations: [fts_mig1, fts_mig2]) end)
+      end
+
+    race_pids =
+      for task <- race_tasks do
+        assert {:ok, pid} = Task.await(task, 5_000)
+        pid
+      end
+
+    Enum.each(race_pids, &GenServer.stop(&1, :normal, 5_000))
+    fts_path = Path.join(fts_dir, "app.db")
+    assert {:ok, [2]} = DB.one(fts_path, "PRAGMA user_version", [])
+    assert {:ok, [[2]]} = DB.all(fts_path, "SELECT n FROM counter", [])
 
     # Databases in the same directory isolate their snapshot directories and retention.
     shared_dir = Path.join(dir, "shared_snaps")

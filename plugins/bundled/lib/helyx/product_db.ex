@@ -140,24 +140,72 @@ defmodule Helyx.ProductDB do
         ) :: result | {:error, term()}
         when result: var
   def transaction(target, fun, opts \\ []) when is_function(fun, 1) do
-    case resolve_write_target(target) do
-      {:ok, {:sqlite_server, server, core}} ->
-        result = DB.transaction(server, fun, opts)
-        maybe_touch_tx(core, result)
-        result
-
-      {:ok, {:sqlite_path, path, core}} ->
-        result = with_ephemeral_server(path, &DB.transaction(&1, fun, opts))
-        maybe_touch_tx(core, result)
-        result
-
-      {:ok, {:adapter, _mod, _target, _core}} ->
-        {:error, :custom_store}
-
-      {:error, _} = err ->
-        err
+    with {:ok, deadline} <- resolve_tx_deadline(opts),
+         {:ok, resolved} <- resolve_write_target(target) do
+      dispatch_transaction(resolved, fun, deadline)
     end
   end
+
+  defp resolve_tx_deadline(opts) do
+    case Keyword.get(opts, :deadline, :infinity) do
+      :infinity -> {:ok, :infinity}
+      ms when is_integer(ms) -> {:ok, ms}
+      _other -> {:error, :invalid_options}
+    end
+  end
+
+  defp dispatch_transaction({:sqlite_server, server, core}, fun, deadline),
+    do: run_transaction_on_server(server, core, fun, deadline)
+
+  defp dispatch_transaction({:sqlite_path, path, core}, fun, deadline) do
+    with_ephemeral_server(path, deadline, &run_transaction_on_server(&1, core, fun, deadline))
+  end
+
+  defp dispatch_transaction({:adapter, _mod, _target, _core}, _fun, _deadline),
+    do: {:error, :custom_store}
+
+  defp run_transaction_on_server(server, core, fun, deadline) do
+    requester = self()
+
+    DBServer.exec_serialized(
+      server,
+      fn conn, _path -> run_trusted_tx(conn, core, requester, deadline, fun) end,
+      deadline: deadline
+    )
+  end
+
+  defp run_trusted_tx(conn, core, requester, deadline, fun) do
+    result =
+      DB.run_writer_transaction(conn, deadline, fn c ->
+        if Process.alive?(requester) do
+          check_tx_requester_after(fun.(c), requester)
+        else
+          {:error, :cancelled}
+        end
+      end)
+
+    finish_trusted_tx(result, core)
+  end
+
+  defp check_tx_requester_after(result, requester)
+       when result == :ok or
+              (is_tuple(result) and tuple_size(result) == 2 and elem(result, 0) == :ok) do
+    if Process.alive?(requester), do: result, else: {:error, :cancelled}
+  end
+
+  defp check_tx_requester_after(other, _requester), do: other
+
+  defp finish_trusted_tx({:__helyx_db_raise__, kind, reason, stacktrace}, _core),
+    do: :erlang.raise(kind, reason, stacktrace)
+
+  defp finish_trusted_tx(result, core)
+       when result == :ok or
+              (is_tuple(result) and tuple_size(result) == 2 and elem(result, 0) == :ok) do
+    touch_changes(core)
+    result
+  end
+
+  defp finish_trusted_tx(other, _core), do: other
 
   @doc """
   Runs a single snapshotted SQL write or DDL statement under the configured DDL
@@ -187,12 +235,20 @@ defmodule Helyx.ProductDB do
     end
   end
 
-  defp dispatch_write({:sqlite_server, server, core}, sql, params, opts),
-    do: write_via_server(server, core, sql, params, resolve_ddl(core, opts), opts)
+  defp dispatch_write({:sqlite_server, server, core}, sql, params, opts) do
+    with :ok <- reject_readonly_keyword(sql),
+         {:ok, req} <- build_write_req(core, sql, params, resolve_ddl(core, opts), opts) do
+      DBServer.exec_serialized(server, &run_guarded_write(&1, &2, req), deadline: req.deadline)
+    end
+  end
 
   defp dispatch_write({:sqlite_path, path, core}, sql, params, opts) do
-    ddl = resolve_ddl(core, opts)
-    with_ephemeral_server(path, &write_via_server(&1, core, sql, params, ddl, opts))
+    with :ok <- reject_readonly_keyword(sql),
+         {:ok, req} <- build_write_req(core, sql, params, resolve_ddl(core, opts), opts) do
+      with_ephemeral_server(path, req.deadline, fn server ->
+        DBServer.exec_serialized(server, &run_guarded_write(&1, &2, req), deadline: req.deadline)
+      end)
+    end
   end
 
   @doc false
@@ -408,36 +464,58 @@ defmodule Helyx.ProductDB do
   # -- Single writer path (always inside Helyx.DB.Server) --
 
   # Unlinked ephemeral server used only when the configured server is stopped (e.g. :safe mode).
-  # Because it monitors `self()` instead of linking, killing the caller lets the server roll back,
-  # delete any uncommitted snapshot, and stop cleanly on `{:DOWN, ...}`.
-  defp with_ephemeral_server(path, fun) do
-    case DBServer.start(path: path, owner: self()) do
-      {:ok, pid} ->
-        try do
-          fun.(pid)
-        after
-          stop_quietly(pid)
-        end
+  # Acquires a per-path lock inside the server itself so concurrent safe-mode callers serialize
+  # snapshot -> mutation -> prune without blocking BEAM dirty I/O schedulers, and killing the
+  # caller lets the server roll back, remove uncommitted snapshots, close, and release on `:DOWN`.
+  defp with_ephemeral_server(path, deadline, fun) do
+    lock_key = {__MODULE__, Path.expand(path)}
+    acquire_ephemeral_server(path, lock_key, deadline, fun)
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  defp acquire_ephemeral_server(path, lock_key, deadline, fun) do
+    if deadline_expired?(deadline) do
+      {:error, :timeout}
+    else
+      case DBServer.start(path: path, owner: self(), lock_key: lock_key) do
+        {:ok, pid} ->
+          try do
+            fun.(pid)
+          after
+            stop_quietly(pid)
+          end
+
+        {:error, :locked} ->
+          wait_for_ephemeral_lock(path, lock_key, deadline, fun)
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
+
+  defp wait_for_ephemeral_lock(path, lock_key, :infinity, fun) do
+    Process.sleep(5)
+    acquire_ephemeral_server(path, lock_key, :infinity, fun)
+  end
+
+  defp wait_for_ephemeral_lock(path, lock_key, deadline, fun) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      Process.sleep(min(5, remaining))
+      acquire_ephemeral_server(path, lock_key, deadline, fun)
+    end
+  end
+
+  defp deadline_expired?(:infinity), do: false
+  defp deadline_expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
 
   defp stop_quietly(pid) do
     GenServer.stop(pid, :normal, 5_000)
   catch
     :exit, _ -> :ok
-  end
-
-  defp write_via_server(server, core, sql, params, ddl, opts) do
-    with {:ok, req} <- build_write_req(core, sql, params, ddl, opts) do
-      DBServer.exec_serialized(
-        server,
-        &run_guarded_write(&1, &2, req),
-        deadline: req.deadline
-      )
-    end
   end
 
   defp build_write_req(core, sql, params, ddl, opts) do
@@ -503,16 +581,16 @@ defmodule Helyx.ProductDB do
     end
   end
 
+  defp reject_readonly_keyword(sql) do
+    if SQL.leading_keyword(sql) in ["SELECT", "VALUES", "EXPLAIN", "PRAGMA", "VACUUM"],
+      do: {:error, :read_only_statement},
+      else: :ok
+  end
+
   defp reject_readonly_stmt(conn, sql) do
     case SQL.leading_keyword(sql) do
-      kw when kw in ["SELECT", "VALUES", "EXPLAIN", "PRAGMA", "VACUUM"] ->
-        {:error, :read_only_statement}
-
-      "WITH" ->
-        reject_readonly_with(conn, sql)
-
-      _other ->
-        :ok
+      "WITH" -> reject_readonly_with(conn, sql)
+      _other -> reject_readonly_keyword(sql)
     end
   end
 
@@ -596,9 +674,34 @@ defmodule Helyx.ProductDB do
 
   defp run_authorized_write(tx) do
     with {:ok, before_total} <- read_total_changes(tx.conn),
+         {:ok, before_temp} <- read_temp_schema(tx.conn),
          :ok <- run_write_under_authorizer(tx),
+         :ok <- verify_temp_schema_unchanged(tx.conn, before_temp),
          {:ok, after_total} <- read_total_changes(tx.conn) do
       {:ok, max(after_total - before_total, 0)}
+    end
+  end
+
+  # SQLite reports schema-qualified `CREATE VIEW/TABLE temp.x` as `:create_view`/`:create_table`
+  # rather than `:create_temp_*`, so verify `sqlite_temp_schema` did not change before commit.
+  defp read_temp_schema(conn) do
+    DB.all(
+      conn,
+      "SELECT type, name, tbl_name, sql FROM sqlite_temp_schema ORDER BY type, name",
+      []
+    )
+  end
+
+  defp verify_temp_schema_unchanged(conn, before_temp) do
+    case read_temp_schema(conn) do
+      {:ok, ^before_temp} ->
+        :ok
+
+      {:ok, _changed} ->
+        {:error, "not authorized: temporary schema modifications are not allowed"}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -682,10 +785,6 @@ defmodule Helyx.ProductDB do
       true -> :ok
     end
   end
-
-  defp maybe_touch_tx(core, :ok), do: touch_changes(core)
-  defp maybe_touch_tx(core, {:ok, _}), do: touch_changes(core)
-  defp maybe_touch_tx(_core, _other), do: :ok
 
   defp touch_changes(core) when is_atom(core) and not is_nil(core) do
     _ = Changes.touch(core, @change_topic)

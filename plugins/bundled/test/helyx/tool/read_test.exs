@@ -27,6 +27,7 @@ defmodule Helyx.Tool.ReadTest do
     assert Helyx.Tool.concurrent(tools) ==
              MapSet.new([
                "agent",
+               "data_query",
                "find",
                "grep",
                "read",
@@ -37,6 +38,7 @@ defmodule Helyx.Tool.ReadTest do
 
     assert Enum.sort(for({m, _} <- tools, function_exported?(m, :concurrent?, 0), do: m)) == [
              Helyx.Tool.Agent,
+             Helyx.Tool.DataQuery,
              Helyx.Tool.Find,
              Helyx.Tool.Grep,
              Helyx.Tool.Read,

@@ -16,9 +16,6 @@ defmodule Helyx.Tool.DataWrite do
   def name, do: "data_write"
 
   @impl true
-  def concurrent?, do: false
-
-  @impl true
   def description do
     "Run a single transactional SQL write (INSERT, UPDATE, DELETE, CREATE/DROP VIEW, CREATE/DROP INDEX, " <>
       "or DDL permitted by product policy) against the product database. Automatically snapshots before " <>
