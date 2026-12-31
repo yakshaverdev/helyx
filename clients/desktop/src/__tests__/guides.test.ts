@@ -228,12 +228,21 @@ assertEq<Eq<typeof ShippedUi.copyText, typeof RealUi.copyText>>();
       fs.writeFileSync(
         path.join(tmpDir, "assets_only.tsx"),
         `
-import type { ComponentProps } from "react";
+import type { ComponentProps, ComponentPropsWithoutRef } from "react";
 import "./screen.css";
 import styles from "./panel.module.css";
 import logoUrl from "./logo.png";
 import iconUrl from "./mark.svg";
 import fontUrl from "./mono.woff2";
+
+type LinkOrButtonProps =
+  | { kind: "link"; href: string; ref?: unknown }
+  | { kind: "button"; onClick: () => void };
+declare function LinkOrButton(props: LinkOrButtonProps): null;
+export const _validLinkProps: ComponentPropsWithoutRef<typeof LinkOrButton> = {
+  kind: "link",
+  href: "/notes",
+};
 
 export function BrandBadge(props: ComponentProps<"button">) {
   return (
@@ -324,13 +333,17 @@ export const _opt = currentOption;
       expect(good.result.error, good.output || good.result.error?.message).toBeUndefined();
       expect(good.result.status, good.output || "standalone tsc failed").toBe(0);
 
-      // Invalid screen and unsupported asset imports must be rejected with real diagnostics.
+      // Invalid screen, invalid union ComponentPropsWithoutRef, and unsupported asset imports must be rejected.
       fs.writeFileSync(
         path.join(tmpDir, "bad.tsx"),
         `
+import type { ComponentPropsWithoutRef } from "react";
 import { Icon } from "@helyx/desktop-shell/shell/icons";
 import type { Product, ShellApi } from "@helyx/desktop-shell/shell/regions";
 import unsupported from "./photo.jpg";
+type LinkOrButtonProps = { kind: "link"; href: string } | { kind: "button"; onClick: () => void };
+declare function LinkOrButton(props: LinkOrButtonProps): null;
+export const badUnion: ComponentPropsWithoutRef<typeof LinkOrButton> = { kind: "link" };
 export function Bad({ api }: { api: ShellApi }) {
   api.toast(unsupported, { label: 42, onClick: () => {} });
   return <Icon name="not_a_real_icon" />;
@@ -343,6 +356,7 @@ export const badProduct: Product = { id: "b", name: "B", workspace: "invalid" };
       expect(bad.result.status).not.toBe(0);
       expect(bad.output).toContain("not_a_real_icon");
       expect(bad.output).toContain("photo.jpg");
+      expect(bad.output).toContain("LinkOrButtonProps");
       expect(bad.output).toContain("TS2322");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

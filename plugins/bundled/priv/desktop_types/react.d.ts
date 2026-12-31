@@ -33,8 +33,9 @@ export type ComponentProps<T extends keyof JSX.IntrinsicElements | JSXElementCon
     : T extends keyof JSX.IntrinsicElements
       ? JSX.IntrinsicElements[T]
       : {};
+export type PropsWithoutRef<P> = P extends any ? ("ref" extends keyof P ? Omit<P, "ref"> : P) : P;
 export type ComponentPropsWithoutRef<T extends keyof JSX.IntrinsicElements | JSXElementConstructor<any>> =
-  Omit<ComponentProps<T>, "ref">;
+  PropsWithoutRef<ComponentProps<T>>;
 export type PropsWithChildren<P = unknown> = P & { children?: ReactNode };
 export type FC<P = {}> = (props: P) => ReactNode;
 export type FunctionComponent<P = {}> = FC<P>;
