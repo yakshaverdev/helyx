@@ -123,7 +123,7 @@ defmodule HelyxCLI.Toolchain do
   @doc false
   @spec parse_elixir_version(String.t()) :: {:ok, String.t()} | :error
   def parse_elixir_version(output) when is_binary(output) do
-    with [_, token] <- Regex.run(~r/(?:Mix|Elixir)\s+(\S+)/, output),
+    with [_, token] <- Regex.run(~r/^(?:Mix|Elixir)\s+(\S+)/m, output),
          {:ok, %Version{}} <- Version.parse(token) do
       {:ok, token}
     else

@@ -2333,6 +2333,11 @@ defmodule HelyxCLITest do
       assert :error = HelyxCLI.Toolchain.parse_elixir_version("Mix 1.20.5oops")
       assert :error = HelyxCLI.Toolchain.parse_elixir_version("Mix 1.20.05")
 
+      assert {:ok, "1.20.5"} =
+               HelyxCLI.Toolchain.parse_elixir_version(
+                 "warning: the VM is running with native name encoding of latin1 which may cause Elixir to malfunction\nMix 1.20.5 (compiled with Erlang/OTP 28)\n"
+               )
+
       commented_dir = Path.join(dir, "commented_mix_exs")
       File.mkdir_p!(commented_dir)
 
