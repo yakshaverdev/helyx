@@ -228,10 +228,17 @@ fn pairing_saves_key_before_connected_and_reconnects_as_paired() {
     let (tx2, rx2) = channel();
     let paired_tunnel = Tunnel::new_paired(
         saved,
-        vec![Route {
-            host: "127.0.0.1".into(),
-            port: port2,
-        }],
+        vec![
+            // Invalid or legacy saved fallbacks must be skipped rather than blocking reconnect.
+            Route {
+                host: "224.0.0.1".into(),
+                port: 7878,
+            },
+            Route {
+                host: "127.0.0.1".into(),
+                port: port2,
+            },
+        ],
         Arc::new(ChannelListener(tx2)),
     )
     .expect("starts paired tunnel");

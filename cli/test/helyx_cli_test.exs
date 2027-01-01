@@ -2494,6 +2494,193 @@ defmodule HelyxCLITest do
 
       assert not_running_err =~ "helyx dev"
       refute not_running_err =~ "mix run --no-halt"
+
+      # `helyx dev --public` validates flags, passes HELYX_PUBLIC_* env vars to the server,
+      # and refuses to attach silently to an already-running server.
+      for bad_argv <- [
+            ["--public-address", "0.0.0.0:7878"],
+            ["--public-address", "[::]:7878"],
+            ["--public-address", "192.168.1.5:0"],
+            ["--public-port", "0"],
+            ["--public-port", "70000"]
+          ] do
+        assert 1 ==
+                 Dev.run(bad_argv ++ ["--dir", proj_dir, "--no-desktop"],
+                   write: fn _ -> :ok end,
+                   write_err: fn msg -> send(test_pid, {:bad_pub_err, msg}) end
+                 )
+
+        assert_receive {:bad_pub_err, msg}
+        assert msg =~ "error:"
+      end
+
+      pub_env_log = Path.join(dir, "pub_env.log")
+      pub_mix = Path.join(dir, "pub_mix")
+
+      File.write!(
+        pub_mix,
+        """
+        #!/bin/sh
+        case "$1" in
+          --version) printf 'Mix 1.20.5 (compiled with Erlang/OTP 28)\\n'; exit 0 ;;
+          deps.loadpaths) exit 0 ;;
+          run)
+            printf 'LISTEN=%s|ADDR=%s|PORT=%s\\n' "$HELYX_PUBLIC_LISTEN" "$HELYX_PUBLIC_ADDRESS" "$HELYX_PUBLIC_PORT" > "#{pub_env_log}"
+            exit 9
+            ;;
+          *) exit 0 ;;
+        esac
+        """
+      )
+
+      File.chmod!(pub_mix, 0o755)
+      pub_data_dir = Path.join(dir, "pub_dev_data")
+      File.mkdir_p!(pub_data_dir)
+
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   proj_dir,
+                   "--data-dir",
+                   pub_data_dir,
+                   "--no-desktop",
+                   "--public",
+                   "--public-address",
+                   "mybox.ts.net:7443",
+                   "--public-port",
+                   "8443"
+                 ],
+                 get_env: fn _ -> nil end,
+                 find_executable: fn
+                   "mix" -> pub_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      assert String.trim(File.read!(pub_env_log)) ==
+               "LISTEN=auto|ADDR=mybox.ts.net:7443|PORT=8443"
+
+      # Preserves an explicit HELYX_PUBLIC_LISTEN bind IP when --public-port is passed.
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   proj_dir,
+                   "--data-dir",
+                   pub_data_dir,
+                   "--no-desktop",
+                   "--public-port",
+                   "8444"
+                 ],
+                 get_env: fn
+                   "HELYX_PUBLIC_LISTEN" -> "127.0.0.1:8443"
+                   _ -> nil
+                 end,
+                 find_executable: fn
+                   "mix" -> pub_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      pub_port_log = String.trim(File.read!(pub_env_log))
+      assert pub_port_log =~ "LISTEN=127.0.0.1:8443|"
+      assert pub_port_log =~ "|PORT=8444"
+
+      # Explicit --no-public / --public=false overrides inherited HELYX_PUBLIC_* vars.
+      for flag <- ["--no-public", "--public=false"] do
+        assert 1 ==
+                 Dev.run(
+                   ["--dir", proj_dir, "--data-dir", pub_data_dir, "--no-desktop", flag],
+                   get_env: fn
+                     "HELYX_PUBLIC_LISTEN" -> "auto"
+                     "HELYX_PUBLIC_PORT" -> "4444"
+                     _ -> nil
+                   end,
+                   find_executable: fn
+                     "mix" -> pub_mix
+                     _ -> nil
+                   end,
+                   write: fn _ -> :ok end,
+                   write_err: fn _ -> :ok end
+                 )
+
+        assert String.trim(File.read!(pub_env_log)) == "LISTEN=false|ADDR=|PORT="
+      end
+
+      assert 1 ==
+               Dev.run(["--no-public", "--public-port", "8444"],
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      # Rejects malformed/wildcard/pseudo-IP/zone-ID --public-address values up front.
+      for bad_addr <- [
+            "[box]:443",
+            "a..b:443",
+            "999.999.0.1:443",
+            "[::ffff:0.0.0.0]:80",
+            "[fe80::1%eth0]:80"
+          ] do
+        assert 1 ==
+                 Dev.run(["--public-address", bad_addr],
+                   write: fn _ -> :ok end,
+                   write_err: fn _ -> :ok end
+                 )
+      end
+
+      # Refuses `--public` and `--no-public` when a server is already running instead of attaching silently.
+      for {flag, expected_msg} <- [
+            {"--public", "cannot apply --public to an already-running server"},
+            {"--no-public", "cannot apply --no-public to an already-running server"}
+          ] do
+        assert 1 ==
+                 Dev.run(
+                   ["--dir", proj_dir, "--data-dir", pin_data_dir, "--no-desktop", flag],
+                   http_post: pin_post,
+                   write: fn _ -> :ok end,
+                   write_err: fn msg -> send(test_pid, {:attach_pub_err, msg}) end
+                 )
+
+        assert_receive {:attach_pub_err, attach_err}
+        assert attach_err =~ expected_msg
+      end
+
+      # Warns when --public targets a pre-PR product whose server.ex lacks PublicListener.
+      legacy_server_file = Path.join(proj_dir, "lib/watch_app/server.ex")
+      original_server = File.read!(legacy_server_file)
+
+      try do
+        File.write!(legacy_server_file, "defmodule WatchApp.Server do\nend\n")
+
+        assert 1 ==
+                 Dev.run(
+                   ["--dir", proj_dir, "--data-dir", pub_data_dir, "--no-desktop", "--public"],
+                   find_executable: fn
+                     "mix" -> pub_mix
+                     _ -> nil
+                   end,
+                   write: fn _ -> :ok end,
+                   write_err: fn msg -> send(test_pid, {:legacy_pub_warn, msg}) end
+                 )
+
+        assert_receive {:legacy_pub_warn, legacy_warn}
+        assert legacy_warn =~ "does not configure Helyx.Transport.WebSocket.PublicListener"
+      after
+        File.write!(legacy_server_file, original_server)
+      end
+
+      # Scaffolded runtime.exs reads HELYX_PUBLIC_* outside :test; server delegates to PublicListener.
+      assert File.read!(Path.join(proj_dir, "config/runtime.exs")) =~ "config_env() != :test"
+
+      assert File.read!(Path.join(proj_dir, "lib/watch_app/server.ex")) =~
+               "PublicListener.resolve("
+
+      assert File.read!(Path.join(proj_dir, "README.md")) =~ "helyx dev --public"
     end
   end
 

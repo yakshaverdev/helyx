@@ -14,7 +14,7 @@ defmodule HelyxCLI.CLI do
 
   Usage:
     helyx new [name] [options]
-    helyx dev [--no-desktop] [--dir DIR] [--data-dir DIR]
+    helyx dev [--public] [--public-address HOST:PORT] [--public-port PORT] [--no-desktop] [--dir DIR] [--data-dir DIR]
     helyx status [--product NAME | --data-dir DIR] [--json]
     helyx reload [--scope all|server|ui] [--product NAME | --data-dir DIR] [--json]
     helyx safe-mode <enter|exit> [--product NAME | --data-dir DIR] [--json]

@@ -31,6 +31,9 @@ defmodule HelyxCLI.Dev do
     helyx dev [options]
 
   Options:
+    --public               Enable pinned TLS public listener on LAN for mobile/remote pairing
+    --public-address ADDR  Explicit advertised host:port or [ipv6]:port (implies --public)
+    --public-port PORT     Override local public TLS bind port 1..65535 (implies --public)
     --no-desktop           Run the server and file watcher without opening Desktop
     --dir DIR              Product project directory (default: current directory)
     --data-dir DIR         Override product data directory (default: ~/.helyx/products/<app>)
@@ -147,18 +150,16 @@ defmodule HelyxCLI.Dev do
          {:ok, mode} <- probe_existing_server(data_dir, project_dir, manifest, opts) do
       case mode do
         {:attached, verified_server} ->
-          write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
-
-          run_attached(%{
-            project_dir: project_dir,
-            manifest: manifest,
-            data_dir: data_dir,
-            verified_server: verified_server,
-            flags: flags,
-            opts: opts,
-            write: write,
-            write_err: write_err
-          })
+          attach_or_reject_public(
+            project_dir,
+            manifest,
+            data_dir,
+            verified_server,
+            flags,
+            opts,
+            write,
+            write_err
+          )
 
         :start ->
           run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err)
@@ -170,6 +171,47 @@ defmodule HelyxCLI.Dev do
     end
   end
 
+  defp attach_or_reject_public(
+         project_dir,
+         manifest,
+         data_dir,
+         verified_server,
+         flags,
+         opts,
+         write,
+         write_err
+       ) do
+    cond do
+      public_requested?(flags) ->
+        write_err.(
+          "error: cannot apply --public to an already-running server (#{data_dir}); stop it first and re-run with --public"
+        )
+
+        1
+
+      flags.public == false ->
+        write_err.(
+          "error: cannot apply --no-public to an already-running server (#{data_dir}); stop it first and re-run with --no-public"
+        )
+
+        1
+
+      true ->
+        write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
+
+        run_attached(%{
+          project_dir: project_dir,
+          manifest: manifest,
+          data_dir: data_dir,
+          verified_server: verified_server,
+          flags: flags,
+          opts: opts,
+          write: write,
+          write_err: write_err
+        })
+    end
+  end
+
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
     with {:ok, %{mix: mix_exe, env: toolchain_env}} <- Toolchain.resolve_mix(project_dir, opts),
          :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
@@ -177,8 +219,9 @@ defmodule HelyxCLI.Dev do
       # compilation or Desktop download are picked up immediately on first poll.
       initial_snap = snapshot_files(project_dir)
       desktop_worker = maybe_start_desktop_worker(flags, opts, write)
+      warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
       write.("Starting #{manifest.name} server (#{data_dir})...")
-      server_port = spawn_server(project_dir, mix_exe, toolchain_env, data_dir, opts)
+      server_port = spawn_server(project_dir, mix_exe, toolchain_env, data_dir, flags, opts)
       sig_handle = install_signal_handler(self())
 
       try do
@@ -313,7 +356,7 @@ defmodule HelyxCLI.Dev do
     )
   end
 
-  defp spawn_server(project_dir, mix_exe, toolchain_env, data_dir, opts) do
+  defp spawn_server(project_dir, mix_exe, toolchain_env, data_dir, flags, opts) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
     sh = System.find_executable("sh") || "/bin/sh"
 
@@ -327,7 +370,7 @@ defmodule HelyxCLI.Dev do
         [
           {"HELYX_DATA_DIR", data_dir},
           {"ELIXIR_ERL_OPTIONS", erl_opts}
-        ]
+        ] ++ public_server_env(flags, toolchain_env, get_env)
 
     env = CodeBridge.clean_env_opts(extra_env, opts)
 
@@ -1069,6 +1112,9 @@ defmodule HelyxCLI.Dev do
 
   defp parse_args(argv) do
     strict = [
+      public: :boolean,
+      public_address: :string,
+      public_port: :string,
       no_desktop: :boolean,
       dir: :string,
       data_dir: :string,
@@ -1078,14 +1124,7 @@ defmodule HelyxCLI.Dev do
 
     case OptionParser.parse(argv, strict: strict) do
       {flags, [], []} ->
-        {:ok,
-         %{
-           no_desktop: Keyword.get(flags, :no_desktop, false),
-           dir: Keyword.get(flags, :dir),
-           data_dir: Keyword.get(flags, :data_dir),
-           desktop_tag: Keyword.get(flags, :desktop_tag),
-           desktop_app: Keyword.get(flags, :desktop_app)
-         }}
+        validate_dev_flags(flags)
 
       {_flags, extra, []} ->
         {:error, "unexpected arguments: #{Enum.join(extra, " ")}"}
@@ -1093,6 +1132,191 @@ defmodule HelyxCLI.Dev do
       {_flags, _pos, invalid} ->
         bad = Enum.map_join(invalid, ", ", fn {k, _} -> k end)
         {:error, "unknown or invalid option(s): #{bad}"}
+    end
+  end
+
+  defp validate_dev_flags(flags) do
+    public_flag = Keyword.get(flags, :public)
+
+    with {:ok, public_address} <- validate_public_address(Keyword.get(flags, :public_address)),
+         {:ok, public_port} <- validate_public_port(Keyword.get(flags, :public_port)),
+         :ok <- validate_public_combination(public_flag, public_address, public_port) do
+      {:ok,
+       %{
+         public: public_flag,
+         public_address: public_address,
+         public_port: public_port,
+         no_desktop: Keyword.get(flags, :no_desktop, false),
+         dir: Keyword.get(flags, :dir),
+         data_dir: Keyword.get(flags, :data_dir),
+         desktop_tag: Keyword.get(flags, :desktop_tag),
+         desktop_app: Keyword.get(flags, :desktop_app)
+       }}
+    end
+  end
+
+  defp validate_public_combination(false, address, port)
+       when not is_nil(address) or not is_nil(port) do
+    {:error, "cannot combine --no-public with --public-address or --public-port"}
+  end
+
+  defp validate_public_combination(_public, _address, _port), do: :ok
+
+  defp public_requested?(flags) do
+    flags.public == true or not is_nil(flags.public_address) or not is_nil(flags.public_port)
+  end
+
+  defp warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err) do
+    if public_requested?(flags) do
+      server_file = Path.join([project_dir, "lib", manifest.app, "server.ex"])
+
+      with {:ok, source} <- File.read(server_file),
+           false <-
+             String.contains?(source, "PublicListener") or String.contains?(source, "pairing:") do
+        write_err.(
+          "warning: lib/#{manifest.app}/server.ex does not configure Helyx.Transport.WebSocket.PublicListener; --public will not open a remote TLS listener until you wire PublicListener.resolve/2 into Server (see `helyx new` or docs/wire-protocol.md)"
+        )
+      end
+    end
+  end
+
+  defp public_server_env(%{public: false}, _toolchain_env, _get_env) do
+    [
+      {"HELYX_PUBLIC_LISTEN", "false"},
+      {"HELYX_PUBLIC_ADDRESS", ""},
+      {"HELYX_PUBLIC_PORT", ""}
+    ]
+  end
+
+  defp public_server_env(flags, toolchain_env, get_env) do
+    if public_requested?(flags) do
+      [{"HELYX_PUBLIC_LISTEN", resolve_public_listen_env(toolchain_env, get_env)}]
+      |> maybe_put_env("HELYX_PUBLIC_ADDRESS", flags.public_address)
+      |> maybe_put_env(
+        "HELYX_PUBLIC_PORT",
+        flags.public_port && Integer.to_string(flags.public_port)
+      )
+    else
+      []
+    end
+  end
+
+  defp resolve_public_listen_env(toolchain_env, get_env) do
+    raw = env_value(toolchain_env, "HELYX_PUBLIC_LISTEN") || get_env.("HELYX_PUBLIC_LISTEN")
+
+    case normalize_env_val(raw) do
+      nil ->
+        "auto"
+
+      existing ->
+        if String.downcase(existing) in ["0", "false", "no", "off"], do: "auto", else: existing
+    end
+  end
+
+  defp normalize_env_val(nil), do: nil
+
+  defp normalize_env_val(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp maybe_put_env(env, _key, nil), do: env
+  defp maybe_put_env(env, key, val), do: env ++ [{key, val}]
+
+  defp validate_public_address(nil), do: {:ok, nil}
+
+  defp validate_public_address(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    case Regex.run(~r/\A(?:\[([^\]]+)\]|([A-Za-z0-9.-]+)):(\d+)\z/, trimmed) do
+      [_, bracket, "", port_str] -> check_bracketed_public_address(bracket, port_str, raw)
+      [_, "", host, port_str] -> check_unbracketed_public_address(host, port_str, raw)
+      _other -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
+    end
+  end
+
+  defp check_bracketed_public_address(host, port_str, raw) do
+    with false <- String.contains?(host, "%"),
+         {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(host)),
+         true <- valid_public_ip?(ip),
+         {:ok, port} <- validate_public_port(port_str) do
+      canonical = ip |> :inet.ntoa() |> List.to_string()
+      {:ok, "[#{canonical}]:#{port}"}
+    else
+      _ -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
+    end
+  end
+
+  defp check_unbracketed_public_address(host, port_str, raw) do
+    with {:ok, canonical} <- canonical_public_host(host),
+         {:ok, port} <- validate_public_port(port_str) do
+      {:ok, "#{canonical}:#{port}"}
+    else
+      _ -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
+    end
+  end
+
+  defp canonical_public_host(host) when byte_size(host) in 1..253 do
+    case :inet.parse_ipv4strict_address(String.to_charlist(host)) do
+      {:ok, ip} ->
+        if valid_public_ip?(ip), do: {:ok, ip |> :inet.ntoa() |> List.to_string()}, else: :error
+
+      {:error, _} ->
+        if valid_dns_host?(host), do: {:ok, String.downcase(host)}, else: :error
+    end
+  end
+
+  defp canonical_public_host(_), do: :error
+
+  defp valid_dns_host?(host) do
+    if host =~ ~r/\A[A-Za-z0-9.-]+\z/ do
+      labels = String.split(host, ".")
+      valid_dns_labels?(labels) and not numeric_pseudo_ip?(labels)
+    else
+      false
+    end
+  end
+
+  defp valid_dns_labels?(labels) do
+    Enum.all?(labels, fn label ->
+      byte_size(label) in 1..63 and
+        not String.starts_with?(label, "-") and
+        not String.ends_with?(label, "-")
+    end)
+  end
+
+  defp numeric_pseudo_ip?(labels) do
+    last_digits? = List.last(labels) =~ ~r/\A\d+\z/
+
+    all_num_or_hex? =
+      Enum.all?(labels, fn label ->
+        label =~ ~r/\A(?:\d+|0[xX][0-9a-fA-F]+)\z/
+      end)
+
+    last_digits? or all_num_or_hex?
+  end
+
+  defp valid_public_ip?({0, 0, 0, 0}), do: false
+  defp valid_public_ip?({a, _, _, _}) when a in 224..239, do: false
+  defp valid_public_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: false
+  defp valid_public_ip?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: false
+
+  defp valid_public_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _}) when Bitwise.bsr(hi, 8) in 224..239,
+    do: false
+
+  defp valid_public_ip?({a, _, _, _, _, _, _, _}) when Bitwise.band(a, 0xFF00) == 0xFF00,
+    do: false
+
+  defp valid_public_ip?(_ip), do: true
+
+  defp validate_public_port(nil), do: {:ok, nil}
+
+  defp validate_public_port(raw) when is_binary(raw) do
+    case Integer.parse(String.trim(raw)) do
+      {port, ""} when port in 1..65_535 -> {:ok, port}
+      _ -> {:error, "--public-port takes an integer 1..65535, got: #{inspect(raw)}"}
     end
   end
 

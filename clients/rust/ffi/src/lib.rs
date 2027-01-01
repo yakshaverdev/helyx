@@ -129,7 +129,7 @@ impl Tunnel {
     ) -> Result<Arc<Tunnel>, NetError> {
         let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
         let mut server = Server::paired(state);
-        let extra = routes(fallbacks)?;
+        let extra = filter_routes(fallbacks);
         if !extra.is_empty() {
             server = server.with_fallbacks(extra);
         }
@@ -279,16 +279,60 @@ fn parse_state(bytes: Vec<u8>) -> Result<State, String> {
     State::from_bytes(&text).ok_or_else(|| "the state is not valid".to_owned())
 }
 
+fn filter_routes(fallbacks: Vec<Route>) -> Vec<helyx_client_net::Route> {
+    let mut cleaned = Vec::new();
+    for route in fallbacks {
+        let host = route.host.trim();
+        let formatted = if host.contains(':') {
+            format!("[{host}]:{}", route.port)
+        } else {
+            format!("{host}:{}", route.port)
+        };
+        if let Ok((canon_host, canon_port)) = helyx_client_core::link::parse_address(&formatted)
+            && !cleaned
+                .iter()
+                .any(|(h, p)| h == &canon_host && *p == canon_port)
+        {
+            cleaned.push((canon_host, canon_port));
+            if cleaned.len() >= helyx_client_core::link::MAX_ROUTES {
+                break;
+            }
+        }
+    }
+    cleaned
+}
+
 fn routes(fallbacks: Vec<Route>) -> Result<Vec<helyx_client_net::Route>, NetError> {
-    fallbacks
-        .into_iter()
-        .map(|route| match route.host.trim() {
-            "" => Err(NetError::Invalid {
+    let mut cleaned = Vec::new();
+    for route in fallbacks {
+        let host = route.host.trim();
+        if host.is_empty() {
+            return Err(NetError::Invalid {
                 reason: "a fallback route has no host".to_owned(),
-            }),
-            host => Ok((host.to_owned(), route.port)),
-        })
-        .collect()
+            });
+        }
+        let formatted = if host.contains(':') {
+            format!("[{host}]:{}", route.port)
+        } else {
+            format!("{host}:{}", route.port)
+        };
+        let (canon_host, canon_port) =
+            helyx_client_core::link::parse_address(&formatted).map_err(|err| {
+                NetError::Invalid {
+                    reason: err.text().to_owned(),
+                }
+            })?;
+        if !cleaned
+            .iter()
+            .any(|(h, p)| h == &canon_host && *p == canon_port)
+        {
+            cleaned.push((canon_host, canon_port));
+        }
+        if cleaned.len() >= helyx_client_core::link::MAX_ROUTES {
+            break;
+        }
+    }
+    Ok(cleaned)
 }
 
 struct CallbackStore(Arc<dyn PairingStorage>);

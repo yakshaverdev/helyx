@@ -85,10 +85,21 @@ fn save_round_trips_modes_and_replace() {
     assert_eq!(kept.key.public_key(), first.key.public_key());
     assert_ne!(kept.key.public_key(), second.key.public_key());
 
-    // A new pairing replaces it.
+    // A new pairing replaces it, preserving persisted fallback routes.
+    let mut second = state("phone");
+    second.routes = vec![
+        ("100.64.1.2".to_owned(), 4_000),
+        ("fd7a:115c:a1e0::1".to_owned(), 4_000),
+    ];
     sb.store.save(&second, true).unwrap();
     let replaced = sb.store.load("phone").unwrap().unwrap();
     assert_eq!(replaced.key.public_key(), second.key.public_key());
+    assert_eq!(replaced.routes, second.routes);
+
+    // Legacy state files without "routes" still load with empty routes.
+    let legacy = String::from_utf8(first.to_bytes()).unwrap();
+    assert!(!legacy.contains("\"routes\""));
+    assert_eq!(State::from_bytes(&legacy).unwrap().routes, Vec::new());
 }
 
 #[test]

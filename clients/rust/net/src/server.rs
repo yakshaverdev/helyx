@@ -6,7 +6,7 @@
 use crate::state::{State, Store};
 use helyx_client_core::handshake::{Credential, Token};
 use helyx_client_core::key::Key;
-use helyx_client_core::link::Link;
+use helyx_client_core::link::{Link, MAX_ROUTES, parse_address};
 use std::net::{IpAddr, Ipv6Addr};
 
 /// The server of one connection.
@@ -47,10 +47,11 @@ impl Server {
 
     /// The paired client of a saved state.
     pub fn paired(state: State) -> Server {
+        let fallbacks = state.routes.clone();
         Server::Remote {
             state,
             token: None,
-            fallbacks: vec![],
+            fallbacks,
         }
     }
 
@@ -60,27 +61,27 @@ impl Server {
             state: State {
                 host: link.host.clone(),
                 port: link.port,
+                routes: link.routes.clone(),
                 pin: link.pin.clone(),
                 name: link.name.clone(),
                 key,
             },
             token: Some(link.token.clone()),
-            fallbacks: vec![],
+            fallbacks: link.routes.clone(),
         }
     }
 
     /// The pairing of `link` with a new key, unless `store` holds a state of
-    /// the name for another server: a pairing replaces only the state of its
-    /// own server, so the key of the other one is not lost. The check runs
-    /// before the connection, so the link is not used.
+    /// the name for another server (a different certificate pin): a pairing
+    /// replaces only the state of its own server (allowing host/port updates
+    /// when the pin matches), so the key of another server is never lost. The
+    /// check runs before the connection, so the link is not used.
     pub fn pair(link: &Link, store: &dyn Store) -> Result<Server, String> {
         match store.load(&link.name)? {
-            Some(old) if (&old.host, old.port, &old.pin) != (&link.host, link.port, &link.pin) => {
-                Err(format!(
-                    "the name {} is paired with {}:{}; make a link with another name",
-                    link.name, old.host, old.port
-                ))
-            }
+            Some(old) if old.pin != link.pin => Err(format!(
+                "the name {} is paired with {}:{}; make a link with another name",
+                link.name, old.host, old.port
+            )),
             _ => Ok(Server::pairing(link, Key::generate())),
         }
     }
@@ -90,8 +91,31 @@ impl Server {
     /// those of the server: a route is only another way to reach it.
     pub fn with_fallbacks(mut self, routes: impl IntoIterator<Item = Route>) -> Server {
         match &mut self {
-            Server::Local { fallbacks, .. } | Server::Remote { fallbacks, .. } => {
+            Server::Local { fallbacks, .. } => {
                 fallbacks.extend(routes);
+            }
+            Server::Remote {
+                state, fallbacks, ..
+            } => {
+                let primary = (state.host.to_ascii_lowercase(), state.port);
+                for (host, port) in routes {
+                    if fallbacks.len() >= MAX_ROUTES {
+                        break;
+                    }
+                    let formatted = if host.contains(':') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    if let Ok((canon_host, canon_port)) = parse_address(&formatted)
+                        && (canon_host.as_str(), canon_port) != (primary.0.as_str(), primary.1)
+                        && !fallbacks
+                            .iter()
+                            .any(|(h, p)| h.eq_ignore_ascii_case(&canon_host) && *p == canon_port)
+                    {
+                        fallbacks.push((canon_host, canon_port));
+                    }
+                }
             }
         }
         self

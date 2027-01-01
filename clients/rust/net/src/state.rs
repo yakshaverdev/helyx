@@ -5,9 +5,9 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use helyx_client_core::json::{Json, decode, object};
+use helyx_client_core::json::{Json, decode};
 use helyx_client_core::key::{Key, SEED_BYTES};
-use helyx_client_core::link::{name_ok, pin_ok};
+use helyx_client_core::link::{MAX_ROUTES, name_ok, parse_address, pin_ok};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,13 +22,16 @@ const FOLDER_MODE: u32 = 0o700;
 /// The attempts to make the temp file of a write.
 const TEMP_TRIES: u64 = 3;
 
-/// What a pairing saves: the server, the pin of its certificate, the name of
-/// the peer, and the key that the pairing made. `Debug` holds no key byte.
+/// What a pairing saves: the server, optional fallback routes, the pin of its
+/// certificate, the name of the peer, and the key that the pairing made.
+/// `Debug` holds no key byte.
 #[derive(Clone, PartialEq, Eq)]
 pub struct State {
     /// The host that the link carried: a DNS name or an IP address.
     pub host: String,
     pub port: u16,
+    /// Optional fallback routes to try when the primary address is unreachable.
+    pub routes: Vec<(String, u16)>,
     /// The pin of the server's certificate.
     pub pin: String,
     pub name: String,
@@ -38,14 +41,26 @@ pub struct State {
 impl State {
     /// The bytes of the saved file: a JSON object with every field.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let json = object([
-            ("host", Json::String(self.host.clone())),
-            ("key", Json::String(URL_SAFE_NO_PAD.encode(self.key.seed()))),
-            ("name", Json::String(self.name.clone())),
-            ("pin", Json::String(self.pin.clone())),
-            ("port", Json::from(u64::from(self.port))),
-        ]);
-        json.encode().into_bytes()
+        let mut fields = vec![
+            ("host".to_owned(), Json::String(self.host.clone())),
+            (
+                "key".to_owned(),
+                Json::String(URL_SAFE_NO_PAD.encode(self.key.seed())),
+            ),
+            ("name".to_owned(), Json::String(self.name.clone())),
+            ("pin".to_owned(), Json::String(self.pin.clone())),
+            ("port".to_owned(), Json::from(u64::from(self.port))),
+        ];
+        if !self.routes.is_empty() {
+            let items = self
+                .routes
+                .iter()
+                .take(MAX_ROUTES)
+                .map(|(h, p)| Json::String(format_route(h, *p)))
+                .collect();
+            fields.push(("routes".to_owned(), Json::Array(items)));
+        }
+        Json::Object(fields).encode().into_bytes()
     }
 
     /// The state of `text`, or none when a field is missing, is of the wrong
@@ -60,6 +75,7 @@ impl State {
         if !(1..=65_535).contains(&port) {
             return None;
         }
+        let port = port as u16;
         let pin = string(&value, "pin")?;
         if !pin_ok(pin) {
             return None;
@@ -70,14 +86,48 @@ impl State {
         }
         let seed = URL_SAFE_NO_PAD.decode(string(&value, "key")?).ok()?;
         let seed: [u8; SEED_BYTES] = seed.try_into().ok()?;
+        let routes = parse_state_routes(&value, host, port)?;
         Some(State {
             host: host.to_owned(),
-            port: port as u16,
+            port,
+            routes,
             pin: pin.to_owned(),
             name: name.to_owned(),
             key: Key::from_seed(seed)?,
         })
     }
+}
+
+fn format_route(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn parse_state_routes(
+    value: &Json,
+    primary_host: &str,
+    primary_port: u16,
+) -> Option<Vec<(String, u16)>> {
+    let Some(raw_routes) = value.get("routes") else {
+        return Some(Vec::new());
+    };
+    let items = raw_routes.as_array()?;
+    let primary = parse_address(&format_route(primary_host, primary_port))
+        .unwrap_or_else(|_| (primary_host.to_ascii_lowercase(), primary_port));
+    let mut routes = Vec::new();
+    for item in items.iter().take(MAX_ROUTES) {
+        let text = item.as_str()?;
+        let (host, port) = parse_address(text).ok()?;
+        if (host.as_str(), port) != (primary.0.as_str(), primary.1)
+            && !routes.iter().any(|(h, p)| h == &host && *p == port)
+        {
+            routes.push((host, port));
+        }
+    }
+    Some(routes)
 }
 
 impl std::fmt::Debug for State {

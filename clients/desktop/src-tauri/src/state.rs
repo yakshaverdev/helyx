@@ -814,6 +814,7 @@ mod tests {
         let state = helyx_client_net::State {
             host: host.into(),
             port: 4443,
+            routes: vec![],
             pin: PIN.into(),
             name: name.into(),
             key: helyx_client_core::key::Key::generate(),

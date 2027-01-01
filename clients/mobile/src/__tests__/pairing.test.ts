@@ -14,8 +14,37 @@ describe("parsePairLink", () => {
     expect(url.ok && url.value.link).toBe(GOOD);
     expect(url.ok && url.value.name).toBe("studio");
 
-    const routed = parsePairLink(link({ a: "192.168.1.20:7878", t: "t", p: PIN, k: "client", n: "studio", r: ["100.101.7.3:7878", "bad"] }));
-    expect(routed.ok && routed.value.routes).toEqual([{ host: "100.101.7.3", port: 7878 }]);
+    const routed = parsePairLink(
+      link({
+        a: "192.168.1.20:7878",
+        t: "t",
+        p: PIN,
+        k: "client",
+        n: "studio",
+        r: [
+          "100.101.7.3:7878",
+          "[ff::1]:7878",
+          "[::ffff:192.0.2.1]:7878",
+          "0.0.0.0:7878",
+          "0177.0.0.1:7878",
+          "224.0.0.1:7878",
+          "[::ffff:224.0.0.1]:7878",
+          "[::ffff:e000:1]:7878",
+          "[::ffff:0:0]:7878",
+          "[1::2::3]:7878",
+          "0x7f.0.0.1:7878",
+          "999.999.0.1:7878",
+          "bad host:7878",
+          "100.101.7.3:7878",
+          "bad",
+        ],
+      }),
+    );
+    expect(routed.ok && routed.value.routes).toEqual([
+      { host: "100.101.7.3", port: 7878 },
+      { host: "ff::1", port: 7878 },
+      { host: "::ffff:192.0.2.1", port: 7878 },
+    ]);
 
     const bytes = new TextEncoder().encode(JSON.stringify({ a: "192.168.1.20:7878", t: "tok-é", p: PIN, k: "client", n: "studio" }));
     const utf8 = parsePairLink(`helyx-pair:1:${b64url(Array.from(bytes, (b) => String.fromCharCode(b)).join(""))}`);

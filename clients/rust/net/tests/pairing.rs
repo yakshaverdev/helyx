@@ -247,6 +247,76 @@ fn pairing_saves_state_before_connected_and_reconnect_signs_new_nonce() {
     );
     handle.stop();
     let _ = thread.join().unwrap();
+
+    // 3. Pairing through a fallback route persists routes to State so reload reconnects via fallback.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fb_port = fb_listener.local_addr().unwrap().port();
+    let fb_pin = net::stub::pin();
+    let fb_stub = std::thread::spawn(move || {
+        let config = net::stub::tls_config(&[&rustls::version::TLS13]);
+        let mut ws =
+            net::stub::tls_accept(fb_listener.accept().unwrap().0, config.clone()).unwrap();
+        let paired_pub = net::stub::pairing(&mut ws, "boot-fb", &fb_pin, "laptop");
+        drop(ws);
+        let mut ws = net::stub::tls_accept(fb_listener.accept().unwrap().0, config).unwrap();
+        let _sig = net::stub::paired(&mut ws, &fb_pin, "laptop", &paired_pub);
+    });
+    let mut fb_link = net::stub::link(dead_port, "laptop", "boot-fb");
+    fb_link.routes = vec![("127.0.0.1".into(), fb_port)];
+    let store_dir = std::env::temp_dir().join(format!("helyx-fb-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let file_store = net::state::FileStore::new(&store_dir);
+    let server = Server::pair(&fb_link, &file_store).unwrap();
+    let (connected_tx, connected_rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(net::stub::fixed(&server)),
+        Some(Box::new(file_store.clone())),
+        move |event| {
+            if matches!(
+                event,
+                TunnelEvent::Status {
+                    status: TunnelStatus::Connected { .. },
+                    ..
+                }
+            ) {
+                let _ = connected_tx.send(());
+            }
+        },
+        fast(),
+    );
+    connected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.stop();
+    let _ = thread.join().unwrap();
+
+    // Reload from disk and reconnect through Server::paired (primary is dead; fallback must be used).
+    let reloaded = file_store.load("laptop").unwrap().expect("saved state");
+    assert_eq!(reloaded.routes, vec![("127.0.0.1".to_owned(), fb_port)]);
+    let (re_tx, re_rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(net::stub::fixed(&Server::paired(reloaded))),
+        None,
+        move |event| {
+            if matches!(
+                event,
+                TunnelEvent::Status {
+                    status: TunnelStatus::Connected { .. },
+                    ..
+                }
+            ) {
+                let _ = re_tx.send(());
+            }
+        },
+        fast(),
+    );
+    re_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.stop();
+    let _ = thread.join().unwrap();
+    fb_stub.join().unwrap();
+    let _ = std::fs::remove_dir_all(&store_dir);
 }
 
 #[test]
@@ -275,8 +345,9 @@ fn tls_rejects_wrong_pin_before_any_frame_and_tls_12_only_server() {
 
 #[test]
 fn pairing_and_revocation_refusals_preserve_state() {
-    // 1. Pairing refuses to overwrite another server already stored under the same name.
-    let old = net::stub::state(1, "phone", Key::generate());
+    // 1. Pairing refuses to overwrite another server (different pin) stored under the same name.
+    let mut old = net::stub::state(1, "phone", Key::generate());
+    old.pin = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
     let store = Memory::default();
     *store.state.lock().unwrap() = Some(old.clone());
     let line = run_pair_once(&net::stub::link(2, "phone", "boot-1"), &store);
@@ -292,6 +363,40 @@ fn pairing_and_revocation_refusals_preserve_state() {
         *store.state.lock().unwrap(),
         Some(old),
         "existing-name: previous state must stay intact"
+    );
+
+    // 1b. Re-pairing the same server (matching pin) at a new host/port is accepted and preserves routes.
+    let same_pin_old = net::stub::state(1, "phone", Key::generate());
+    let same_store = Memory::default();
+    *same_store.state.lock().unwrap() = Some(same_pin_old);
+    let mut moved = net::stub::link(9999, "phone", "boot-2");
+    moved.host = "192.168.1.42".into();
+    moved.routes = vec![("100.64.1.9".into(), 9999)];
+    let updated = Server::pair(&moved, &same_store)
+        .expect("same pin should allow address update")
+        .with_fallbacks([
+            ("0.0.0.0".to_owned(), 9999),
+            ("100.64.1.9".to_owned(), 9999),
+            ("Box.Local".to_owned(), 9999),
+            ("box.local".to_owned(), 9999),
+            ("10.0.0.1".to_owned(), 9999),
+            ("10.0.0.2".to_owned(), 9999),
+            ("10.0.0.3".to_owned(), 9999),
+            ("10.0.0.4".to_owned(), 9999),
+            ("10.0.0.5".to_owned(), 9999),
+            ("10.0.0.6".to_owned(), 9999),
+            ("10.0.0.7".to_owned(), 9999),
+            ("10.0.0.8".to_owned(), 9999),
+        ]);
+    // Primary + at most 8 validated, deduplicated fallbacks (wildcards and mixed-case duplicates dropped).
+    assert_eq!(updated.routes().len(), 9);
+    assert_eq!(
+        &updated.routes()[..3],
+        &[
+            ("192.168.1.42".to_owned(), 9999),
+            ("100.64.1.9".to_owned(), 9999),
+            ("box.local".to_owned(), 9999),
+        ]
     );
 
     // 2. A link refused with 4401 saves nothing.

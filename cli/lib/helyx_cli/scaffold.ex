@@ -514,12 +514,25 @@ defmodule HelyxCLI.Scaffold do
         value -> value
       end
 
+    public_listener =
+      if config_env() != :test do
+        [
+          public_listen: System.get_env("HELYX_PUBLIC_LISTEN"),
+          public_address: System.get_env("HELYX_PUBLIC_ADDRESS"),
+          public_port: System.get_env("HELYX_PUBLIC_PORT")
+        ]
+        |> Enum.reject(fn {_k, v} -> is_nil(v) or String.trim(v) == "" end)
+      else
+        []
+      end
+
     config :#{spec.app},
       data_dir: data_dir,
       source_dir: source_dir,
       strict_boundary: strict_boundary,
       port: port,
-      model: model
+      model: model,
+      public_listener: public_listener
     """
   end
 
@@ -653,7 +666,8 @@ defmodule HelyxCLI.Scaffold do
             strict_boundary: Application.get_env(:#{spec.app}, :strict_boundary, true),
             ip: Application.get_env(:#{spec.app}, :ip, {127, 0, 0, 1}),
             port: Application.get_env(:#{spec.app}, :port, 0),
-            model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
+            model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)}),
+            public_listener: Application.get_env(:#{spec.app}, :public_listener, [])
           )
         else
           Supervisor.start_link([], strategy: :one_for_one, name: #{spec.module}.Supervisor)
@@ -686,6 +700,7 @@ defmodule HelyxCLI.Scaffold do
         model = Keyword.get(opts, :model, "fake/echo")
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
+        public_listener = Keyword.get(opts, :public_listener, [])
         source_dir = Keyword.get(opts, :source_dir)
         strict_boundary = Keyword.get(opts, :strict_boundary, true)
         token = make_token()
@@ -736,6 +751,7 @@ defmodule HelyxCLI.Scaffold do
            data_dir: data_dir,
            ip: ip,
            port: port,
+           public_listener: public_listener,
            token: token},
           {Helyx.ProductSupervisor, product_sup_opts}
         ]
@@ -767,6 +783,7 @@ defmodule HelyxCLI.Scaffold do
       require Logger
 
       alias Helyx.Transport.WebSocket
+      alias Helyx.Transport.WebSocket.PublicListener
 
       @spec start_link(keyword()) :: GenServer.on_start()
       def start_link(opts) do
@@ -777,6 +794,10 @@ defmodule HelyxCLI.Scaffold do
       @doc "Returns the bound loopback port of the WebSocket listener."
       @spec port(GenServer.server()) :: :inet.port_number()
       def port(server \\\\ __MODULE__), do: GenServer.call(server, :port)
+
+      @doc "Returns the bound public TLS port, or `nil` when running loopback-only."
+      @spec public_port(GenServer.server()) :: :inet.port_number() | nil
+      def public_port(server \\\\ __MODULE__), do: GenServer.call(server, :public_port)
 
       @doc "Returns true when another live server currently holds the exclusive lock in `data_dir`."
       @spec running?(Path.t()) :: boolean()
@@ -808,13 +829,24 @@ defmodule HelyxCLI.Scaffold do
         data_dir = Keyword.fetch!(opts, :data_dir)
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
+        public_listener = Keyword.get(opts, :public_listener, [])
         token = Keyword.fetch!(opts, :token)
         lock_db = Path.join(data_dir, "server.lock.db")
         server_file = Path.join(data_dir, "server.json")
 
         case acquire_lock(lock_db) do
           {:ok, lock_conn} ->
-            start_listener(core, hub, ip, port, token, server_file, lock_conn)
+            start_listener(
+              core,
+              hub,
+              data_dir,
+              ip,
+              port,
+              public_listener,
+              token,
+              server_file,
+              lock_conn
+            )
 
           {:error, reason} ->
             {:stop, reason}
@@ -824,6 +856,10 @@ defmodule HelyxCLI.Scaffold do
       @impl true
       def handle_call(:port, _from, state) do
         {:reply, state.port, state}
+      end
+
+      def handle_call(:public_port, _from, state) do
+        {:reply, state.public_port, state}
       end
 
       @impl true
@@ -848,21 +884,90 @@ defmodule HelyxCLI.Scaffold do
         :ok
       end
 
-      defp start_listener(core, hub, ip, port, token, server_file, lock_conn) do
+      defp start_listener(
+             core,
+             hub,
+             data_dir,
+             ip,
+             port,
+             public_listener,
+             token,
+             server_file,
+             lock_conn
+           ) do
         authority = Helyx.Hub.authority(hub)
 
-        case WebSocket.start_link(core: core, ip: ip, port: port, authority: authority) do
+        resolved =
+          if public_listener == [] do
+            {:ok, :disabled}
+          else
+            PublicListener.resolve(
+              data_dir,
+              Keyword.put(public_listener, :get_env, fn _ -> nil end)
+            )
+          end
+
+        case resolved do
+          {:ok, :disabled} ->
+            boot_websocket(
+              [core: core, ip: ip, port: port, authority: authority],
+              nil,
+              ip,
+              token,
+              server_file,
+              lock_conn
+            )
+
+          {:ok, {:enabled, pub}} ->
+            boot_websocket(
+              [
+                core: core,
+                ip: ip,
+                port: port,
+                authority: authority,
+                public: pub.public,
+                tls: pub.tls,
+                pairing: hub
+              ],
+              pub,
+              ip,
+              token,
+              server_file,
+              lock_conn
+            )
+
+          {:error, reason} ->
+            Logger.error("#{spec.app}: \#{PublicListener.format_error(reason)}")
+            release_lock(lock_conn)
+            {:stop, reason}
+        end
+      end
+
+      defp boot_websocket(ws_opts, pub, ip, token, server_file, lock_conn) do
+        case WebSocket.start_link(ws_opts) do
           {:ok, transport} ->
             bound_port = WebSocket.port(transport)
+            bound_public_port = if pub, do: WebSocket.public_port(transport), else: nil
 
             case write_server_file(server_file, ip, bound_port, token) do
               :ok ->
                 Logger.info("#{spec.app}: serving on ws://\#{:inet.ntoa(ip)}:\#{bound_port}")
 
+                if pub do
+                  routes_note =
+                    case pub.routes do
+                      [] -> ""
+                      routes -> " (routes: \#{Enum.join(routes, ", ")})"
+                    end
+
+                  Logger.info("#{spec.app}: public TLS pairing on \#{pub.address}\#{routes_note}")
+                end
+
                 {:ok,
                  %{
                    transport: transport,
                    port: bound_port,
+                   public_port: bound_public_port,
                    server_file: server_file,
                    lock_conn: lock_conn,
                    token: token
@@ -1317,14 +1422,23 @@ defmodule HelyxCLI.Scaffold do
     mix test
     ```
 
-    ## Connect Mobile
+    ## Connect Mobile / Remote Devices
 
-    For Mobile, build with `HELYX_APP_ENTRY=/path/to/#{spec.app}/clients/mobile/App.tsx` in `clients/mobile` and pair using a TLS pairing link from Desktop Settings → Devices.
+    Start with the public TLS listener enabled on your LAN (or pass `--public-address <tailscale-host:port>`):
+
+    ```bash
+    helyx dev --public
+    ```
+
+    Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan the QR code with Helyx Mobile.
 
     ## Configuration (runtime environment variables)
 
-    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, `server.lock.db`, and safe-mode state (default `#{default_data_dir}`)
-    - `HELYX_PORT` — WebSocket port (default `0`, OS-assigned)
+    - `HELYX_DATA_DIR` — data folder for `helyx.db`, `server.json`, `server.lock.db`, `tls/`, and safe-mode state (default `#{default_data_dir}`)
+    - `HELYX_PORT` — loopback WebSocket port (default `0`, OS-assigned)
+    - `HELYX_PUBLIC_LISTEN` — set to `auto`, an IP, or `ip:port` to enable the pinned TLS public listener for remote pairing (default disabled)
+    - `HELYX_PUBLIC_ADDRESS` — explicit advertised `host:port` or `[ipv6]:port` for pairing links (overrides LAN auto-detection)
+    - `HELYX_PUBLIC_PORT` — override local public TLS bind port `1..65535` (otherwise persisted in `<data_dir>/tls/public_port`)
     - `HELYX_MODEL` — default model ref (default `#{spec.model}`)
     - `HELYX_SOURCE_DIR` — optional source checkout path for strict edit boundaries (`outside: :deny`) and live reload (defaults to the project root in `:dev` with `outside: :ask`)
 

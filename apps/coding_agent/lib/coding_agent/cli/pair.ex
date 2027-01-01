@@ -2,7 +2,7 @@ defmodule CodingAgent.CLI.Pair do
   @moduledoc false
 
   alias CodingAgent.Wire
-  alias Helyx.Transport.WebSocket.Pairing
+  alias Helyx.Transport.WebSocket.{Pairing, PublicListener}
 
   def run(opts, [], dir) do
     with :ok <- switches(opts),
@@ -20,47 +20,12 @@ defmodule CodingAgent.CLI.Pair do
   def public_option(nil), do: {:ok, nil}
 
   def public_option(value) when is_binary(value) do
-    case Regex.run(~r/\A(?:\[([^\]]+)\]|([A-Za-z0-9.-]+)):(\d+)\z/, value) do
-      [_, bracket, "", port] -> public_address(bracket, port, value, true)
-      [_, "", host, port] -> public_address(host, port, value, false)
-      _other -> public_error(value)
-    end
-  end
+    case PublicListener.parse_address(value) do
+      {:ok, %{port: port, address: address}} ->
+        {:ok, {PublicListener.default_bind_ip(), port, address}}
 
-  defp public_address(host, port, value, bracketed) do
-    with true <- valid_host?(host),
-         {port, ""} <- Integer.parse(port),
-         true <- port in 1..65_535 do
-      address = if bracketed or ipv6?(host), do: "[#{host}]:#{port}", else: "#{host}:#{port}"
-      {:ok, {public_ip(), port, address}}
-    else
-      _bad -> public_error(value)
-    end
-  end
-
-  defp public_error(value), do: {:error, "--public takes host:port, got: #{inspect(value)}"}
-
-  defp valid_host?(host) when byte_size(host) in 1..255 do
-    case :inet.parse_address(String.to_charlist(host)) do
-      {:ok, _ip} -> true
-      {:error, _not_ip} -> host =~ ~r/\A[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\z/
-    end
-  end
-
-  defp valid_host?(_host), do: false
-
-  defp ipv6?(host) do
-    case :inet.parse_address(String.to_charlist(host)) do
-      {:ok, ip} -> tuple_size(ip) == 8
-      {:error, _not_ip} -> false
-    end
-  end
-
-  # Prefer dual-stack IPv6 unspecified address when the host supports IPv6.
-  defp public_ip do
-    case :inet.getaddr(~c"::1", :inet6) do
-      {:ok, _loopback} -> {0, 0, 0, 0, 0, 0, 0, 0}
-      {:error, _no_ipv6} -> {0, 0, 0, 0}
+      {:error, :invalid_address} ->
+        {:error, "--public takes host:port, got: #{inspect(value)}"}
     end
   end
 
