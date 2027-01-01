@@ -5,6 +5,12 @@ import type { Billing, ProviderReason } from "../../../shared/models";
 
 export interface Snapshot {
   line: string;
+  /** True when the underlying tunnel is connected and welcomed. */
+  connected: boolean;
+  /** Strictly monotonic connection epoch from the native tunnel (0 before connect). */
+  epoch: number;
+  /** Wire extensions advertised in `welcome.extensions` on the active connection. */
+  extensions: string[];
   followLine: string | null;
   followed: string | null;
   live: LiveSession[];
@@ -201,6 +207,7 @@ export type BlockView =
     }
   | { type: "secret"; text: string; label: string; hint: string | null; delivery: string }
   | { type: "html"; text: string; title: string; html: string; height: number; cut?: boolean }
+  | { type: "ui"; text: string; version: number; block: { [key: string]: unknown } }
   | { type: "text"; kind: string; text: string };
 
 export interface DiffHunk {
@@ -271,6 +278,9 @@ export type Block =
 /** A snapshot before the first change of the network layer. */
 export const EMPTY_SNAPSHOT: Snapshot = {
   line: "Not connected",
+  connected: false,
+  epoch: 0,
+  extensions: [],
   followLine: null,
   followed: null,
   live: [],

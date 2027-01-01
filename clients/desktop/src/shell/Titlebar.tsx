@@ -13,6 +13,8 @@ interface TitlebarProps {
   /** Hide sidebar toggle when the shell has no sidebar (0–1 screens in canvas mode). */
   showSidebarToggle?: boolean;
   onToggleSidebar?: () => void;
+  /** Back button in canvas mode when the active tab has pushed routes. */
+  onBack?: () => void;
   /** `New thread` is in the sidebar. The titlebar shows it only in thread workspace while the sidebar is closed. */
   onNewThread?: () => void;
   /** Settings button in the titlebar when no sidebar is present. */
@@ -31,6 +33,7 @@ export function Titlebar(p: TitlebarProps) {
       <div className="tb-left" data-tauri-drag-region>
         {p.inset && <div className="lights" data-tauri-drag-region aria-hidden />}
         {showSidebar && <IconButton icon="sidebar" label="Sidebar" shortcut="⌘B" pressed={p.sidebarOpen} onClick={p.onToggleSidebar} />}
+        {p.onBack && <IconButton icon="chevL" label="Back" onClick={p.onBack} />}
         {!p.sidebarOpen && p.onNewThread && <IconButton icon="compose" label="New thread" shortcut="⌘N" onClick={p.onNewThread} />}
       </div>
       <div className="tb-title" data-tauri-drag-region>

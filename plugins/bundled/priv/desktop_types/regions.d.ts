@@ -10,7 +10,7 @@ export type Delivery = "prompt" | "steer" | "follow_up" | "aside" | "handoff";
 
 export type ServerStatus =
   | { kind: "starting" }
-  | { kind: "connected"; remote: string | null; pin?: string | null }
+  | { kind: "connected"; remote: string | null; pin?: string | null; extensions?: string[] }
   | { kind: "reconnecting" }
   | { kind: "error"; reason: string; log_path: string | null };
 
@@ -106,7 +106,8 @@ export type UiBlock =
   | { kind: "todo"; text: string; items: { text: string; status: "pending" | "in_progress" | "done" }[] }
   | { kind: "diagram"; text: string; source: string }
   | { kind: "media"; text: string; url?: string; path?: string; mime: string; alt?: string; caption?: string; width?: number; height?: number }
-  | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean };
+  | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean }
+  | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown> };
 
 export interface Message {
   id: string;
@@ -380,10 +381,19 @@ export interface OpenChatOptions {
   newThread?: boolean;
 }
 
+export type ScreenParamValue = string | number | boolean | null;
+export type ScreenParams = Record<string, ScreenParamValue>;
+
+export interface ScreenRoute {
+  screen: string;
+  params?: ScreenParams;
+}
+
 export interface ScreenContribution {
   id: string;
   title: string;
   icon?: IconName;
+  hidden?: boolean;
   badge?: (api: ShellApi) => string | number | null;
   component: ComponentType<{ api: ShellApi }>;
 }
@@ -399,7 +409,10 @@ export interface ShellApi {
   cite: (cite: Cite) => void;
   cited: ReadonlySet<string>;
   toast: (message: string, action?: ToastAction) => void;
-  openScreen: (id: string) => void;
+  openScreen: (id: string, params?: ScreenParams) => void;
+  goBack: () => void;
+  canGoBack: boolean;
+  route: ScreenRoute | null;
   openChat: (opts?: OpenChatOptions) => void;
   openInspector: (id: string, arg?: unknown) => void;
   newThread: (values?: Record<string, string>) => void;

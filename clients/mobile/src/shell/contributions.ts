@@ -6,6 +6,7 @@
 
 import { createContext, useContext, type ComponentType } from "react";
 import type { PluginDescriptor } from "../../../shared/pluginConfig";
+import type { ScreenParamValue, ScreenParams, ScreenRoute } from "../../../shared/screenNav";
 import type { Grouping, Thread } from "../lib/attention";
 import type { AppState, OpenChatOptions, ShellNav, Store, ToastAction } from "../lib/store";
 import type { TurnSummary } from "../lib/transcript";
@@ -13,16 +14,18 @@ import type { BlockView, StartRequest } from "../lib/types";
 import type { IconName } from "./Icon";
 import type { MenuItem } from "./ui";
 
-export type { OpenChatOptions, ShellNav, ToastAction };
+export type { OpenChatOptions, ScreenParamValue, ScreenParams, ScreenRoute, ShellNav, ToastAction };
 
 /** Layout workspace of the mobile shell: `"canvas"` (default blank/screens) or `"threads"` (opt-in thread inbox). */
 export type WorkspaceMode = "canvas" | "threads";
 
-/** A top-level screen contributed by a mobile product. */
+/** A top-level or nested detail screen contributed by a mobile product. */
 export interface ScreenContribution {
   id: string;
   title: string;
   icon?: IconName;
+  /** Hidden detail/auxiliary screens stay out of the tab bar and open via `openScreen(id, params)`. */
+  hidden?: boolean;
   badge?: (ctx: ShellContext) => string | number | null;
   component: ComponentType<{ ctx: ShellContext }>;
 }
@@ -33,7 +36,10 @@ export interface ShellContext {
   state: AppState;
   thread: Thread | null;
   toast: (message: string, action?: ToastAction) => void;
-  openScreen: (id: string) => void;
+  openScreen: (id: string, params?: ScreenParams) => void;
+  goBack: () => void;
+  canGoBack: boolean;
+  route: ScreenRoute | null;
   openChat: (opts?: OpenChatOptions) => void;
 }
 
@@ -44,12 +50,20 @@ export function createShellContext(
   thread: Thread | null,
   nav?: Partial<ShellNav>,
 ): ShellContext {
+  const activeNav = nav ?? store.getShellNav() ?? undefined;
   return {
     store,
     state,
     thread,
     toast: (message, action) => store.showToast(message, action ?? false),
-    openScreen: (id) => (nav?.openScreen ?? store.getShellNav()?.openScreen)?.(id),
+    openScreen: (id, params) => {
+      const fn = nav?.openScreen ?? store.getShellNav()?.openScreen;
+      if (params !== undefined) fn?.(id, params);
+      else fn?.(id);
+    },
+    goBack: () => (nav?.goBack ?? store.getShellNav()?.goBack)?.(),
+    canGoBack: (activeNav?.canGoBack ?? store.getShellNav()?.canGoBack)?.() ?? false,
+    route: (activeNav?.currentRoute ?? store.getShellNav()?.currentRoute)?.() ?? null,
     openChat: (opts) => (nav?.openChat ?? store.getShellNav()?.openChat)?.(opts),
   };
 }
@@ -169,17 +183,18 @@ export function pluginsOf(products: Product[]): PluginDescriptor[] {
 
 const MAX_PRIMARY_TABS = 4;
 
-/** Splits screens into bottom-tab destinations (2–4) and overflow items for "More" (5+). */
+/** Splits visible screens into bottom-tab destinations (2–4) and overflow items for "More" (5+). */
 export function partitionMobileScreens(screens: ScreenContribution[]): {
   showTabs: boolean;
   tabs: ScreenContribution[];
   overflow: ScreenContribution[];
 } {
-  if (screens.length < 2) return { showTabs: false, tabs: [], overflow: [] };
-  if (screens.length <= MAX_PRIMARY_TABS) return { showTabs: true, tabs: screens, overflow: [] };
+  const visible = screens.filter((s) => !s.hidden);
+  if (visible.length < 2) return { showTabs: false, tabs: [], overflow: [] };
+  if (visible.length <= MAX_PRIMARY_TABS) return { showTabs: true, tabs: visible, overflow: [] };
   return {
     showTabs: true,
-    tabs: screens.slice(0, MAX_PRIMARY_TABS),
-    overflow: screens.slice(MAX_PRIMARY_TABS),
+    tabs: visible.slice(0, MAX_PRIMARY_TABS),
+    overflow: visible.slice(MAX_PRIMARY_TABS),
   };
 }

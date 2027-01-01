@@ -4,6 +4,7 @@
 // diff blocks) and projects `WireClientSnapshot` into Mobile's `Snapshot`.
 
 import { normalizeDiffBlock } from "../../../shared/diff";
+import { invokeError } from "../../../shared/invoke";
 import {
   HIDDEN_PROVIDER,
   MAX_UI_BLOCK_BYTES,
@@ -128,6 +129,16 @@ export interface Bridge {
   handoff(session: string, goal: string | null, model: string | null): Promise<number>;
   pushRegister(device: string, token: string, platform: string): Promise<number>;
   pushUnregister(device: string): Promise<number>;
+  /**
+   * Sends the op `op` with `params` and resolves to its result object (matching
+   * Desktop's `Bridge.invoke`). Rejects with an `InvokeError` carrying the
+   * server or extension error code.
+   */
+  invoke<T = Record<string, unknown>>(
+    op: string,
+    params?: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
+  ): Promise<T>;
   /**
    * Sends the op `op` with `paramsJson`, the JSON text of an object, as it is:
    * an op with no method of its own, such as the op of a product extension.
@@ -290,6 +301,21 @@ function decodeUiBlockUncached(raw: JsonObject): BlockView {
         omittedLines: omitted,
         cut: normalized.cut === true,
       };
+    }
+  }
+
+  if (kind === "ui") {
+    const version = raw.version;
+    const block = raw.block;
+    if (
+      typeof version === "number" &&
+      Number.isInteger(version) &&
+      version >= 1 &&
+      isPlainObject(block) &&
+      typeof block.type === "string" &&
+      block.type.trim().length > 0
+    ) {
+      return { type: "ui", text, version, block };
     }
   }
 
@@ -599,6 +625,9 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
 
     return {
       line: statusLine(snap.status),
+      connected: snap.status.kind === "connected",
+      epoch: snap.epoch,
+      extensions: snap.status.kind === "connected" ? snap.status.extensions : [],
       followLine,
       followed: followedId,
       live: live.map((l) => ({
@@ -1034,6 +1063,33 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
       ),
     pushUnregister: async (device) =>
       dispatchKnown("push.unregister", { device_id: requireNonEmpty(device, "device") }, "push.unregister"),
+
+    invoke: async <T = Record<string, unknown>>(
+      op: string,
+      params: Record<string, unknown> = {},
+      opts?: { timeoutMs?: number },
+    ) => {
+      if (!CUSTOM_OP_RE.test(op)) {
+        throw invokeError("bad_params: the op must be 1 to 128 bytes of letters, 0-9, '.', '_', and '-'");
+      }
+      if (STREAM_OPS.has(op)) {
+        throw invokeError("bad_params: a subscription does not go as a custom op");
+      }
+      if (!isPlainObject(params)) {
+        throw invokeError("bad_params: the params are not a JSON object");
+      }
+      if (!client || client.getSnapshot().status.kind !== "connected") {
+        throw invokeError("not_connected: connection is not open");
+      }
+      try {
+        return (await client.customRequest(op, params as JsonObject, opts)) as T;
+      } catch (err) {
+        if (err instanceof WireError) {
+          throw invokeError(`${err.code}: ${err.message}`);
+        }
+        throw invokeError(err instanceof Error ? err.message : String(err));
+      }
+    },
 
     invokeOp: async (op, paramsJson) => {
       const c = requireConnected();

@@ -5,7 +5,7 @@
 // - 5+ screens: 4 primary tabs + "More" sheet.
 
 import { useEffect, useReducer, useRef } from "react";
-import { Modal, Pressable, View } from "react-native";
+import { BackHandler, Modal, Pressable, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useOta } from "../lib/otaRuntime";
@@ -13,7 +13,12 @@ import { useAppState, useStore } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { TOUCH } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
-import { canvasNavReducer, initialCanvasNav } from "./canvasNav";
+import {
+  canGoBackCanvas,
+  canvasNavReducer,
+  currentCanvasRoute,
+  initialCanvasNav,
+} from "./canvasNav";
 import {
   chatEnabledOf,
   createShellContext,
@@ -21,6 +26,7 @@ import {
   screensOf,
   useProducts,
   type OpenChatOptions,
+  type ScreenParams,
 } from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { Icon } from "./Icon";
@@ -39,11 +45,21 @@ export function CanvasRoot() {
   const products = useProducts();
   const ota = useOta();
   const screens = screensOf(products);
-  const screenIds = screens.map((s) => s.id);
+  const visibleScreens = screens.filter((s) => !s.hidden);
+  const tabIds = visibleScreens.map((s) => s.id);
+  const allScreenIds = screens.map((s) => s.id);
+  const tabIdsKey = tabIds.join("\u0000");
+  const allScreenIdsKey = allScreenIds.join("\u0000");
   const chatEnabled = chatEnabledOf(products);
-  const [nav, dispatch] = useReducer(canvasNavReducer, screens[0]?.id ?? null, initialCanvasNav);
+  const [nav, dispatch] = useReducer(canvasNavReducer, tabIds[0] ?? allScreenIds[0] ?? null, initialCanvasNav);
   const navRef = useRef(nav);
   navRef.current = nav;
+
+  // Keep per-tab stacks in sync when screens hot-reload or change across servers.
+  useEffect(() => {
+    dispatch({ type: "reconcile_screens", screenIds: tabIds, allScreenIds });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabIdsKey, allScreenIdsKey]);
 
   // Open the chat modal when a handoff or scheduled-task draft arrives.
   useEffect(() => {
@@ -52,8 +68,28 @@ export function CanvasRoot() {
     }
   }, [chatEnabled, state.handoff]);
 
-  const openScreen = (id: string) => {
-    dispatch({ type: "open_screen", id, screenIds });
+  // Handle Android hardware Back button to pop the active tab's screen stack.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      const cur = navRef.current;
+      if (cur.chatOpen || cur.settingsOpen || cur.moreOpen) return false;
+      if (!canGoBackCanvas(cur)) return false;
+      dispatch({ type: "pop_screen" });
+      return true;
+    });
+    return () => sub.remove();
+  }, []);
+
+  const openScreen = (id: string, params?: ScreenParams) => {
+    dispatch({ type: "open_screen", id, params, screenIds: tabIds, allScreenIds });
+  };
+
+  const selectTab = (id: string) => {
+    dispatch({ type: "select_tab", id, screenIds: tabIds });
+  };
+
+  const goBack = () => {
+    dispatch({ type: "pop_screen" });
   };
 
   const openChat = (opts?: OpenChatOptions) => {
@@ -73,24 +109,38 @@ export function CanvasRoot() {
 
   const openScreenRef = useRef(openScreen);
   openScreenRef.current = openScreen;
+  const goBackRef = useRef(goBack);
+  goBackRef.current = goBack;
   const openChatRef = useRef(openChat);
   openChatRef.current = openChat;
 
   useEffect(() => {
     store.setShellNav({
-      openScreen: (id) => openScreenRef.current(id),
+      openScreen: (id, params) => openScreenRef.current(id, params),
       openChat: (opts) => openChatRef.current(opts),
+      goBack: () => goBackRef.current(),
+      canGoBack: () => canGoBackCanvas(navRef.current),
+      currentRoute: () => currentCanvasRoute(navRef.current),
     });
     return () => store.setShellNav(null);
   }, [store]);
 
-  const active = screens.find((s) => s.id === nav.activeScreenId) ?? screens[0] ?? null;
+  const activeRoute = currentCanvasRoute(nav);
+  const canGoBack = canGoBackCanvas(nav);
+  const active =
+    (activeRoute ? screens.find((s) => s.id === activeRoute.screen) : null) ??
+    visibleScreens[0] ??
+    screens[0] ??
+    null;
   const appName = products[0]?.word ? `Helyx ${products[0].word}` : "Helyx";
   const title = active?.title ?? appName;
 
   const ctx = createShellContext(store, state, null, {
-    openScreen: (id) => openScreenRef.current(id),
+    openScreen: (id, params) => openScreenRef.current(id, params),
     openChat: (opts) => openChatRef.current(opts),
+    goBack: () => goBackRef.current(),
+    canGoBack: () => canGoBack,
+    currentRoute: () => activeRoute,
   });
   const { showTabs, tabs, overflow } = partitionMobileScreens(screens);
   const ScreenComp = active?.component;
@@ -111,7 +161,7 @@ export function CanvasRoot() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-          <BrandMark size={18} tone="brand" />
+          {canGoBack ? <IconButton name="back" label="Back" onPress={goBack} /> : <BrandMark size={18} tone="brand" />}
           <T variant="title" numberOfLines={1}>
             {title}
           </T>
@@ -163,7 +213,7 @@ export function CanvasRoot() {
           }}
         >
           {tabs.map((screen) => {
-            const selected = active?.id === screen.id;
+            const selected = nav.screenNav.activeTabId === screen.id;
             let badge: string | number | null = null;
             if (screen.badge) {
               try {
@@ -177,7 +227,7 @@ export function CanvasRoot() {
                 key={screen.id}
                 accessibilityRole="tab"
                 accessibilityState={{ selected }}
-                onPress={() => openScreen(screen.id)}
+                onPress={() => selectTab(screen.id)}
                 style={{ flex: 1, minHeight: TOUCH + 6, alignItems: "center", justifyContent: "center", gap: 2, paddingHorizontal: 4 }}
               >
                 {screen.icon ? <Icon name={screen.icon} color={selected ? c.ink : c.ink3} /> : null}
@@ -194,8 +244,8 @@ export function CanvasRoot() {
               onPress={() => dispatch({ type: "set_more", open: true })}
               style={{ flex: 1, minHeight: TOUCH + 6, alignItems: "center", justifyContent: "center", gap: 2, paddingHorizontal: 4 }}
             >
-              <Icon name="more" color={overflow.some((s) => s.id === active?.id) ? c.ink : c.ink3} />
-              <T variant="meta" tone={overflow.some((s) => s.id === active?.id) ? "ink" : "ink3"}>
+              <Icon name="more" color={overflow.some((s) => s.id === nav.screenNav.activeTabId) ? c.ink : c.ink3} />
+              <T variant="meta" tone={overflow.some((s) => s.id === nav.screenNav.activeTabId) ? "ink" : "ink3"}>
                 More
               </T>
             </Pressable>
@@ -209,7 +259,7 @@ export function CanvasRoot() {
             <View key={screen.id}>
               {idx > 0 ? <Rule /> : null}
               <Pressable
-                onPress={() => openScreen(screen.id)}
+                onPress={() => selectTab(screen.id)}
                 style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 10 }}
               >
                 {screen.icon ? <Icon name={screen.icon} /> : null}

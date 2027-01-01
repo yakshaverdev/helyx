@@ -8,7 +8,7 @@ export type Delivery = "prompt" | "steer" | "follow_up" | "aside" | "handoff";
 
 export type ServerStatus =
   | { kind: "starting" }
-  | { kind: "connected"; remote: string | null; pin?: string | null }
+  | { kind: "connected"; remote: string | null; pin?: string | null; extensions?: string[] }
   | { kind: "reconnecting" }
   | { kind: "error"; reason: string; log_path: string | null };
 
@@ -121,7 +121,8 @@ export type UiBlock =
   | { kind: "diagram"; text: string; source: string }
   | { kind: "media"; text: string; url?: string; path?: string; mime: string; alt?: string; caption?: string; width?: number; height?: number }
   // A cut `html` block holds only `text` and `cut`.
-  | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean };
+  | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean }
+  | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown> };
 // A kind that the client does not know still arrives; views draw its `text`.
 
 export interface Message {

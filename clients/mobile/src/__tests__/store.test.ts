@@ -444,4 +444,69 @@ describe("replies and lifecycle", () => {
     expect(await storage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
     expect(await storage.get("helyx.ota.signingKey")).toBe("");
   });
+
+  it("shares a single changes.wait loop across subscribers and stays active after connectLocal", async () => {
+    const base = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    let emit!: (s: ReturnType<Store["getState"]>["snapshot"]) => void;
+    const orig = base.addSnapshotListener.bind(base);
+    const customBridge = Object.create(base) as typeof base;
+    customBridge.addSnapshotListener = (listener) => {
+      emit = listener;
+      return orig(listener);
+    };
+    const origConnectLocal = base.connectLocal.bind(base);
+    customBridge.connectLocal = async (address, port, token, fallbacks) => {
+      await origConnectLocal(address, port, token, fallbacks);
+      emit({ ...store.getState().snapshot, connected: true, epoch: 1, extensions: ["changes"] });
+    };
+
+    const calls: Array<{ op: string; params: Record<string, unknown> | undefined }> = [];
+    let releaseWait: ((reply: unknown) => void) | null = null;
+    customBridge.invoke = vi.fn((op: string, params?: Record<string, unknown>) => {
+      calls.push({ op, params });
+      if (op === "changes.wait" && !params?.after) {
+        return Promise.resolve({ boot: "b1", revs: { notes: 1, tasks: 1 } });
+      }
+      if (op === "changes.wait") {
+        return new Promise((resolve) => {
+          releaseWait = resolve;
+        });
+      }
+      return Promise.resolve({});
+    }) as typeof customBridge.invoke;
+
+    const store = new Store({ bridge: customBridge, storage: memory() });
+    const noteEvents: string[][] = [];
+    const taskEvents: string[][] = [];
+    const offNotes = store.subscribeChanges(["notes"], (ev) => noteEvents.push([...ev.changedTopics]));
+    const offTasks = store.subscribeChanges(["tasks"], (ev) => taskEvents.push([...ev.changedTopics]));
+
+    // Disconnected store never polls changes.wait.
+    expect(calls).toHaveLength(0);
+
+    const ok = await store.connectLocal("127.0.0.1", 4000, "tok");
+    expect(ok).toBe(true);
+
+    // Both subscribers share ONE initial snapshot and ONE in-flight wait call.
+    const cursor = await store.ensureChangesCursor();
+    expect(cursor).toEqual({ boot: "b1", revs: { notes: 1, tasks: 1 } });
+    await vi.waitFor(() => expect(releaseWait).not.toBeNull());
+    expect(calls.filter((c) => c.op === "changes.wait")).toHaveLength(2);
+
+    // Bumping `notes` only notifies the `notes` subscriber.
+    const wake = releaseWait!;
+    releaseWait = null;
+    wake({ boot: "b1", revs: { notes: 2, tasks: 1 } });
+    await vi.waitFor(() => expect(noteEvents).toEqual([["notes"]]));
+    expect(taskEvents).toEqual([]);
+
+    // Forgetting the server pauses polling so no further changes.wait calls fire.
+    await store.forget();
+    const countAfterForget = calls.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls.length).toBe(countAfterForget);
+
+    offNotes();
+    offTasks();
+  });
 });

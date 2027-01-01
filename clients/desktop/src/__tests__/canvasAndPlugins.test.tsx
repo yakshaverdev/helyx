@@ -17,6 +17,8 @@ import {
 import { App } from "../App";
 import type { Bridge } from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
+import { createChangesClient } from "../../../shared/changes";
+import { UiBlockView } from "../shell/Transcript";
 import { createMockBridge } from "../lib/mock";
 import { modelCatalog } from "../lib/models";
 import { leaveSafeMode } from "../lib/safeMode";
@@ -806,5 +808,145 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     });
     expect(host.querySelector('aside[aria-label="Chat"]')?.textContent).toContain("session unavailable");
     expect(host.querySelector('aside[aria-label="Chat"]')?.textContent).toContain("Try again");
+  });
+
+  it("shares one changes.wait loop across subscribers, navigates per-tab {screen, params} stacks with Back, and renders ui block fallbacks", async () => {
+    // 1. Shared ChangesClient: 2 subscribers + ensureCursor share 1 snapshot & 1 long-poll, route topics, and discard stale reset replies.
+    let waitCalls = 0;
+    const resolvers: Array<(res: Record<string, unknown>) => void> = [];
+    const invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
+      expect(op).toBe("changes.wait");
+      waitCalls++;
+      if (!params || !("after" in params)) {
+        return { boot: "b1", revs: { "app.notes": 1, "app.tasks": 1 }, changed: false };
+      }
+      return await new Promise<Record<string, unknown>>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const changes = createChangesClient(invoke, { initialRetryMs: 10, maxRetryMs: 20 });
+    const noteEvents: string[][] = [];
+    const taskEvents: string[][] = [];
+    const unsubNotes = changes.subscribe(["app.notes"], (ev) => noteEvents.push([...ev.changedTopics]));
+    const unsubTasks = changes.subscribe(["app.tasks"], (ev) => taskEvents.push([...ev.changedTopics]));
+
+    const [c1, c2] = await Promise.all([changes.ensureCursor(), changes.ensureCursor()]);
+    expect(c1).toEqual({ boot: "b1", revs: { "app.notes": 1, "app.tasks": 1 } });
+    expect(c2).toEqual(c1);
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    expect(waitCalls).toBe(2); // 1 initial snapshot + 1 shared long-poll
+
+    // Topic-targeted delivery: only app.notes fires.
+    resolvers.shift()!({ boot: "b1", revs: { "app.notes": 2, "app.tasks": 1 }, changed: true });
+    await vi.waitFor(() => expect(noteEvents).toEqual([["app.notes"]]));
+    expect(taskEvents).toEqual([]);
+
+    // Reset discards stale in-flight poll and opens a fresh snapshot.
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    const staleResolve = resolvers.shift()!;
+    changes.reset();
+    staleResolve({ boot: "b1", revs: { "app.notes": 99, "app.tasks": 99 }, changed: true });
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    expect(noteEvents).toHaveLength(1);
+    expect(taskEvents).toHaveLength(0);
+
+    // Boot change notifies all subscribers.
+    resolvers.shift()!({ boot: "b2", revs: { "app.notes": 1, "app.tasks": 1 }, changed: true });
+    await vi.waitFor(() => expect(taskEvents).toHaveLength(1));
+    expect(noteEvents).toHaveLength(2);
+    unsubNotes();
+    unsubTasks();
+    changes.dispose();
+
+    // Unsupported server stops cleanly without retrying.
+    const unsupportedInvoke = vi.fn(async () => {
+      throw new InvokeError("unknown_op", "unknown operation");
+    });
+    const unsupportedChanges = createChangesClient(unsupportedInvoke, { initialRetryMs: 5, maxRetryMs: 10 });
+    unsupportedChanges.subscribe(["helyx.product"], () => {});
+    expect(await unsupportedChanges.ensureCursor()).toBeNull();
+    expect(unsupportedInvoke).toHaveBeenCalledTimes(1);
+    unsupportedChanges.dispose();
+
+    // 2. Desktop per-tab {screen, params} stack, hidden detail screen, Titlebar Back button, and tab preservation.
+    const bridge = createMockBridge();
+    const snap = state();
+    const prod: Product = {
+      id: "notes",
+      name: "Notes",
+      screens: [
+        {
+          id: "list",
+          title: "Notes",
+          component: ({ api }) => (
+            <div className="list-screen">
+              <button type="button" className="open-detail" onClick={() => api.openScreen("detail", { id: "n42" })}>
+                Open 42
+              </button>
+            </div>
+          ),
+        },
+        {
+          id: "detail",
+          title: "Note Detail",
+          hidden: true,
+          component: ({ api }) => (
+            <div className="detail-screen">
+              detail:{String(api.route?.params?.id)}|back:{String(api.canGoBack)}
+            </div>
+          ),
+        },
+        {
+          id: "archive",
+          title: "Archive",
+          component: () => <div className="archive-screen">Archive</div>,
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+
+    // Hidden screen is omitted from sidebar navigation.
+    const navButtons = Array.from(host.querySelectorAll(".sb-nav button")).map((b) => b.textContent);
+    expect(navButtons.some((t) => t?.includes("Note Detail"))).toBe(false);
+    expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    // Open hidden detail screen with params -> Titlebar Back appears and params flow into api.route.
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-detail")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toBe("detail:n42|back:true");
+    const backBtn = host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Back"]');
+    expect(backBtn).not.toBeNull();
+
+    // Switch to Archive tab and back to Notes tab -> Notes tab remembers its detail stack.
+    const archiveTab = Array.from(host.querySelectorAll<HTMLButtonElement>(".sb-nav button")).find((b) => b.textContent?.includes("Archive"))!;
+    const notesTab = Array.from(host.querySelectorAll<HTMLButtonElement>(".sb-nav button")).find((b) => b.textContent?.includes("Notes"))!;
+    await act(async () => archiveTab.click());
+    expect(host.querySelector(".archive-screen")).not.toBeNull();
+    expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    await act(async () => notesTab.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toBe("detail:n42|back:true");
+
+    // Clicking Titlebar Back pops back to the Notes root screen.
+    await act(async () => host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Back"]')!.click());
+    expect(host.querySelector(".list-screen")).not.toBeNull();
+    expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    // 3. Forward-compatible Desktop UiBlockView fallback for kind: "ui" (including future schema versions).
+    await act(async () => {
+      root.render(
+        <div>
+          <UiBlockView block={{ kind: "ui", version: 99, text: "Revenue: $42k", block: { type: "future_widget" } }} />
+          <UiBlockView block={{ kind: "ui", version: 99, text: "", block: { type: "future_widget", title: "Q4 Report" } }} />
+        </div>,
+      );
+    });
+    expect(host.textContent).toContain("Revenue: $42k");
+    expect(host.textContent).toContain("Q4 Report");
   });
 });

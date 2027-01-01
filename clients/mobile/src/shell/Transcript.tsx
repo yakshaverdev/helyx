@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import { Pressable, View } from "react-native";
+import { isSupportedUiVersion, resolveUiFallbackText } from "../../../shared/uiFallback";
 import { formatDuration } from "../lib/attention";
 import { footerLabel, workLabel, type ToolRow, type TranscriptItem, type TurnSummary } from "../lib/transcript";
 import type { BlockView } from "../lib/types";
@@ -88,6 +89,18 @@ function BlockItem({ block }: { block: BlockView }) {
   const { c } = useTheme();
   const products = useProducts();
   if (block.type === "html") return <HtmlBlock title={block.title || block.text} html={block.html} height={block.height} text={block.text} />;
+  if (block.type === "ui") {
+    if (isSupportedUiVersion(block.version)) {
+      const View_ = blockViewOf(products, "ui");
+      if (View_) return <View_ block={block} />;
+    }
+    const fallback = resolveUiFallbackText(block.block, block.text);
+    return (
+      <View style={{ backgroundColor: c.block, borderRadius: radius.block, padding: 12 }}>
+        <T variant="body" tone="ink2">{fallback}</T>
+      </View>
+    );
+  }
   const View_ = blockViewOf(products, block.type);
   if (View_) return <View_ block={block} />;
   if (!block.text) return null;
