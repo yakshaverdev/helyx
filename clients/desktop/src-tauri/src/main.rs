@@ -229,6 +229,62 @@ fn reveal(path: &Path) -> Result<(), String> {
         .map(drop)
 }
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if url.is_empty()
+        || url.len() > 2048
+        || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || url.chars().any(char::is_whitespace)
+    {
+        return Err("invalid URL".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    let valid = if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+        !host.is_empty()
+    } else if let Some(addr) = lower.strip_prefix("mailto:") {
+        addr.split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+    } else {
+        false
+    };
+    if !valid {
+        return Err("only http, https, and mailto URLs are allowed".to_string());
+    }
+    open_url_os(&url)
+}
+
+fn open_url_os(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not open URL: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn take_login_path() {
     let Some(shell) = std::env::var_os("SHELL") else {
@@ -291,6 +347,7 @@ fn main() {
             remove_paired_server,
             save_large_paste,
             open_in_finder,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("helyx-desktop: the app could not run");

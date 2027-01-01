@@ -8,6 +8,7 @@ import type { DesktopState } from "./lib/types";
 import { useProductUi, type DynamicProductUiState } from "./lib/useProductUi";
 import type { Product } from "./shell/regions";
 import { Shell, type ShellUiBanner } from "./shell/Shell";
+import { mergeDesktopProducts, useDeclarativeUi } from "./shell/useDeclarativeUi";
 
 const NO_PRODUCTS: Product[] = [];
 /** Early launch window during which holding Shift enters offline Safe Mode. */
@@ -99,6 +100,7 @@ function DynamicShell({
   bare,
   staticProducts,
   dynamic,
+  declarativeProduct,
   resumeError,
   initialSettings,
   onEnterSafeMode,
@@ -109,6 +111,7 @@ function DynamicShell({
   bare: boolean;
   staticProducts?: Product[];
   dynamic: DynamicProductUiState;
+  declarativeProduct: Product | null;
   resumeError: string | null;
   initialSettings: string | null;
   onEnterSafeMode: () => void;
@@ -149,7 +152,11 @@ function DynamicShell({
     dynamic.markBundleHealthy,
   ]);
 
-  const activeProducts = bare ? NO_PRODUCTS : staticProducts ?? dynamic.products;
+  const activeProducts = useMemo(() => {
+    if (bare || dynamic.serverSafeMode) return NO_PRODUCTS;
+    if (staticProducts !== undefined) return staticProducts;
+    return mergeDesktopProducts(dynamic.products, declarativeProduct);
+  }, [bare, dynamic.serverSafeMode, staticProducts, dynamic.products, declarativeProduct]);
   const uiBanner: ShellUiBanner | null = useMemo(() => {
     if (bare || !dynamicEnabled) return null;
     if (dynamic.pendingTrust) {
@@ -278,6 +285,7 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
   // crash stays connected to `changes.wait` and can recover automatically when
   // a fixed bundle hash arrives.
   const dynamic = useProductUi(bridge, !safe && products === undefined, changes);
+  const declarativeProduct = useDeclarativeUi(bridge, !safe && products === undefined, changes);
 
   const onEnterSafeMode = useCallback((showRecovery = false) => {
     try {
@@ -373,6 +381,7 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
           bare={bare}
           staticProducts={products}
           dynamic={dynamic}
+          declarativeProduct={declarativeProduct}
           resumeError={resumeError}
           initialSettings={openRecovery ? "recovery" : null}
           onEnterSafeMode={() => onEnterSafeMode(true)}

@@ -253,6 +253,9 @@ export class Store {
   /** Captures the initial `changes.wait` cursor for the current connection (shares any in-flight snapshot). */
   ensureChangesCursor = (): Promise<ChangesCursor | null> => this.changes.ensureCursor();
 
+  /** Returns the last captured `changes.wait` cursor, or `null` if none is cached yet. */
+  getChangesCursor = (): ChangesCursor | null => this.changes.getCursor();
+
   /** Keeps the state of the product `id`; the views draw again. */
   setProductState(id: string, value: unknown): void {
     this.set({ products: { ...this.state.products, [id]: value } });

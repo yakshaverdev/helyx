@@ -33,6 +33,16 @@ defmodule Helyx.Transport.WebSocket.ProductExtensions do
   end
 
   @doc false
+  @spec mark_reloading(Helyx.Core.name() | nil, pid()) :: :ok
+  def mark_reloading(nil, _owner), do: :ok
+
+  def mark_reloading(core, owner) when is_atom(core) and is_pid(owner) do
+    GenServer.call(__MODULE__, {:mark_reloading, core, owner})
+  catch
+    :exit, _reason -> :ok
+  end
+
+  @doc false
   @spec clear(Helyx.Core.name() | nil) :: :ok
   def clear(nil), do: :ok
 
@@ -43,16 +53,26 @@ defmodule Helyx.Transport.WebSocket.ProductExtensions do
   end
 
   @doc false
-  @spec get(Helyx.Core.name() | nil) :: {reference(), map()} | nil
-  def get(nil), do: nil
+  @spec lookup(Helyx.Core.name() | nil) :: {:ok, reference(), map()} | :reloading | nil
+  def lookup(nil), do: nil
 
-  def get(core) when is_atom(core) do
+  def lookup(core) when is_atom(core) do
     case :ets.lookup(@table, core) do
-      [{^core, gen, indexed}] -> {gen, indexed}
-      [] -> nil
+      [{^core, gen, indexed}] when is_reference(gen) -> {:ok, gen, indexed}
+      [{^core, :reloading}] -> :reloading
+      _ -> nil
     end
   rescue
     ArgumentError -> nil
+  end
+
+  @doc false
+  @spec get(Helyx.Core.name() | nil) :: {reference(), map()} | nil
+  def get(core) do
+    case lookup(core) do
+      {:ok, gen, indexed} -> {gen, indexed}
+      _ -> nil
+    end
   end
 
   @doc false
@@ -83,6 +103,20 @@ defmodule Helyx.Transport.WebSocket.ProductExtensions do
     ref = Process.monitor(owner)
     gen = make_ref()
     :ets.insert(@table, {core, gen, indexed})
+
+    state = %{
+      state
+      | owners: Map.put(state.owners, core, {owner, ref}),
+        monitors: Map.put(state.monitors, ref, core)
+    }
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:mark_reloading, core, owner}, _from, state) do
+    state = drop_owner(state, core)
+    ref = Process.monitor(owner)
+    :ets.insert(@table, {core, :reloading})
 
     state = %{
       state

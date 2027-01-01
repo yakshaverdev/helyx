@@ -682,3 +682,472 @@ button.frow:not(:disabled):hover { color: var(--ink); }
   .ring { animation: none; border-color: var(--agent); border-style: dotted; }
   .caret { animation: none; }
 }
+
+
+/* --- Declarative Helyx.UI screens --- */
+.hui-host,
+.hui-split {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  background: var(--stage);
+  color: var(--ink);
+}
+.hui-pane-main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+.hui-split .hui-pane-main {
+  flex: 0 0 380px;
+  max-width: 48%;
+  border-right: 1px solid var(--rule);
+}
+.hui-pane-detail {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+.hui-screen {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 20px 24px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.hui-screen.embedded {
+  max-width: none;
+  padding: 20px 24px 32px;
+}
+.hui-loading {
+  padding: 28px 24px;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+.hui-header,
+.hui-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.hui-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.hui-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.hui-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.hui-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hui-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hui-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.hui-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--float);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.hui-btn.sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+.hui-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+.hui-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.hui-btn-accent {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--on-ink);
+}
+.hui-btn-accent:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--ink);
+}
+.hui-btn-danger {
+  background: var(--you-soft);
+  border-color: var(--you-line);
+  color: var(--you-ink);
+}
+.hui-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--float);
+  color: var(--ink-3);
+}
+.hui-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+.hui-list-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hui-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--float);
+  overflow: hidden;
+}
+.hui-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.hui-row:last-child {
+  border-bottom: 0;
+}
+.hui-row.selected {
+  background: var(--selected-f);
+}
+.hui-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.hui-row-main.static {
+  cursor: default;
+}
+.hui-row-main:not(.static):hover {
+  background: var(--hover-f);
+}
+.hui-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hui-row-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.hui-row-sub {
+  font-size: 12.5px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hui-row-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.hui-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--block);
+  color: var(--ink-2);
+}
+.hui-row-actions {
+  display: flex;
+  gap: 6px;
+  padding-right: 10px;
+}
+.hui-stat {
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--block);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.hui-stat-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.hui-stat-value {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.hui-stat-delta {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.hui-kv {
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--float);
+  overflow: hidden;
+}
+.hui-kv-title {
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--block);
+  border-bottom: 1px solid var(--rule);
+}
+.hui-kv-list {
+  margin: 0;
+}
+.hui-kv-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  font-size: 13px;
+}
+.hui-kv-row:last-child {
+  border-bottom: 0;
+}
+.hui-kv-row dt {
+  color: var(--ink-2);
+}
+.hui-kv-row dd {
+  margin: 0;
+  color: var(--ink);
+  text-align: right;
+}
+.hui-kv-row dd.mono {
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.hui-md {
+  padding: 2px 0;
+}
+.hui-callout {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  background: var(--block);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.hui-callout.tone-warning,
+.hui-callout.tone-danger {
+  background: var(--you-soft);
+  border-color: var(--you-line);
+  color: var(--you-ink);
+}
+.hui-callout.tone-info {
+  background: var(--agent-soft);
+  border-color: var(--agent-line);
+}
+.hui-callout-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.hui-callout-body {
+  font-size: 13px;
+}
+.hui-empty {
+  padding: 28px 18px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.hui-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+.hui-empty-body {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.hui-fallback {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--block);
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.hui-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hui-form-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.hui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.hui-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.hui-req {
+  color: var(--you-ink);
+}
+.hui-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--float);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+.hui-textarea {
+  resize: vertical;
+  min-height: 84px;
+}
+.hui-segmented {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--block);
+  width: fit-content;
+}
+.hui-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.hui-seg-btn.on {
+  background: var(--float);
+  color: var(--ink);
+  font-weight: 500;
+}
+.hui-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.hui-help {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.hui-field-err {
+  font-size: 12px;
+  color: var(--you-ink);
+}
+.hui-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.hui-more {
+  display: flex;
+  justify-content: center;
+}
+.hui-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+  padding: 16px;
+}
+.hui-modal {
+  width: min(480px, 100%);
+  max-height: 85vh;
+  overflow-y: auto;
+  background: var(--float);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hui-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.hui-modal-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.hui-modal-text {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}

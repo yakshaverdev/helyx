@@ -23,7 +23,7 @@ defmodule Helyx.Plugins.MixProject do
   defp package do
     [
       files:
-        ~w(lib c_src priv/desktop_types priv/guides priv/models_dev.json priv/wire mix.exs LICENSE),
+        ~w(lib c_src priv/desktop_types priv/guides priv/models_dev.json priv/ui priv/wire mix.exs LICENSE),
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url}
     ]

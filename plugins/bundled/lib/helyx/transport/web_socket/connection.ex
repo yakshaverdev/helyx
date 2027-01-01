@@ -182,6 +182,9 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
       :unknown_op ->
         error(id, "unknown_op", state)
+
+      :unavailable ->
+        {:push, texts(Outbound.res(id, {:error, "unavailable", "product is reloading"})), state}
     end
   end
 
