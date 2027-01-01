@@ -9,9 +9,10 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   bootstrap token. A link is valid for `link_ms/0` and for one successful
   pairing; at most `max_links/0` links wait.
 
-  The link is `helyx-pair:1:<base64url of the JSON {a, t, p, k, n}>`: the
-  address, the bootstrap token, the pin, the kind (`client`), and the name. A
-  paired client app acts as the default owner of the Hub.
+  The link is `helyx-pair:1:<base64url of the JSON {a, t, p, k, n, r?}>`: the
+  address, the bootstrap token, the pin, the kind (`client`), the name, and
+  optional fallback routes (`r`). A paired client app acts as the default owner
+  of the Hub.
   """
 
   use GenServer
@@ -175,11 +176,13 @@ defmodule Helyx.Transport.WebSocket.Pairing do
 
   @impl true
   def init(opts) do
-    address = Keyword.fetch!(opts, :address)
+    raw_address = Keyword.fetch!(opts, :address)
+    address = canonical_address(raw_address)
 
     routes =
       opts
       |> Keyword.get(:routes, [])
+      |> Enum.map(&canonical_address/1)
       |> Enum.uniq()
       |> Enum.reject(&(&1 == address))
 
@@ -193,6 +196,13 @@ defmodule Helyx.Transport.WebSocket.Pairing do
        links: [],
        connections: %{}
      }}
+  end
+
+  defp canonical_address(raw) do
+    case Helyx.Transport.WebSocket.PublicListener.parse_address(raw) do
+      {:ok, %{address: canonical}} -> canonical
+      {:error, _} -> raw
+    end
   end
 
   @impl true

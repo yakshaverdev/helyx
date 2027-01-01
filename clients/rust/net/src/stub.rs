@@ -188,6 +188,7 @@ pub fn state(port: u16, name: &str, key: Key) -> State {
     State {
         host: "127.0.0.1".into(),
         port,
+        routes: vec![],
         pin: pin(),
         name: name.into(),
         key,

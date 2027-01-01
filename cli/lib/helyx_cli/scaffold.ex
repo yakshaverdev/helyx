@@ -514,12 +514,25 @@ defmodule HelyxCLI.Scaffold do
         value -> value
       end
 
+    public_listener =
+      if config_env() != :test do
+        [
+          public_listen: System.get_env("HELYX_PUBLIC_LISTEN"),
+          public_address: System.get_env("HELYX_PUBLIC_ADDRESS"),
+          public_port: System.get_env("HELYX_PUBLIC_PORT")
+        ]
+        |> Enum.reject(fn {_k, v} -> is_nil(v) or String.trim(v) == "" end)
+      else
+        []
+      end
+
     config :#{spec.app},
       data_dir: data_dir,
       source_dir: source_dir,
       strict_boundary: strict_boundary,
       port: port,
-      model: model
+      model: model,
+      public_listener: public_listener
     """
   end
 
@@ -653,7 +666,8 @@ defmodule HelyxCLI.Scaffold do
             strict_boundary: Application.get_env(:#{spec.app}, :strict_boundary, true),
             ip: Application.get_env(:#{spec.app}, :ip, {127, 0, 0, 1}),
             port: Application.get_env(:#{spec.app}, :port, 0),
-            model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)})
+            model: Application.get_env(:#{spec.app}, :model, #{inspect(spec.model)}),
+            public_listener: Application.get_env(:#{spec.app}, :public_listener, [])
           )
         else
           Supervisor.start_link([], strategy: :one_for_one, name: #{spec.module}.Supervisor)
@@ -686,6 +700,7 @@ defmodule HelyxCLI.Scaffold do
         model = Keyword.get(opts, :model, "fake/echo")
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
+        public_listener = Keyword.get(opts, :public_listener, [])
         source_dir = Keyword.get(opts, :source_dir)
         strict_boundary = Keyword.get(opts, :strict_boundary, true)
         token = make_token()
@@ -736,6 +751,7 @@ defmodule HelyxCLI.Scaffold do
            data_dir: data_dir,
            ip: ip,
            port: port,
+           public_listener: public_listener,
            token: token},
           {Helyx.ProductSupervisor, product_sup_opts}
         ]
@@ -813,13 +829,24 @@ defmodule HelyxCLI.Scaffold do
         data_dir = Keyword.fetch!(opts, :data_dir)
         ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
         port = Keyword.get(opts, :port, 0)
+        public_listener = Keyword.get(opts, :public_listener, [])
         token = Keyword.fetch!(opts, :token)
         lock_db = Path.join(data_dir, "server.lock.db")
         server_file = Path.join(data_dir, "server.json")
 
         case acquire_lock(lock_db) do
           {:ok, lock_conn} ->
-            start_listener(core, hub, data_dir, ip, port, token, server_file, lock_conn)
+            start_listener(
+              core,
+              hub,
+              data_dir,
+              ip,
+              port,
+              public_listener,
+              token,
+              server_file,
+              lock_conn
+            )
 
           {:error, reason} ->
             {:stop, reason}
@@ -857,10 +884,30 @@ defmodule HelyxCLI.Scaffold do
         :ok
       end
 
-      defp start_listener(core, hub, data_dir, ip, port, token, server_file, lock_conn) do
+      defp start_listener(
+             core,
+             hub,
+             data_dir,
+             ip,
+             port,
+             public_listener,
+             token,
+             server_file,
+             lock_conn
+           ) do
         authority = Helyx.Hub.authority(hub)
 
-        case PublicListener.resolve(data_dir) do
+        resolved =
+          if public_listener == [] do
+            {:ok, :disabled}
+          else
+            PublicListener.resolve(
+              data_dir,
+              Keyword.put(public_listener, :get_env, fn _ -> nil end)
+            )
+          end
+
+        case resolved do
           {:ok, :disabled} ->
             boot_websocket(
               [core: core, ip: ip, port: port, authority: authority],

@@ -71,14 +71,18 @@ fn a_good_link_parses() {
     let long = pair(&h, "65535", &t, PIN, "client", &n);
     assert!(Link::parse(&long).is_ok());
 
-    // Optional fallback routes ("r") parse, deduplicate, skip primary, and ignore invalid items.
+    // Optional fallback routes ("r") parse, normalize, deduplicate, skip primary, and ignore invalid items.
     let with_routes = link_of(&format!(
-        r#"{{"a":"192.168.1.10:7878","t":"tok","p":"{PIN}","k":"client","n":"phone","r":["192.168.1.10:7878","100.64.1.2:7878","[::1]:7878","100.64.1.2:7878","bad:0",123]}}"#
+        r#"{{"a":"192.168.1.10:7878","t":"tok","p":"{PIN}","k":"client","n":"phone","r":["192.168.1.10:7878","100.64.1.2:7878","[FD7A:115C:A1E0:0:0:0:0:1]:7878","[fd7a:115c:a1e0::1]:7878","Box.Local:7878","box.local:7878","0.0.0.0:7878","[::]:7878","[::ffff:0.0.0.0]:7878","bad host:7878","[box]:7878","a..b:7878","999.999.0.1:7878","bad:0",123]}}"#
     ));
     let parsed = Link::parse(&with_routes).unwrap();
     assert_eq!(
         parsed.routes,
-        vec![("100.64.1.2".to_owned(), 7878), ("::1".to_owned(), 7878)]
+        vec![
+            ("100.64.1.2".to_owned(), 7878),
+            ("fd7a:115c:a1e0::1".to_owned(), 7878),
+            ("box.local".to_owned(), 7878),
+        ]
     );
 }
 

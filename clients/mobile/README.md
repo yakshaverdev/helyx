@@ -68,7 +68,7 @@ npx expo run:android           # Android Emulator
 
 `expo prebuild` writes `ios/` and `android/`. Git ignores both: `app.config.ts` is the source. Autolinking finds the local module in `modules/` (pod `HelyxFfi`, Android module `dev.helyx.ffi.HelyxFfiModule`).
 
-To pair, run `helyx pair --client phone` on the server. Then scan its code, paste the link, or open a `helyx://pair?link=…` URL on the phone. The app passes the fallback routes that the link carries, and the routes that you type (for example a Tailscale address after a LAN one), to the tunnel. A `helyx://thread/<id>` URL opens a thread.
+To pair, start your server with `helyx dev --public` (or `helyx pair --client phone` for Helyx Code), then scan its QR code, paste the link, or open a `helyx://pair?link=…` URL on the phone. The app passes the fallback routes (`"r"`) that the link carries, and any routes that you type (for example a Tailscale address after a LAN one), to the tunnel. A `helyx://thread/<id>` URL opens a thread.
 
 ## Push notifications
 

@@ -1,13 +1,14 @@
-//! The link of a pairing: the
-//! address, the bootstrap token, the pin, the kind, and the name, as
-//! `helyx-pair:1:<base64url JSON {"a","t","p","k","n"}>`. The parse is pure
-//! and checks every field, so a bad link is refused before a connection. No
-//! error and no `Debug` form holds the token.
+//! The link of a pairing: the address, optional fallback routes (`"r"`),
+//! the bootstrap token, the pin, the kind, and the name, as
+//! `helyx-pair:1:<base64url JSON {"a","t","p","k","n","r"?}>`. The parse is
+//! pure and checks every field, so a bad link is refused before a connection.
+//! No error and no `Debug` form holds the token.
 
 use crate::handshake::Token;
 use crate::json::{Json, decode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// The prefix of a link and its version.
 pub const PREFIX: &str = "helyx-pair:1:";
@@ -25,6 +26,8 @@ pub const MAX_NAME_BYTES: usize = 64;
 pub const PIN_BYTES: usize = 32;
 /// The kind of a link that a client app pairs with.
 pub const KIND: &str = "client";
+/// Maximum fallback routes accepted in `"r"` or persisted state.
+pub const MAX_ROUTES: usize = 8;
 
 /// A parsed link of the kind `client`.
 #[derive(Clone, PartialEq, Eq)]
@@ -70,7 +73,7 @@ impl Link {
         if !pin_ok(pin) {
             return Err(ParseError::Pin);
         }
-        let (host, port) = split_address(address)?;
+        let (host, port) = parse_address(address)?;
         let routes = parse_routes(&value, &host, port);
         Ok(Link {
             host,
@@ -205,11 +208,14 @@ fn parse_routes(value: &Json, primary_host: &str, primary_port: u16) -> Vec<(Str
         return Vec::new();
     };
     let mut routes = Vec::new();
-    for item in items.iter().take(8) {
+    for item in items {
+        if routes.len() >= MAX_ROUTES {
+            break;
+        }
         let Some(raw) = item.as_str() else {
             continue;
         };
-        if let Ok((host, port)) = split_address(raw)
+        if let Ok((host, port)) = parse_address(raw)
             && (host.as_str(), port) != (primary_host, primary_port)
             && !routes.iter().any(|(h, p)| h == &host && *p == port)
         {
@@ -219,20 +225,78 @@ fn parse_routes(value: &Json, primary_host: &str, primary_port: u16) -> Vec<(Str
     routes
 }
 
-/// The host and the port of `host:port`. An IPv6 literal is in brackets.
-fn split_address(text: &str) -> Result<(String, u16), ParseError> {
-    let (host, port) = text.rsplit_once(':').ok_or(ParseError::Field("a"))?;
-    let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        Some(bare) => bare,
-        None => host,
-    };
-    if host.is_empty() {
-        return Err(ParseError::Host);
-    }
-    let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    let port: u32 = port.parse().map_err(|_| ParseError::Port)?;
+/// Parses and canonicalizes `host:port` (or `[ipv6]:port`). Rejects wildcards,
+/// multicast addresses, malformed brackets, whitespace, and bogus numeric IPs.
+pub fn parse_address(text: &str) -> Result<(String, u16), ParseError> {
+    let (raw_host, port_str) = text.rsplit_once(':').ok_or(ParseError::Field("a"))?;
+    let host = parse_host(raw_host)?;
+    let digits = !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit());
+    let port: u32 = port_str.parse().map_err(|_| ParseError::Port)?;
     if !digits || !(1..=65_535).contains(&port) {
         return Err(ParseError::Port);
     }
-    Ok((host.to_owned(), port as u16))
+    Ok((host, port as u16))
+}
+
+fn parse_host(raw_host: &str) -> Result<String, ParseError> {
+    if let Some(bare) = raw_host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        let ip: Ipv6Addr = bare.parse().map_err(|_| ParseError::Host)?;
+        if !valid_ipv6(ip) {
+            return Err(ParseError::Host);
+        }
+        return Ok(ip.to_string());
+    }
+    if raw_host.is_empty()
+        || raw_host.len() > 253
+        || raw_host.contains(['[', ']', ':'])
+        || !raw_host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(ParseError::Host);
+    }
+    if let Ok(ip) = raw_host.parse::<Ipv4Addr>() {
+        if !valid_ipv4(ip) {
+            return Err(ParseError::Host);
+        }
+        return Ok(ip.to_string());
+    }
+    if !valid_dns_host(raw_host) {
+        return Err(ParseError::Host);
+    }
+    Ok(raw_host.to_ascii_lowercase())
+}
+
+fn valid_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast()
+}
+
+fn valid_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    !ip.to_ipv4_mapped().is_some_and(|v4| !valid_ipv4(v4))
+}
+
+fn valid_dns_host(host: &str) -> bool {
+    let mut labels = host.split('.').peekable();
+    let mut all_numeric_or_hex = true;
+    let mut last_all_digits = false;
+    while let Some(label) = labels.next() {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        let is_digits = label.bytes().all(|b| b.is_ascii_digit());
+        let is_hex = label
+            .strip_prefix("0x")
+            .or_else(|| label.strip_prefix("0X"))
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !is_digits && !is_hex {
+            all_numeric_or_hex = false;
+        }
+        if labels.peek().is_none() {
+            last_all_digits = is_digits;
+        }
+    }
+    !all_numeric_or_hex && !last_all_digits
 }

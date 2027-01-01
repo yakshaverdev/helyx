@@ -27,6 +27,15 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
           "",
           "0.0.0.0:7878",
           "[::]:7878",
+          "[::ffff:0.0.0.0]:80",
+          "[box]:443",
+          "a..b:443",
+          "999.999.0.1:443",
+          "0:7878",
+          "0.0:7878",
+          "0x0:80",
+          "224.0.0.1:7878",
+          "[ff02::1]:7878",
           "192.168.1.10:0",
           "192.168.1.10:65536",
           "192.168.1.10",
@@ -38,7 +47,8 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
              "expected invalid_address for #{inspect(bad)}"
     end
 
-    # Port persistence: allocates once with 0600 inside 0700 tls/, reuses on restart, fails closed on corruption.
+    # Port persistence: allocates once with 0600 inside 0700 tls/, tightens loose modes,
+    # rejects oversized/corrupt/symlink port files and symlinked tls/ directories, and is race-safe.
     data_a = Path.join(dir, "port_persist")
     assert {:ok, port1} = PublicListener.ensure_port(data_a)
     assert port1 in 1..65_535
@@ -47,18 +57,78 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
     assert Bitwise.band(File.stat!(port_file).mode, 0o777) == 0o600
     assert {:ok, ^port1} = PublicListener.ensure_port(data_a)
 
+    # Loose mode (0666) is tightened back to 0600 on read.
+    File.chmod!(port_file, 0o666)
+    assert {:ok, ^port1} = PublicListener.ensure_port(data_a)
+    assert Bitwise.band(File.stat!(port_file).mode, 0o777) == 0o600
+
+    # Oversized port file and corrupt content fail closed.
+    File.write!(port_file, String.duplicate(" ", 64) <> "7443\n")
+
+    assert {:error, {:public_port_file, ^port_file, {:too_large, _}}} =
+             PublicListener.ensure_port(data_a)
+
     File.write!(port_file, "not-a-port\n")
 
     assert {:error, {:public_port_file, ^port_file, :invalid_port}} =
              PublicListener.ensure_port(data_a)
 
-    # Interface filtering: prefers default-route LAN IPv4, includes Tailscale on utun*, skips docker/veth/link-local.
+    # Symlinked public_port file is rejected.
+    sym_target = Path.join(dir, "real_port")
+    File.write!(sym_target, "7443\n")
+    File.rm!(port_file)
+    File.ln_s!(sym_target, port_file)
+
+    assert {:error, {:public_port_file, ^port_file, {:not_regular, :symlink}}} =
+             PublicListener.ensure_port(data_a)
+
+    # Symlinked tls/ directory is rejected without touching target mode (even with explicit port).
+    sym_dir_root = Path.join(dir, "sym_tls_root")
+    target_dir = Path.join(dir, "outside_dir")
+    File.mkdir_p!(sym_dir_root)
+    File.mkdir_p!(target_dir)
+    File.chmod!(target_dir, 0o755)
+    File.ln_s!(target_dir, Path.join(sym_dir_root, "tls"))
+
+    assert {:error, {:tls_folder, :symlink}} = PublicListener.ensure_port(sym_dir_root)
+
+    assert {:error, {:tls_folder, :symlink}} =
+             PublicListener.resolve(sym_dir_root,
+               get_env: fn
+                 "HELYX_PUBLIC_ADDRESS" -> "example.com:7443"
+                 _ -> nil
+               end
+             )
+
+    assert Bitwise.band(File.stat!(target_dir).mode, 0o777) == 0o755
+
+    # Concurrent first-boot port allocation converges on a single winning port.
+    race_dir = Path.join(dir, "port_race")
+
+    race_ports =
+      1..12
+      |> Task.async_stream(
+        fn i ->
+          PublicListener.ensure_port(race_dir, allocate_port_fun: fn -> {:ok, 40_000 + i} end)
+        end,
+        max_concurrency: 12
+      )
+      |> Enum.map(fn {:ok, {:ok, p}} -> p end)
+
+    assert length(Enum.uniq(race_ports)) == 1
+    assert {:ok, hd(race_ports)} == PublicListener.ensure_port(race_dir)
+
+    # Interface filtering: prefers default-route LAN IPv4 (never letting Tailscale exit node beat LAN),
+    # skips docker/veth/lxdbr/vmnet/vboxnet/link-local, and preserves Tailscale even with many IPv6 routes.
     fake_ifaddrs = fn ->
       {:ok,
        [
          {~c"lo0", [flags: [:up, :loopback, :running], addr: {127, 0, 0, 1}]},
          {~c"docker0", [flags: [:up, :running], addr: {172, 17, 0, 1}]},
          {~c"br-abc123", [flags: [:up, :running], addr: {172, 18, 0, 1}]},
+         {~c"lxdbr0", [flags: [:up, :running], addr: {10, 10, 0, 1}]},
+         {~c"vmnet1", [flags: [:up, :running], addr: {192, 168, 56, 1}]},
+         {~c"vboxnet0", [flags: [:up, :running], addr: {192, 168, 57, 1}]},
          {~c"veth99", [flags: [:up, :running], addr: {10, 200, 0, 2}]},
          {~c"eth0", [flags: [:up], addr: {192, 168, 99, 5}]},
          {~c"en0",
@@ -66,7 +136,11 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
             flags: [:up, :running],
             addr: {169, 254, 1, 2},
             addr: {192, 168, 1, 20},
-            addr: {0xFE80, 0, 0, 0, 0, 0, 0, 1}
+            addr: {0xFE80, 0, 0, 0, 0, 0, 0, 1},
+            addr: {0x2001, 0xDB8, 0, 0, 0, 0, 0, 1},
+            addr: {0x2001, 0xDB8, 0, 0, 0, 0, 0, 2},
+            addr: {0x2001, 0xDB8, 0, 0, 0, 0, 0, 3},
+            addr: {0x2001, 0xDB8, 0, 0, 0, 0, 0, 4}
           ]},
          {~c"en1", [flags: [:up, :running], addr: {10, 0, 0, 5}]},
          {~c"utun3",
@@ -79,10 +153,17 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
        ]}
     end
 
-    assert {:ok, "10.0.0.5", ["192.168.1.20", "100.88.12.34", "fd7a:115c:a1e0::1"]} =
+    assert {:ok, "10.0.0.5", ["192.168.1.20", "100.88.12.34", "fd7a:115c:a1e0::1", "2001:db8::1"]} =
              PublicListener.detect_addresses(
                ifaddrs_fun: fake_ifaddrs,
                default_route_ip_fun: fn -> {10, 0, 0, 5} end
+             )
+
+    # Tailscale exit node as default route does not outrank RFC1918 LAN IPv4.
+    assert {:ok, "10.0.0.5", ["192.168.1.20", "100.88.12.34", "fd7a:115c:a1e0::1", "2001:db8::1"]} =
+             PublicListener.detect_addresses(
+               ifaddrs_fun: fake_ifaddrs,
+               default_route_ip_fun: fn -> {100, 88, 12, 34} end
              )
 
     loopback_only = fn ->
@@ -95,17 +176,20 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
                default_route_ip_fun: fn -> nil end
              )
 
-    # Disabled by default when env unset or false.
+    # Disabled by default when env unset or false (case-insensitive, even if address is set).
     empty_env = fn _ -> nil end
     assert {:ok, :disabled} = PublicListener.resolve(Path.join(dir, "off"), get_env: empty_env)
 
-    assert {:ok, :disabled} =
-             PublicListener.resolve(Path.join(dir, "off2"),
-               get_env: fn
-                 "HELYX_PUBLIC_LISTEN" -> "false"
-                 _ -> nil
-               end
-             )
+    for off_val <- ["false", "False", "OFF", "0", "no"] do
+      assert {:ok, :disabled} =
+               PublicListener.resolve(Path.join(dir, "off_#{off_val}"),
+                 get_env: fn
+                   "HELYX_PUBLIC_LISTEN" -> off_val
+                   "HELYX_PUBLIC_ADDRESS" -> "example.com:7443"
+                   _ -> nil
+                 end
+               )
+    end
 
     # Explicit HELYX_PUBLIC_ADDRESS sets advertised address without inventing mismatched LAN routes.
     explicit_dir = Path.join(dir, "explicit")
@@ -124,18 +208,35 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
     assert pub.public[:port] == 7443
     assert is_binary(pub.tls.pin)
 
-    # Explicit HELYX_PUBLIC_PORT overrides bind port while preserving advertised address.
+    # Explicit listen port takes precedence over advertised port (reverse-proxy / port-forwarding).
+    assert {:ok, {:enabled, pub_fwd}} =
+             PublicListener.resolve(explicit_dir,
+               get_env: fn
+                 "HELYX_PUBLIC_LISTEN" -> "127.0.0.1:8443"
+                 "HELYX_PUBLIC_ADDRESS" -> "example.com:443"
+                 _ -> nil
+               end
+             )
+
+    assert pub_fwd.address == "example.com:443"
+    assert pub_fwd.port == 8443
+    assert pub_fwd.public[:ip] == {127, 0, 0, 1}
+    assert pub_fwd.public[:port] == 8443
+
+    # Explicit HELYX_PUBLIC_PORT overrides listen port and advertised port.
     assert {:ok, {:enabled, pub_override}} =
              PublicListener.resolve(explicit_dir,
                get_env: fn
+                 "HELYX_PUBLIC_LISTEN" -> "127.0.0.1:8443"
                  "HELYX_PUBLIC_ADDRESS" -> "example.com:443"
-                 "HELYX_PUBLIC_PORT" -> "8443"
+                 "HELYX_PUBLIC_PORT" -> "9443"
                  _ -> nil
                end
              )
 
     assert pub_override.address == "example.com:443"
-    assert pub_override.port == 8443
+    assert pub_override.port == 9443
+    assert pub_override.public[:ip] == {127, 0, 0, 1}
     assert pub_override.tls.pin == pub.tls.pin
   end
 

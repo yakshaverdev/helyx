@@ -2562,6 +2562,42 @@ defmodule HelyxCLITest do
       assert String.trim(File.read!(pub_env_log)) ==
                "LISTEN=auto|ADDR=mybox.ts.net:7443|PORT=8443"
 
+      # Preserves an explicit HELYX_PUBLIC_LISTEN bind IP when --public-port is passed.
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   proj_dir,
+                   "--data-dir",
+                   pub_data_dir,
+                   "--no-desktop",
+                   "--public-port",
+                   "8444"
+                 ],
+                 get_env: fn
+                   "HELYX_PUBLIC_LISTEN" -> "127.0.0.1:8443"
+                   _ -> nil
+                 end,
+                 find_executable: fn
+                   "mix" -> pub_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      assert String.trim(File.read!(pub_env_log)) ==
+               "LISTEN=127.0.0.1:8443|ADDR=|PORT=8444"
+
+      # Rejects malformed/wildcard/pseudo-IP --public-address values up front.
+      for bad_addr <- ["[box]:443", "a..b:443", "999.999.0.1:443", "[::ffff:0.0.0.0]:80"] do
+        assert 1 ==
+                 Dev.run(["--public-address", bad_addr],
+                   write: fn _ -> :ok end,
+                   write_err: fn _ -> :ok end
+                 )
+      end
+
       # Refuses `--public` when a server is already running instead of attaching silently.
       assert 1 ==
                Dev.run(
@@ -2574,9 +2610,35 @@ defmodule HelyxCLITest do
       assert_receive {:attach_pub_err, attach_err}
       assert attach_err =~ "cannot apply --public to an already-running server"
 
-      # Scaffolded server delegates public TLS setup to Helyx.Transport.WebSocket.PublicListener.
+      # Warns when --public targets a pre-PR product whose server.ex lacks PublicListener.
+      legacy_server_file = Path.join(proj_dir, "lib/watch_app/server.ex")
+      original_server = File.read!(legacy_server_file)
+
+      try do
+        File.write!(legacy_server_file, "defmodule WatchApp.Server do\nend\n")
+
+        assert 1 ==
+                 Dev.run(
+                   ["--dir", proj_dir, "--data-dir", pub_data_dir, "--no-desktop", "--public"],
+                   find_executable: fn
+                     "mix" -> pub_mix
+                     _ -> nil
+                   end,
+                   write: fn _ -> :ok end,
+                   write_err: fn msg -> send(test_pid, {:legacy_pub_warn, msg}) end
+                 )
+
+        assert_receive {:legacy_pub_warn, legacy_warn}
+        assert legacy_warn =~ "does not configure Helyx.Transport.WebSocket.PublicListener"
+      after
+        File.write!(legacy_server_file, original_server)
+      end
+
+      # Scaffolded runtime.exs reads HELYX_PUBLIC_* outside :test; server delegates to PublicListener.
+      assert File.read!(Path.join(proj_dir, "config/runtime.exs")) =~ "config_env() != :test"
+
       assert File.read!(Path.join(proj_dir, "lib/watch_app/server.ex")) =~
-               "PublicListener.resolve(data_dir)"
+               "PublicListener.resolve("
 
       assert File.read!(Path.join(proj_dir, "README.md")) =~ "helyx dev --public"
     end

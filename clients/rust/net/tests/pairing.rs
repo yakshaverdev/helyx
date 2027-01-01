@@ -247,6 +247,76 @@ fn pairing_saves_state_before_connected_and_reconnect_signs_new_nonce() {
     );
     handle.stop();
     let _ = thread.join().unwrap();
+
+    // 3. Pairing through a fallback route persists routes to State so reload reconnects via fallback.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fb_port = fb_listener.local_addr().unwrap().port();
+    let fb_pin = net::stub::pin();
+    let fb_stub = std::thread::spawn(move || {
+        let config = net::stub::tls_config(&[&rustls::version::TLS13]);
+        let mut ws =
+            net::stub::tls_accept(fb_listener.accept().unwrap().0, config.clone()).unwrap();
+        let paired_pub = net::stub::pairing(&mut ws, "boot-fb", &fb_pin, "laptop");
+        drop(ws);
+        let mut ws = net::stub::tls_accept(fb_listener.accept().unwrap().0, config).unwrap();
+        let _sig = net::stub::paired(&mut ws, &fb_pin, "laptop", &paired_pub);
+    });
+    let mut fb_link = net::stub::link(dead_port, "laptop", "boot-fb");
+    fb_link.routes = vec![("127.0.0.1".into(), fb_port)];
+    let store_dir = std::env::temp_dir().join(format!("helyx-fb-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let file_store = net::state::FileStore::new(&store_dir);
+    let server = Server::pair(&fb_link, &file_store).unwrap();
+    let (connected_tx, connected_rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(net::stub::fixed(&server)),
+        Some(Box::new(file_store.clone())),
+        move |event| {
+            if matches!(
+                event,
+                TunnelEvent::Status {
+                    status: TunnelStatus::Connected { .. },
+                    ..
+                }
+            ) {
+                let _ = connected_tx.send(());
+            }
+        },
+        fast(),
+    );
+    connected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.stop();
+    let _ = thread.join().unwrap();
+
+    // Reload from disk and reconnect through Server::paired (primary is dead; fallback must be used).
+    let reloaded = file_store.load("laptop").unwrap().expect("saved state");
+    assert_eq!(reloaded.routes, vec![("127.0.0.1".to_owned(), fb_port)]);
+    let (re_tx, re_rx) = channel();
+    let (handle, thread) = spawn_tunnel_with(
+        Box::new(net::stub::fixed(&Server::paired(reloaded))),
+        None,
+        move |event| {
+            if matches!(
+                event,
+                TunnelEvent::Status {
+                    status: TunnelStatus::Connected { .. },
+                    ..
+                }
+            ) {
+                let _ = re_tx.send(());
+            }
+        },
+        fast(),
+    );
+    re_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.stop();
+    let _ = thread.join().unwrap();
+    fb_stub.join().unwrap();
+    let _ = std::fs::remove_dir_all(&store_dir);
 }
 
 #[test]

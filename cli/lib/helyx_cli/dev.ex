@@ -210,6 +210,7 @@ defmodule HelyxCLI.Dev do
       # compilation or Desktop download are picked up immediately on first poll.
       initial_snap = snapshot_files(project_dir)
       desktop_worker = maybe_start_desktop_worker(flags, opts, write)
+      warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
       write.("Starting #{manifest.name} server (#{data_dir})...")
       server_port = spawn_server(project_dir, mix_exe, toolchain_env, data_dir, flags, opts)
       sig_handle = install_signal_handler(self())
@@ -360,7 +361,7 @@ defmodule HelyxCLI.Dev do
         [
           {"HELYX_DATA_DIR", data_dir},
           {"ELIXIR_ERL_OPTIONS", erl_opts}
-        ] ++ public_server_env(flags)
+        ] ++ public_server_env(flags, get_env)
 
     env = CodeBridge.clean_env_opts(extra_env, opts)
 
@@ -1146,9 +1147,23 @@ defmodule HelyxCLI.Dev do
     flags.public or not is_nil(flags.public_address) or not is_nil(flags.public_port)
   end
 
-  defp public_server_env(flags) do
+  defp warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err) do
     if public_requested?(flags) do
-      [{"HELYX_PUBLIC_LISTEN", "auto"}]
+      server_file = Path.join([project_dir, "lib", manifest.app, "server.ex"])
+
+      with {:ok, source} <- File.read(server_file),
+           false <-
+             String.contains?(source, "PublicListener") or String.contains?(source, "pairing:") do
+        write_err.(
+          "warning: lib/#{manifest.app}/server.ex does not configure Helyx.Transport.WebSocket.PublicListener; --public will not open a remote TLS listener until you wire PublicListener.resolve/2 into Server (see `helyx new` or docs/wire-protocol.md)"
+        )
+      end
+    end
+  end
+
+  defp public_server_env(flags, get_env) do
+    if public_requested?(flags) do
+      [{"HELYX_PUBLIC_LISTEN", resolve_public_listen_env(get_env)}]
       |> maybe_put_env("HELYX_PUBLIC_ADDRESS", flags.public_address)
       |> maybe_put_env(
         "HELYX_PUBLIC_PORT",
@@ -1156,6 +1171,25 @@ defmodule HelyxCLI.Dev do
       )
     else
       []
+    end
+  end
+
+  defp resolve_public_listen_env(get_env) do
+    case normalize_env_val(get_env.("HELYX_PUBLIC_LISTEN")) do
+      nil ->
+        "auto"
+
+      existing ->
+        if String.downcase(existing) in ["0", "false", "no", "off"], do: "auto", else: existing
+    end
+  end
+
+  defp normalize_env_val(nil), do: nil
+
+  defp normalize_env_val(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
     end
   end
 
@@ -1168,41 +1202,84 @@ defmodule HelyxCLI.Dev do
     trimmed = String.trim(raw)
 
     case Regex.run(~r/\A(?:\[([^\]]+)\]|([A-Za-z0-9.-]+)):(\d+)\z/, trimmed) do
-      [_, bracket, "", port_str] -> check_public_address(bracket, port_str, true, raw)
-      [_, "", host, port_str] -> check_public_address(host, port_str, false, raw)
+      [_, bracket, "", port_str] -> check_bracketed_public_address(bracket, port_str, raw)
+      [_, "", host, port_str] -> check_unbracketed_public_address(host, port_str, raw)
       _other -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
     end
   end
 
-  defp check_public_address(host, port_str, bracketed, raw) do
-    with true <- valid_public_host?(host),
+  defp check_bracketed_public_address(host, port_str, raw) do
+    with {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(host)),
+         true <- valid_public_ip?(ip),
          {:ok, port} <- validate_public_port(port_str) do
-      formatted =
-        if bracketed or ipv6_host?(host), do: "[#{host}]:#{port}", else: "#{host}:#{port}"
-
-      {:ok, formatted}
+      canonical = ip |> :inet.ntoa() |> List.to_string()
+      {:ok, "[#{canonical}]:#{port}"}
     else
       _ -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
     end
   end
 
-  defp valid_public_host?(host) when byte_size(host) in 1..255 do
-    case :inet.parse_strict_address(String.to_charlist(host)) do
-      {:ok, {0, 0, 0, 0}} -> false
-      {:ok, {0, 0, 0, 0, 0, 0, 0, 0}} -> false
-      {:ok, _ip} -> true
-      {:error, _} -> host =~ ~r/\A[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\z/
+  defp check_unbracketed_public_address(host, port_str, raw) do
+    with {:ok, canonical} <- canonical_public_host(host),
+         {:ok, port} <- validate_public_port(port_str) do
+      {:ok, "#{canonical}:#{port}"}
+    else
+      _ -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
     end
   end
 
-  defp valid_public_host?(_), do: false
+  defp canonical_public_host(host) when byte_size(host) in 1..253 do
+    case :inet.parse_ipv4strict_address(String.to_charlist(host)) do
+      {:ok, ip} ->
+        if valid_public_ip?(ip), do: {:ok, ip |> :inet.ntoa() |> List.to_string()}, else: :error
 
-  defp ipv6_host?(host) do
-    case :inet.parse_strict_address(String.to_charlist(host)) do
-      {:ok, ip} -> tuple_size(ip) == 8
-      {:error, _} -> false
+      {:error, _} ->
+        if valid_dns_host?(host), do: {:ok, String.downcase(host)}, else: :error
     end
   end
+
+  defp canonical_public_host(_), do: :error
+
+  defp valid_dns_host?(host) do
+    if host =~ ~r/\A[A-Za-z0-9.-]+\z/ do
+      labels = String.split(host, ".")
+      valid_dns_labels?(labels) and not numeric_pseudo_ip?(labels)
+    else
+      false
+    end
+  end
+
+  defp valid_dns_labels?(labels) do
+    Enum.all?(labels, fn label ->
+      byte_size(label) in 1..63 and
+        not String.starts_with?(label, "-") and
+        not String.ends_with?(label, "-")
+    end)
+  end
+
+  defp numeric_pseudo_ip?(labels) do
+    last_digits? = List.last(labels) =~ ~r/\A\d+\z/
+
+    all_num_or_hex? =
+      Enum.all?(labels, fn label ->
+        label =~ ~r/\A(?:\d+|0[xX][0-9a-fA-F]+)\z/
+      end)
+
+    last_digits? or all_num_or_hex?
+  end
+
+  defp valid_public_ip?({0, 0, 0, 0}), do: false
+  defp valid_public_ip?({a, _, _, _}) when a in 224..239, do: false
+  defp valid_public_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: false
+  defp valid_public_ip?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: false
+
+  defp valid_public_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _}) when Bitwise.bsr(hi, 8) in 224..239,
+    do: false
+
+  defp valid_public_ip?({a, _, _, _, _, _, _, _}) when Bitwise.band(a, 0xFF00) == 0xFF00,
+    do: false
+
+  defp valid_public_ip?(_ip), do: true
 
   defp validate_public_port(nil), do: {:ok, nil}
 

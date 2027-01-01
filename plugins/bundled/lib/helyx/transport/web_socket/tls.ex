@@ -254,10 +254,30 @@ defmodule Helyx.Transport.WebSocket.TLS do
     do: {:SignatureAlgorithm, @ecdsa_sha256, :asn1_NOVALUE}
 
   defp mkdir(dir) do
-    with :ok <- File.mkdir_p(dir),
-         :ok <- File.chmod(dir, 0o700) do
-      :ok
-    else
+    case File.lstat(dir) do
+      {:ok, %File.Stat{type: :directory}} ->
+        chmod_dir(dir)
+
+      {:ok, %File.Stat{type: :symlink}} ->
+        {:error, {:tls_folder, :symlink}}
+
+      {:ok, %File.Stat{type: type}} ->
+        {:error, {:tls_folder, {:not_directory, type}}}
+
+      {:error, :enoent} ->
+        case File.mkdir_p(dir) do
+          :ok -> chmod_dir(dir)
+          {:error, reason} -> {:error, {:tls_folder, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:tls_folder, reason}}
+    end
+  end
+
+  defp chmod_dir(dir) do
+    case File.chmod(dir, 0o700) do
+      :ok -> :ok
       {:error, reason} -> {:error, {:tls_folder, reason}}
     end
   end

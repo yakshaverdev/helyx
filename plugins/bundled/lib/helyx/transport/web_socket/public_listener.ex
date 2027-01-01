@@ -15,8 +15,12 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   @tls_dir "tls"
   @port_file "public_port"
+  @max_port_file_bytes 16
   @max_fallback_routes 4
-  @ignored_if_prefixes ~w(lo docker br- veth virbr cni flannel podman kube vxlan awdl llw anpi bridge)
+  @ignored_if_prefixes ~w(
+    lo docker br- veth virbr cni flannel podman kube vxlan awdl llw anpi bridge
+    lxdbr lxcbr vmnet vboxnet
+  )
   @tunnel_if_prefixes ~w(utun tun tap wg)
 
   @type resolved :: %{
@@ -128,8 +132,8 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   end
 
   @doc """
-  Detects usable non-virtual LAN and Tailscale (`100.64.0.0/10`) host addresses,
-  returning `{:ok, primary_host, fallback_hosts}` or `{:error, :no_public_address}`.
+  Detects usable non-virtual LAN and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`)
+  host addresses, returning `{:ok, primary_host, fallback_hosts}` or `{:error, :no_public_address}`.
   """
   @spec detect_addresses(keyword()) ::
           {:ok, String.t(), [String.t()]} | {:error, :no_public_address}
@@ -142,8 +146,8 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
         default_ip = default_ip_fun.()
         candidates = collect_candidates(ifaddrs, default_ip)
 
-        case candidates do
-          [primary | rest] -> {:ok, primary, Enum.take(rest, @max_fallback_routes)}
+        case select_routes(candidates) do
+          [primary | rest] -> {:ok, primary, rest}
           [] -> {:error, :no_public_address}
         end
 
@@ -174,6 +178,14 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     "public port file #{path} is unreadable or invalid (#{inspect(reason)})"
   end
 
+  def format_error({:tls_folder, :symlink}) do
+    "tls directory must not be a symbolic link"
+  end
+
+  def format_error({:tls_folder, {:not_directory, type}}) do
+    "tls path is not a directory (#{inspect(type)})"
+  end
+
   def format_error({:tls_folder, reason}) do
     "could not prepare tls directory: #{:file.format_error(reason)}"
   end
@@ -190,7 +202,8 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     with {:ok, bind_ip, listen_port, listen_host} <- parse_listen(listen),
          {:ok, explicit_addr} <- parse_optional_address(address_raw),
          {:ok, explicit_port} <- parse_optional_port(port_raw),
-         {:ok, port} <- resolve_port(data_dir, explicit_port, explicit_addr, listen_port, opts),
+         :ok <- ensure_tls_dir(Path.join(data_dir, @tls_dir)),
+         {:ok, port} <- resolve_port(data_dir, explicit_port, listen_port, explicit_addr, opts),
          {:ok, address, routes} <-
            resolve_advertised(explicit_addr, listen_host, port, opts),
          {:ok, tls} <- TLS.ensure(data_dir) do
@@ -209,7 +222,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   end
 
   defp disabled?(nil, nil, nil), do: true
-  defp disabled?(val, nil, nil) when val in ["0", "false", "no", "off"], do: true
+
+  defp disabled?(val, _address, _port) when is_binary(val),
+    do: String.downcase(val) in ["0", "false", "no", "off"]
+
   defp disabled?(_listen, _address, _port), do: false
 
   defp normalize_env(nil), do: nil
@@ -276,12 +292,12 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   defp parse_optional_port(nil), do: {:ok, nil}
   defp parse_optional_port(raw), do: parse_port(raw)
 
-  defp resolve_port(_data_dir, port, _addr, _listen_port, _opts) when is_integer(port),
+  defp resolve_port(_data_dir, port, _listen_port, _addr, _opts) when is_integer(port),
     do: {:ok, port}
 
-  defp resolve_port(_data_dir, nil, %{port: port}, _listen_port, _opts), do: {:ok, port}
+  defp resolve_port(_data_dir, nil, port, _addr, _opts) when is_integer(port), do: {:ok, port}
 
-  defp resolve_port(_data_dir, nil, nil, port, _opts) when is_integer(port), do: {:ok, port}
+  defp resolve_port(_data_dir, nil, nil, %{port: port}, _opts), do: {:ok, port}
 
   defp resolve_port(data_dir, nil, nil, nil, opts), do: ensure_port(data_dir, opts)
 
@@ -301,26 +317,69 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   # -- Address & port validation --
 
-  defp validate_parsed_address(host, port_str, bracketed) do
-    with true <- valid_advertised_host?(host),
+  defp validate_parsed_address(host, port_str, true) do
+    with {:ok, ip} <- parse_ipv6(host),
+         true <- valid_advertised_ip?(ip),
          {:ok, port} <- parse_port(port_str) do
-      address =
-        if bracketed or ipv6_string?(host), do: "[#{host}]:#{port}", else: "#{host}:#{port}"
-
-      {:ok, %{host: host, port: port, address: address}}
+      canonical = ip |> :inet.ntoa() |> List.to_string()
+      {:ok, %{host: canonical, port: port, address: "[#{canonical}]:#{port}"}}
     else
       _ -> {:error, :invalid_address}
     end
   end
 
-  defp valid_advertised_host?(host) when byte_size(host) in 1..255 do
-    case parse_ip(host) do
-      {:ok, ip} -> not wildcard_ip?(ip)
-      :error -> host =~ ~r/\A[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\z/
+  defp validate_parsed_address(host, port_str, false) do
+    with {:ok, canonical} <- canonical_unbracketed_host(host),
+         {:ok, port} <- parse_port(port_str) do
+      {:ok, %{host: canonical, port: port, address: "#{canonical}:#{port}"}}
+    else
+      _ -> {:error, :invalid_address}
     end
   end
 
-  defp valid_advertised_host?(_host), do: false
+  defp canonical_unbracketed_host(host) when byte_size(host) in 1..253 do
+    case parse_ipv4(host) do
+      {:ok, ip} ->
+        if valid_advertised_ip?(ip) do
+          {:ok, ip |> :inet.ntoa() |> List.to_string()}
+        else
+          :error
+        end
+
+      :error ->
+        if valid_dns_host?(host), do: {:ok, String.downcase(host)}, else: :error
+    end
+  end
+
+  defp canonical_unbracketed_host(_host), do: :error
+
+  defp valid_dns_host?(host) do
+    if host =~ ~r/\A[A-Za-z0-9.-]+\z/ do
+      labels = String.split(host, ".")
+      valid_labels?(labels) and not numeric_pseudo_ip?(labels)
+    else
+      false
+    end
+  end
+
+  defp valid_labels?(labels) do
+    Enum.all?(labels, fn label ->
+      byte_size(label) in 1..63 and
+        not String.starts_with?(label, "-") and
+        not String.ends_with?(label, "-")
+    end)
+  end
+
+  defp numeric_pseudo_ip?(labels) do
+    last_digits? = List.last(labels) =~ ~r/\A\d+\z/
+
+    all_num_or_hex? =
+      Enum.all?(labels, fn label ->
+        label =~ ~r/\A(?:\d+|0[xX][0-9a-fA-F]+)\z/
+      end)
+
+    last_digits? or all_num_or_hex?
+  end
 
   defp parse_ip(host) when is_binary(host) do
     case :inet.parse_strict_address(String.to_charlist(host)) do
@@ -329,43 +388,126 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     end
   end
 
-  defp ipv6_string?(host) do
-    case parse_ip(host) do
-      {:ok, ip} -> tuple_size(ip) == 8
-      :error -> false
+  defp parse_ipv4(host) when is_binary(host) do
+    case :inet.parse_ipv4strict_address(String.to_charlist(host)) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> :error
     end
   end
 
+  defp parse_ipv6(host) when is_binary(host) do
+    case :inet.parse_ipv6strict_address(String.to_charlist(host)) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> :error
+    end
+  end
+
+  defp valid_advertised_ip?(ip), do: not wildcard_ip?(ip) and not multicast_ip?(ip)
+
   defp wildcard_ip?({0, 0, 0, 0}), do: true
   defp wildcard_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: true
+  defp wildcard_ip?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: true
   defp wildcard_ip?(_ip), do: false
+
+  defp multicast_ip?({a, _, _, _}) when a in 224..239, do: true
+
+  defp multicast_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _})
+       when Bitwise.bsr(hi, 8) in 224..239,
+       do: true
+
+  defp multicast_ip?({a, _, _, _, _, _, _, _}) when Bitwise.band(a, 0xFF00) == 0xFF00, do: true
+  defp multicast_ip?(_ip), do: false
 
   # -- Port persistence --
 
   defp ensure_tls_dir(dir) do
-    with :ok <- File.mkdir_p(dir),
-         :ok <- File.chmod(dir, 0o700) do
-      :ok
-    else
+    case File.lstat(dir) do
+      {:ok, %File.Stat{type: :directory}} ->
+        chmod_tls_dir(dir)
+
+      {:ok, %File.Stat{type: :symlink}} ->
+        {:error, {:tls_folder, :symlink}}
+
+      {:ok, %File.Stat{type: type}} ->
+        {:error, {:tls_folder, {:not_directory, type}}}
+
+      {:error, :enoent} ->
+        case File.mkdir_p(dir) do
+          :ok -> chmod_tls_dir(dir)
+          {:error, reason} -> {:error, {:tls_folder, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:tls_folder, reason}}
+    end
+  end
+
+  defp chmod_tls_dir(dir) do
+    case File.chmod(dir, 0o700) do
+      :ok -> :ok
       {:error, reason} -> {:error, {:tls_folder, reason}}
     end
   end
 
   defp read_persisted_port(path) do
-    with {:ok, raw} <- File.read(path),
-         {:ok, port} <- parse_port(raw) do
+    with {:ok, %File.Stat{type: :regular, size: size, mode: mode}}
+         when size <= @max_port_file_bytes <-
+           File.lstat(path),
+         :ok <- enforce_port_file_mode(path, mode),
+         {:ok, raw} <- read_bounded(path, @max_port_file_bytes),
+         {:ok, port} <- parse_strict_port_file(raw) do
       {:ok, port}
     else
-      {:error, reason} -> {:error, {:public_port_file, path, reason}}
+      {:ok, %File.Stat{type: :regular, size: size}} ->
+        {:error, {:public_port_file, path, {:too_large, size}}}
+
+      {:ok, %File.Stat{type: type}} ->
+        {:error, {:public_port_file, path, {:not_regular, type}}}
+
+      {:error, reason} ->
+        {:error, {:public_port_file, path, reason}}
+    end
+  end
+
+  defp enforce_port_file_mode(path, mode) do
+    if Bitwise.band(mode, 0o777) == 0o600 do
+      :ok
+    else
+      File.chmod(path, 0o600)
+    end
+  end
+
+  defp read_bounded(path, max_bytes) do
+    case :file.open(path, [:read, :binary, :raw]) do
+      {:ok, fd} ->
+        try do
+          case :file.read(fd, max_bytes + 1) do
+            {:ok, data} when byte_size(data) <= max_bytes -> {:ok, data}
+            {:ok, _oversized} -> {:error, :too_large}
+            :eof -> {:error, :empty}
+            {:error, reason} -> {:error, reason}
+          end
+        after
+          :file.close(fd)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp parse_strict_port_file(raw) when is_binary(raw) do
+    case Regex.run(~r/\A([1-9]\d{0,4})\r?\n?\z/, raw) do
+      [_, digits] -> parse_port(digits)
+      _other -> {:error, :invalid_port}
     end
   end
 
   defp allocate_and_persist_port(path, opts) do
     allocator = Keyword.get(opts, :allocate_port_fun, &pick_ephemeral_port/0)
 
-    with {:ok, port} <- allocator.(),
-         :ok <- write_port_file(path, port) do
-      {:ok, port}
+    with {:ok, port} <- allocator.() do
+      publish_port_file(path, port)
     end
   end
 
@@ -383,16 +525,72 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     end
   end
 
-  defp write_port_file(path, port) do
-    tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
+  # Atomic non-overwriting publication: if two callers race on first boot,
+  # exactly one wins and losers read back the winning port.
+  defp publish_port_file(path, port) do
+    nonce = Base.url_encode64(:crypto.strong_rand_bytes(6), padding: false)
+    tmp = "#{path}.tmp.#{System.unique_integer([:positive])}.#{nonce}"
+    content = "#{port}\n"
 
-    with :ok <- File.write(tmp, "#{port}\n"),
-         :ok <- File.chmod(tmp, 0o600),
-         :ok <- File.rename(tmp, path) do
-      :ok
-    else
+    try do
+      with :ok <- write_private_tmp(tmp, content) do
+        link_or_fallback(tmp, path, content, port)
+      end
+    after
+      _ = File.rm(tmp)
+    end
+  end
+
+  defp write_private_tmp(tmp, content) do
+    case :file.open(tmp, [:write, :exclusive, :binary, :raw]) do
+      {:ok, fd} ->
+        try do
+          with :ok <- File.chmod(tmp, 0o600) do
+            :file.write(fd, content)
+          end
+        after
+          :file.close(fd)
+        end
+
       {:error, reason} ->
-        _ = File.rm(tmp)
+        {:error, {:public_port_file, tmp, reason}}
+    end
+  end
+
+  defp link_or_fallback(tmp, path, content, port) do
+    case :file.make_link(tmp, path) do
+      :ok ->
+        {:ok, port}
+
+      {:error, :eexist} ->
+        read_persisted_port(path)
+
+      {:error, reason} when reason in [:enotsup, :exdev, :eperm] ->
+        write_exclusive_direct(path, content, port)
+
+      {:error, reason} ->
+        {:error, {:public_port_file, path, reason}}
+    end
+  end
+
+  defp write_exclusive_direct(path, content, port) do
+    case :file.open(path, [:write, :exclusive, :binary, :raw]) do
+      {:ok, fd} ->
+        try do
+          with :ok <- File.chmod(path, 0o600),
+               :ok <- :file.write(fd, content) do
+            {:ok, port}
+          else
+            {:error, reason} -> {:error, {:public_port_file, path, reason}}
+          end
+        after
+          :file.close(fd)
+        end
+
+      {:error, :eexist} ->
+        read_persisted_port(path)
+
+      {:error, reason} ->
         {:error, {:public_port_file, path, reason}}
     end
   end
@@ -403,12 +601,34 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     ifaddrs
     |> Enum.flat_map(&interface_candidates/1)
     |> Enum.sort_by(fn {priority, ip, _host} ->
-      default_rank = if ip == default_ip, do: 0, else: 1
+      default_rank = if ip == default_ip and not tailscale_ip?(ip), do: 0, else: 1
       {default_rank, priority, ip}
     end)
-    |> Enum.map(fn {_priority, _ip, host} -> host end)
-    |> Enum.uniq()
+    |> Enum.uniq_by(fn {_priority, _ip, host} -> host end)
   end
+
+  defp select_routes(candidates) do
+    limit = 1 + @max_fallback_routes
+    {top, rest} = Enum.split(candidates, limit)
+
+    chosen =
+      if Enum.any?(top, &tailscale_candidate?/1) do
+        top
+      else
+        case Enum.find(rest, &tailscale_candidate?/1) do
+          nil -> top
+          ts -> List.replace_at(top, -1, ts)
+        end
+      end
+
+    Enum.map(chosen, fn {_priority, _ip, host} -> host end)
+  end
+
+  defp tailscale_candidate?({_priority, ip, _host}), do: tailscale_ip?(ip)
+
+  defp tailscale_ip?({100, b, _, _}) when b in 64..127, do: true
+  defp tailscale_ip?({0xFD7A, 0x115C, 0xA1E0, _, _, _, _, _}), do: true
+  defp tailscale_ip?(_ip), do: false
 
   defp interface_candidates({name_chars, props}) do
     name = List.to_string(name_chars)
@@ -439,7 +659,8 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     Enum.any?(@tunnel_if_prefixes, &String.starts_with?(down, &1))
   end
 
-  # Priority: 1 = RFC1918 LAN IPv4, 2 = other non-tunnel IPv4, 3 = Tailscale IPv4, 4 = IPv6.
+  # Priority: 1 = RFC1918 LAN IPv4, 2 = other non-tunnel IPv4, 3 = Tailscale IPv4,
+  # 4 = Tailscale IPv6, 5 = other global IPv6.
   defp classify_ip({127, _, _, _}, _tunnel?), do: nil
   defp classify_ip({0, 0, 0, 0}, _tunnel?), do: nil
   defp classify_ip({169, 254, _, _}, _tunnel?), do: nil
@@ -463,7 +684,7 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   # Tailscale IPv6 (fd7a:115c:a1e0::/48) is allowed even on utun/tailscale interfaces.
   defp classify_ip({0xFD7A, 0x115C, 0xA1E0, _, _, _, _, _}, _tunnel?), do: 4
   defp classify_ip({_a, _b, _c, _d, _e, _f, _g, _h}, true), do: nil
-  defp classify_ip({_a, _b, _c, _d, _e, _f, _g, _h}, false), do: 4
+  defp classify_ip({_a, _b, _c, _d, _e, _f, _g, _h}, false), do: 5
   defp classify_ip(_other, _tunnel?), do: nil
 
   # Non-sending UDP connect queries the OS routing table for the default outbound IPv4.

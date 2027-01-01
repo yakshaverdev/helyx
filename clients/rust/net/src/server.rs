@@ -47,10 +47,11 @@ impl Server {
 
     /// The paired client of a saved state.
     pub fn paired(state: State) -> Server {
+        let fallbacks = state.routes.clone();
         Server::Remote {
             state,
             token: None,
-            fallbacks: vec![],
+            fallbacks,
         }
     }
 
@@ -60,6 +61,7 @@ impl Server {
             state: State {
                 host: link.host.clone(),
                 port: link.port,
+                routes: link.routes.clone(),
                 pin: link.pin.clone(),
                 name: link.name.clone(),
                 key,
