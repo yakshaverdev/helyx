@@ -1011,6 +1011,15 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert safety_doc =~ "### `Helyx.ProductSupervisor`"
 
+      assert {:ok, ui_doc} =
+               ProductTool.run(%{"action" => "guide", "topic" => "ui_screens"}, dir)
+
+      assert ui_doc =~ "## Helyx.UI Catalog (v1)"
+      assert ui_doc =~ "## Live API Reference (from loaded BEAM)"
+      assert ui_doc =~ "### `Helyx.UI`"
+      assert ui_doc =~ "### `Helyx.UI.Screen`"
+      assert ui_doc =~ "### `Helyx.UI.Extension`"
+
       for mod_name <- Helyx.ProductControl.api_modules() do
         assert {:ok, doc} = ProductTool.run(%{"action" => "guide", "topic" => mod_name}, dir)
         assert doc =~ "### `#{mod_name}`"
@@ -1084,10 +1093,19 @@ defmodule Helyx.ProductSupervisorTest do
       audit_hook_mod = Module.concat(ns, "Hooks.AuditTool")
       notes_ext_mod = Module.concat(ns, "Extensions.Notes")
       registry_mod = Module.concat(ns, "RegistryExample")
+      items_screen_mod = Module.concat(ns, "Screens.Items")
+      ui_ext_example_mod = Module.concat(ns, "UIExtensionExample")
       assert follow_ups_mod in compiled_mods
       assert audit_hook_mod in compiled_mods
       assert notes_ext_mod in compiled_mods
       assert registry_mod in compiled_mods
+      assert items_screen_mod in compiled_mods
+      assert ui_ext_example_mod in compiled_mods
+
+      assert {:ok, _meta} = Helyx.UI.Schema.validate_meta(items_screen_mod.meta())
+
+      assert {:ok, %{"type" => "screen"}} =
+               Helyx.UI.Schema.validate_tree(items_screen_mod.render(%{}, %{core: :unused}))
 
       for {topic, snippet} <- snippet_blocks do
         {_val, diagnostics} =

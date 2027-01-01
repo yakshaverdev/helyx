@@ -16,7 +16,17 @@ defmodule HelyxCLI.MCP do
   @discover_allowed_keys ~w(query product data_dir)
   @run_allowed_keys ~w(action params)
   @target_allowed_keys ~w(product data_dir)
-  @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref db)
+  @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref db custom_ui)
+
+  @pairing_guide %{
+    "command" => "helyx dev --public",
+    "remote_flag" => "--public-address <host:port>",
+    "port_flag" => "--public-port <port>",
+    "instructions" =>
+      "Start the product with `helyx dev --public` (or `--public-address <tailscale-or-lan-host:port>`), " <>
+        "then open Desktop → Settings → Servers & Devices → Create pairing QR and scan it in Helyx Mobile. " <>
+        "Declarative Helyx.UI screens appear immediately on Mobile without an Expo build."
+  }
 
   @doc "Runs the newline-delimited JSON-RPC 2.0 loop over raw UTF-8 stdin/stdout until EOF."
   @spec serve(keyword()) :: non_neg_integer()
@@ -157,7 +167,8 @@ defmodule HelyxCLI.MCP do
     [
       %{
         "name" => "new",
-        "description" => "Scaffold a new standalone Helyx product repository.",
+        "description" =>
+          "Scaffold a new standalone Helyx product repository (defaults to cross-platform Helyx.UI screens for Desktop and Mobile).",
         "params" => %{
           "name" => "required string (snake_case OTP app name)",
           "dir" => "optional string (target directory, default ./<name>)",
@@ -168,6 +179,8 @@ defmodule HelyxCLI.MCP do
           "intent" => "optional one-sentence app description",
           "db" =>
             "optional boolean (default true; set false to skip default SQLite DB and data_query/data_write)",
+          "custom_ui" =>
+            "optional boolean (default false; set true to also generate custom clients/desktop/ TSX and clients/mobile/ RN templates)",
           "helyx_ref" => "optional git tag or commit SHA on yakshaverdev/helyx",
           "helyx_path" => "optional local Helyx checkout path (exclusive with helyx_ref)"
         }
@@ -191,7 +204,7 @@ defmodule HelyxCLI.MCP do
           Map.put(
             target_doc,
             "topic",
-            "required: guide topic (see guide_topics, e.g. extend | ui_screens | reload_and_safety) or allowlisted Helyx.* API module (see api_modules)"
+            "required: guide topic (see guide_topics, e.g. extend | ui_screens | reload_and_safety) or allowlisted Helyx.* API module (see api_modules, e.g. Helyx.UI | Helyx.UI.Screen | Helyx.UI.Extension)"
           )
       },
       %{
@@ -276,7 +289,9 @@ defmodule HelyxCLI.MCP do
         %{
           "actions" => actions,
           "products" => products,
-          "product_ops" => filtered_ops
+          "product_ops" => filtered_ops,
+          "ui_catalog" => Catalog.ui_catalog(),
+          "pairing" => @pairing_guide
         }
         |> maybe_put_map("ops_target", ops_target)
         |> maybe_put_map("ops_error", ops_error)
@@ -431,6 +446,7 @@ defmodule HelyxCLI.MCP do
           "dir" => spec.dir,
           "platforms" => spec.platforms,
           "plugins" => spec.plugins,
+          "custom_ui" => spec.custom_ui,
           "files_count" => length(files),
           "next_steps" => Scaffold.next_steps(spec, relative?: false)
         })
@@ -447,7 +463,8 @@ defmodule HelyxCLI.MCP do
          {:ok, intent} <- extract_optional_string(params, "intent"),
          {:ok, helyx_path} <- extract_optional_non_empty_string(params, "helyx_path"),
          {:ok, helyx_ref} <- extract_optional_non_empty_string(params, "helyx_ref"),
-         {:ok, db} <- extract_optional_boolean(params, "db", true) do
+         {:ok, db} <- extract_optional_boolean(params, "db", true),
+         {:ok, custom_ui} <- extract_optional_boolean(params, "custom_ui", false) do
       detected = Catalog.detect_provider(opts)
       model = if detected, do: detected.model, else: "fake/echo"
 
@@ -460,6 +477,7 @@ defmodule HelyxCLI.MCP do
          helyx_path: helyx_path,
          helyx_ref: helyx_ref,
          db: db,
+         custom_ui: custom_ui,
          model: model
        ]}
     end

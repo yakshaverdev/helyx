@@ -25,6 +25,7 @@ import { UI_SCHEMA_VERSION } from "../../../shared/uiFallback";
 import { DESKTOP_UI_ICONS } from "../shell/declarativeIcons";
 
 const CATALOG_PATH = path.resolve(__dirname, "../../../../plugins/bundled/priv/ui/catalog.json");
+const CLI_CATALOG_PATH = path.resolve(__dirname, "../../../../cli/priv/ui/catalog.json");
 
 describe("Helyx.UI catalog.json drift check (Shared + Desktop)", () => {
   it("matches shared TypeScript schema unions and Desktop icon map exactly", () => {
@@ -64,5 +65,6 @@ describe("Helyx.UI catalog.json drift check (Shared + Desktop)", () => {
     expect([...UI_ICONS]).toEqual(catalog.icons);
 
     expect(Object.keys(DESKTOP_UI_ICONS).sort()).toEqual([...catalog.icons].sort());
+    expect(fs.readFileSync(CLI_CATALOG_PATH, "utf8")).toBe(fs.readFileSync(CATALOG_PATH, "utf8"));
   });
 });

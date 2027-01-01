@@ -58,7 +58,7 @@ defmodule HelyxCLI.MixProject do
 
   defp package do
     [
-      files: ~w(lib rel mix.exs README.md),
+      files: ~w(lib priv rel mix.exs README.md),
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url}
     ]

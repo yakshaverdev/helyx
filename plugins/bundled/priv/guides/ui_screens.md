@@ -2,9 +2,144 @@
 
 Helyx ships a neutral blank-canvas bare shell for both Desktop (Tauri + React/TypeScript) and Mobile (Expo / React Native). Products contribute screens declaratively without editing the framework shells.
 
-> **Important:** Changes to `clients/desktop/index.{tsx,ts}` (and imported files) are bundled on the server via `esbuild` and hot-reloaded in Helyx Desktop when you call `product` `reload` (or `scope: "ui"` for UI-only reloads without restarting Elixir children). Changes to `clients/mobile/` still require running Expo against the Helyx mobile shell (`@helyx/mobile-shell/*`). Put JSX screen components in `.tsx` files and import them from `index.tsx` or `index.ts`.
+**Recommended default (`Helyx.UI`):** Write screens once in Elixir using `Helyx.UI` and register `Helyx.UI.Extension` in `wire_extensions/0`. Both Desktop and Mobile render declarative trees natively using pre-compiled `DESIGN.md` components—zero Node/TypeScript/Expo setup, hot-reloaded on Elixir `reload`, and 100% App Store 2.5.2 compliant. Use `Helyx.UIBlocks.html/3` for custom interactive visualizations, and opt into custom Desktop TSX or Mobile RN screens (`helyx new --custom-ui`) only when you need bespoke client components.
 
-## 1. Desktop screen (`clients/desktop/PeopleScreen.tsx` + `index.tsx`)
+## 1. Declarative cross-platform screens (`Helyx.UI`, default)
+
+Implement `@behaviour Helyx.UI.Screen` (`meta/0`, `render/2`, optional `handle_action/3`) and register `{Helyx.UI.Extension, title: ..., workspace: :canvas, screens: [...]}` in your product's `wire_extensions/0`.
+
+- **Nodes:** `UI.screen/3`, `UI.section/3`, `UI.list/2` (`UI.list_item/3`), `UI.table/3` (`UI.column/3`, `UI.table_row/3`), `UI.chart/3` (`:bar` or `:line`), `UI.stat/3`, `UI.badge/2`, `UI.progress/2`, `UI.key_value/2`, `UI.markdown/2`, `UI.callout/3`, `UI.empty/2`, and `UI.form/4` (`UI.field/4`).
+- **Actions:** `UI.action/3`, `UI.navigate/3`, `UI.sheet/3`, `UI.open_chat/2`, `UI.copy/3`, and `UI.open_url/3`.
+- **Action outcomes (`handle_action/3`):** return `:ok`, `{:ok, %{"toast" => ..., "close_sheet" => true, "navigate" => %{"screen" => ..., "params" => %{}}}}`, `{:invalid, %{"field" => "reason"}}`, `{:invalid, "summary", %{"field" => "reason"}}`, `{:conflict, "reason"}`, or `{:error, "reason"}`.
+- **Reactive updates:** list `"app.data"` (or custom topics touched with `Helyx.Changes.touch/2`) in `meta/0`'s `:topics`. Both `Helyx.ProductDB.transaction/3` and the agent's `data_write` tool touch `"app.data"` on commit, refreshing every connected Desktop and Mobile screen automatically.
+- **Idempotency:** `ctx[:request_id]` carries the client's per-submission UUID when a user retries a form or action.
+
+`lib/my_product/screens/items.ex`:
+
+```elixir
+defmodule MyProduct.Screens.Items do
+  @behaviour Helyx.UI.Screen
+
+  alias Helyx.UI
+
+  @impl true
+  def meta do
+    %{
+      id: "items",
+      title: "Items",
+      icon: "list",
+      topics: ["app.data"],
+      default: true
+    }
+  end
+
+  @impl true
+  def render(params, _ctx) do
+    filter = params |> Map.get("q", "") |> to_string() |> String.trim()
+
+    add_form =
+      UI.form(
+        "new_item",
+        "create",
+        [
+          UI.field("title", "text", "Title", required: true, placeholder: "Follow up with Alex"),
+          UI.field("notes", "textarea", "Notes", placeholder: "Optional context")
+        ],
+        title: "New Item",
+        submit_label: "Save"
+      )
+
+    UI.screen(
+      "Items",
+      [
+        UI.stat("Filter", if(filter == "", do: "All", else: filter)),
+        UI.list(
+          [
+            UI.list_item("1", "Welcome item",
+              subtitle: "Rendered natively on Desktop and Mobile",
+              badge: "ready",
+              actions: [UI.action("archive", "Archive", params: %{"id" => "1"}, tone: "danger")]
+            )
+          ],
+          searchable: true,
+          search_query: filter,
+          empty_title: "No items yet",
+          empty_body: "Create an item or ask the assistant to add one."
+        )
+      ],
+      subtitle: "Cross-platform declarative screen",
+      actions: [
+        UI.sheet("add_item", "Add Item", add_form, icon: "plus", tone: "info"),
+        UI.open_chat("Ask Agent", prompt: "Summarize my items", icon: "chat")
+      ]
+    )
+  end
+
+  @impl true
+  def handle_action("create", params, ctx) do
+    title = params |> Map.get("title", "") |> to_string() |> String.trim()
+
+    if title == "" do
+      {:invalid, %{"title" => "Title is required"}}
+    else
+      Helyx.Changes.touch(ctx.core, "app.data")
+      {:ok, %{"toast" => "Added #{title}", "close_sheet" => true}}
+    end
+  end
+
+  def handle_action("archive", %{"id" => id}, ctx) when is_binary(id) do
+    Helyx.Changes.touch(ctx.core, "app.data")
+    {:ok, %{"toast" => "Archived item #{id}"}}
+  end
+
+  def handle_action(other, _params, _ctx), do: {:error, "unknown action #{inspect(other)}"}
+end
+```
+
+Register the extension in your product's `wire_extensions/0`:
+
+```elixir
+defmodule MyProduct.UIExtensionExample do
+  def wire_extensions do
+    [
+      {Helyx.UI.Extension,
+       title: "My Product",
+       workspace: :canvas,
+       screens: [MyProduct.Screens.Items]}
+    ]
+  end
+end
+```
+
+### Inline display-only chat blocks (`Helyx.UI.to_ui_block/2`)
+
+Tools can return validated display-only `Helyx.UI` blocks (`stat`, `table`, `chart`, `badge`, `progress`, `key_value`, `markdown`, `callout`, `section`, `empty`) inside chat transcripts without modifying `Helyx.Core`:
+
+```elixir
+{:ok, block} =
+  Helyx.UI.to_ui_block(
+    Helyx.UI.chart(:bar, [%{label: "Mon", value: 4}, %{label: "Tue", value: 7}],
+      title: "Completed"
+    ),
+    "Completed: Mon 4, Tue 7"
+  )
+
+assert block["kind"] == "ui"
+```
+
+### Pairing Mobile and remote devices
+
+Start the server with pinned TLS enabled on your LAN (or pass `--public-address <tailscale-host:port>` for remote access):
+
+```bash
+helyx dev --public
+```
+
+Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan it with Helyx Mobile. Your `Helyx.UI` screens appear immediately on Mobile with zero Expo build step.
+
+## 2. Custom Desktop React screens (optional — `--custom-ui`)
+
+> **Note:** Changes to `clients/desktop/index.{tsx,ts}` (and imported files) are bundled on the server via `esbuild` and hot-reloaded in Helyx Desktop when you call `product` `reload` (or `scope: "ui"` for UI-only reloads without restarting Elixir children). Custom Desktop screens compose cleanly alongside `Helyx.UI.Extension` (custom screens win on ID collision). Put JSX screen components in `.tsx` files and import them from `index.tsx` or `index.ts`.
 
 Start with `workspace: "canvas"` and add `ScreenContribution` entries to `screens`. When a product contributes 2+ screens, the shell automatically renders progressive navigation while keeping Settings and recovery intact.
 
@@ -44,15 +179,15 @@ export const product: Product = {
 };
 ```
 
-Run locally with zero Node.js setup via `helyx dev` inside your product directory (it boots the server, opens the prebuilt Helyx Desktop app, and hot-reloads `clients/desktop/` automatically on save). Type-check Desktop screens anytime with `tsc --noEmit -p clients/desktop/tsconfig.json` using the type definitions shipped in `helyx_plugins` (installing `@types/react` in the project root or `clients/desktop/` automatically takes precedence over the minimal fallback):
+Run locally with zero Node.js setup via `helyx dev` inside your product directory (it boots the server, opens the prebuilt Helyx Desktop app, and hot-reloads `lib/` and `clients/desktop/` automatically on save). Type-check custom Desktop screens anytime with `tsc --noEmit -p clients/desktop/tsconfig.json` using the type definitions shipped in `helyx_plugins` (installing `@types/react` in the project root or `clients/desktop/` automatically takes precedence over the minimal fallback):
 
 ```bash
 helyx dev
 ```
 
-## 2. Mobile screen (`clients/mobile/PeopleScreen.tsx` + `index.ts`)
+## 3. Custom Mobile React Native screens (optional — `--custom-ui`)
 
-Keep the product import lazy inside `clients/mobile/App.tsx`'s `ProductLoader` so OTA safe mode stays intact if a screen throws during evaluation.
+Changes to `clients/mobile/` require running Expo against the Helyx mobile shell (`@helyx/mobile-shell/*`). Prefer `Helyx.UI` unless you need bespoke native Mobile views. Keep the product import lazy inside `clients/mobile/App.tsx`'s `ProductLoader` so OTA safe mode stays intact if a screen throws during evaluation.
 
 `clients/mobile/PeopleScreen.tsx`:
 
@@ -98,7 +233,7 @@ cd /path/to/helyx/clients/mobile
 HELYX_APP_ENTRY=/path/to/<app>/clients/mobile/App.tsx npx expo export
 ```
 
-## 3. Shell chrome primitives & canvas chat
+## 4. Shell chrome primitives & canvas chat
 
 Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same thin shell primitives so screens stay declarative without touching shell chrome:
 
@@ -106,7 +241,7 @@ Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same 
 - **Screen navigation & per-tab back stacks:** `api.openScreen("note_detail", { id: "42" })` / `ctx.openScreen("note_detail", { id: "42" })` switches tabs or opens a parameterized/detail route on the active tab's back stack. Mark detail screens `hidden: true` on `ScreenContribution` to keep them out of the sidebar/tab bar; read the active `{ screen, params }` via `api.route` / `ctx.route`, check `api.canGoBack` / `ctx.canGoBack`, and pop via `api.goBack()` / `ctx.goBack()` (Desktop renders a Titlebar Back button; Mobile renders a header Back button and wires Android's hardware Back).
 - **Agent chat:** Canvas products include a toggleable agent chat panel by default (Desktop: titlebar chat icon or `⌘J`; Mobile: header chat icon). Open it programmatically with `api.openChat({ prompt: "Summarize my notes", newThread: true })` / `ctx.openChat(...)` (`prompt` only fills an empty draft so unsent user text is preserved). Set `chat: false` on `Product` to hide the canvas chat button (Safe Mode always keeps chat available for recovery).
 
-## 4. Calling product ops and subscribing to live changes
+## 5. Calling product ops and subscribing to live changes
 
 - **Desktop & Mobile wire ops:** Both clients expose awaitable `invoke`:
   - Desktop: `const res = await api.bridge.invoke<MyResult>("op_name", params);`
