@@ -342,7 +342,7 @@ Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same 
 - **Live changes:** Subscribe to the shell's shared per-connection `changes.wait` loop (do not start your own):
   - Desktop: `const off = api.subscribeChanges(["app.people"], () => refetch());`
   - Mobile: `const off = ctx.store.subscribeChanges(["app.people"], () => refetch());`
-  Subscribers fire when server code calls `Helyx.Changes.touch/2`, when `Helyx.ProductDB` commits (`"app.data"`), or on reconnect after offline changes or server restart (`event.bootChanged: true`).
+  Subscribers fire when any subscribed topic advances via `Helyx.Changes.touch/2` (or `"app.data"` on `Helyx.ProductDB` commit), on reconnect after offline advances on those topics, or with `event.bootChanged: true` on server restart or first-sync catch-up.
 - `welcome.extensions` (`api.state.server.extensions` / `ctx.state.snapshot.extensions`) lists extension IDs at handshake time; wire ops added by a later `reload` are immediately callable without reconnecting.
 
 Keep durable state on the Elixir server; screens stay thin projections over server ops.

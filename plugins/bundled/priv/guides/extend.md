@@ -71,12 +71,12 @@ end
 
 Helyx keeps Core/Hub state in `<data_dir>/helyx.db`. Store product data separately in `<data_dir>/app.db`:
 
-- **Default (SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, migrations: [...]}` in `children/1`. Ordered SQL strings in `:migrations` are tracked by `PRAGMA user_version`, run atomically, and snapshot existing databases before applying pending steps.
+- **Default (SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, migrations: [...]}` in `children/1`. Ordered SQL strings in `:migrations` are tracked by `PRAGMA user_version`, run atomically, and snapshot existing databases before applying pending steps. To rebuild a parent table, back up and restore its `ON DELETE CASCADE` child rows; `PRAGMA foreign_keys = OFF` and `PRAGMA defer_foreign_keys = ON` do not prevent the cascade inside a migration.
 - **Elixir reads/writes:** use `Helyx.DB.all/3` / `one/3` for concurrent WAL reads and `Helyx.ProductDB.transaction(core, fn conn -> ... end)` for writes (automatically touches `"app.data"` on commit).
 - **Agent data tools:** `Helyx.Tool.DataQuery` (`data_query`, `{}` lists `sqlite_schema`) and `Helyx.Tool.DataWrite` (`data_write`, pre-write snapshot + `"app.data"` touch) are separate tools so `Helyx.Hook.Approval` can allow reads while gating writes. In `:safe` mode, `data_query` stays readable and `data_write` returns `:db_not_running`. Configure `plugin_config: %{product_db: [db: MyProduct.DB, data_dir: data_dir, ddl: :views_and_indexes]}` (`:ddl` is `:views_and_indexes` default, `:none`, or `:all`; pass `resolver: fn ctx -> {:ok, db_or_adapter} end` for per-session routing).
 - **Schema discipline:** put tables and columns referenced by Elixir code in `:migrations`; use `data_write` for DML, views, and indexes.
 - **Read-only wire queries:** add `Helyx.ProductDB.Extension` to `wire_extensions/0` to expose `"data.query"` to Desktop, Mobile, and `helyx mcp`.
-- **External DBs:** scaffold with `helyx new <app> --no-db`, add the Hex client to `mix.exs`, supervise its Repo/pool in `children/1`, and optionally plug `{module, target}` into `plugin_config[:product_db]`.
+- **External DBs:** scaffold with `helyx new <app> --no-db`, add the Hex client to `mix.exs`, supervise its Repo/pool in `children/1`, and optionally configure `plugin_config: %{product_db: [store: {module, target}]}`.
 
 ## 4. Add a `Helyx.Transport.WebSocket.Extension` (live wire ops)
 

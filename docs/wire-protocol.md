@@ -350,6 +350,7 @@ params.push.unregister      = {device_id: string}
 result.push.register, result.push.unregister = {}
 
 # changes extension (`Helyx.Changes.Extension`, advertised as "changes")
+# wait_ms: 1..50_000
 params.changes.wait         = {after?: {boot: string, revs: {string: int}},
                                wait_ms?: int}
 result.changes.wait         = {boot: string, revs: {string: int}, changed: bool}
@@ -363,11 +364,16 @@ result.ui.render            = {version: 1, screen: string, topics: [string], tre
 params.ui.action            = {screen: string, action: string, params?: object,
                                request_id?: string}
 result.ui.action            = {version: 1, status: "ok", toast?: string, close_sheet?: bool,
-                               refresh?: bool, navigate?: {screen: string, params?: object}}
-                            | {version: 1, status: "invalid", message?: string, errors?: {string: string}}
-                            | {version: 1, status: "conflict", message: string}
+                               refresh?: bool, navigate?: {screen: string, params?: object},
+                               data?: object}
+                            | {version: 1, status: "invalid", message?: string,
+                               errors: {string: string}}
+                            | {version: 1, status: "conflict", message: string,
+                               errors?: {string: string}}
 
 # product_db extension (`Helyx.ProductDB.Extension`, advertised as "product_db")
-params.data.query           = {sql?: string, params?: [json], max_rows?: int}
+# params: up to 128 scalar SQL binds; max_rows: 1..500
+params.data.query           = {sql?: string, params?: [string | number | bool | null],
+                               max_rows?: int}
 result.data.query           = {columns: [string], rows: [[json]], truncated: bool}
 ```
