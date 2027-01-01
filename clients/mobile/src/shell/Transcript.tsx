@@ -87,6 +87,41 @@ function WorkGroup({ tools, running, ms }: { tools: ToolRow[]; running: boolean;
   );
 }
 
+function CodeTraceBlock({ block }: { block: Extract<BlockView, { type: "code_trace" }> }) {
+  const { c } = useTheme();
+  const [open, setOpen] = useState(false);
+  return (
+    <View style={{ backgroundColor: c.block, borderRadius: radius.block, paddingHorizontal: 12, paddingVertical: 8 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        onPress={() => setOpen((v) => !v)}
+        style={{ minHeight: TOUCH - 12, flexDirection: "row", alignItems: "center", gap: 8 }}
+      >
+        <Icon name={open ? "chevronDown" : "chevronRight"} size={12} color={c.ink3} />
+        <T variant="mono" tone={block.failed > 0 ? "delInk" : "ink2"} style={{ flex: 1 }}>
+          Code Mode · {block.text}
+        </T>
+      </Pressable>
+      {open && block.calls.length > 0 ? (
+        <View style={{ paddingLeft: 20, gap: 4, paddingTop: 4 }}>
+          {block.calls.map((row) => (
+            <View key={row.name} style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+              <T variant="mono" tone="ink2">
+                {row.name}
+                {row.count > 1 ? ` ×${row.count}` : ""}
+              </T>
+              <T variant="mono" tone={row.error > 0 ? "delInk" : "ink3"}>
+                {row.error > 0 ? `${row.ok} ok, ${row.error} err` : "ok"} · {row.ms} ms
+              </T>
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 const BlockItem = memo(function BlockItem({ block }: { block: BlockView }) {
   const { c } = useTheme();
   const products = useProducts();
@@ -98,6 +133,7 @@ const BlockItem = memo(function BlockItem({ block }: { block: BlockView }) {
     [block],
   );
   if (block.type === "html") return <HtmlBlock title={block.title || block.text} html={block.html} height={block.height} text={block.text} />;
+  if (block.type === "code_trace") return <CodeTraceBlock block={block} />;
   if (block.type === "ui") {
     if (isSupportedUiVersion(block.version)) {
       const View_ = blockViewOf(products, "ui");

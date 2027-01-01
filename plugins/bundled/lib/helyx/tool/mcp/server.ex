@@ -72,8 +72,8 @@ defmodule Helyx.Tool.MCP.Server do
       :start_timeout ->
         start_timeout(state)
 
-      {:call, from, name, args, deadline} ->
-        state |> call(from, name, args, deadline) |> serve()
+      {:call, from, name, args, deadline, prefer_structured?} ->
+        state |> call(from, name, args, deadline, prefer_structured?) |> serve()
 
       {:call_timeout, id} ->
         call_timeout(state, id)
@@ -162,11 +162,11 @@ defmodule Helyx.Tool.MCP.Server do
 
   defp answer(:initialize, _id, {:error, text}, state), do: fail(state, "initialize: " <> text)
 
-  defp answer({:call, {pid, ref}, timer, monitor}, _id, reply, state) do
+  defp answer({:call, {pid, ref}, timer, monitor, prefer_structured?}, _id, reply, state) do
     Process.cancel_timer(timer)
     Process.demonitor(monitor, [:flush])
 
-    send(pid, {ref, Result.call(reply)})
+    send(pid, {ref, Result.call(reply, prefer_structured?: prefer_structured?)})
     state
   end
 
@@ -241,13 +241,17 @@ defmodule Helyx.Tool.MCP.Server do
       else: state
   end
 
-  defp call(state, {pid, ref} = from, name, args, deadline) do
+  defp call(state, {pid, ref} = from, name, args, deadline, prefer_structured?) do
     case Map.fetch(state.names, name) do
       {:ok, mcp_name} ->
         {id, state} = request(state, "tools/call", %{name: mcp_name, arguments: args})
         timer = Process.send_after(self(), {:call_timeout, id}, max(deadline - now(), 0))
         monitor = Process.monitor(pid)
-        %{state | pending: Map.put(state.pending, id, {:call, from, timer, monitor})}
+
+        %{
+          state
+          | pending: Map.put(state.pending, id, {:call, from, timer, monitor, prefer_structured?})
+        }
 
       :error ->
         send(pid, {ref, {:error, "the MCP server does not list #{name}"}})
@@ -260,7 +264,7 @@ defmodule Helyx.Tool.MCP.Server do
     state = drain(state)
 
     case Map.pop(state.pending, id) do
-      {{:call, {pid, ref}, _timer, _monitor}, pending} ->
+      {{:call, {pid, ref}, _timer, _monitor, _prefer?}, pending} ->
         text = "timed out after #{div(state.call_ms, 1000)} s; the call may have run"
         send(pid, {ref, {:error, text}})
         restart(%{state | pending: pending}, id)
@@ -281,8 +285,8 @@ defmodule Helyx.Tool.MCP.Server do
   end
 
   defp caller_down(state, monitor) do
-    case Enum.find(state.pending, &match?({_id, {:call, _from, _timer, ^monitor}}, &1)) do
-      {id, {:call, _from, timer, _monitor}} ->
+    case Enum.find(state.pending, &match?({_id, {:call, _from, _timer, ^monitor, _}}, &1)) do
+      {id, {:call, _from, timer, _monitor, _}} ->
         Process.cancel_timer(timer)
         restart(%{state | pending: Map.delete(state.pending, id)}, id)
 
@@ -295,7 +299,7 @@ defmodule Helyx.Tool.MCP.Server do
   @spec exited(%__MODULE__{}) :: no_return()
   defp exited(state) do
     gone =
-      for {id, {:call, {pid, _ref}, _timer, _monitor}} <- state.pending,
+      for {id, {:call, {pid, _ref}, _timer, _monitor, _}} <- state.pending,
           not Process.alive?(pid),
           do: id
 
@@ -307,7 +311,7 @@ defmodule Helyx.Tool.MCP.Server do
 
   # Notify `source` before writing cancel, since writing to a dying port can exit this Task via `:epipe`.
   defp restart(state, id) do
-    for {_id, {:call, {pid, ref}, _timer, _monitor}} <- state.pending,
+    for {_id, {:call, {pid, ref}, _timer, _monitor, _}} <- state.pending,
         do:
           send(
             pid,
@@ -339,7 +343,7 @@ defmodule Helyx.Tool.MCP.Server do
     do: Helyx.Watchdog.write(state.port, [JSON.encode!(message), "\n"])
 
   defp fail(state, text) do
-    for {_id, {:call, {pid, ref}, _timer, _monitor}} <- state.pending,
+    for {_id, {:call, {pid, ref}, _timer, _monitor, _prefer_structured?}} <- state.pending,
         do: send(pid, {ref, {:error, "the MCP server ended during the call: " <> text}})
 
     send(state.source, {:failed, self(), text})

@@ -212,10 +212,13 @@ defmodule Helyx.Hook.PathBoundary do
     do: {:allow, "full_access mode allows call outside the path boundary"}
 
   defp handle_outside(reason, call, :ask, _mode) do
-    call
-    |> ApprovalPrompt.request(reason: reason)
-    |> Helyx.Hook.ask()
-    |> ApprovalPrompt.asked()
+    case call |> ApprovalPrompt.request(reason: reason) |> Helyx.Hook.ask() do
+      {:ok, answer} when answer == %{"decision" => "allow_session"} ->
+        {:allow, "the user allowed this outside-boundary call (one-time)"}
+
+      result ->
+        ApprovalPrompt.asked(result)
+    end
   end
 
   defp resolve_roots(%{root: root_cfg, allow_paths: allow_paths}, cwd) do

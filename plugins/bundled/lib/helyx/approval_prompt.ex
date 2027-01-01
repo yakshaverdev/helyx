@@ -19,6 +19,9 @@ defmodule Helyx.ApprovalPrompt do
   def asked({:ok, answer}) when answer == %{"decision" => "allow"},
     do: {:allow, "the user allowed the call"}
 
+  def asked({:ok, answer}) when answer == %{"decision" => "allow_session"},
+    do: {:allow, "the user allowed the call for this session"}
+
   def asked({:ok, answer}) when answer == %{"decision" => "deny"},
     do: {:deny, "the user denied the call"}
 

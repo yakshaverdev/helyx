@@ -16,15 +16,7 @@ defmodule Helyx.Tool.MCP.Listing do
 
     named = Enum.map(kept, &{Config.tool_name(server, &1["name"]), &1})
 
-    entries =
-      for {name, tool} <- named do
-        %{
-          name: name,
-          description: description(tool["description"]),
-          parameters: if(is_map(tool["inputSchema"]), do: tool["inputSchema"], else: %{}),
-          exposure: :deferred
-        }
-      end
+    entries = Enum.map(named, fn {name, tool} -> build_entry(name, tool) end)
 
     notices =
       for {count, why} <- [
@@ -38,6 +30,25 @@ defmodule Helyx.Tool.MCP.Listing do
       named |> Enum.uniq_by(&elem(&1, 0)) |> Map.new(fn {name, tool} -> {name, tool["name"]} end)
 
     {entries, names, notices}
+  end
+
+  defp build_entry(name, tool) do
+    entry = %{
+      name: name,
+      description: description(tool["description"]),
+      parameters: if(is_map(tool["inputSchema"]), do: tool["inputSchema"], else: %{}),
+      exposure: :deferred
+    }
+
+    case tool["outputSchema"] do
+      %{} = schema ->
+        if Helyx.Session.Input.json_object(schema, 16_384) == :ok,
+          do: Map.put(entry, :output_schema, schema),
+          else: entry
+
+      _other ->
+        entry
+    end
   end
 
   defp description(text) when is_binary(text),

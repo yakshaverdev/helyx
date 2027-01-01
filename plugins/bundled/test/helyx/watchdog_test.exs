@@ -453,6 +453,9 @@ defmodule Helyx.WatchdogTest do
 
       for rel <- [
             "c_src/helyx_watchdog.c",
+            "c_src/helyx_quickjs.c",
+            "c_src/quickjs/quickjs-amalgam.c",
+            "c_src/quickjs/quickjs.h",
             "lib/helyx/native_build.ex",
             "lib/mix/tasks/compile.helyx_watchdog.ex"
           ] do
@@ -475,21 +478,30 @@ defmodule Helyx.WatchdogTest do
       end
       """)
 
-      env = [{"MIX_ENV", "dev"}]
+      cache_dir = Path.join(dir, ".cache")
+      env = [{"MIX_ENV", "dev"}, {"XDG_CACHE_HOME", cache_dir}]
       bin = Path.join(dir, "priv/helyx_watchdog")
       stamp = Path.join(dir, "priv/.helyx_watchdog.sha256")
+      qjs_bin = Path.join(dir, "priv/helyx_quickjs")
+      qjs_stamp = Path.join(dir, "priv/.helyx_quickjs.sha256")
 
       assert {_, 0} = System.cmd("mix", ["compile"], cd: dir, env: env, stderr_to_stdout: true)
       assert File.regular?(bin)
       assert File.regular?(stamp)
+      assert File.regular?(qjs_bin)
+      assert File.regular?(qjs_stamp)
 
       assert {_, 0} = System.cmd("mix", ["clean"], cd: dir, env: env, stderr_to_stdout: true)
       refute File.exists?(bin)
       refute File.exists?(stamp)
+      refute File.exists?(qjs_bin)
+      refute File.exists?(qjs_stamp)
 
       assert {_, 0} = System.cmd("mix", ["compile"], cd: dir, env: env, stderr_to_stdout: true)
       assert File.regular?(bin)
       assert File.regular?(stamp)
+      assert File.regular?(qjs_bin)
+      assert File.regular?(qjs_stamp)
     end
 
     @tag :tmp_dir

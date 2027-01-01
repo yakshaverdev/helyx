@@ -268,6 +268,27 @@ function decodeUiBlockUncached(raw: JsonObject): BlockView {
     }
   }
 
+  if (kind === "code_trace" && Array.isArray(raw.calls) && !cut) {
+    const calls = raw.calls
+      .filter((c): c is JsonObject => isPlainObject(c) && typeof c.name === "string")
+      .map((c) => ({
+        name: String(c.name),
+        count: typeof c.count === "number" ? c.count : 1,
+        ok: typeof c.ok === "number" ? c.ok : 0,
+        error: typeof c.error === "number" ? c.error : 0,
+        ms: typeof c.ms === "number" ? c.ms : 0,
+      }));
+    return {
+      type: "code_trace",
+      text,
+      durationMs: typeof raw.duration_ms === "number" ? raw.duration_ms : 0,
+      total: typeof raw.total === "number" ? raw.total : calls.length,
+      failed: typeof raw.failed === "number" ? raw.failed : 0,
+      calls,
+      cut,
+    };
+  }
+
   if (kind === "diff") {
     const normalized = normalizeDiffBlock(raw);
     if (normalized.path && normalized.added != null && normalized.removed != null) {

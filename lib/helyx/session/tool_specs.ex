@@ -110,4 +110,17 @@ defmodule Helyx.Session.ToolSpecs do
       false
     end
   end
+
+  @doc false
+  def output_schema(tool) do
+    if function_exported?(tool, :output_schema, 0) do
+      schema = tool.output_schema()
+
+      if Input.json_object(schema, @max_parameters_bytes) == :ok,
+        do: schema,
+        else: nil
+    else
+      nil
+    end
+  end
 end

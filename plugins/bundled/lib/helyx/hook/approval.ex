@@ -12,12 +12,14 @@ defmodule Helyx.Hook.Approval do
   `:ask` prompts clients via `Helyx.Hook.ask/1` with an `approval` UI block
   whose texts are capped at #{Helyx.ApprovalPrompt.max_name_bytes()} and
   #{Helyx.ApprovalPrompt.max_arguments_bytes()} bytes; any answer other than
-  `%{"decision" => "allow"}` (or no attached client) denies the call.
+  `%{"decision" => "allow"}` or `%{"decision" => "allow_session"}` (or no
+  attached client) denies the call.
   """
 
   @behaviour Helyx.Hook
 
   alias Helyx.ApprovalPrompt
+  alias Helyx.ApprovalPrompt.SessionGrants
 
   # Strictest first so the highest-priority matching action wins.
   @actions [:deny, :ask, :allow]
@@ -63,7 +65,23 @@ defmodule Helyx.Hook.Approval do
 
   defp answer(:allow, source, call), do: {:allow, rule_text(source, call, "allows")}
   defp answer(:deny, source, call), do: {:deny, rule_text(source, call, "denies")}
-  defp answer(:ask, _source, call), do: call |> request() |> Helyx.Hook.ask() |> asked()
+
+  defp answer(:ask, _source, call) do
+    session_pid = Process.get(:helyx_session)
+
+    if SessionGrants.allowed?(session_pid, call.tool, call.provider) do
+      {:allow, "the user allowed #{name(call)} for this session"}
+    else
+      case call |> request() |> Helyx.Hook.ask() do
+        {:ok, answer} = result when answer == %{"decision" => "allow_session"} ->
+          SessionGrants.grant(session_pid, call.tool, call.provider)
+          asked(result)
+
+        result ->
+          asked(result)
+      end
+    end
+  end
 
   defp rule_text(:rule, call, verb), do: "the rule for #{name(call)} #{verb} the call"
 

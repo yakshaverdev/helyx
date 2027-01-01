@@ -466,7 +466,12 @@ defmodule Helyx.MixProject do
   # `:integration` test file(s) so edits to sandbox/worktree/checkpoint/MCP/
   # install code are verified locally too.
   @integration_lib_map [
-    {"plugins/bundled/lib/helyx/sandbox", "plugins/bundled", ["test/helyx/sandbox_test.exs"]},
+    {"plugins/bundled/lib/helyx/sandbox", "plugins/bundled",
+     ["test/helyx/sandbox_test.exs", "test/helyx/tool/codemode_test.exs"]},
+    {"plugins/bundled/lib/helyx/tool/codemode", "plugins/bundled",
+     ["test/helyx/tool/codemode_test.exs"]},
+    {"plugins/bundled/c_src/helyx_quickjs.c", "plugins/bundled",
+     ["test/helyx/tool/codemode_test.exs", "test/helyx/watchdog_test.exs"]},
     {"plugins/bundled/lib/helyx/worktree", "plugins/bundled", ["test/helyx/worktree_test.exs"]},
     {"plugins/bundled/lib/helyx/tool/mcp", "plugins/bundled",
      ["test/helyx/tool/mcp/call_test.exs", "test/helyx/tool/mcp/start_test.exs"]},

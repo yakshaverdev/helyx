@@ -72,6 +72,8 @@ defmodule Helyx.Test.MCPStub do
         out({jsonrpc => '2.0', id => $id, result => {isError => JSON::PP::true, content => [{type => 'text', text => 'failed'}]}});
       } elsif ($name eq 'hang') {
         next;
+      } elsif ($name eq 'huge') {
+        print 'x' x 16800000, "\n";
       } elsif ($name eq 'changed') {
         out({jsonrpc => '2.0', method => 'notifications/tools/list_changed'});
         out({jsonrpc => '2.0', id => $id, result => {content => [{type => 'text', text => 'ok'}]}});

@@ -28,6 +28,12 @@ defmodule Helyx.Session.HookEntry do
       "reason" => reason
     }
 
+    entry =
+      case Map.get(record, :parent_call_id) do
+        nil -> entry
+        parent_id -> Map.put(entry, "parent_call_id", parent_id)
+      end
+
     case record.call do
       nil ->
         entry

@@ -204,6 +204,30 @@ describe("mapUiBlock & encodeAskAnswer", () => {
       cut: false,
     });
 
+    expect(
+      mapUiBlock({
+        kind: "code_trace",
+        text: "2 calls · 50 ms",
+        duration_ms: 50,
+        total: 2,
+        failed: 0,
+        calls: [{ name: "read", count: 2, ok: 2, error: 0, ms: 50 }],
+      }),
+    ).toEqual({
+      type: "code_trace",
+      text: "2 calls · 50 ms",
+      durationMs: 50,
+      total: 2,
+      failed: 0,
+      calls: [{ name: "read", count: 2, ok: 2, error: 0, ms: 50 }],
+      cut: false,
+    });
+    expect(mapUiBlock({ kind: "code_trace", text: "trimmed", calls: [], cut: true })).toEqual({
+      type: "text",
+      kind: "code_trace",
+      text: "trimmed",
+    });
+
     expect(encodeAskAnswer({ type: "approval", allow: true })).toEqual({ decision: "allow" });
     expect(encodeAskAnswer({ type: "approval", allow: false })).toEqual({ decision: "deny" });
     expect(encodeAskAnswer({ type: "form", items: [{ selected: ["A"], other: null }, { selected: [], other: "custom" }] })).toEqual({

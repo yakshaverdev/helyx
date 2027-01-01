@@ -19,7 +19,7 @@ defmodule Helyx.Session.ToolQueue do
         }
   @type effect ::
           {:run, ToolCall.t()}
-          | {:result, String.t(), {:ok | :error, String.t()}}
+          | {:result, String.t(), {:ok | :error | :denied, String.t()}}
   @type step :: {t(), [effect()]}
 
   @doc false
@@ -66,7 +66,12 @@ defmodule Helyx.Session.ToolQueue do
   def open?(%__MODULE__{} = tools, id),
     do: is_map_key(tools.running, id) or Enum.any?(tools.waiting, &(id(&1) == id))
 
-  @spec result(t(), String.t(), {:ok | :error, String.t()}, (String.t() -> boolean()) | nil) ::
+  @spec result(
+          t(),
+          String.t(),
+          {:ok | :error | :denied, String.t()},
+          (String.t() -> boolean()) | nil
+        ) ::
           step()
   def result(%__MODULE__{} = tools, id, result, concurrent_fn \\ nil) do
     {{_bytes, _concurrent?}, running} = Map.pop!(tools.running, id)

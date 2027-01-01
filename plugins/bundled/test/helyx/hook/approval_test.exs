@@ -205,7 +205,41 @@ defmodule Helyx.Hook.ApprovalTest do
       {false, text} = handle |> finish_session() |> result()
       assert text =~ "the file"
 
+      # allow_session grants subsequent calls of that tool in the same session, not other sessions.
+      model = "approval_#{System.unique_integer([:positive])}"
+      c1 = %ToolCall{id: "s1", name: "read", arguments: %{"path" => "a.txt"}}
+      c2 = %ToolCall{id: "s2", name: "read", arguments: %{"path" => "a.txt"}}
+      :ok = Fake.script(core, model, [[c1], [c2], ["Done."]])
+      {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
+      {:ok, _snap, ref} = Session.subscribe(session, answers: true)
+      :ok = Session.prompt(session, "go")
+      [ask] = of_type(collect_until(:ask), :ask)
+      assert Session.answer(session, ask.ask_id, %{"decision" => "allow_session"}) == :ok
+      events = finish_session({session, ref})
+      assert of_type(events, :ask) == []
+      assert length(of_type(events, :tool_execution_end)) == 2
+      assert Enum.all?(of_type(events, :tool_execution_end), &(not &1.message.is_error))
+
       bad_msg = "the answer of the client was not an allow or a deny"
+
+      # Malformed allow_session must deny AND must not grant the subsequent call.
+      model_bad = "bad_grant_#{System.unique_integer([:positive])}"
+      :ok = Fake.script(core, model_bad, [[c1], [c2], ["Done."]])
+      {:ok, s_bad} = Session.start(core, model: "fake/#{model_bad}", cwd: dir)
+      {:ok, _snap, ref_bad} = Session.subscribe(s_bad, answers: true)
+      :ok = Session.prompt(s_bad, "go")
+      [ask_bad1] = of_type(collect_until(:ask), :ask)
+
+      assert Session.answer(s_bad, ask_bad1.ask_id, %{"decision" => "allow_session", "extra" => 1}) ==
+               :ok
+
+      ev_mid = collect_until(:ask)
+      [ask_bad2] = of_type(ev_mid, :ask)
+      assert Session.answer(s_bad, ask_bad2.ask_id, %{"decision" => "deny"}) == :ok
+      bad_events = ev_mid ++ finish_session({s_bad, ref_bad})
+      assert [r1, r2] = of_type(bad_events, :tool_execution_end)
+      assert r1.message.is_error and Message.text(r1.message) == @deny_prefix <> bad_msg
+      assert r2.message.is_error and Message.text(r2.message) =~ "the user denied the call"
 
       for {answer, reason} <- [
             {%{"decision" => "deny"}, "the user denied the call"},

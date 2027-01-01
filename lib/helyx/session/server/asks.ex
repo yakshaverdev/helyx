@@ -9,7 +9,8 @@ defmodule Helyx.Session.Server.Asks do
   defp caller?(
          %State{phase: %{turn: %Turn{} = turn}, runs: runs} = state,
          pid,
-         {kind_name, call_id} = kind
+         {kind_name, call_id} = kind,
+         nil
        ) do
     running? =
       is_map_key(turn.tool_queue.running, call_id) or
@@ -20,19 +21,38 @@ defmodule Helyx.Session.Server.Asks do
       not Transcript.answered?(state.transcript, turn.partial, call_id)
   end
 
+  defp caller?(
+         %State{phase: %{turn: %Turn{} = turn}, runs: runs} = state,
+         pid,
+         {_kind_name, call_id} = kind,
+         parent_call_id
+       ) do
+    is_map_key(turn.tool_queue.running, parent_call_id) and
+      Runs.nested_running?(runs, parent_call_id, call_id) and
+      Runs.asker?(runs, turn.id, pid, kind) and
+      not Transcript.answered?(state.transcript, turn.partial, parent_call_id)
+  end
+
   def ask(
         %State{phase: %{turn: %Turn{}}} = state,
         {pid, _tag} = from,
         {_kind_name, call_id} = kind,
+        parent_call_id,
         tool,
         request
       ) do
     cond do
-      not caller?(state, pid, kind) ->
+      not caller?(state, pid, kind, parent_call_id) ->
         reply(state, from, {:error, :not_running})
 
       Enum.any?(state.subscribers, fn {_pid, entry} -> elem(entry, 3) end) ->
-        ask = %{ask_id: Id.new(), call_id: call_id, tool: tool, request: request}
+        ask = %{
+          ask_id: Id.new(),
+          call_id: parent_call_id || call_id,
+          tool: tool,
+          request: request
+        }
+
         state |> put_asks(asks(state) ++ [{ask.ask_id, from, ask, pid}]) |> emit(:ask, ask)
 
       true ->
@@ -40,7 +60,8 @@ defmodule Helyx.Session.Server.Asks do
     end
   end
 
-  def ask(state, from, _kind, _tool, _request), do: reply(state, from, {:error, :not_running})
+  def ask(state, from, _kind, _parent_call_id, _tool, _request),
+    do: reply(state, from, {:error, :not_running})
 
   defp reply(state, from, reply) do
     GenServer.reply(from, reply)
