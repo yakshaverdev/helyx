@@ -955,7 +955,7 @@ export function dedupeRoutes(routes: Route[]): Route[] {
   const out: Route[] = [];
   for (const r of routes) {
     const host = r.host.trim().toLowerCase();
-    if (!host || host === "0.0.0.0" || host === "::" || host === "::ffff:0.0.0.0") continue;
+    if (!host) continue;
     const key = `${host}:${r.port}`;
     if (seen.has(key)) continue;
     seen.add(key);

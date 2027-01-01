@@ -1227,89 +1227,21 @@ defmodule HelyxCLI.Dev do
 
   defp validate_public_address(nil), do: {:ok, nil}
 
+  # Shape pre-check before spawning Mix; PublicListener.parse_address/1 owns strict RFC validation.
   defp validate_public_address(raw) when is_binary(raw) do
     trimmed = String.trim(raw)
 
-    case Regex.run(~r/\A(?:\[([^\]]+)\]|([A-Za-z0-9.-]+)):(\d+)\z/, trimmed) do
-      [_, bracket, "", port_str] -> check_bracketed_public_address(bracket, port_str, raw)
-      [_, "", host, port_str] -> check_unbracketed_public_address(host, port_str, raw)
-      _other -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
-    end
-  end
-
-  defp check_bracketed_public_address(host, port_str, raw) do
-    with false <- String.contains?(host, "%"),
-         {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(host)),
-         true <- valid_public_ip?(ip),
+    with [_, bracket, host, port_str] <-
+           Regex.run(~r/\A(?:\[([^\]\s]+)\]|([^:\s]+)):(\d+)\z/, trimmed),
+         candidate = if(bracket != "", do: bracket, else: host),
+         false <- candidate in ["0.0.0.0", "::"],
          {:ok, port} <- validate_public_port(port_str) do
-      canonical = ip |> :inet.ntoa() |> List.to_string()
-      {:ok, "[#{canonical}]:#{port}"}
+      formatted = if bracket != "", do: "[#{candidate}]:#{port}", else: "#{candidate}:#{port}"
+      {:ok, formatted}
     else
       _ -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
     end
   end
-
-  defp check_unbracketed_public_address(host, port_str, raw) do
-    with {:ok, canonical} <- canonical_public_host(host),
-         {:ok, port} <- validate_public_port(port_str) do
-      {:ok, "#{canonical}:#{port}"}
-    else
-      _ -> {:error, "--public-address takes non-wildcard host:port, got: #{inspect(raw)}"}
-    end
-  end
-
-  defp canonical_public_host(host) when byte_size(host) in 1..253 do
-    case :inet.parse_ipv4strict_address(String.to_charlist(host)) do
-      {:ok, ip} ->
-        if valid_public_ip?(ip), do: {:ok, ip |> :inet.ntoa() |> List.to_string()}, else: :error
-
-      {:error, _} ->
-        if valid_dns_host?(host), do: {:ok, String.downcase(host)}, else: :error
-    end
-  end
-
-  defp canonical_public_host(_), do: :error
-
-  defp valid_dns_host?(host) do
-    if host =~ ~r/\A[A-Za-z0-9.-]+\z/ do
-      labels = String.split(host, ".")
-      valid_dns_labels?(labels) and not numeric_pseudo_ip?(labels)
-    else
-      false
-    end
-  end
-
-  defp valid_dns_labels?(labels) do
-    Enum.all?(labels, fn label ->
-      byte_size(label) in 1..63 and
-        not String.starts_with?(label, "-") and
-        not String.ends_with?(label, "-")
-    end)
-  end
-
-  defp numeric_pseudo_ip?(labels) do
-    last_digits? = List.last(labels) =~ ~r/\A\d+\z/
-
-    all_num_or_hex? =
-      Enum.all?(labels, fn label ->
-        label =~ ~r/\A(?:\d+|0[xX][0-9a-fA-F]+)\z/
-      end)
-
-    last_digits? or all_num_or_hex?
-  end
-
-  defp valid_public_ip?({0, 0, 0, 0}), do: false
-  defp valid_public_ip?({a, _, _, _}) when a in 224..239, do: false
-  defp valid_public_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: false
-  defp valid_public_ip?({0, 0, 0, 0, 0, 0xFFFF, 0, 0}), do: false
-
-  defp valid_public_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _}) when Bitwise.bsr(hi, 8) in 224..239,
-    do: false
-
-  defp valid_public_ip?({a, _, _, _, _, _, _, _}) when Bitwise.band(a, 0xFF00) == 0xFF00,
-    do: false
-
-  defp valid_public_ip?(_ip), do: true
 
   defp validate_public_port(nil), do: {:ok, nil}
 

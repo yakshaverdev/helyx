@@ -95,7 +95,9 @@ impl Server {
                 fallbacks.extend(routes);
             }
             Server::Remote {
-                state, fallbacks, ..
+                state,
+                token,
+                fallbacks,
             } => {
                 let primary = (state.host.to_ascii_lowercase(), state.port);
                 for (host, port) in routes {
@@ -115,6 +117,9 @@ impl Server {
                     {
                         fallbacks.push((canon_host, canon_port));
                     }
+                }
+                if token.is_some() {
+                    state.routes = fallbacks.clone();
                 }
             }
         }
