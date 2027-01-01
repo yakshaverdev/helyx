@@ -886,22 +886,70 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     offInactive();
     inactiveChanges.dispose();
 
-    // Resetting while the very first snapshot is still in flight still notifies subscribers on the resumed snapshot.
+    // Resetting while the very first snapshot is still in flight still notifies subscribers on the resumed snapshot,
+    // and a subscriber joining during snapshot backoff also receives catch-up on retry.
     let firstSnapCalls = 0;
     const interruptedEvents: boolean[] = [];
-    const interruptedChanges = createChangesClient(async (_op, params) => {
-      if (!params || !("after" in params)) {
-        firstSnapCalls++;
-        if (firstSnapCalls === 1) return await new Promise(() => {});
-        return { boot: "d1", revs: { "app.notes": 2 } };
-      }
-      return await new Promise(() => {});
-    });
+    const backoffEvents: boolean[] = [];
+    let failNextSnap = false;
+    const interruptedChanges = createChangesClient(
+      async (_op, params) => {
+        if (!params || !("after" in params)) {
+          firstSnapCalls++;
+          if (firstSnapCalls === 1) return await new Promise(() => {});
+          if (failNextSnap) {
+            failNextSnap = false;
+            throw new Error("transient snap error");
+          }
+          return { boot: "d1", revs: { "app.notes": 2 } };
+        }
+        return await new Promise(() => {});
+      },
+      { initialRetryMs: 15, maxRetryMs: 20 },
+    );
     const offInterrupted = interruptedChanges.subscribe(["app.notes"], (ev) => interruptedEvents.push(ev.bootChanged));
     const pendingCursor = interruptedChanges.ensureCursor();
     interruptedChanges.reset();
     expect(await pendingCursor).toBeNull();
     await vi.waitFor(() => expect(interruptedEvents).toEqual([true]));
+
+    // Synced subscriber preserves baseline across failed reconnect snapshot & offline ensureCursor (no spurious refresh),
+    // while a new subscriber joining during reconnect snapshot + reset or during snapshot backoff still catches up.
+    failNextSnap = true;
+    interruptedChanges.setActive(false);
+    expect(await interruptedChanges.ensureCursor()).toBeNull();
+    interruptedChanges.setActive(true);
+    // Join while the failed reconnect snapshot is backing off -> must still catch up when retry succeeds.
+    await new Promise((r) => setTimeout(r, 5));
+    const offBackoff = interruptedChanges.subscribe(["app.notes"], (ev) => backoffEvents.push(ev.bootChanged));
+    await vi.waitFor(() => expect(backoffEvents).toEqual([true]));
+    // Synced subscriber saw unchanged { boot: "d1", revs: { "app.notes": 2 } } -> no spurious second event!
+    expect(interruptedEvents).toEqual([true]);
+
+    // Joining during an in-flight reconnect snapshot that gets reset before completion still catches up.
+    let holdSnap = true;
+    const midReconnectEvents: boolean[] = [];
+    const midChanges = createChangesClient(async (_op, params) => {
+      if (!params || !("after" in params)) {
+        if (holdSnap) return await new Promise(() => {});
+        return { boot: "m1", revs: { "app.notes": 1 } };
+      }
+      return await new Promise(() => {});
+    });
+    holdSnap = false;
+    const offSynced = midChanges.subscribe(["app.notes"], () => {});
+    await midChanges.ensureCursor();
+    holdSnap = true;
+    midChanges.reset();
+    const offMid = midChanges.subscribe(["app.notes"], (ev) => midReconnectEvents.push(ev.bootChanged));
+    holdSnap = false;
+    midChanges.reset();
+    await vi.waitFor(() => expect(midReconnectEvents).toEqual([true]));
+    offMid();
+    offSynced();
+    midChanges.dispose();
+
+    offBackoff();
     offInterrupted();
     interruptedChanges.dispose();
 
@@ -1061,6 +1109,23 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     });
     expect(host.querySelector(".list-screen")).not.toBeNull();
     expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    // A loaded product that intentionally removes ALL screens still reconciles and drops old detail routes.
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-detail")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n42");
+    const prodWithZeroScreens: Product = { ...prod, screens: [] };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prodWithZeroScreens]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".list-screen")).not.toBeNull();
+    expect(host.querySelector(".detail-screen")).toBeNull();
 
     // Hidden-only product shows empty canvas instead of a route-less detail screen.
     const hiddenOnly: Product = { ...prod, screens: prod.screens!.filter((s) => s.hidden) };

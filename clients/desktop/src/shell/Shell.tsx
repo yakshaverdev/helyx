@@ -256,12 +256,12 @@ export function Frame({
     [rawScreenNav, tabIds, allScreenIds],
   );
   useEffect(() => {
-    // Skip persisting empty screen lists during transient disconnect/reload gaps so
-    // reconnecting to the same bundle preserves the user's active tab and back stacks.
-    if (allScreenIds.length === 0) return;
+    // Skip persisting empty screen lists when no product is loaded (transient disconnect/reload),
+    // while still reconciling when a loaded product intentionally removes all screens.
+    if (products.length === 0) return;
     setScreenNav((prev) => reconcileScreenNav(prev, tabIds, allScreenIds));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabIdsKey, allScreenIdsKey]);
+  }, [products.length, tabIdsKey, allScreenIdsKey]);
   const [chatOpen, setChatOpen] = useState(false);
   const [followError, setFollowError] = useState<string | null>(null);
   const [followNonce, setFollowNonce] = useState(0);

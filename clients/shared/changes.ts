@@ -66,7 +66,9 @@ interface ChangesWaitReply {
 interface Subscriber {
   topics: Set<string>;
   listener: (event: ChangesEvent) => void;
-  /** True when the subscriber joined while inactive or missed its initial snapshot. */
+  /** True once this subscriber has observed a valid baseline cursor on this connection. */
+  synced: boolean;
+  /** True when the subscriber joined while inactive/backing off or missed its initial snapshot. */
   pendingCatchUp: boolean;
 }
 
@@ -120,8 +122,10 @@ export function createChangesClient(
     for (const resolve of pending) resolve(value);
   }
 
-  function markAllSubscribersPending(): void {
-    for (const sub of subscribers) sub.pendingCatchUp = true;
+  function markUnsyncedSubscribersPending(): void {
+    for (const sub of subscribers) {
+      if (!sub.synced) sub.pendingCatchUp = true;
+    }
   }
 
   function cancelSleep(): void {
@@ -172,17 +176,19 @@ export function createChangesClient(
     const allTopics = Object.keys(next.revs);
 
     for (const sub of [...subscribers]) {
+      const wasSynced = sub.synced;
+      sub.synced = true;
       if (sub.pendingCatchUp) {
         sub.pendingCatchUp = false;
         deliver(sub, {
           boot: next.boot,
           revs: next.revs,
-          changedTopics: prev ? changedTopics : allTopics,
+          changedTopics: wasSynced && prev ? changedTopics : allTopics,
           bootChanged: true,
         });
         continue;
       }
-      if (!prev || !hasChanges) continue;
+      if (!wasSynced || !prev || !hasChanges) continue;
       const hit =
         bootChanged ||
         sub.topics.has("*") ||
@@ -220,7 +226,7 @@ export function createChangesClient(
             if (myGen !== gen || disposed || !active) return;
             const parsed = parseReply(raw);
             if (!parsed) {
-              markAllSubscribersPending();
+              markUnsyncedSubscribersPending();
               resolveCursorWaiters(null);
               await sleep(retryMs, myGen);
               retryMs = Math.min(retryMs * 2, maxRetryMs);
@@ -244,7 +250,7 @@ export function createChangesClient(
               resolveCursorWaiters(null);
               return;
             }
-            markAllSubscribersPending();
+            markUnsyncedSubscribersPending();
             resolveCursorWaiters(null);
             if (subscribers.size === 0) break;
             await sleep(retryMs, myGen);
@@ -291,15 +297,14 @@ export function createChangesClient(
 
   function stopAndReset(clearUnsupported: boolean, keepBaseline: boolean): void {
     if (keepBaseline && subscribers.size > 0) {
-      if (cursor !== null || lastCursor !== null) {
-        lastCursor = cursor ?? lastCursor;
-      } else {
-        // No baseline existed (e.g., reset/disconnect cancelled a pending initial snapshot).
-        markAllSubscribersPending();
-      }
+      if (cursor !== null) lastCursor = cursor;
+      markUnsyncedSubscribersPending();
     } else {
       lastCursor = null;
-      for (const sub of subscribers) sub.pendingCatchUp = false;
+      for (const sub of subscribers) {
+        sub.synced = false;
+        sub.pendingCatchUp = false;
+      }
     }
     gen++;
     runningGen = 0;
@@ -315,7 +320,8 @@ export function createChangesClient(
       const sub: Subscriber = {
         topics: new Set(topics),
         listener,
-        pendingCatchUp: !active,
+        synced: active && cursor !== null,
+        pendingCatchUp: !active || (cursor === null && sleepCancel !== null),
       };
       subscribers.add(sub);
       maybeStart();
@@ -335,7 +341,7 @@ export function createChangesClient(
     ensureCursor() {
       if (disposed || unsupported) return Promise.resolve(null);
       if (!active) {
-        markAllSubscribersPending();
+        markUnsyncedSubscribersPending();
         return Promise.resolve(null);
       }
       if (cursor) return Promise.resolve({ boot: cursor.boot, revs: { ...cursor.revs } });
