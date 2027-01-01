@@ -6,12 +6,27 @@ defmodule HelyxCLI.ServerRuntime do
 
   alias HelyxCLI.{Catalog, CodeBridge}
 
+  @app_name_re ~r/\A[a-z][a-z0-9_]*\z/
   @tag_re ~r/\A[A-Za-z0-9._-]+\z/
   @sha_re ~r/\A[0-9a-f]{64}\z/
   @stage_pid_re ~r/\A(\d+)-[0-9a-f]+\z/
   @http_marker "__HELYX_HTTP__:"
   @default_base_url "https://github.com/#{Catalog.github_repo()}/releases/download"
   @framework_apps MapSet.new([:helyx, :helyx_plugins])
+  @allowed_project_keys MapSet.new([
+                          :app,
+                          :version,
+                          :elixir,
+                          :start_permanent,
+                          :deps,
+                          :releases,
+                          :name,
+                          :description
+                        ])
+  @default_compile_timeout_ms 120_000
+  @default_probe_timeout_ms 10_000
+  @max_compile_output_bytes 16_384
+  @max_symlink_depth 32
 
   @type os_kind :: :macos | :linux
   @type target :: %{triple: String.t(), kind: os_kind()}
@@ -24,10 +39,18 @@ defmodule HelyxCLI.ServerRuntime do
           esbuild: Path.t(),
           framework_dir: Path.t(),
           framework_lib: Path.t(),
+          compile_exs: Path.t(),
           boot_exs: Path.t(),
           mix_home: Path.t(),
-          tag: String.t() | :custom
+          tag: String.t() | :custom,
+          version: String.t(),
+          elixir_version: String.t()
         }
+
+  @doc "Validates an OTP application name string before using it in filesystem paths."
+  @spec valid_app_name?(term()) :: boolean()
+  def valid_app_name?(app) when is_binary(app), do: Regex.match?(@app_name_re, app)
+  def valid_app_name?(_other), do: false
 
   @doc "Detects the host OS/architecture triple for prebuilt Helyx server runtimes."
   @spec target_triple(keyword()) :: {:ok, target()} | {:error, String.t()}
@@ -77,36 +100,80 @@ defmodule HelyxCLI.ServerRuntime do
     end
   end
 
-  @doc "Returns true when `mix.exs` only depends on standard published `:helyx` / `:helyx_plugins` with no local `path:`, custom `ref:`, extra Hex deps, or custom compiler paths."
-  @spec product_uses_only_framework_deps?(Path.t()) :: boolean()
-  def product_uses_only_framework_deps?(project_dir) when is_binary(project_dir) do
+  @doc "Verifies that the installed runtime's `elixir` / BEAM binary actually executes on this host (catching glibc or arch mismatches before committing to Runtime Mode)."
+  @spec verify_executable(resolved(), keyword()) :: :ok | {:error, String.t()}
+  def verify_executable(runtime, opts \\ []) do
+    case Keyword.get(opts, :verify_runtime) do
+      fun when is_function(fun, 1) ->
+        fun.(runtime)
+
+      _ ->
+        timeout_ms = Keyword.get(opts, :probe_timeout_ms, @default_probe_timeout_ms)
+        env = runtime_env(runtime, opts)
+
+        case run_bounded_cmd(
+               runtime.elixir,
+               ["-e", ":ok"],
+               runtime.root,
+               env,
+               timeout_ms,
+               4_096,
+               "helyx-runtime-probe",
+               opts
+             ) do
+          {:ok, _out, 0} ->
+            :ok
+
+          {:ok, out, status} ->
+            {:error, "prebuilt runtime failed host check (exit #{status}): #{String.trim(out)}"}
+
+          {:timeout, _out} ->
+            {:error, "prebuilt runtime failed host check (timed out)"}
+        end
+    end
+  end
+
+  @doc "Returns true when `mix.exs` matches the standard framework-only scaffold shape and version requirements for the target runtime."
+  @spec product_uses_only_framework_deps?(Path.t(), resolved() | keyword()) :: boolean()
+  def product_uses_only_framework_deps?(project_dir, runtime_or_opts \\ [])
+
+  def product_uses_only_framework_deps?(project_dir, runtime_or_opts)
+      when is_binary(project_dir) do
+    {rt_ver, rt_elixir} = target_versions(runtime_or_opts)
     mix_exs = Path.join(project_dir, "mix.exs")
 
     with {:ok, raw} <- File.read(mix_exs),
          {:ok, ast} <- Code.string_to_quoted(raw),
-         {:ok, deps_list} <- extract_single_deps_list(ast),
-         true <- deps_list != [],
-         false <- custom_project_compile_opts?(ast) do
-      Enum.all?(deps_list, &standard_framework_dep?/1)
+         {:ok, proj_kw} <- extract_single_keyword_fn(ast, :project),
+         true <- allowed_project_keys?(proj_kw),
+         true <- compatible_elixir_req?(Keyword.fetch(proj_kw, :elixir), rt_elixir),
+         true <- compatible_application_fn?(ast),
+         {:ok, deps_list} <- resolve_project_deps_list(ast, Keyword.fetch(proj_kw, :deps)),
+         true <- deps_list != [] do
+      Enum.all?(deps_list, &standard_framework_dep?(&1, rt_ver))
     else
       _ -> false
     end
   end
 
-  @doc "Compiles the product's `lib/**/*.ex` directly with the runtime's `elixirc` and writes `<app>.app` + `priv` link."
+  @doc "Compiles the product's `lib/**/*.ex` into an isolated per-launch build directory using the runtime's `compile.exs` (loading `config/config.exs`) and writes `<app>.app` + `priv` link."
   @spec compile_product(
           resolved(),
           Path.t(),
           %{app: String.t(), module: String.t() | nil},
           keyword()
-        ) ::
-          {:ok, Path.t()} | {:error, String.t()}
+        ) :: {:ok, Path.t()} | {:error, String.t()}
   def compile_product(runtime, project_dir, manifest, opts \\ []) do
     app_str = manifest.app
-    app_atom = String.to_atom(app_str)
-    app_dir = Path.join([project_dir, "_build", "helyx_runtime", "lib", app_str])
-    ebin = Path.join(app_dir, "ebin")
 
+    if valid_app_name?(app_str) do
+      do_compile_product(runtime, project_dir, manifest, app_str, opts)
+    else
+      {:error, "invalid OTP application name #{inspect(app_str)}"}
+    end
+  end
+
+  defp do_compile_product(runtime, project_dir, manifest, app_str, opts) do
     sources =
       project_dir
       |> Path.join("lib/**/*.ex")
@@ -117,15 +184,31 @@ defmodule HelyxCLI.ServerRuntime do
     if sources == [] do
       {:error, "no .ex source files found under #{Path.join(project_dir, "lib")}"}
     else
-      _ = File.rm_rf(ebin)
+      compile_into_isolated_run(runtime, project_dir, manifest, app_str, sources, opts)
+    end
+  end
 
-      with :ok <- wrap_plain_io(File.mkdir_p(ebin), "could not create #{ebin}"),
-           :ok <- run_elixirc(runtime, project_dir, ebin, sources, opts),
-           {:ok, modules} <- read_compiled_modules(ebin),
-           :ok <- write_app_file(project_dir, ebin, app_atom, manifest, modules),
-           :ok <- sync_priv_link(project_dir, app_dir) do
-        {:ok, ebin}
-      end
+  defp compile_into_isolated_run(runtime, project_dir, manifest, app_str, sources, opts) do
+    app_atom = String.to_atom(app_str)
+    builds_root = Path.expand(Path.join([project_dir, "_build", "helyx_runtime"]))
+    sweep_stale_builds(builds_root)
+
+    rand = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    run_dir = Path.join(builds_root, "run-#{System.pid()}-#{rand}")
+    app_dir = Path.join([run_dir, "lib", app_str])
+    ebin = Path.join(app_dir, "ebin")
+
+    with :ok <- verify_strict_descendant(ebin, builds_root),
+         :ok <- wrap_plain_io(File.mkdir_p(ebin), "could not create #{ebin}"),
+         :ok <- run_runtime_compile(runtime, project_dir, ebin, sources, opts),
+         {:ok, modules} <- read_compiled_modules(ebin),
+         :ok <- write_app_file(project_dir, ebin, app_atom, manifest, modules),
+         :ok <- sync_priv_link(project_dir, app_dir) do
+      {:ok, ebin}
+    else
+      {:error, _} = err ->
+        _ = File.rm_rf(run_dir)
+        err
     end
   end
 
@@ -210,22 +293,42 @@ defmodule HelyxCLI.ServerRuntime do
 
   @doc false
   @spec sweep_stale_stages(Path.t()) :: :ok
-  def sweep_stale_stages(cache_root) do
-    case File.ls(cache_root) do
-      {:ok, entries} ->
-        Enum.each(entries, &maybe_remove_stale_stage(cache_root, &1))
+  def sweep_stale_stages(cache_root), do: sweep_prefixed_dirs(cache_root, ".stage-")
 
-      {:error, _} ->
-        :ok
-    end
-  end
+  @doc false
+  @spec sweep_stale_builds(Path.t()) :: :ok
+  def sweep_stale_builds(builds_root), do: sweep_prefixed_dirs(builds_root, "run-")
 
   # AST helpers (safe static inspection of mix.exs — never Code.eval_file)
 
-  defp extract_single_deps_list(ast) do
+  defp target_versions(%{version: ver, elixir_version: ex_ver})
+       when is_binary(ver) and is_binary(ex_ver),
+       do: {ver, ex_ver}
+
+  defp target_versions(opts) when is_list(opts) do
+    ver = Keyword.get(opts, :version, Catalog.generator_version())
+    ex_ver = Keyword.get(opts, :elixir_version, default_elixir_semver())
+    {ver, ex_ver}
+  end
+
+  defp default_elixir_semver do
+    Catalog.elixir_version() |> String.split("-otp-", parts: 2) |> hd()
+  end
+
+  defp extract_single_keyword_fn(ast, fn_name) do
+    case extract_zero_arity_clauses(ast, fn_name) do
+      [body] when is_list(body) ->
+        if Keyword.keyword?(body), do: {:ok, body}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp extract_zero_arity_clauses(ast, fn_name) do
     {_ast, clauses} =
       Macro.prewalk(ast, [], fn
-        {def_kind, _, [{:deps, _, args}, [do: body]]} = node, acc
+        {def_kind, _, [{^fn_name, _, args}, [do: body]]} = node, acc
         when def_kind in [:def, :defp] and (is_nil(args) or args == []) ->
           {node, [body | acc]}
 
@@ -233,40 +336,76 @@ defmodule HelyxCLI.ServerRuntime do
           {node, acc}
       end)
 
-    case clauses do
+    clauses
+  end
+
+  defp allowed_project_keys?(proj_kw) do
+    Enum.all?(proj_kw, fn {k, _v} -> MapSet.member?(@allowed_project_keys, k) end)
+  end
+
+  defp compatible_elixir_req?(:error, _rt_elixir), do: true
+
+  defp compatible_elixir_req?({:ok, req}, rt_elixir) when is_binary(req) do
+    match_version_req?(rt_elixir, req)
+  end
+
+  defp compatible_elixir_req?({:ok, _non_literal}, _rt_elixir), do: false
+
+  defp compatible_application_fn?(ast) do
+    case extract_zero_arity_clauses(ast, :application) do
+      [] ->
+        true
+
+      [kw] when is_list(kw) ->
+        Keyword.keyword?(kw) and Enum.all?(kw, &allowed_application_entry?/1)
+
+      _ ->
+        false
+    end
+  end
+
+  defp allowed_application_entry?({:extra_applications, apps}) when is_list(apps),
+    do: Enum.all?(apps, &is_atom/1)
+
+  defp allowed_application_entry?({:mod, {{:__aliases__, _, parts}, []}}) when is_list(parts),
+    do: Enum.all?(parts, &is_atom/1)
+
+  defp allowed_application_entry?(_other), do: false
+
+  defp resolve_project_deps_list(ast, {:ok, {:deps, _, args}}) when is_nil(args) or args == [] do
+    case extract_zero_arity_clauses(ast, :deps) do
       [list] when is_list(list) -> {:ok, list}
       _ -> :error
     end
   end
 
-  defp custom_project_compile_opts?(ast) do
-    {_ast, found?} =
-      Macro.prewalk(ast, false, fn
-        {key, _val} = node, _acc
-        when key in [:compilers, :elixirc_paths, :consolidate_protocols] ->
-          {node, true}
+  defp resolve_project_deps_list(_ast, {:ok, list}) when is_list(list), do: {:ok, list}
+  defp resolve_project_deps_list(_ast, _other), do: :error
 
-        node, acc ->
-          {node, acc}
-      end)
-
-    found?
-  end
-
-  defp standard_framework_dep?({dep, opts}) when is_atom(dep) and is_list(opts) do
+  defp standard_framework_dep?({dep, opts}, _rt_ver) when is_atom(dep) and is_list(opts) do
     MapSet.member?(@framework_apps, dep) and standard_framework_dep_opts?(dep, opts)
   end
 
-  defp standard_framework_dep?({dep, req}) when is_atom(dep) and is_binary(req) do
-    MapSet.member?(@framework_apps, dep)
+  defp standard_framework_dep?({dep, req}, rt_ver) when is_atom(dep) and is_binary(req) do
+    MapSet.member?(@framework_apps, dep) and match_version_req?(rt_ver, req)
   end
 
-  defp standard_framework_dep?({:{}, _, [dep, req, opts]})
+  defp standard_framework_dep?({:{}, _, [dep, req, opts]}, rt_ver)
        when is_atom(dep) and is_binary(req) and is_list(opts) do
-    MapSet.member?(@framework_apps, dep) and standard_framework_dep_opts?(dep, opts)
+    MapSet.member?(@framework_apps, dep) and match_version_req?(rt_ver, req) and
+      standard_framework_dep_opts?(dep, opts)
   end
 
-  defp standard_framework_dep?(_other), do: false
+  defp standard_framework_dep?(_other, _rt_ver), do: false
+
+  defp match_version_req?(version_str, req_str) do
+    with {:ok, ver} <- Version.parse(version_str),
+         {:ok, req} <- Version.parse_requirement(req_str) do
+      Version.match?(ver, req)
+    else
+      _ -> false
+    end
+  end
 
   defp standard_framework_dep_opts?(dep, opts) do
     Keyword.keyword?(opts) and
@@ -344,26 +483,114 @@ defmodule HelyxCLI.ServerRuntime do
 
   # Product compilation helpers
 
-  defp run_elixirc(runtime, project_dir, ebin, sources, opts) do
-    env_opts = CodeBridge.clean_cmd_env_opts(runtime_env(runtime, opts), opts)
-    args = ["--ignore-module-conflict", "-o", ebin | sources]
-    runner = Keyword.get(opts, :run_cmd)
+  defp run_runtime_compile(runtime, project_dir, ebin, sources, opts) do
+    timeout_ms = Keyword.get(opts, :compile_timeout_ms, @default_compile_timeout_ms)
+    env = runtime_env(runtime, opts)
+    args = [runtime.compile_exs, project_dir, ebin | sources]
 
-    result =
-      if is_function(runner, 3) do
-        runner.(runtime.elixirc, args, [cd: project_dir, stderr_to_stdout: true] ++ env_opts)
-      else
-        System.cmd(runtime.elixirc, args, [cd: project_dir, stderr_to_stdout: true] ++ env_opts)
-      end
-
-    case result do
-      {_out, 0} ->
+    case run_bounded_cmd(
+           runtime.elixir,
+           args,
+           project_dir,
+           env,
+           timeout_ms,
+           @max_compile_output_bytes,
+           "helyx-runtime-compile",
+           opts
+         ) do
+      {:ok, _out, 0} ->
         :ok
 
-      {out, status} ->
+      {:ok, out, status} ->
         {:error,
-         "failed to compile product with runtime elixirc (exit #{status}):\n#{String.trim(out)}"}
+         "failed to compile product with runtime compiler (exit #{status}):\n#{String.trim(out)}"}
+
+      {:timeout, out} ->
+        {:error, "product compilation timed out after #{timeout_ms}ms:\n#{String.trim(out)}"}
     end
+  end
+
+  defp run_bounded_cmd(exe, cmd_args, cd, extra_env, timeout_ms, max_bytes, label, opts) do
+    runner = Keyword.get(opts, :run_cmd)
+
+    if is_function(runner, 3) do
+      env_opts = CodeBridge.clean_cmd_env_opts(extra_env, opts)
+      {out, status} = runner.(exe, cmd_args, [cd: cd, stderr_to_stdout: true] ++ env_opts)
+      {:ok, keep_tail(out, max_bytes), status}
+    else
+      sh = System.find_executable("sh") || "/bin/sh"
+      args = ["-c", CodeBridge.child_wrapper(), label, System.pid(), exe | cmd_args]
+      env_opts = CodeBridge.clean_env_opts(extra_env, opts)
+
+      port =
+        Port.open(
+          {:spawn_executable, sh},
+          [:binary, :exit_status, :stderr_to_stdout, {:cd, cd}, {:args, args}] ++ env_opts
+        )
+
+      deadline = System.monotonic_time(:millisecond) + timeout_ms
+      collect_bounded_port(port, "", max_bytes, deadline)
+    end
+  end
+
+  defp collect_bounded_port(port, acc, max_bytes, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^port, {:data, chunk}} ->
+        collect_bounded_port(port, keep_tail(acc <> chunk, max_bytes), max_bytes, deadline)
+
+      {^port, {:exit_status, status}} ->
+        {:ok, acc, status}
+    after
+      remaining ->
+        stop_port(port)
+        {:timeout, acc}
+    end
+  end
+
+  defp keep_tail(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+
+  defp keep_tail(bin, max_bytes) do
+    binary_part(bin, byte_size(bin) - max_bytes, max_bytes)
+  end
+
+  defp stop_port(port) do
+    if Port.info(port) != nil do
+      os_pid = port_os_pid(port)
+      if os_pid, do: send_signal("-TERM", os_pid)
+      await_or_kill_port(port, os_pid)
+    end
+
+    :ok
+  end
+
+  defp port_os_pid(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, pid} when is_integer(pid) -> pid
+      _ -> nil
+    end
+  end
+
+  defp send_signal(flag, os_pid) do
+    _ = System.cmd("kill", [flag, Integer.to_string(os_pid)], stderr_to_stdout: true)
+    :ok
+  end
+
+  defp await_or_kill_port(port, os_pid) do
+    receive do
+      {^port, {:exit_status, _}} -> :ok
+    after
+      2_000 ->
+        if os_pid, do: send_signal("-KILL", os_pid)
+        close_port_quietly(port)
+    end
+  end
+
+  defp close_port_quietly(port) do
+    Port.close(port)
+  catch
+    _, _ -> :ok
   end
 
   defp read_compiled_modules(ebin) do
@@ -452,6 +679,15 @@ defmodule HelyxCLI.ServerRuntime do
     end
   end
 
+  defp verify_strict_descendant(path, root) do
+    expanded_root = Path.expand(root)
+    expanded_path = Path.expand(path)
+
+    if String.starts_with?(expanded_path, expanded_root <> "/"),
+      do: :ok,
+      else: {:error, "refusing build path outside #{expanded_root}: #{inspect(path)}"}
+  end
+
   # Environment helpers
 
   defp prepend_runtime_path(runtime, opts) do
@@ -492,7 +728,7 @@ defmodule HelyxCLI.ServerRuntime do
       {:ok, build_resolved(expanded, :custom)}
     else
       {:error,
-       "Helyx server runtime at #{expanded} is incomplete (expected elixir/bin/{elixir,elixirc,mix}, otp/bin/erl, boot.exs, and framework/lib)"}
+       "Helyx server runtime at #{expanded} is incomplete (expected elixir/bin/{elixir,elixirc,mix}, otp/bin/erl, compile.exs, boot.exs, and framework/lib)"}
     end
   end
 
@@ -517,19 +753,19 @@ defmodule HelyxCLI.ServerRuntime do
   defp resolve_or_download(target, tag, opts, get_env) do
     cache_root = cache_root(opts, get_env)
     sweep_stale_stages(cache_root)
-    dest_dir = Path.join(cache_root, tag)
+    dest_dir = Path.join([cache_root, tag, target.triple])
 
     if safe_runtime_dir?(dest_dir) do
       {:ok, build_resolved(dest_dir, tag)}
     else
-      case download_and_install(cache_root, target, tag, opts, get_env) do
+      case download_and_install(cache_root, dest_dir, target, tag, opts, get_env) do
         {:ok, resolved} -> {:ok, resolved}
         {:error, _kind, msg} -> {:error, msg}
       end
     end
   end
 
-  defp download_and_install(cache_root, target, tag, opts, get_env) do
+  defp download_and_install(cache_root, dest_dir, target, tag, opts, get_env) do
     write = Keyword.get(opts, :write, &IO.puts/1)
     base_url = resolve_base_url(opts, get_env)
     archive_name = "helyx-runtime-#{tag}-#{target.triple}.tar.gz"
@@ -554,10 +790,7 @@ defmodule HelyxCLI.ServerRuntime do
              :ok <- verify_sha(actual_sha, expected_sha, archive_name),
              :ok <- safe_extract(archive_path, extract_dir, expected_root, opts),
              {:ok, final_dir} <-
-               install_extracted(
-                 Path.join(extract_dir, expected_root),
-                 Path.join(cache_root, tag)
-               ) do
+               install_extracted(Path.join(extract_dir, expected_root), dest_dir) do
           {:ok, build_resolved(final_dir, tag)}
         end
       after
@@ -606,7 +839,7 @@ defmodule HelyxCLI.ServerRuntime do
   defp check_tree_symlinks(dir, root, prefix) do
     case File.ls(dir) do
       {:ok, entries} -> check_entries_symlinks(entries, dir, root, prefix)
-      {:error, _} -> :ok
+      {:error, reason} -> {:error, {dir, reason}}
     end
   end
 
@@ -621,25 +854,83 @@ defmodule HelyxCLI.ServerRuntime do
 
   defp check_entry_symlink(full, dir, root, prefix) do
     case File.lstat(full) do
-      {:ok, %File.Stat{type: :symlink}} -> check_symlink_target(full, dir, root, prefix)
+      {:ok, %File.Stat{type: :symlink}} -> resolve_symlink_inside(full, dir, root, prefix, 0)
       {:ok, %File.Stat{type: :directory}} -> check_tree_symlinks(full, root, prefix)
-      _ -> :ok
+      {:ok, %File.Stat{type: :regular}} -> :ok
+      {:ok, %File.Stat{type: other}} -> {:error, {full, other}}
+      {:error, reason} -> {:error, {full, reason}}
     end
   end
 
-  defp check_symlink_target(full, dir, root, prefix) do
-    with {:ok, target} <- File.read_link(full),
-         resolved = Path.expand(target, dir),
-         true <- resolved == root or String.starts_with?(resolved, prefix) do
-      :ok
+  # Follows chained symlinks component-by-component with bounded depth, verifying
+  # every intermediate step stays strictly inside `root`.
+  defp resolve_symlink_inside(link_path, _dir, _root, _prefix, depth)
+       when depth >= @max_symlink_depth,
+       do: {:error, link_path}
+
+  defp resolve_symlink_inside(link_path, dir, root, prefix, depth) do
+    with {:ok, target} <- File.read_link(link_path),
+         candidate = Path.expand(target, dir),
+         true <- inside_root?(candidate, root, prefix) do
+      walk_segments_inside(root, rel_segments(candidate, root), root, prefix, depth + 1)
     else
-      _ -> {:error, full}
+      _ -> {:error, link_path}
+    end
+  end
+
+  defp walk_segments_inside(_current, [], _root, _prefix, _depth), do: :ok
+
+  defp walk_segments_inside(current, [seg | rest], root, prefix, depth) do
+    next = Path.join(current, seg)
+
+    case File.lstat(next) do
+      {:ok, %File.Stat{type: :symlink}} ->
+        follow_segment_symlink(next, current, rest, root, prefix, depth)
+
+      {:ok, %File.Stat{type: :directory}} ->
+        walk_segments_inside(next, rest, root, prefix, depth)
+
+      {:ok, %File.Stat{type: :regular}} when rest == [] ->
+        :ok
+
+      {:error, :enoent} ->
+        # A dangling relative symlink whose target still resolves inside root is bounded.
+        :ok
+
+      _ ->
+        {:error, next}
+    end
+  end
+
+  defp follow_segment_symlink(link, _parent, _rest, _root, _prefix, depth)
+       when depth >= @max_symlink_depth,
+       do: {:error, link}
+
+  defp follow_segment_symlink(link, parent, rest, root, prefix, depth) do
+    with {:ok, target} <- File.read_link(link),
+         base = Path.expand(target, parent),
+         combined = Enum.reduce(rest, base, &Path.join(&2, &1)) |> Path.expand(),
+         true <- inside_root?(combined, root, prefix) do
+      walk_segments_inside(root, rel_segments(combined, root), root, prefix, depth + 1)
+    else
+      _ -> {:error, link}
+    end
+  end
+
+  defp inside_root?(path, root, prefix), do: path == root or String.starts_with?(path, prefix)
+
+  defp rel_segments(path, root) do
+    case Path.relative_to(path, root) do
+      "." -> []
+      rel -> Path.split(rel)
     end
   end
 
   defp install_extracted(extracted_root, dest_dir) do
     if safe_runtime_dir?(extracted_root) do
-      rename_extracted(extracted_root, dest_dir)
+      with :ok <- wrap_io(File.mkdir_p(Path.dirname(dest_dir)), "could not create cache dir") do
+        rename_extracted(extracted_root, dest_dir)
+      end
     else
       {:error, :failed,
        "unpacked server runtime archive is missing required files under #{extracted_root}"}
@@ -671,6 +962,8 @@ defmodule HelyxCLI.ServerRuntime do
   end
 
   defp build_resolved(root, tag) do
+    {version, elixir_version} = read_manifest_versions(root)
+
     %{
       root: root,
       elixir: Path.join([root, "elixir", "bin", "elixir"]),
@@ -680,10 +973,35 @@ defmodule HelyxCLI.ServerRuntime do
       esbuild: Path.join([root, "bin", "esbuild"]),
       framework_dir: Path.join(root, "framework"),
       framework_lib: Path.join([root, "framework", "lib"]),
+      compile_exs: Path.join(root, "compile.exs"),
       boot_exs: Path.join(root, "boot.exs"),
       mix_home: Path.join(root, "mix_home"),
-      tag: tag
+      tag: tag,
+      version: version,
+      elixir_version: elixir_version
     }
+  end
+
+  defp read_manifest_versions(root) do
+    default = {Catalog.generator_version(), default_elixir_semver()}
+
+    with {:ok, raw} <- File.read(Path.join(root, "manifest.json")),
+         {:ok, %{} = map} <- decode_json_map(raw) do
+      ver = blank_to_nil(map["version"]) || elem(default, 0)
+      ex_ver = blank_to_nil(map["elixir"]) || elem(default, 1)
+      {ver, ex_ver}
+    else
+      _ -> default
+    end
+  end
+
+  defp decode_json_map(raw) do
+    case JSON.decode!(raw) do
+      %{} = map -> {:ok, map}
+      _ -> :error
+    end
+  rescue
+    _ -> :error
   end
 
   # Override validation allows symlinks in user-specified local paths.
@@ -693,6 +1011,7 @@ defmodule HelyxCLI.ServerRuntime do
       executable_file?(Path.join([root, "elixir", "bin", "elixirc"])) and
       executable_file?(Path.join([root, "elixir", "bin", "mix"])) and
       executable_file?(Path.join([root, "otp", "bin", "erl"])) and
+      File.regular?(Path.join(root, "compile.exs")) and
       File.regular?(Path.join(root, "boot.exs")) and
       File.dir?(Path.join([root, "framework", "lib"]))
   end
@@ -704,6 +1023,7 @@ defmodule HelyxCLI.ServerRuntime do
       safe_executable_inside?(root, Path.join([root, "elixir", "bin", "elixirc"])) and
       safe_executable_inside?(root, Path.join([root, "elixir", "bin", "mix"])) and
       safe_executable_inside?(root, Path.join([root, "otp", "bin", "erl"])) and
+      safe_regular_inside?(root, Path.join(root, "compile.exs")) and
       safe_regular_inside?(root, Path.join(root, "boot.exs")) and
       safe_dir_inside?(root, Path.join([root, "framework", "lib"]))
   end
@@ -895,23 +1215,32 @@ defmodule HelyxCLI.ServerRuntime do
     end
   end
 
-  defp maybe_remove_stale_stage(cache_root, ".stage-" <> rest = name) do
-    dir = Path.join(cache_root, name)
+  defp sweep_prefixed_dirs(root, prefix) do
+    case File.ls(root) do
+      {:ok, entries} ->
+        Enum.each(entries, &maybe_remove_stale_dir(root, prefix, &1))
 
-    alive? =
-      case Regex.run(@stage_pid_re, rest) do
-        [_, pid_str] -> pid_alive?(pid_str)
-        _ -> false
-      end
+      {:error, _} ->
+        :ok
+    end
+  end
 
-    if not alive? do
-      _ = File.rm_rf(dir)
+  defp maybe_remove_stale_dir(root, prefix, name) do
+    if String.starts_with?(name, prefix) do
+      rest = String.replace_prefix(name, prefix, "")
+      dir = Path.join(root, name)
+
+      alive? =
+        case Regex.run(@stage_pid_re, rest) do
+          [_, pid_str] -> pid_alive?(pid_str)
+          _ -> false
+        end
+
+      if not alive?, do: _ = File.rm_rf(dir)
     end
 
     :ok
   end
-
-  defp maybe_remove_stale_stage(_cache_root, _other), do: :ok
 
   defp pid_alive?(pid_str) do
     Regex.match?(~r/\A\d+\z/, pid_str) and

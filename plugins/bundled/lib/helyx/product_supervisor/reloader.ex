@@ -16,6 +16,21 @@ defmodule Helyx.ProductSupervisor.Reloader do
 
   @max_compile_output_bytes 16_384
   @runtime_framework_env "HELYX_RUNTIME_FRAMEWORK_DIR"
+  @safe_app_keys [:description, :vsn, :registered, :applications, :included_applications, :mod]
+  @inline_compile_script """
+  [project_dir, out_ebin | sources] = System.argv()
+  config_path = Path.join([project_dir, "config", "config.exs"])
+  if File.regular?(config_path) do
+    config_path
+    |> Config.Reader.read!(env: :dev, target: :host)
+    |> Application.put_all_env(persistent: true)
+  end
+  Code.compiler_options(ignore_module_conflict: true)
+  case Kernel.ParallelCompiler.compile_to_path(sources, out_ebin, return_diagnostics: true) do
+    {:ok, _modules, _warnings} -> :ok
+    {:error, _errors, _warnings} -> System.halt(1)
+  end
+  """
 
   @type beam_entry :: {module(), Path.t(), binary(), binary()}
   @type plan :: %{
@@ -466,7 +481,15 @@ defmodule Helyx.ProductSupervisor.Reloader do
 
     with :ok <- File.mkdir_p(stage_ebin) do
       env = [{"ERL_LIBS", Path.join(framework_dir, "lib")}]
-      argv = [elixirc_exe, "--ignore-module-conflict", "-o", stage_ebin | source_files]
+
+      argv =
+        elixirc_compile_argv(
+          elixirc_exe,
+          framework_dir,
+          cfg.project_dir,
+          stage_ebin,
+          source_files
+        )
 
       case Watchdog.run(argv, cfg.project_dir, cfg.compile_timeout_ms,
              hold: false,
@@ -502,14 +525,31 @@ defmodule Helyx.ProductSupervisor.Reloader do
     end
   end
 
+  defp elixirc_compile_argv(elixirc_exe, framework_dir, project_dir, stage_ebin, source_files) do
+    elixir_exe = Path.join(Path.dirname(elixirc_exe), "elixir")
+    compile_exs = Path.join(Path.dirname(framework_dir), "compile.exs")
+
+    cond do
+      File.regular?(elixir_exe) and File.regular?(compile_exs) ->
+        [elixir_exe, compile_exs, project_dir, stage_ebin | source_files]
+
+      File.regular?(elixir_exe) ->
+        [elixir_exe, "-e", @inline_compile_script, "--", project_dir, stage_ebin | source_files]
+
+      true ->
+        [elixirc_exe, "--ignore-module-conflict", "-o", stage_ebin | source_files]
+    end
+  end
+
   defp write_runtime_app_file(stage_ebin, app) do
     with {:ok, entries} <- read_ebin_beams(stage_ebin) do
       mods = Enum.map(entries, &elem(&1, 0))
 
+      # Strip `:env` so live runtime.exs secrets are never persisted into `<app>.app`.
       base =
         case :application.get_all_key(app) do
           {:ok, props} ->
-            props
+            Keyword.take(props, @safe_app_keys)
 
           :undefined ->
             [

@@ -132,7 +132,7 @@ jobs:
           RT="${SMOKE_DIR}/helyx-runtime-${TAG}-${TRIPLE}"
 
           env -i HOME="${SMOKE_DIR}/home" LANG="C.UTF-8" PATH="/usr/bin:/bin" \
-            RT="$RT" \
+            RT="$RT" SMOKE_DIR="$SMOKE_DIR" \
             bash -euo pipefail -c '
               command -v erl && exit 1 || true
               command -v elixir && exit 1 || true
@@ -154,9 +154,21 @@ jobs:
                 {:row, [42]} = Exqlite.Sqlite3.step(conn, stmt)
                 :ok = Exqlite.Sqlite3.release(conn, stmt)
                 :ok = Exqlite.Sqlite3.close(conn)
-                1 = Helyx.UI.schema_version()
+                1 = Helyx.UI.version()
                 IO.puts("runtime smoke OK (Elixir #{System.version()}, OTP #{System.otp_release()})")
               '\''
+
+              # Verify compile.exs loads config/config.exs for Application.compile_env/3.
+              COMP_PROJ="${SMOKE_DIR}/compile_probe"
+              mkdir -p "$COMP_PROJ/config" "$COMP_PROJ/lib" "$COMP_PROJ/ebin"
+              printf "import Config\nconfig :compile_probe, region: :east\n" > "$COMP_PROJ/config/config.exs"
+              printf "defmodule CompileProbe do\n  @region Application.compile_env(:compile_probe, :region, :fallback)\n  def region, do: @region\nend\n" > "$COMP_PROJ/lib/probe.ex"
+              ERL_LIBS="$RT/framework/lib" \
+              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
+              "$RT/elixir/bin/elixir" "$RT/compile.exs" "$COMP_PROJ" "$COMP_PROJ/ebin" "$COMP_PROJ/lib/probe.ex"
+              ERL_LIBS="$RT/framework/lib" \
+              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
+              "$RT/elixir/bin/elixir" -pa "$COMP_PROJ/ebin" -e ":east = CompileProbe.region()"
             '
 
       - uses: actions/upload-artifact@v4

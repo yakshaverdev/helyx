@@ -3000,7 +3000,7 @@ defmodule HelyxCLITest do
                )
 
       assert resolved.tag == tag
-      assert resolved.root == Path.join(cache_dir, tag)
+      assert resolved.root == Path.join([cache_dir, tag, triple])
       assert Agent.get(calls, & &1) == 2
 
       # Second call hits cache with zero downloads.
@@ -3065,17 +3065,48 @@ defmodule HelyxCLITest do
 
       assert esc_err =~ "symlink escaping runtime root"
 
+      # Chained symlink inside tarball that resolves outside runtime root is also rejected.
+      chain_parent = Path.join(dir, "chain_src")
+      chain_root = Path.join(chain_parent, root_name)
+      create_fake_runtime_tree(chain_root)
+      File.mkdir_p!(Path.join(chain_root, "framework/lib/sub"))
+      File.ln_s!("../../../..", Path.join(chain_root, "framework/lib/sub/up"))
+      File.ln_s!("sub/up/etc/hosts", Path.join(chain_root, "framework/lib/hop"))
+      chain_tar = Path.join(dir, "chain.tar.gz")
+      {_, 0} = System.cmd("tar", ["-C", chain_parent, "-czf", chain_tar, root_name])
+      {:ok, chain_sha} = ServerRuntime.sha256_file(chain_tar)
+
+      assert {:error, chain_err} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: Path.join(dir, "chain_cache"),
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: fn url, dest ->
+                   if String.ends_with?(url, "RUNTIME-SHA256SUMS.txt"),
+                     do: File.write!(dest, "#{chain_sha}  #{root_name}.tar.gz\n"),
+                     else: File.cp!(chain_tar, dest)
+
+                   :ok
+                 end,
+                 write: fn _ -> :ok end
+               )
+
+      assert chain_err =~ "symlink escaping runtime root"
+
       # Override validation accepts complete dir and rejects incomplete dir.
       assert {:ok, %{tag: :custom}} = ServerRuntime.ensure_installed(runtime_dir: src_root)
       assert {:error, _} = ServerRuntime.ensure_installed(runtime_dir: Path.join(dir, "empty"))
 
-      # 4. Safe AST inspection of mix.exs (never executes side effects)
+      # 4. Safe AST inspection of mix.exs (never executes side effects; enforces deps, version, and project shape)
       marker = Path.join(dir, "must_not_eval")
+      rt_ver = HelyxCLI.Catalog.generator_version()
 
       cases = [
         {"default_scaffold", ~s|defmodule A.MixProject do
            use Mix.Project
-           def project, do: [app: :a, version: "0.1.0", deps: deps()]
+           def project, do: [app: :a, version: "0.1.0", elixir: ">= 1.20.5 and < 2.0.0", deps: deps()]
+           def application, do: [extra_applications: [:logger, :crypto], mod: {A.Application, []}]
            defp deps do
              [
                {:helyx, github: "yakshaverdev/helyx", branch: "master", override: true},
@@ -3083,21 +3114,40 @@ defmodule HelyxCLITest do
              ]
            end
          end|, true},
-        {"hex_versions", ~s|defmodule B.MixProject do
+        {"hex_versions_matching", ~s|defmodule B.MixProject do
            use Mix.Project
            def project, do: [app: :b, deps: deps()]
-           defp deps, do: [{:helyx, "~> 0.1.5", override: true}, {:helyx_plugins, "~> 0.1.5"}]
+           defp deps, do: [{:helyx, "~> #{rt_ver}", override: true}, {:helyx_plugins, "~> #{rt_ver}"}]
          end|, true},
+        {"hex_version_mismatch", ~s|defmodule B2.MixProject do
+           use Mix.Project
+           def project, do: [app: :b2, deps: deps()]
+           defp deps, do: [{:helyx, "== 0.0.9"}]
+         end|, false},
+        {"elixir_version_mismatch", ~s|defmodule B3.MixProject do
+           use Mix.Project
+           def project, do: [app: :b3, elixir: ">= 1.99.0", deps: deps()]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
+         end|, false},
+        {"concat_extra_dep_in_project", ~s|defmodule B4.MixProject do
+           use Mix.Project
+           def project, do: [app: :b4, deps: deps() ++ [{:decimal, "~> 2.0"}]]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
+         end|, false},
         {"local_path", ~s|defmodule C.MixProject do
+           def project, do: [app: :c, deps: deps()]
            defp deps, do: [{:helyx, path: "../helyx"}, {:helyx_plugins, path: "../helyx/plugins/bundled"}]
          end|, false},
         {"custom_ref", ~s|defmodule D.MixProject do
+           def project, do: [app: :d, deps: deps()]
            defp deps, do: [{:helyx, github: "yakshaverdev/helyx", ref: "abc123"}]
          end|, false},
         {"fork_repo", ~s|defmodule E.MixProject do
+           def project, do: [app: :e, deps: deps()]
            defp deps, do: [{:helyx, github: "someone/helyx", branch: "master"}]
          end|, false},
         {"extra_hex_dep", ~s|defmodule F.MixProject do
+           def project, do: [app: :f, deps: deps()]
            defp deps do
              [
                {:helyx, github: "yakshaverdev/helyx", branch: "master", override: true},
@@ -3108,11 +3158,21 @@ defmodule HelyxCLITest do
          end|, false},
         {"custom_elixirc_paths", ~s|defmodule G.MixProject do
            def project, do: [app: :g, elixirc_paths: ["lib", "extra"], deps: deps()]
-           defp deps, do: [{:helyx, "~> 0.1.5"}]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
+         end|, false},
+        {"custom_elixirc_options", ~s|defmodule G2.MixProject do
+           def project, do: [app: :g2, elixirc_options: [warnings_as_errors: true], deps: deps()]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
+         end|, false},
+        {"application_env_or_mod_args", ~s|defmodule G3.MixProject do
+           def project, do: [app: :g3, deps: deps()]
+           def application, do: [env: [foo: :bar], mod: {G3.Application, [:extra]}]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
          end|, false},
         {"side_effect_untrusted", ~s|File.write!(#{inspect(marker)}, "pwned")
          defmodule H.MixProject do
-           defp deps, do: [{:helyx, "~> 0.1.5"}]
+           def project, do: [app: :h, deps: deps()]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
          end|, true}
       ]
 
@@ -3127,11 +3187,18 @@ defmodule HelyxCLITest do
 
       refute File.exists?(marker)
 
-      # 5. compile_product builds .beam + .app (preserving vsn, mod, extra_applications) + priv symlink
+      # 5. compile_product validates app name, loads config/config.exs for compile_env,
+      # builds isolated per-launch output, and bounds compiler timeouts.
       comp_proj = Path.join(dir, "comp_proj")
       File.mkdir_p!(Path.join(comp_proj, "lib/comp_app"))
+      File.mkdir_p!(Path.join(comp_proj, "config"))
       File.mkdir_p!(Path.join(comp_proj, "priv"))
       File.write!(Path.join(comp_proj, "priv/hello.txt"), "hi")
+
+      File.write!(
+        Path.join(comp_proj, "config/config.exs"),
+        "import Config\nconfig :comp_app, region: :east\n"
+      )
 
       File.write!(
         Path.join(comp_proj, "mix.exs"),
@@ -3148,7 +3215,12 @@ defmodule HelyxCLITest do
 
       File.write!(
         Path.join(comp_proj, "lib/comp_app.ex"),
-        "defmodule CompApp do\n  def hi, do: :ok\nend\n"
+        """
+        defmodule CompApp do
+          @region Application.compile_env(:comp_app, :region, :fallback)
+          def region, do: @region
+        end
+        """
       )
 
       File.write!(
@@ -3156,11 +3228,29 @@ defmodule HelyxCLITest do
         "defmodule CompApp.Application do\n  def start(_, _), do: {:ok, self()}\nend\n"
       )
 
-      real_elixirc = System.find_executable("elixirc")
-      assert is_binary(real_elixirc)
+      real_elixir = System.find_executable("elixir")
+      assert is_binary(real_elixir)
       comp_rt_root = Path.join(dir, "comp_rt_empty")
       File.mkdir_p!(Path.join(comp_rt_root, "framework/lib"))
-      comp_rt = %{resolved | root: comp_rt_root, elixirc: real_elixirc}
+      comp_compile_exs = Path.join(comp_rt_root, "compile.exs")
+      File.write!(comp_compile_exs, real_compile_exs_source())
+
+      comp_rt = %{
+        resolved
+        | root: comp_rt_root,
+          elixir: real_elixir,
+          compile_exs: comp_compile_exs
+      }
+
+      # Rejects path-traversal app names before touching the filesystem.
+      assert {:error, bad_app_err} =
+               ServerRuntime.compile_product(
+                 comp_rt,
+                 comp_proj,
+                 %{app: "../../../tmp/victim", module: "Victim"}
+               )
+
+      assert bad_app_err =~ "invalid OTP application name"
 
       assert {:ok, ebin} =
                ServerRuntime.compile_product(
@@ -3173,6 +3263,12 @@ defmodule HelyxCLITest do
       assert File.regular?(Path.join(ebin, "Elixir.CompApp.Application.beam"))
       assert File.read!(Path.join(Path.dirname(ebin), "priv/hello.txt")) == "hi"
 
+      # Verify compile_env(:comp_app, :region) evaluated to :east from config/config.exs.
+      {region_out, 0} =
+        System.cmd(real_elixir, ["-pa", ebin, "-e", "IO.write(CompApp.region())"])
+
+      assert region_out == "east"
+
       {:ok, [{:application, :comp_app, app_props}]} =
         :file.consult(String.to_charlist(Path.join(ebin, "comp_app.app")))
 
@@ -3181,6 +3277,34 @@ defmodule HelyxCLITest do
       assert :inets in app_props[:applications]
       assert :helyx_plugins in app_props[:applications]
       assert CompApp in app_props[:modules]
+
+      # A failed subsequent compilation in another run never deletes the first launch's ebin/.app.
+      File.write!(Path.join(comp_proj, "lib/broken.ex"), "defmodule CompApp.Broken do (\n")
+
+      assert {:error, _} =
+               ServerRuntime.compile_product(
+                 comp_rt,
+                 comp_proj,
+                 %{app: "comp_app", module: "CompApp"}
+               )
+
+      assert File.regular?(Path.join(ebin, "comp_app.app"))
+      File.rm!(Path.join(comp_proj, "lib/broken.ex"))
+
+      # Bounded compile timeout kills hung compiler cleanly.
+      hang_exe = Path.join(dir, "hang_elixir")
+      File.write!(hang_exe, "#!/bin/sh\nsleep 30\n")
+      File.chmod!(hang_exe, 0o755)
+
+      assert {:error, timeout_err} =
+               ServerRuntime.compile_product(
+                 %{comp_rt | elixir: hang_exe},
+                 comp_proj,
+                 %{app: "comp_app", module: "CompApp"},
+                 compile_timeout_ms: 150
+               )
+
+      assert timeout_err =~ "timed out"
 
       # runtime_env vs bundled_mix_toolchain env isolation
       rt_env =
@@ -3232,6 +3356,7 @@ defmodule HelyxCLITest do
         Path.join(fw_proj, "mix.exs"),
         """
         defmodule FwApp.MixProject do
+          def project, do: [app: :fw_app, deps: deps()]
           defp deps, do: [{:helyx, github: "yakshaverdev/helyx", branch: "master", override: true}]
         end
         """
@@ -3253,10 +3378,56 @@ defmodule HelyxCLITest do
                )
 
       fw_log = File.read!(launch_log)
-      assert fw_log =~ "elixirc:"
+      assert fw_log =~ "elixir:-e :ok"
+      assert fw_log =~ "compile.exs #{fw_proj}"
       assert fw_log =~ "elixir:--no-halt -pa "
       assert fw_log =~ "boot.exs fw_app "
       assert fw_log =~ "ERL_LIBS=#{Path.join(launch_rt, "framework/lib")}"
+
+      # Host-incompatible runtime (e.g. GLIBC_2.38 missing on older Linux) falls back to local `mix`.
+      fallback_cache = Path.join(dir, "fallback_rt_cache")
+      fallback_tag = "v#{HelyxCLI.Catalog.generator_version()}"
+      create_fake_runtime_tree(Path.join([fallback_cache, fallback_tag, triple]))
+      fallback_mix_log = Path.join(dir, "fallback_mix.log")
+      fallback_mix = Path.join(dir, "fallback_mix")
+
+      File.write!(
+        fallback_mix,
+        """
+        #!/bin/sh
+        echo "$@" >> "#{fallback_mix_log}"
+        case "$1" in
+          --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
+          local.hex|local.rebar|deps.loadpaths) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      )
+
+      File.chmod!(fallback_mix, 0o755)
+
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   fw_proj,
+                   "--data-dir",
+                   Path.join(dir, "fw_data_fallback"),
+                   "--no-desktop"
+                 ],
+                 cache_dir: fallback_cache,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 verify_runtime: fn _ -> {:error, "GLIBC_2.38 not found"} end,
+                 find_executable: fn
+                   "mix" -> fallback_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      assert File.read!(fallback_mix_log) =~ "run --no-halt"
 
       # Adding a custom Hex dep switches --runtime-dir to bundled Mix Mode with ERL_LIBS unset.
       File.write!(launch_log, "")
@@ -3265,6 +3436,7 @@ defmodule HelyxCLITest do
         Path.join(fw_proj, "mix.exs"),
         """
         defmodule FwApp.MixProject do
+          def project, do: [app: :fw_app, deps: deps()]
           defp deps do
             [
               {:helyx, github: "yakshaverdev/helyx", branch: "master", override: true},
@@ -3298,6 +3470,23 @@ defmodule HelyxCLITest do
     end
   end
 
+  defp real_compile_exs_source do
+    """
+    [project_dir, out_ebin | sources] = System.argv()
+    config_path = Path.join([project_dir, "config", "config.exs"])
+    if File.regular?(config_path) do
+      config_path
+      |> Config.Reader.read!(env: :dev, target: :host)
+      |> Application.put_all_env(persistent: true)
+    end
+    Code.compiler_options(ignore_module_conflict: true)
+    case Kernel.ParallelCompiler.compile_to_path(sources, out_ebin, return_diagnostics: true) do
+      {:ok, _, _} -> :ok
+      {:error, _, _} -> System.halt(1)
+    end
+    """
+  end
+
   defp create_fake_runtime_tree(root, opts \\ []) do
     log_file = Keyword.get(opts, :log_file)
 
@@ -3305,7 +3494,16 @@ defmodule HelyxCLITest do
       File.mkdir_p!(Path.join(root, rel))
     end
 
+    File.write!(Path.join(root, "compile.exs"), "# compile\n")
     File.write!(Path.join(root, "boot.exs"), "# boot\n")
+
+    File.write!(
+      Path.join(root, "manifest.json"),
+      JSON.encode!(%{
+        "version" => HelyxCLI.Catalog.generator_version(),
+        "elixir" => "1.20.5"
+      })
+    )
 
     elixirc_script =
       if is_binary(log_file) do
@@ -3324,7 +3522,11 @@ defmodule HelyxCLITest do
         #!/bin/sh
         echo "elixir:$*" >> "#{log_file}"
         echo "ERL_LIBS=${ERL_LIBS:-UNSET}" >> "#{log_file}"
-        exit 9
+        case "$1" in
+          -e) exit 0 ;;
+          *compile.exs) exit 0 ;;
+          *) exit 9 ;;
+        esac
         """
       else
         "#!/bin/sh\nexit 0\n"

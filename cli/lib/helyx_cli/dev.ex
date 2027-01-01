@@ -215,11 +215,12 @@ defmodule HelyxCLI.Dev do
   end
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
+    # Capture baseline snapshot BEFORE compilation or Desktop download so edits
+    # saved while the product is compiling are picked up on the first poll.
+    initial_snap = snapshot_files(project_dir)
+
     case prepare_server_launch(project_dir, manifest, flags, opts, write) do
       {:ok, launch} ->
-        # Capture baseline snapshot BEFORE booting server so edits saved during
-        # compilation or Desktop download are picked up immediately on first poll.
-        initial_snap = snapshot_files(project_dir)
         desktop_worker = maybe_start_desktop_worker(flags, opts, write)
         warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
         write.("Starting #{manifest.name} server (#{data_dir})...")
@@ -318,7 +319,10 @@ defmodule HelyxCLI.Dev do
       :os_type,
       :arch,
       :run_cmd,
-      :find_executable
+      :find_executable,
+      :verify_runtime,
+      :compile_timeout_ms,
+      :probe_timeout_ms
     ])
     |> Keyword.merge(
       runtime_dir: flags.runtime_dir,
@@ -328,7 +332,7 @@ defmodule HelyxCLI.Dev do
   end
 
   defp prepare_bundled_mix(runtime_opts, project_dir, opts, write) do
-    with {:ok, runtime} <- ServerRuntime.ensure_installed(runtime_opts),
+    with {:ok, runtime} <- ensure_verified_runtime(runtime_opts, opts),
          %{mix: mix_exe, env: toolchain_env} =
            ServerRuntime.bundled_mix_toolchain(runtime, opts),
          :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
@@ -345,24 +349,53 @@ defmodule HelyxCLI.Dev do
   end
 
   defp compile_for_runtime(runtime_opts, project_dir, manifest, opts, write) do
-    with {:ok, runtime} <- ServerRuntime.ensure_installed(runtime_opts),
-         _ = write.("Compiling #{manifest.name}..."),
-         {:ok, ebin} <- ServerRuntime.compile_product(runtime, project_dir, manifest, opts) do
-      {:ok, {:runtime, runtime, ebin}}
+    with {:ok, runtime} <- ensure_verified_runtime(runtime_opts, opts) do
+      if ServerRuntime.product_uses_only_framework_deps?(project_dir, runtime) do
+        launch_runtime_compile(runtime, project_dir, manifest, opts, write)
+      else
+        run_bundled_mix_for_runtime(runtime, project_dir, opts, write)
+      end
     end
   end
 
   defp prepare_runtime_or_host_mix(runtime_opts, project_dir, manifest, opts, write) do
-    case ServerRuntime.ensure_installed(runtime_opts) do
+    case ensure_verified_runtime(runtime_opts, opts) do
       {:ok, runtime} ->
-        write.("Compiling #{manifest.name}...")
-
-        with {:ok, ebin} <- ServerRuntime.compile_product(runtime, project_dir, manifest, opts) do
-          {:ok, {:runtime, runtime, ebin}}
-        end
+        launch_verified_runtime(runtime, runtime_opts, project_dir, manifest, opts, write)
 
       {:error, rt_err} ->
         fallback_to_host_mix(project_dir, rt_err, opts, write)
+    end
+  end
+
+  defp launch_verified_runtime(runtime, runtime_opts, project_dir, manifest, opts, write) do
+    if ServerRuntime.product_uses_only_framework_deps?(project_dir, runtime) do
+      launch_runtime_compile(runtime, project_dir, manifest, opts, write)
+    else
+      prepare_mix_or_bundled(project_dir, runtime_opts, opts, write)
+    end
+  end
+
+  defp launch_runtime_compile(runtime, project_dir, manifest, opts, write) do
+    write.("Compiling #{manifest.name}...")
+
+    with {:ok, ebin} <- ServerRuntime.compile_product(runtime, project_dir, manifest, opts) do
+      {:ok, {:runtime, runtime, ebin}}
+    end
+  end
+
+  defp run_bundled_mix_for_runtime(runtime, project_dir, opts, write) do
+    %{mix: mix_exe, env: toolchain_env} = ServerRuntime.bundled_mix_toolchain(runtime, opts)
+
+    with :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+      {:ok, {:mix, mix_exe, toolchain_env}}
+    end
+  end
+
+  defp ensure_verified_runtime(runtime_opts, opts) do
+    with {:ok, runtime} <- ServerRuntime.ensure_installed(runtime_opts),
+         :ok <- ServerRuntime.verify_executable(runtime, opts) do
+      {:ok, runtime}
     end
   end
 
@@ -386,7 +419,7 @@ defmodule HelyxCLI.Dev do
         {:ok, resolved}
 
       {:error, mix_err} ->
-        case ServerRuntime.ensure_installed(runtime_opts) do
+        case ensure_verified_runtime(runtime_opts, opts) do
           {:ok, runtime} -> {:ok, ServerRuntime.bundled_mix_toolchain(runtime, opts)}
           {:error, _rt_err} -> {:error, mix_err}
         end
@@ -1222,7 +1255,8 @@ defmodule HelyxCLI.Dev do
 
     if File.regular?(mix_exs) and File.regular?(manifest_path) do
       with {:ok, raw} <- File.read(manifest_path),
-           {:ok, %{"app" => app} = data} when is_binary(app) and app != "" <- decode_json(raw) do
+           {:ok, %{"app" => app} = data} when is_binary(app) <- decode_json(raw),
+           true <- ServerRuntime.valid_app_name?(app) do
         {:ok, %{app: app, name: Map.get(data, "name") || app, module: Map.get(data, "module")}}
       else
         _ -> {:error, "invalid product manifest at #{manifest_path}"}

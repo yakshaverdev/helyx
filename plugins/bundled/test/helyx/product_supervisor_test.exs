@@ -2199,11 +2199,24 @@ defmodule Helyx.ProductSupervisorTest do
       project_dir = Path.join(dir, "proj")
       build_dir = Path.join(dir, "build")
       File.mkdir_p!(Path.join(project_dir, "lib"))
+      File.mkdir_p!(Path.join(project_dir, "config"))
       File.mkdir_p!(Path.join(project_dir, "priv"))
       File.write!(Path.join(project_dir, "priv/tag.txt"), "runtime-priv")
       File.write!(Path.join(project_dir, "mix.exs"), "defmodule #{ns}.MixProject do end\n")
 
+      File.write!(
+        Path.join(project_dir, "config/config.exs"),
+        """
+        import Config
+        config #{inspect(app)}, region: :east
+        """
+      )
+
+      # Seed a runtime secret in Application env; reload must never write :env into `<app>.app`.
+      Application.put_env(app, :api_key, "sk-SECRET-RELOAD-TEST")
+
       on_exit(fn ->
+        Application.delete_env(app, :api_key)
         act_ebin = Path.join([build_dir, "active", "lib", Atom.to_string(app), "ebin"])
         _ = :code.del_path(String.to_charlist(act_ebin))
 
@@ -2217,7 +2230,8 @@ defmodule Helyx.ProductSupervisorTest do
         Path.join(project_dir, "lib/helper.ex"),
         """
         defmodule #{ns}.Helper do
-          def label, do: "v1"
+          @region Application.compile_env(#{inspect(app)}, :region, :fallback)
+          def label, do: "v1:\#{@region}"
         end
         """
       )
@@ -2271,30 +2285,33 @@ defmodule Helyx.ProductSupervisorTest do
       assert prod_mod in loaded1
       assert tool_mod in loaded1
       assert helper_mod in loaded1
-      assert {:ok, "v1"} = tool_mod.run(%{}, dir)
+      assert {:ok, "v1:east"} = tool_mod.run(%{}, dir)
 
       active_app_dir = Path.join([build_dir, "active", "lib", Atom.to_string(app)])
-      assert File.regular?(Path.join([active_app_dir, "ebin", "#{app}.app"]))
+      app_file_path = Path.join([active_app_dir, "ebin", "#{app}.app"])
+      assert File.regular?(app_file_path)
+      refute File.read!(app_file_path) =~ "sk-SECRET-RELOAD-TEST"
       assert File.read!(Path.join(active_app_dir, "priv/tag.txt")) == "runtime-priv"
 
-      # 2. Editing a module hot-reloads cleanly.
+      # 2. Editing a module hot-reloads cleanly while preserving compile_env.
       File.write!(
         Path.join(project_dir, "lib/helper.ex"),
         """
         defmodule #{ns}.Helper do
-          def label, do: "v2"
+          @region Application.compile_env(#{inspect(app)}, :region, :fallback)
+          def label, do: "v2:\#{@region}"
         end
         """
       )
 
       assert {:ok, %{loaded: [^helper_mod], unloaded: []}} = ProductSupervisor.reload(sup)
-      assert {:ok, "v2"} = tool_mod.run(%{}, dir)
+      assert {:ok, "v2:east"} = tool_mod.run(%{}, dir)
 
       # 3. Syntax error fails compile without disturbing the live product.
       File.write!(Path.join(project_dir, "lib/helper.ex"), "defmodule #{ns}.Helper do (\n")
       assert {:error, {:compile_failed, status, _out}} = ProductSupervisor.reload(sup)
       assert status != 0
-      assert {:ok, "v2"} = tool_mod.run(%{}, dir)
+      assert {:ok, "v2:east"} = tool_mod.run(%{}, dir)
 
       # 4. Forbidden Helyx.* namespace is rejected and never loaded.
       File.write!(

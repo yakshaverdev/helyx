@@ -74,7 +74,7 @@ mkdir -p "${STAGE}/otp" "${STAGE}/elixir" "${STAGE}/mix_home" "${STAGE}/framewor
 echo "==> Compiling bundled framework (MIX_ENV=dev) in ${BUNDLED_DIR}"
 (
   cd "${BUNDLED_DIR}"
-  MIX_ENV=dev mix deps.get --check-locked >/dev/null 2>&1 || MIX_ENV=dev mix deps.get
+  MIX_ENV=dev mix deps.get --check-locked
   MIX_ENV=dev mix compile
 )
 
@@ -233,7 +233,33 @@ echo "==> Installing prebuilt esbuild binary into runtime bin/"
 )
 chmod 0755 "${STAGE}/bin/esbuild"
 
-echo "==> Writing boot.exs and manifest.json"
+echo "==> Writing compile.exs, boot.exs, and manifest.json"
+cat > "${STAGE}/compile.exs" <<'EXS'
+# Helyx prebuilt-runtime product compiler.
+# Loads compile-time config (config/config.exs, env: :dev) before compiling lib/**/*.ex
+# so Application.compile_env/3 matches `mix compile`.
+# Usage: ERL_LIBS=<runtime>/framework/lib elixir compile.exs <project_dir> <out_ebin> <sources...>
+
+[project_dir, out_ebin | sources] = System.argv()
+config_path = Path.join([project_dir, "config", "config.exs"])
+
+if File.regular?(config_path) do
+  config_path
+  |> Config.Reader.read!(env: :dev, target: :host)
+  |> Application.put_all_env(persistent: true)
+end
+
+Code.compiler_options(ignore_module_conflict: true)
+
+case Kernel.ParallelCompiler.compile_to_path(sources, out_ebin, return_diagnostics: true) do
+  {:ok, _modules, _warnings} ->
+    :ok
+
+  {:error, _errors, _warnings} ->
+    System.halt(1)
+end
+EXS
+
 cat > "${STAGE}/boot.exs" <<'EXS'
 # Helyx prebuilt-runtime product bootstrapper.
 # Usage: ERL_LIBS=<runtime>/framework/lib elixir --no-halt -pa <app_ebin> boot.exs <app> <project_dir>
@@ -295,14 +321,28 @@ PY
 
 echo "==> Verifying dynamic library portability"
 if [ "$(uname -s)" = "Darwin" ]; then
-  BAD_DYLIBS="$(
-    find "${STAGE}" -type f \( -name '*.so' -o -name '*.dylib' -o -name 'beam.smp' -o -name 'helyx_watchdog' -o -name 'esbuild' \) \
-      -exec otool -L {} + 2>/dev/null \
-      | grep -E '/opt/homebrew|/usr/local|/Users/' || true
-  )"
+  # Normalize build-host dylib install names (e.g., precompiled exqlite NIFs) and re-sign ad-hoc.
+  while IFS= read -r -d '' dylib; do
+    install_id="$(otool -D "$dylib" 2>/dev/null | sed -n '2p' || true)"
+    if printf '%s\n' "$install_id" | grep -Eq '/opt/homebrew|/usr/local|/Users/'; then
+      install_name_tool -id "@loader_path/$(basename "$dylib")" "$dylib"
+      codesign --force --sign - "$dylib"
+    fi
+  done < <(find "${STAGE}" -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
+
+  BAD_DYLIBS=""
+  while IFS= read -r -d '' bin; do
+    bad="$(otool -L "$bin" 2>/dev/null | tail -n +2 | grep -E '/opt/homebrew|/usr/local|/Users/' || true)"
+    if [ -n "$bad" ]; then
+      BAD_DYLIBS="${BAD_DYLIBS}${bin}:
+${bad}
+"
+    fi
+  done < <(find "${STAGE}" -type f \( -name '*.so' -o -name '*.dylib' -o -name 'beam.smp' -o -name 'helyx_watchdog' -o -name 'esbuild' \) -print0)
+
   if [ -n "${BAD_DYLIBS}" ]; then
     echo "error: non-portable macOS dylib references found:" >&2
-    echo "${BAD_DYLIBS}" >&2
+    printf '%s' "${BAD_DYLIBS}" >&2
     exit 1
   fi
 else
