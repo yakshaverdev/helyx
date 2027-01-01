@@ -58,13 +58,12 @@ export function NewThreadSheet({ visible, cwd: preset, onClose, onStarted }: { v
     const startGen = store.getState().serverGen;
     const base: StartRequest = { cwd: cwd.trim() || null, prompt, model, effort };
     const request = start ? start.apply(values, base) : base;
-    const previous = state.snapshot.followed;
     const send = await store.startThread(request);
     if (send === null || store.getState().serverGen !== startGen) {
       setBusy(false);
       return;
     }
-    const id = await store.waitForFollow(previous);
+    const id = await store.waitForStarted(send);
     if (store.getState().serverGen !== startGen) {
       setBusy(false);
       return;

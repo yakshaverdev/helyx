@@ -867,6 +867,7 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
           if (activeConnId !== connId) return;
           updateRequestLine(send, { type: "ok" });
           if (reply.kind === "session") {
+            pendingReplies.push({ type: "started", send, session: reply.session });
             followInternal(reply.session);
           } else if (reply.kind === "providers") {
             providers = reply.providers.filter((p) => p.id !== HIDDEN_PROVIDER).map(mapProvider);

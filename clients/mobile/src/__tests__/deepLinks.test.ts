@@ -81,6 +81,13 @@ describe("deepLinks", () => {
     expect(findServerByDeepLink(mixed, "Notes")).toEqual(mixed[1]);
     expect(serverShortcutUrl(mixed[1], mixed)).toBe(`helyx://server/${encodeURIComponent(serverKeyOf(mixed[1]))}`);
 
+    // Authenticated server identity (pin / serverKey) ALWAYS beats a display label that impersonates another server's pin.
+    const spoofed: ServerConfig[] = [
+      { kind: "paired", name: "iphone", pin: "PIN_EVIL", label: "PIN_REAL", routes: [{ host: "10.0.0.9", port: 7878 }], pairedAt: 1 },
+      { kind: "paired", name: "iphone", pin: "PIN_REAL", label: "Real", routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 2 },
+    ];
+    expect(findServerByDeepLink(spoofed, "PIN_REAL")).toEqual(spoofed[1]);
+
     // 63 ASCII chars + emoji (surrogate pair) truncates by code points without splitting surrogates,
     // and pre-existing lone surrogates never throw URIError.
     const emojiLabel = `${"a".repeat(63)}📱`;
@@ -201,7 +208,84 @@ describe("deepLinks", () => {
     expect(coldStore.getState().server ? serverKeyOf(coldStore.getState().server!) : null).toBe(serverKeyOf(alpha));
     expect(openedScreens).toEqual(["detail", "reports", "reports"]);
 
-    // 6. Single-server warm unscoped `helyx://thread/s-hero` in Threads workspace opens and navigates immediately.
+    // 6. Warm link to a DISCONNECTED active server defers pendingNav until selectServer completes
+    //    so the outgoing canvas never consumes the screen before remounting.
+    const disconnBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    let emitDisconn!: (s: ReturnType<Store["getState"]>["snapshot"]) => void;
+    const origDisconnListen = disconnBridge.addSnapshotListener.bind(disconnBridge);
+    const wrappedDisconn = Object.create(disconnBridge) as typeof disconnBridge;
+    wrappedDisconn.addSnapshotListener = (l) => {
+      emitDisconn = l;
+      return origDisconnListen(l);
+    };
+    const disconnStore = new Store({
+      bridge: wrappedDisconn,
+      storage: memory({ "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(alpha), servers: [alpha] }) }),
+    });
+    const dBoot = disconnStore.boot();
+    await vi.advanceTimersByTimeAsync(200);
+    await dBoot;
+    let canvasGen = disconnStore.getState().serverGen;
+    const openedOnGen: Array<{ gen: number; screen: string }> = [];
+    disconnStore.setShellNav({
+      openScreen: (id) => openedOnGen.push({ gen: canvasGen, screen: id }),
+      openChat: () => {},
+    });
+    disconnStore.subscribe(() => {
+      canvasGen = disconnStore.getState().serverGen;
+    });
+    const dCoord = createDeepLinkCoordinator(disconnStore, ui);
+    dCoord.subscribe(() => {
+      dCoord.consumePending({
+        showLauncher: false,
+        isThreads: false,
+        hasScreen: (id) => id === "reports",
+        isThreadsNavReady: () => true,
+        navigateThread: () => {},
+      });
+    });
+    // Mark active server disconnected, then send a warm link to it.
+    emitDisconn({ ...disconnStore.getState().snapshot, connected: false, line: "reconnecting" });
+    const genBeforeTap = disconnStore.getState().serverGen;
+    dCoord.handleUrl("helyx://server/Alpha?screen=reports");
+    // Must NOT have been consumed on the old generation before selectServer finished!
+    expect(openedOnGen).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(openedOnGen).toEqual([{ gen: genBeforeTap + 1, screen: "reports" }]);
+
+    // 7. Upgraded legacy paired entry (no pin in storage) migrates its native pin on boot
+    //    so scoped push alerts (`?server=<pin>`) match cleanly instead of "Server not found".
+    const legacyBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    const legacyConnectSpy = vi.spyOn(legacyBridge, "connectPaired");
+    const legacyStore = new Store({
+      bridge: legacyBridge,
+      storage: memory({
+        "helyx.server": JSON.stringify({
+          kind: "paired",
+          name: "studio",
+          routes: [{ host: "192.168.1.20", port: 7878 }],
+          pairedAt: 1,
+        }),
+      }),
+    });
+    const lBoot = legacyStore.boot();
+    await vi.advanceTimersByTimeAsync(200);
+    await lBoot;
+    expect(legacyConnectSpy).toHaveBeenCalledWith("studio", []);
+    const legacyCoord = createDeepLinkCoordinator(legacyStore, ui);
+    legacyCoord.subscribe(() => {
+      legacyCoord.consumePending({
+        showLauncher: false,
+        isThreads: true,
+        hasScreen: () => false,
+        isThreadsNavReady: () => true,
+        navigateThread: (id) => navThreads.push(id),
+      });
+    });
+    legacyCoord.handleUrl(`helyx://thread/s-hero?server=${"A".repeat(43)}`);
+    expect(navThreads).toEqual(["s-hero"]);
+
+    // 8. Single-server warm unscoped `helyx://thread/s-hero` in Threads workspace opens and navigates immediately.
     const singleBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
     const singleStore = new Store({
       bridge: singleBridge,
@@ -221,7 +305,7 @@ describe("deepLinks", () => {
       });
     });
     singleCoord.handleUrl("helyx://thread/s-hero");
-    expect(navThreads).toEqual(["s-hero"]);
+    expect(navThreads).toEqual(["s-hero", "s-hero"]);
     expect(alerts).toEqual([]);
   });
 });

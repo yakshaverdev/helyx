@@ -298,9 +298,9 @@ export function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string
   const showLauncher = !ota?.boot.safeMode && state.servers.length >= 2 && state.launcherOpen && state.phase !== "unpaired";
 
   // Consume a queued `?screen=` or `helyx://thread/<id>` navigation target ONCE when
-  // the matching server and workspace are mounted and ready.
+  // fonts are ready, the matching server is active, and the workspace shell is mounted.
   useEffect(() => {
-    if (!pendingNav) return;
+    if (!ready || !pendingNav) return;
     deepLinks.consumePending({
       showLauncher,
       isThreads,
@@ -308,7 +308,7 @@ export function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string
       isThreadsNavReady: () => navigation.isReady(),
       navigateThread: (id) => navigation.navigate("Thread", { id }),
     });
-  }, [pendingNav, deepLinks, isThreads, showLauncher, state.server, state.servers, state.phase, navReadyGen, products]);
+  }, [ready, pendingNav, deepLinks, isThreads, showLauncher, state.server, state.servers, state.phase, state.shellNavVersion, navReadyGen, products]);
 
   useEffect(() => {
     if (!isThreads) return;

@@ -22,7 +22,7 @@ import type { ScreenParams, ScreenRoute } from "../../../shared/screenNav";
 import { threadsOf, type Thread } from "./attention";
 import { startSessionFrom, type Bridge } from "./bridge";
 import { EMPTY_MODEL_MEMORY, parseModelMemory, togglePin, touchRecent, type ModelMemory } from "./models";
-import { clearOtaServerState, migrateLegacyOtaScope, PINNED_KEY, pinnedKeyFor, type HealthStatus } from "./ota";
+import { clearOtaServerState, migrateLegacyOtaScopes, PINNED_KEY, pinnedKeyFor, type HealthStatus } from "./ota";
 import { parsePairLink } from "./pairing";
 import type { KeyValue } from "./secureStorage";
 import type { AskAnswer, Inbox, OrganizeAction, Route, SearchHit, Snapshot, StartRequest } from "./types";
@@ -42,8 +42,10 @@ export type ServerConfig =
   | {
       kind: "paired";
       name: string;
-      /** Server SPKI SHA-256 certificate pin (unique per server; absent on legacy single-server saves). */
+      /** Server SPKI SHA-256 certificate pin (canonical identity; populated on new pairings and boot-migrated legacy entries). */
       pin?: string;
+      /** Explicit native Keychain/Keystore slot id (`"<name>"` for migrated legacy entries; defaults to `"pin.<pin>"`). */
+      storageId?: string;
       /** Human-facing app/server label (user-provided or discovered from `ui.screens` title). */
       label?: string;
       routes: Route[];
@@ -68,9 +70,9 @@ export function serverKeyOf(server: ServerConfig): string {
   return `local:${host}:${port}`;
 }
 
-/** Native Keychain/Keystore account suffix for a paired server (`pin.<pin>` for new pairings, `<name>` for legacy). */
+/** Native Keychain/Keystore account suffix for a paired server (`storageId`, else `pin.<pin>`, else `<name>`). */
 export function pairingStorageIdOf(server: Extract<ServerConfig, { kind: "paired" }>): string {
-  return server.pin ? `pin.${server.pin}` : server.name;
+  return server.storageId ?? (server.pin ? `pin.${server.pin}` : server.name);
 }
 
 /** Sanitizes and truncates an app/server label by Unicode code points (strips lone UTF-16 surrogates). */
@@ -90,23 +92,23 @@ export function serverDisplayName(server: ServerConfig): string {
 }
 
 /**
- * Resolves a server query (from a `helyx://server/<name>` or `?server=` deep link):
- * 1. Exact display name match (`label ?? name`)
- * 2. Case-insensitive display name match
- * 3. Exact peer `name` or certificate `pin` match
- * 4. Exact `serverKeyOf(server)` match
+ * Resolves a server query (from a `helyx://server/<name>` or `?server=` deep link).
+ * Authenticated identities (`serverKeyOf`, certificate `pin`) always take priority over
+ * mutable display labels so a label can never hijack a scoped notification or Shortcut.
  */
 export function findServerByQuery(servers: readonly ServerConfig[], query: string): ServerConfig | null {
   const needle = query.trim();
   if (!needle) return null;
+  const byIdentity = servers.find(
+    (s) => serverKeyOf(s) === needle || (s.kind === "paired" && s.pin === needle),
+  );
+  if (byIdentity) return byIdentity;
   const exact = servers.find((s) => serverDisplayName(s) === needle);
   if (exact) return exact;
   const lower = needle.toLowerCase();
   const ci = servers.find((s) => serverDisplayName(s).toLowerCase() === lower);
   if (ci) return ci;
-  const byPeerOrPin = servers.find((s) => s.name === needle || (s.kind === "paired" && s.pin === needle));
-  if (byPeerOrPin) return byPeerOrPin;
-  return servers.find((s) => serverKeyOf(s) === needle) ?? null;
+  return servers.find((s) => s.name === needle) ?? null;
 }
 
 export type Appearance = "system" | "light" | "dark";
@@ -162,6 +164,8 @@ export interface AppState {
   addServerOpen: boolean;
   /** Increments only when the configured server is switched, replaced, or forgotten (not on ordinary reconnect). */
   serverGen: number;
+  /** Increments whenever the active workspace registers or clears its ShellNav callbacks. */
+  shellNavVersion: number;
   /** The reason of the last failed connect, for the gate. */
   connectError: string | null;
   /** The reason of the last failed pairing attempt inside the Add Server modal. */
@@ -254,12 +258,11 @@ export class Store {
   private commandsKey: string | null = null;
   private commandsSeq = 0;
   private connectionGen = 0;
-  private switchOpGen = 0;
-  private inFlightSwitchOp: number | null = null;
-  private forgettingKeys = new Set<string>();
+  private lifecycleQueue: Promise<void> = Promise.resolve();
+  private lifecycleDepth = 0;
+  private cancelGen = 0;
+  private cancelWaiter: (() => void) | null = null;
   private acceptSnapshots = true;
-  private persistChain: Promise<void> = Promise.resolve();
-  private persistedServers: ServerConfig[] | null = null;
   private draftsByServer = new Map<string, { [session: string]: string }>();
   private handshakeWaiter: ((snapshot: Snapshot) => void) | null = null;
   private commandsPendingIds = 0;
@@ -288,6 +291,7 @@ export class Store {
       launcherOpen: false,
       addServerOpen: false,
       serverGen: 0,
+      shellNavVersion: 0,
       connectError: null,
       pairError: null,
       snapshot: EMPTY_SNAPSHOT,
@@ -359,33 +363,92 @@ export class Store {
     this.listeners.forEach((l) => l());
   }
 
-  // Lifecycle.
+  // Lifecycle — all server-list and tunnel transitions run sequentially through
+  // `enqueueLifecycle`, so `this.state.servers` and `helyx.servers` never drift or race.
+  // Only slow network waits (`waitForHandshake`, best-effort `unregisterPush`) are
+  // preempted via `cancelGen` when a newer user action enters the queue.
 
-  /** Reads saved servers and preferences, and connects to the active server when one exists. */
+  private enqueueLifecycle<T>(
+    run: (myGen: number) => Promise<T>,
+    opts?: { preempt?: boolean },
+  ): Promise<T> {
+    if (opts?.preempt) {
+      this.cancelGen += 1;
+      this.cancelWaiter?.();
+    }
+    const myGen = this.cancelGen;
+    this.lifecycleDepth += 1;
+    const execute = async (): Promise<T> => {
+      try {
+        return await run(myGen);
+      } finally {
+        this.lifecycleDepth -= 1;
+      }
+    };
+    const next = this.lifecycleQueue.then(execute, execute);
+    this.lifecycleQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /**
+   * Authoritatively writes `helyx.servers` (including an explicit empty list when
+   * `servers.length === 0` so a legacy `helyx.server` key can never resurrect old state).
+   */
+  private async saveServers(
+    servers: ServerConfig[],
+    active: ServerConfig | null,
+    opts?: { clearLegacy?: boolean },
+  ): Promise<boolean> {
+    try {
+      const payload: SavedServers = {
+        version: 1,
+        activeKey: active ? serverKeyOf(active) : null,
+        servers,
+      };
+      const encoded = JSON.stringify(payload);
+      if (encoded.length > MAX_SERVERS_STORAGE_BYTES) return false;
+      await this.deps.storage.set(SERVERS_KEY, encoded);
+    } catch {
+      return false;
+    }
+    if (opts?.clearLegacy || servers.length === 0) {
+      await this.deps.storage.set(SERVER_KEY, "").catch(() => {});
+    }
+    return true;
+  }
+
+  /** Reads saved servers and preferences, runs one-shot legacy migrations, and connects the active server. */
   async boot(opts?: { skipLauncher?: boolean; initialServerQuery?: string }): Promise<void> {
     this.listen();
-    const op = ++this.switchOpGen;
-    this.inFlightSwitchOp = op;
-    try {
+    await this.enqueueLifecycle(async (myGen) => {
       const [serversRaw, legacyServerRaw, models, appearance] = await Promise.all([
         this.deps.storage.get(SERVERS_KEY),
         this.deps.storage.get(SERVER_KEY),
         this.deps.storage.get(MODELS_KEY),
         this.deps.storage.get(APPEARANCE_KEY),
       ]);
-      if (op !== this.switchOpGen) return;
+      if (myGen !== this.cancelGen) return;
       this.set({
         modelMemory: parseModelMemory(models),
         appearance: appearance === "light" || appearance === "dark" ? appearance : "system",
       });
       const loaded = loadSavedServers(serversRaw, legacyServerRaw);
       if (loaded.servers.length === 0) {
-        this.persistedServers = [];
         this.set({ phase: "unpaired", server: null, servers: [], launcherOpen: false });
         return;
       }
-      this.persistedServers = loaded.servers;
-      // Migrate legacy local OTA signing pins (`local:<host>` -> `local:<host>:<port>`).
+
+      // One-shot upgrade: populate `pin` + explicit `storageId` on legacy pinless paired entries
+      // (so every paired server shares one uniform identity for push scoping, switching, and re-pairing)
+      // and sanitize any persisted labels.
+      let migratedEntries = loaded.migratedLegacy;
+      const otaMigrations: Array<{ oldScope: string; newScope: string }> = [];
+      const servers: ServerConfig[] = [];
+      let activeKey = loaded.activeKey;
+
       const localHostCounts = new Map<string, number>();
       for (const s of loaded.servers) {
         if (s.kind === "local") {
@@ -393,33 +456,53 @@ export class Store {
           localHostCounts.set(oldScope, (localHostCounts.get(oldScope) ?? 0) + 1);
         }
       }
-      for (const s of loaded.servers) {
-        if (s.kind === "local") {
-          const oldScope = `local:${s.name}`;
+
+      for (const entry of loaded.servers) {
+        const oldKey = serverKeyOf(entry);
+        const cleanLabel = sanitizeLabel(entry.label);
+        let next: ServerConfig = cleanLabel !== entry.label
+          ? (cleanLabel ? { ...entry, label: cleanLabel } : (({ label: _l, ...rest }) => rest)(entry) as ServerConfig)
+          : entry;
+        if (cleanLabel !== entry.label) migratedEntries = true;
+
+        if (next.kind === "paired" && !next.pin && this.deps.bridge.pairingPin) {
+          const nativePin = await this.deps.bridge.pairingPin(pairingStorageIdOf(next)).catch(() => null);
+          if (nativePin) {
+            next = { ...next, pin: nativePin, storageId: next.storageId ?? next.name };
+            migratedEntries = true;
+            const newKey = serverKeyOf(next);
+            if (activeKey === oldKey) activeKey = newKey;
+            otaMigrations.push({ oldScope: oldKey, newScope: newKey });
+          }
+        } else if (next.kind === "local") {
+          const oldScope = `local:${next.name}`;
           if (localHostCounts.get(oldScope) === 1 || loaded.migratedLegacy) {
-            await migrateLegacyOtaScope(this.deps.storage, oldScope, serverKeyOf(s));
+            otaMigrations.push({ oldScope, newScope: serverKeyOf(next) });
           }
         }
+        servers.push(next);
       }
-      if (op !== this.switchOpGen) return;
+      if (myGen !== this.cancelGen) return;
+
+      const hasPairedMigration = otaMigrations.some((m) => m.oldScope.startsWith("paired:"));
+      await migrateLegacyOtaScopes(this.deps.storage, otaMigrations, { force: hasPairedMigration });
+      if (myGen !== this.cancelGen) return;
 
       const queryMatch = opts?.initialServerQuery
-        ? findServerByQuery(loaded.servers, opts.initialServerQuery)
+        ? findServerByQuery(servers, opts.initialServerQuery)
         : null;
       const active =
         queryMatch ??
-        (loaded.activeKey ? loaded.servers.find((s) => serverKeyOf(s) === loaded.activeKey) : null) ??
-        loaded.servers[0];
-      const launcherOpen = loaded.servers.length >= 2 && !opts?.skipLauncher && !queryMatch;
-      this.set({ servers: loaded.servers });
-      if (loaded.migratedLegacy || queryMatch) {
-        await this.mutateServers(() => ({ servers: loaded.servers, active }));
-        if (op !== this.switchOpGen) return;
+        (activeKey ? servers.find((s) => serverKeyOf(s) === activeKey) : null) ??
+        servers[0];
+      const launcherOpen = servers.length >= 2 && !opts?.skipLauncher && !queryMatch;
+      this.set({ servers });
+      if (migratedEntries || queryMatch) {
+        await this.saveServers(servers, active, { clearLegacy: loaded.migratedLegacy });
+        if (myGen !== this.cancelGen) return;
       }
-      await this.reconnect(active, { servers: loaded.servers, launcherOpen, op });
-    } finally {
-      if (this.inFlightSwitchOp === op) this.inFlightSwitchOp = null;
-    }
+      await this.connectTarget(active, { servers, launcherOpen, myGen });
+    }, { preempt: true });
   }
 
   private listen() {
@@ -455,24 +538,22 @@ export class Store {
   async setServerLabel(key: string, rawLabel: string, opts?: { onlyIfUnset?: boolean }): Promise<void> {
     const clean = sanitizeLabel(rawLabel);
     if (!clean) return;
-    const res = await this.mutateServers((cur, curActive) => {
-      const idx = cur.findIndex((s) => serverKeyOf(s) === key);
-      if (idx < 0) return null;
-      const existing = cur[idx];
-      if (opts?.onlyIfUnset && sanitizeLabel(existing.label)) return null;
-      if (existing.label === clean) return null;
+    await this.enqueueLifecycle(async () => {
+      const idx = this.state.servers.findIndex((s) => serverKeyOf(s) === key);
+      if (idx < 0) return;
+      const existing = this.state.servers[idx];
+      if (opts?.onlyIfUnset && sanitizeLabel(existing.label)) return;
+      if (existing.label === clean) return;
       const updated: ServerConfig = { ...existing, label: clean };
-      const nextServers = cur.map((s, i) => (i === idx ? updated : s));
-      const nextActive = curActive !== null && serverKeyOf(curActive) === key ? updated : curActive;
-      return { servers: nextServers, active: nextActive };
-    });
-    if (res.ok && res.changed) {
-      const activeNow =
+      const nextServers = this.state.servers.map((s, i) => (i === idx ? updated : s));
+      const nextActive =
         this.state.server !== null && serverKeyOf(this.state.server) === key
-          ? res.servers.find((s) => serverKeyOf(s) === key) ?? this.state.server
+          ? updated
           : this.state.server;
-      this.set({ servers: res.servers, server: activeNow });
-    }
+      if (await this.saveServers(nextServers, nextActive)) {
+        this.set({ servers: nextServers, server: nextActive });
+      }
+    });
   }
 
   /** Tells each product of a reset. A new connection counts its sends again: no request of the connection before is open. */
@@ -520,69 +601,16 @@ export class Store {
     return saved ? { ...saved } : {};
   }
 
-  private async unregisterPushBestEffort(timeoutMs: number): Promise<boolean> {
-    if (!this.state.snapshot.connected) return true;
+  private async unregisterPushBestEffort(timeoutMs: number, myGen: number): Promise<boolean> {
+    if (!this.state.snapshot.connected || myGen !== this.cancelGen) return true;
     const deviceId = await this.deps.storage.get("helyx.push.device").catch(() => null);
-    if (!deviceId) return true;
-    const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), timeoutMs);
+    if (!deviceId || myGen !== this.cancelGen) return true;
+    const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), timeoutMs, myGen);
     return outcome.ok;
   }
 
-  /**
-   * Serializes a server-list mutation against the latest in-memory list and writes
-   * the authoritative `helyx.servers` key first. The legacy `helyx.server` mirror is
-   * updated best-effort afterwards so a mirror write failure never corrupts state.
-   */
-  private mutateServers(
-    transform: (
-      current: ServerConfig[],
-      currentActive: ServerConfig | null,
-    ) => { servers: ServerConfig[]; active: ServerConfig | null } | null,
-  ): Promise<{ ok: boolean; changed: boolean; servers: ServerConfig[]; active: ServerConfig | null }> {
-    const run = async (): Promise<{
-      ok: boolean;
-      changed: boolean;
-      servers: ServerConfig[];
-      active: ServerConfig | null;
-    }> => {
-      const current = this.persistedServers ?? this.state.servers;
-      const currentActive = this.state.server;
-      const next = transform(current, currentActive);
-      if (!next) {
-        return { ok: true, changed: false, servers: current, active: currentActive };
-      }
-      try {
-        if (next.servers.length === 0) {
-          await this.deps.storage.set(SERVERS_KEY, "");
-        } else {
-          const payload: SavedServers = {
-            version: 1,
-            activeKey: next.active ? serverKeyOf(next.active) : null,
-            servers: next.servers,
-          };
-          const encoded = JSON.stringify(payload);
-          if (encoded.length > MAX_SERVERS_STORAGE_BYTES) {
-            return { ok: false, changed: false, servers: current, active: currentActive };
-          }
-          await this.deps.storage.set(SERVERS_KEY, encoded);
-        }
-      } catch {
-        return { ok: false, changed: false, servers: current, active: currentActive };
-      }
-      this.persistedServers = next.servers;
-      // Best-effort legacy mirror update; never invalidates the authoritative write above.
-      await this.deps.storage
-        .set(SERVER_KEY, next.servers.length > 0 && next.active ? JSON.stringify(next.active) : "")
-        .catch(() => {});
-      return { ok: true, changed: true, servers: next.servers, active: next.active };
-    };
-    const next = this.persistChain.then(run, run);
-    this.persistChain = next.then(() => undefined, () => undefined);
-    return next;
-  }
-
-  private waitForHandshake(op: number, timeoutMs = HANDSHAKE_TIMEOUT_MS): Promise<{ ok: true } | { ok: false; reason: string }> {
-    if (op !== this.switchOpGen) return Promise.resolve({ ok: false, reason: "cancelled" });
+  private waitForHandshake(myGen: number, timeoutMs = HANDSHAKE_TIMEOUT_MS): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (myGen !== this.cancelGen) return Promise.resolve({ ok: false, reason: "cancelled" });
     if (this.state.snapshot.connected) return Promise.resolve({ ok: true });
     if (this.state.snapshot.terminalError) {
       return Promise.resolve({ ok: false, reason: this.state.snapshot.terminalError });
@@ -593,11 +621,15 @@ export class Store {
         if (done) return;
         done = true;
         if (this.handshakeWaiter === onSnap) this.handshakeWaiter = null;
+        if (this.cancelWaiter === onCancel) this.cancelWaiter = null;
         this.deps.clearTimer(timer);
         resolve(result);
       };
+      const onCancel = () => {
+        if (myGen !== this.cancelGen) finish({ ok: false, reason: "cancelled" });
+      };
       const onSnap = (snapshot: Snapshot) => {
-        if (op !== this.switchOpGen) {
+        if (myGen !== this.cancelGen) {
           finish({ ok: false, reason: "cancelled" });
         } else if (snapshot.connected) {
           finish({ ok: true });
@@ -606,6 +638,7 @@ export class Store {
         }
       };
       this.handshakeWaiter = onSnap;
+      this.cancelWaiter = onCancel;
       const timer = this.deps.setTimer(() => finish({ ok: false, reason: "Timed out connecting to server." }), timeoutMs);
     });
   }
@@ -626,30 +659,36 @@ export class Store {
     }
   }
 
-  private async reconnect(
+  /** Disconnects any existing tunnel and connects `server` (called strictly inside `enqueueLifecycle`). */
+  private async connectTarget(
     server: ServerConfig,
-    opts?: {
+    opts: {
       servers?: ServerConfig[];
       launcherOpen?: boolean;
+      bumpServerGen?: boolean;
       initialError?: string | null;
       preservePairError?: string | null;
-      op?: number;
+      myGen: number;
     },
   ): Promise<boolean> {
-    const op = opts?.op ?? ++this.switchOpGen;
-    const servers = opts?.servers ?? this.state.servers;
-    const launcherOpen = opts?.launcherOpen ?? this.state.launcherOpen;
+    const servers = opts.servers ?? this.state.servers;
+    const launcherOpen = opts.launcherOpen ?? this.state.launcherOpen;
     this.acceptSnapshots = false;
     await this.deps.bridge.disconnect().catch(() => {});
-    if (op !== this.switchOpGen) return false;
+    if (opts.myGen !== this.cancelGen) {
+      this.acceptSnapshots = true;
+      return false;
+    }
     this.reset("connection");
     this.set({
       phase: "connecting",
       server,
       servers,
+      ...(opts.bumpServerGen ? { serverGen: this.state.serverGen + 1 } : {}),
       launcherOpen,
-      connectError: opts?.initialError ?? null,
-      ...(opts?.preservePairError !== undefined ? { pairError: opts.preservePairError } : {}),
+      addServerOpen: false,
+      connectError: opts.initialError ?? null,
+      ...(opts.preservePairError !== undefined ? { pairError: opts.preservePairError } : { pairError: null }),
       ...clearedServerSessionState(),
       drafts: this.restoreDraftsFor(server),
     });
@@ -662,21 +701,21 @@ export class Store {
       } else {
         await this.deps.bridge.connectLocal(first.host, first.port, server.token, fallbacks);
       }
-      if (op !== this.switchOpGen) return false;
-      this.set({ phase: "ready" });
+      if (opts.myGen !== this.cancelGen) return false;
+      this.set({ phase: "ready", server, connectError: opts.initialError ?? null });
       this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {
-      if (op !== this.switchOpGen) return false;
-      this.set({ phase: "ready", connectError: opts?.initialError ?? reason(error) });
+      if (opts.myGen !== this.cancelGen) return false;
+      this.set({ phase: "ready", server, connectError: opts.initialError ?? reason(error) });
       return false;
     }
   }
 
-  /** Returns true when `key` is the currently active, connected, healthy server with no switch in flight. */
+  /** Returns true when `key` is the currently active, connected, healthy server with no lifecycle op in flight. */
   isActiveAndReady(key: string): boolean {
     return (
-      this.inFlightSwitchOp === null &&
+      this.lifecycleDepth === 0 &&
       this.state.server !== null &&
       serverKeyOf(this.state.server) === key &&
       this.state.phase === "ready" &&
@@ -701,108 +740,78 @@ export class Store {
     return false;
   }
 
-  private async restoreAfterAbortedSwitch(prev: ServerConfig | null, op: number, initialError?: string | null): Promise<void> {
-    if (op !== this.switchOpGen) return;
-    if (prev && this.state.servers.some((s) => serverKeyOf(s) === serverKeyOf(prev)) && !this.forgettingKeys.has(serverKeyOf(prev))) {
-      await this.reconnect(prev, { servers: this.state.servers, launcherOpen: false, initialError: initialError ?? null, op });
-      return;
-    }
-    this.acceptSnapshots = true;
-    this.reset("connection");
-    const live = this.state.servers;
-    this.set({
-      phase: live.length > 0 ? "ready" : "unpaired",
-      server: null,
-      launcherOpen: live.length >= 2,
-      connectError: initialError ?? null,
-      ...clearedServerSessionState(),
-    });
-  }
-
   /** Switches the active connection to a saved server by key, closing the Home launcher. */
   async selectServer(key: string): Promise<boolean> {
     this.listen();
-    if (this.forgettingKeys.has(key)) return false;
-    const target = this.state.servers.find((s) => serverKeyOf(s) === key);
-    if (!target) return false;
     if (this.isActiveAndReady(key)) {
       if (this.state.launcherOpen) this.set({ launcherOpen: false });
       return true;
     }
-    const op = ++this.switchOpGen;
-    this.inFlightSwitchOp = op;
-    try {
+    return this.enqueueLifecycle(async (myGen) => {
+      if (myGen !== this.cancelGen) return false;
+      const target = this.state.servers.find((s) => serverKeyOf(s) === key);
+      if (!target) return false;
       const prev = this.state.server;
       const switchingAway = prev !== null && serverKeyOf(prev) !== key;
-      // Save drafts even on a same-server retry so unsent composer text is preserved across reconnect.
+      // Save drafts even on a same-server retry so unsent composer text survives reconnect.
       if (prev) this.saveActiveDrafts();
       if (switchingAway) {
-        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS);
-        if (op !== this.switchOpGen) return false;
+        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
+        if (myGen !== this.cancelGen) return false;
       }
-      // Disconnect and suppress snapshots BEFORE changing active server or awaiting storage
-      // so zero replies/search hits from the previous server ever leak into the target server.
+      // Disconnect and suppress snapshots BEFORE persisting so stale frames from the old
+      // server never leak into the target server while waiting on storage.
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
-      if (op !== this.switchOpGen) return false;
-      const latestTarget = this.forgettingKeys.has(key)
-        ? undefined
-        : this.state.servers.find((s) => serverKeyOf(s) === key);
-      if (!latestTarget) {
-        await this.restoreAfterAbortedSwitch(prev, op);
+      if (myGen !== this.cancelGen) {
+        this.acceptSnapshots = true;
         return false;
       }
       this.reset("connection");
       this.set({
         phase: "connecting",
-        server: latestTarget,
+        server: target,
         serverGen: this.state.serverGen + 1,
         launcherOpen: false,
         addServerOpen: false,
         connectError: null,
         pairError: null,
         ...clearedServerSessionState(),
-        drafts: this.restoreDraftsFor(latestTarget),
+        drafts: this.restoreDraftsFor(target),
       });
-      const res = await this.mutateServers((cur) => {
-        if (op !== this.switchOpGen || this.forgettingKeys.has(key)) return null;
-        const fresh = cur.find((s) => serverKeyOf(s) === key);
-        if (!fresh) return null;
-        return { servers: cur, active: fresh };
-      });
-      if (op !== this.switchOpGen) return false;
-      if (!res.ok) {
-        await this.restoreAfterAbortedSwitch(prev, op, "Could not save active server selection.");
+      const persisted = await this.saveServers(this.state.servers, target);
+      if (myGen !== this.cancelGen) {
+        this.acceptSnapshots = true;
         return false;
       }
-      const freshTarget = res.servers.find((s) => serverKeyOf(s) === key);
-      if (!res.changed || !freshTarget || this.forgettingKeys.has(key)) {
-        await this.restoreAfterAbortedSwitch(prev, op);
+      if (!persisted) {
+        const storageErr = "Could not save active server selection.";
+        if (prev && this.state.servers.some((s) => serverKeyOf(s) === serverKeyOf(prev))) {
+          await this.connectTarget(prev, { launcherOpen: false, initialError: storageErr, myGen });
+        } else {
+          this.acceptSnapshots = true;
+          this.set({ phase: "ready", connectError: storageErr });
+        }
         return false;
       }
-      if (this.state.servers !== res.servers) {
-        this.set({ servers: res.servers });
-      }
-      const [first, ...fallbacks] = freshTarget.routes;
+      const [first, ...fallbacks] = target.routes;
       this.acceptSnapshots = true;
       try {
-        if (freshTarget.kind === "paired") {
-          await this.deps.bridge.connectPaired(pairingStorageIdOf(freshTarget), freshTarget.routesPersisted ? [] : fallbacks);
+        if (target.kind === "paired") {
+          await this.deps.bridge.connectPaired(pairingStorageIdOf(target), target.routesPersisted ? [] : fallbacks);
         } else {
-          await this.deps.bridge.connectLocal(first.host, first.port, freshTarget.token, fallbacks);
+          await this.deps.bridge.connectLocal(first.host, first.port, target.token, fallbacks);
         }
-        if (op !== this.switchOpGen) return false;
-        this.set({ phase: "ready", server: freshTarget, connectError: null });
+        if (myGen !== this.cancelGen) return false;
+        this.set({ phase: "ready", server: target, connectError: null });
         this.syncChanges(this.state.snapshot);
         return true;
       } catch (error) {
-        if (op !== this.switchOpGen) return false;
-        this.set({ phase: "ready", server: freshTarget, connectError: reason(error) });
+        if (myGen !== this.cancelGen) return false;
+        this.set({ phase: "ready", server: target, connectError: reason(error) });
         return false;
       }
-    } finally {
-      if (this.inFlightSwitchOp === op) this.inFlightSwitchOp = null;
-    }
+    }, { preempt: true });
   }
 
   /** Pairs with the server of a link (a raw link or a `helyx://pair?link=` URL), plus optional extra routes and app label. */
@@ -813,58 +822,62 @@ export class Store {
       this.set({ connectError: parsed.reason, pairError: parsed.reason });
       return false;
     }
-    // Validate via Rust without interrupting an already in-flight switch; if a newer
-    // switch starts while validation runs, abort cleanly before changing state.
-    const genBeforeValidate = this.switchOpGen;
+    // Validate link via Rust before touching the lifecycle queue so an invalid link
+    // never interrupts an in-flight switch, and a newer switch during validation cancels pairing.
+    const genBeforeValidate = this.cancelGen;
     let validatedName: string;
     try {
       validatedName = await this.deps.bridge.pairingName(parsed.value.link);
     } catch (error) {
-      if (this.switchOpGen !== genBeforeValidate) return false;
+      if (this.cancelGen !== genBeforeValidate) return false;
       const errMsg = reason(error);
       this.set({ connectError: errMsg, pairError: errMsg });
       return false;
     }
-    if (this.switchOpGen !== genBeforeValidate) return false;
+    if (this.cancelGen !== genBeforeValidate) return false;
 
     const pin = parsed.value.pin;
-    const predictedKey = `paired:pin:${pin}`;
-    // Only upgrade a legacy pinless server if its saved native Keychain/Keystore state
-    // actually has the exact same certificate pin (never guess by IP or peer name).
-    let legacyMatch: Extract<ServerConfig, { kind: "paired" }> | undefined;
-    const legacyCandidate = this.state.servers.find(
-      (s): s is Extract<ServerConfig, { kind: "paired" }> =>
-        s.kind === "paired" && !s.pin && s.name === validatedName,
-    );
-    if (legacyCandidate && this.deps.bridge.pairingPin) {
-      const savedPin = await this.deps.bridge.pairingPin(pairingStorageIdOf(legacyCandidate)).catch(() => null);
-      if (this.switchOpGen !== genBeforeValidate) return false;
-      if (savedPin === pin) legacyMatch = legacyCandidate;
-    }
+    const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
+    const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
+    const cleanLabel = sanitizeLabel(label);
 
-    const alreadySaved =
-      this.state.servers.some((s) => serverKeyOf(s) === predictedKey) || Boolean(legacyMatch);
-    if (!alreadySaved && this.state.servers.length >= MAX_SAVED_SERVERS) {
-      const errMsg = `Maximum of ${MAX_SAVED_SERVERS} saved servers reached. Forget an unused server first.`;
-      this.set({ connectError: errMsg, pairError: errMsg });
-      return false;
-    }
+    return this.enqueueLifecycle(async (myGen) => {
+      if (myGen !== this.cancelGen) return false;
+      const existingByPin = this.state.servers.find(
+        (s): s is Extract<ServerConfig, { kind: "paired" }> => s.kind === "paired" && s.pin === pin,
+      );
+      // Fallback for un-migrated pinless legacy entry if boot didn't have pairingPin yet.
+      let existingLegacy: Extract<ServerConfig, { kind: "paired" }> | undefined;
+      if (!existingByPin && this.deps.bridge.pairingPin) {
+        const candidate = this.state.servers.find(
+          (s): s is Extract<ServerConfig, { kind: "paired" }> =>
+            s.kind === "paired" && !s.pin && s.name === validatedName,
+        );
+        if (candidate) {
+          const savedPin = await this.deps.bridge.pairingPin(pairingStorageIdOf(candidate)).catch(() => null);
+          if (myGen !== this.cancelGen) return false;
+          if (savedPin === pin) existingLegacy = candidate;
+        }
+      }
+      const existing = existingByPin ?? existingLegacy;
+      if (!existing && this.state.servers.length >= MAX_SAVED_SERVERS) {
+        const errMsg = `Maximum of ${MAX_SAVED_SERVERS} saved servers reached. Forget an unused server first.`;
+        this.set({ connectError: errMsg, pairError: errMsg });
+        return false;
+      }
 
-    const op = ++this.switchOpGen;
-    this.inFlightSwitchOp = op;
-    try {
-      const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
-      const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
       const prev = this.state.server;
-      const cleanLabel = sanitizeLabel(label);
       if (prev) {
         this.saveActiveDrafts();
-        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS);
-        if (op !== this.switchOpGen) return false;
+        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
+        if (myGen !== this.cancelGen) return false;
       }
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
-      if (op !== this.switchOpGen) return false;
+      if (myGen !== this.cancelGen) {
+        this.acceptSnapshots = true;
+        return false;
+      }
 
       this.reset("connection");
       this.set({
@@ -880,87 +893,77 @@ export class Store {
 
       try {
         const name = await this.deps.bridge.connectPair(parsed.value.link, userFallbacks);
-        const handshake = await this.waitForHandshake(op);
+        const handshake = await this.waitForHandshake(myGen);
         if (!handshake.ok) {
-          if (op !== this.switchOpGen) return false;
+          if (myGen !== this.cancelGen) return false;
           throw new Error(handshake.reason);
         }
 
-        const legacyKey = legacyMatch ? serverKeyOf(legacyMatch) : null;
-        let builtServer!: ServerConfig;
-        let replacingExisting = false;
-        let postBaseList: ServerConfig[] = [];
-
-        // Perform the merge against the LATEST server list inside the serialized persist queue
-        // so concurrent forgets or switches can never be overwritten or resurrected.
-        const persisted = await this.mutateServers((cur, curActive) => {
-          const existing =
-            cur.find((s) => serverKeyOf(s) === predictedKey) ??
-            (legacyKey ? cur.find((s) => serverKeyOf(s) === legacyKey) : undefined);
-          replacingExisting = Boolean(existing);
-          const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
-          builtServer = {
-            kind: "paired",
-            name,
-            pin,
-            ...(preservedLabel ? { label: preservedLabel } : {}),
-            routes,
-            pairedAt: Math.floor(this.deps.now() / 1000),
-            routesPersisted: true,
-          };
-          postBaseList = legacyKey ? cur.filter((s) => serverKeyOf(s) !== legacyKey) : cur;
-          const nextServers = upsertServer(postBaseList, builtServer);
-          const stillCurrent = op === this.switchOpGen;
-          return {
-            servers: nextServers,
-            active: stillCurrent ? builtServer : curActive,
-          };
-        });
-
-        if (!persisted.ok) {
-          if (op !== this.switchOpGen) return false;
+        const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
+        const builtServer: ServerConfig = {
+          kind: "paired",
+          name,
+          pin,
+          ...(preservedLabel ? { label: preservedLabel } : {}),
+          routes,
+          pairedAt: Math.floor(this.deps.now() / 1000),
+          routesPersisted: true,
+        };
+        const existingKey = existing ? serverKeyOf(existing) : null;
+        const baseList = existingKey
+          ? this.state.servers.filter((s) => serverKeyOf(s) !== existingKey)
+          : this.state.servers;
+        const nextServers = upsertServer(baseList, builtServer);
+        const stillCurrent = myGen === this.cancelGen;
+        const persisted = await this.saveServers(nextServers, stillCurrent ? builtServer : this.state.server);
+        if (!persisted) {
+          if (myGen !== this.cancelGen) return false;
           throw new Error("Could not save paired server to secure storage.");
         }
 
-        // Only delete legacy native credentials & old OTA keys AFTER durable persistence succeeded.
-        await this.clearServerOtaKeys(builtServer, postBaseList, replacingExisting);
-        if (replacingExisting && persisted.servers.length === 1) {
+        // Only delete old OTA keys & legacy native slot AFTER durable persistence succeeded.
+        await this.clearServerOtaKeys(builtServer, baseList, Boolean(existing));
+        if (existing && nextServers.length === 1) {
           await clearOtaServerState(this.deps.storage);
         }
-        if (legacyMatch) {
-          await this.deps.bridge.forgetPairing(pairingStorageIdOf(legacyMatch)).catch(() => {});
+        if (existing && pairingStorageIdOf(existing) !== `pin.${pin}`) {
+          await this.deps.bridge.forgetPairing(pairingStorageIdOf(existing)).catch(() => {});
         }
 
-        if (op !== this.switchOpGen) {
-          // Pairing succeeded on the server (spending the single-use token); retain it in memory without clobbering active.
-          this.set({ servers: persisted.servers });
+        if (myGen !== this.cancelGen) {
+          // Single-use pairing token was spent and persisted; retain in list without clobbering queued switch.
+          this.set({ servers: nextServers });
           return false;
         }
         this.set({
           phase: "ready",
           server: builtServer,
-          servers: persisted.servers,
+          servers: nextServers,
           launcherOpen: false,
           addServerOpen: false,
           connectError: null,
           pairError: null,
+          drafts: this.restoreDraftsFor(builtServer),
         });
         this.syncChanges(this.state.snapshot);
         return true;
       } catch (error) {
-        if (op !== this.switchOpGen) return false;
+        if (myGen !== this.cancelGen) return false;
         const errMsg = reason(error);
         this.acceptSnapshots = false;
         await this.deps.bridge.disconnect().catch(() => {});
-        if (op !== this.switchOpGen) return false;
+        if (myGen !== this.cancelGen) {
+          this.acceptSnapshots = true;
+          return false;
+        }
         const liveServers = this.state.servers;
-        if (prev && liveServers.some((s) => serverKeyOf(s) === serverKeyOf(prev)) && !this.forgettingKeys.has(serverKeyOf(prev))) {
-          await this.reconnect(prev, {
+        if (prev && liveServers.some((s) => serverKeyOf(s) === serverKeyOf(prev))) {
+          await this.connectTarget(prev, {
             servers: liveServers,
             launcherOpen: false,
             initialError: errMsg,
             preservePairError: errMsg,
-            op,
+            myGen,
           });
         } else if (liveServers.length > 0) {
           this.acceptSnapshots = true;
@@ -985,9 +988,7 @@ export class Store {
         }
         return false;
       }
-    } finally {
-      if (this.inFlightSwitchOp === op) this.inFlightSwitchOp = null;
-    }
+    }, { preempt: true });
   }
 
   /** The fallback of the gate: a local server address and its token. */
@@ -996,25 +997,28 @@ export class Store {
     const trimmedAddress = address.trim();
     const trimmedToken = token.trim();
     const predictedKey = `local:${trimmedAddress.toLowerCase()}:${port}`;
-    const alreadySaved = this.state.servers.some((s) => serverKeyOf(s) === predictedKey);
-    if (!alreadySaved && this.state.servers.length >= MAX_SAVED_SERVERS) {
-      const errMsg = `Maximum of ${MAX_SAVED_SERVERS} saved servers reached. Forget an unused server first.`;
-      this.set({ connectError: errMsg, pairError: errMsg });
-      return false;
-    }
-    const op = ++this.switchOpGen;
-    this.inFlightSwitchOp = op;
-    try {
+    const cleanLabel = sanitizeLabel(label);
+
+    return this.enqueueLifecycle(async (myGen) => {
+      if (myGen !== this.cancelGen) return false;
+      const existing = this.state.servers.find((s) => serverKeyOf(s) === predictedKey);
+      if (!existing && this.state.servers.length >= MAX_SAVED_SERVERS) {
+        const errMsg = `Maximum of ${MAX_SAVED_SERVERS} saved servers reached. Forget an unused server first.`;
+        this.set({ connectError: errMsg, pairError: errMsg });
+        return false;
+      }
       const prev = this.state.server;
-      const cleanLabel = sanitizeLabel(label);
       if (prev) {
         this.saveActiveDrafts();
-        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS);
-        if (op !== this.switchOpGen) return false;
+        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
+        if (myGen !== this.cancelGen) return false;
       }
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
-      if (op !== this.switchOpGen) return false;
+      if (myGen !== this.cancelGen) {
+        this.acceptSnapshots = true;
+        return false;
+      }
 
       this.reset("connection");
       this.set({
@@ -1030,71 +1034,65 @@ export class Store {
 
       try {
         await this.deps.bridge.connectLocal(trimmedAddress, port, trimmedToken, fallbacks);
-        const handshake = await this.waitForHandshake(op);
+        const handshake = await this.waitForHandshake(myGen);
         if (!handshake.ok) {
-          if (op !== this.switchOpGen) return false;
+          if (myGen !== this.cancelGen) return false;
           throw new Error(handshake.reason);
         }
 
-        let builtServer!: ServerConfig;
-        let replacingExisting = false;
-        let postBaseList: ServerConfig[] = [];
-        const persisted = await this.mutateServers((cur, curActive) => {
-          const existing = cur.find((s) => serverKeyOf(s) === predictedKey);
-          replacingExisting = Boolean(existing);
-          const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
-          builtServer = {
-            kind: "local",
-            name: trimmedAddress,
-            ...(preservedLabel ? { label: preservedLabel } : {}),
-            routes: [{ host: trimmedAddress, port }, ...fallbacks],
-            token: trimmedToken,
-          };
-          postBaseList = cur;
-          const nextServers = upsertServer(cur, builtServer);
-          const stillCurrent = op === this.switchOpGen;
-          return {
-            servers: nextServers,
-            active: stillCurrent ? builtServer : curActive,
-          };
-        });
-        if (!persisted.ok) {
-          if (op !== this.switchOpGen) return false;
+        const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
+        const builtServer: ServerConfig = {
+          kind: "local",
+          name: trimmedAddress,
+          ...(preservedLabel ? { label: preservedLabel } : {}),
+          routes: [{ host: trimmedAddress, port }, ...fallbacks],
+          token: trimmedToken,
+        };
+        const baseList = this.state.servers;
+        const nextServers = upsertServer(baseList, builtServer);
+        const stillCurrent = myGen === this.cancelGen;
+        const persisted = await this.saveServers(nextServers, stillCurrent ? builtServer : this.state.server);
+        if (!persisted) {
+          if (myGen !== this.cancelGen) return false;
           throw new Error("Could not save server to secure storage.");
         }
-        await this.clearServerOtaKeys(builtServer, postBaseList, replacingExisting);
-        if (replacingExisting && persisted.servers.length === 1) {
+        await this.clearServerOtaKeys(builtServer, baseList, Boolean(existing));
+        if (existing && nextServers.length === 1) {
           await clearOtaServerState(this.deps.storage);
         }
-        if (op !== this.switchOpGen) {
-          this.set({ servers: persisted.servers });
+        if (myGen !== this.cancelGen) {
+          this.set({ servers: nextServers });
           return false;
         }
         this.set({
           phase: "ready",
           server: builtServer,
-          servers: persisted.servers,
+          servers: nextServers,
           launcherOpen: false,
           addServerOpen: false,
           connectError: null,
           pairError: null,
+          drafts: this.restoreDraftsFor(builtServer),
         });
         this.syncChanges(this.state.snapshot);
         return true;
       } catch (error) {
-        if (op !== this.switchOpGen) return false;
+        if (myGen !== this.cancelGen) return false;
         const errMsg = reason(error);
         this.acceptSnapshots = false;
         await this.deps.bridge.disconnect().catch(() => {});
-        if (op !== this.switchOpGen) return false;
+        if (myGen !== this.cancelGen) {
+          this.acceptSnapshots = true;
+          return false;
+        }
         const liveServers = this.state.servers;
-        if (prev && liveServers.some((s) => serverKeyOf(s) === serverKeyOf(prev)) && !this.forgettingKeys.has(serverKeyOf(prev))) {
-          await this.reconnect(prev, {
+        if (prev && liveServers.some((s) => serverKeyOf(s) === serverKeyOf(prev))) {
+          await this.connectTarget(prev, {
             servers: liveServers,
             launcherOpen: false,
             initialError: errMsg,
             preservePairError: errMsg,
-            op,
+            myGen,
           });
         } else if (liveServers.length > 0) {
           this.acceptSnapshots = true;
@@ -1119,9 +1117,7 @@ export class Store {
         }
         return false;
       }
-    } finally {
-      if (this.inFlightSwitchOp === op) this.inFlightSwitchOp = null;
-    }
+    }, { preempt: true });
   }
 
   /** Forgets the active server (switches to another saved server if any remain, or shows the gate). */
@@ -1131,81 +1127,59 @@ export class Store {
     await this.forgetServer(serverKeyOf(active));
   }
 
-  /** Forgets a specific saved server by key; persists removal before deleting credentials and preserves active connection for inactive forgets. */
+  /** Forgets a specific saved server by key; persists removal before deleting credentials. */
   async forgetServer(key: string): Promise<void> {
-    if (this.forgettingKeys.has(key)) return;
-    const target = this.state.servers.find((s) => serverKeyOf(s) === key);
-    if (!target) return;
-    const isActive = this.state.server !== null && serverKeyOf(this.state.server) === key;
-    this.forgettingKeys.add(key);
+    const isCurrentlyActive = this.state.server !== null && serverKeyOf(this.state.server) === key;
+    await this.enqueueLifecycle(async (myGen) => {
+      const target = this.state.servers.find((s) => serverKeyOf(s) === key);
+      if (!target) return;
+      const isActive = this.state.server !== null && serverKeyOf(this.state.server) === key;
 
-    if (!isActive) {
-      try {
-        const res = await this.mutateServers((cur, curActive) => {
-          const remaining = cur.filter((s) => serverKeyOf(s) !== key);
-          if (remaining.length === cur.length) return null;
-          const nextActive =
-            curActive && serverKeyOf(curActive) === key ? (remaining[0] ?? null) : curActive;
-          return { servers: remaining, active: nextActive };
-        });
-        if (!res.ok) {
+      if (!isActive) {
+        const remaining = this.state.servers.filter((s) => serverKeyOf(s) !== key);
+        const persisted = await this.saveServers(remaining, this.state.server);
+        if (!persisted) {
           this.showToast("Could not remove server from secure storage.");
           return;
         }
         this.draftsByServer.delete(key);
         this.set({
-          servers: res.servers,
-          launcherOpen: res.servers.length >= 2 ? this.state.launcherOpen : false,
+          servers: remaining,
+          launcherOpen: remaining.length >= 2 ? this.state.launcherOpen : false,
         });
         if (target.kind === "paired") {
           await this.deps.bridge.forgetPairing(pairingStorageIdOf(target)).catch(() => {});
         }
-        await this.clearServerOtaKeys(target, res.servers, false);
+        await this.clearServerOtaKeys(target, remaining, false);
         const deviceId = await this.deps.storage.get("helyx.push.device").catch(() => null);
         if (deviceId) {
           this.showToast("Removed server. Revoke this device on that server to stop its alerts.");
         }
-      } finally {
-        this.forgettingKeys.delete(key);
+        return;
       }
-      return;
-    }
 
-    const op = ++this.switchOpGen;
-    this.inFlightSwitchOp = op;
-    try {
       const deviceId = await this.deps.storage.get("helyx.push.device").catch(() => null);
       let unregisterFailed = false;
-      if (deviceId && op === this.switchOpGen) {
-        const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), 3_000);
+      if (deviceId && myGen === this.cancelGen) {
+        const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), 3_000, myGen);
         if (!outcome.ok) unregisterFailed = true;
       }
-      if (op === this.switchOpGen) {
-        this.acceptSnapshots = false;
-        await this.deps.bridge.disconnect().catch(() => {});
-      }
+      this.acceptSnapshots = false;
+      await this.deps.bridge.disconnect().catch(() => {});
 
-      // Persist removal durably BEFORE deleting native credentials so a storage failure never strands the user.
-      let chosenNext: ServerConfig | null = null;
-      const res = await this.mutateServers((cur, curActive) => {
-        const remaining = cur.filter((s) => serverKeyOf(s) !== key);
-        const stillOwner = op === this.switchOpGen;
-        chosenNext = remaining[0] ?? null;
-        const nextActive = stillOwner
-          ? chosenNext
-          : curActive && serverKeyOf(curActive) === key
-            ? chosenNext
-            : curActive;
-        return { servers: remaining, active: nextActive };
-      });
-      if (!res.ok) {
-        if (op === this.switchOpGen) {
-          await this.reconnect(target, {
+      const remaining = this.state.servers.filter((s) => serverKeyOf(s) !== key);
+      const next = remaining[0] ?? null;
+      const persisted = await this.saveServers(remaining, next);
+      if (!persisted) {
+        if (myGen === this.cancelGen) {
+          await this.connectTarget(target, {
             servers: this.state.servers,
             launcherOpen: false,
             initialError: "Could not remove server from secure storage.",
-            op,
+            myGen,
           });
+        } else {
+          this.acceptSnapshots = true;
         }
         return;
       }
@@ -1214,21 +1188,23 @@ export class Store {
       if (target.kind === "paired") {
         await this.deps.bridge.forgetPairing(pairingStorageIdOf(target)).catch(() => {});
       }
-      await this.clearServerOtaKeys(target, res.servers, res.servers.length === 0);
-      if (res.servers.length === 0) {
+      await this.clearServerOtaKeys(target, remaining, remaining.length === 0);
+      if (remaining.length === 0) {
         await clearOtaServerState(this.deps.storage);
       }
 
-      if (op !== this.switchOpGen) {
-        // A newer selectServer/pair already took ownership of the active tunnel; update the list without interrupting it.
+      if (myGen !== this.cancelGen) {
+        // A newer switch/pair is queued next in `lifecycleQueue`; update list and hand off cleanly.
+        this.acceptSnapshots = true;
         this.set({
-          servers: res.servers,
-          launcherOpen: res.servers.length >= 2 ? this.state.launcherOpen : false,
+          servers: remaining,
+          server: null,
+          launcherOpen: remaining.length >= 2 ? this.state.launcherOpen : false,
         });
         return;
       }
 
-      if (res.servers.length === 0) {
+      if (remaining.length === 0) {
         this.acceptSnapshots = true;
         this.reset("connection");
         this.set({
@@ -1247,32 +1223,29 @@ export class Store {
         return;
       }
 
-      const next = chosenNext ?? res.servers[0];
-      this.reset("connection");
-      const openLauncher = res.servers.length >= 2;
-      this.set({
-        phase: "connecting",
-        server: null,
-        servers: res.servers,
+      const openLauncher = remaining.length >= 2;
+      await this.connectTarget(next!, {
+        servers: remaining,
         launcherOpen: openLauncher,
-        serverGen: this.state.serverGen + 1,
-        connectError: null,
-        pairError: null,
-        ...clearedServerSessionState(),
+        bumpServerGen: true,
+        myGen,
       });
-      await this.reconnect(next, { servers: res.servers, launcherOpen: openLauncher, op });
-      if (unregisterFailed && op === this.switchOpGen) {
+      if (unregisterFailed && myGen === this.cancelGen) {
         this.showToast("Removed server locally, but could not unregister push notifications on it.");
       }
-    } finally {
-      this.forgettingKeys.delete(key);
-      if (this.inFlightSwitchOp === op) this.inFlightSwitchOp = null;
-    }
+    }, { preempt: isCurrentlyActive });
   }
 
   /** Sends a request and resolves at the outcome of its send, or with a failure after `timeoutMs`. */
-  awaitSend(request: () => Promise<number>, timeoutMs: number): Promise<{ ok: true } | { ok: false; reason: string }> {
+  awaitSend(
+    request: () => Promise<number>,
+    timeoutMs: number,
+    cancelAtGen?: number,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const startConnGen = this.connectionGen;
+    if (cancelAtGen !== undefined && cancelAtGen !== this.cancelGen) {
+      return Promise.resolve({ ok: false, reason: "cancelled" });
+    }
     return new Promise((resolve) => {
       let send: number | undefined;
       let done = false;
@@ -1281,9 +1254,16 @@ export class Store {
         if (done) return;
         done = true;
         stop();
+        if (this.cancelWaiter === onCancel) this.cancelWaiter = null;
         this.deps.clearTimer(timer);
         resolve(result);
       };
+      const onCancel = () => {
+        if (cancelAtGen !== undefined && cancelAtGen !== this.cancelGen) {
+          finish({ ok: false, reason: "cancelled" });
+        }
+      };
+      if (cancelAtGen !== undefined) this.cancelWaiter = onCancel;
       const check = (snapshot: Snapshot) => {
         if (this.connectionGen !== startConnGen) {
           finish({ ok: false, reason: "Connection changed." });
@@ -1486,6 +1466,43 @@ export class Store {
   /** Sends the first prompt of a new thread, once the server follows it. */
   async afterStart(session: string, request: StartRequest): Promise<void> {
     if (request.prompt.trim()) await this.send(session, request.prompt, false);
+  }
+
+  /** Resolves with the session ID created by a specific `start` send ID; null on failure, timeout, or connection/server change. */
+  waitForStarted(send: number, timeoutMs = 10_000): Promise<string | null> {
+    const startConnGen = this.connectionGen;
+    const startGen = this.state.serverGen;
+    const matchIn = (snap: Snapshot): { done: true; session: string | null } | { done: false } => {
+      for (const reply of snap.replies) {
+        if (reply.type === "started" && reply.send === send) {
+          return { done: true, session: reply.session };
+        }
+      }
+      const failed = snap.outcomes.find((o) => o.send === send && o.outcome.type === "failed");
+      if (failed) return { done: true, session: null };
+      return { done: false };
+    };
+    const immediate = matchIn(this.state.snapshot);
+    if (immediate.done) return Promise.resolve(immediate.session);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (id: string | null) => {
+        if (done) return;
+        done = true;
+        stop();
+        this.deps.clearTimer(timer);
+        resolve(id);
+      };
+      const stop = this.subscribe(() => {
+        if (this.connectionGen !== startConnGen || this.state.serverGen !== startGen) {
+          finish(null);
+          return;
+        }
+        const hit = matchIn(this.state.snapshot);
+        if (hit.done) finish(hit.session);
+      });
+      const timer = this.deps.setTimer(() => finish(null), timeoutMs);
+    });
   }
 
   /** Resolves with the session that the server follows next, after a start; null on timeout or server switch. */
@@ -1826,7 +1843,9 @@ export class Store {
 
   /** Registers active shell navigation callbacks so every ShellContext (including turn-end hooks and sheets) can navigate. */
   setShellNav(nav: ShellNav | null): void {
+    if (this.shellNav === nav) return;
     this.shellNav = nav;
+    this.set({ shellNavVersion: this.state.shellNavVersion + 1 });
   }
 
   getShellNav(): ShellNav | null {
@@ -1932,8 +1951,10 @@ function isValidServerConfig(value: unknown): value is ServerConfig {
   const v = value as Partial<ServerConfig>;
   if ((v.kind !== "paired" && v.kind !== "local") || typeof v.name !== "string" || !v.name.trim()) return false;
   if (v.label !== undefined && typeof v.label !== "string") return false;
-  if (v.kind === "paired" && (v as { pin?: unknown }).pin !== undefined && typeof (v as { pin?: unknown }).pin !== "string") {
-    return false;
+  if (v.kind === "paired") {
+    const p = v as { pin?: unknown; storageId?: unknown };
+    if (p.pin !== undefined && typeof p.pin !== "string") return false;
+    if (p.storageId !== undefined && typeof p.storageId !== "string") return false;
   }
   if (!Array.isArray(v.routes) || v.routes.length === 0) return false;
   if (v.kind === "local" && typeof (v as { token?: unknown }).token !== "string") return false;
@@ -1964,8 +1985,9 @@ function loadSavedServers(
   serversRaw: string | null,
   legacyRaw: string | null,
 ): { servers: ServerConfig[]; activeKey: string | null; migratedLegacy: boolean } {
-  // Versioned `helyx.servers` is authoritative whenever present so a failed legacy
-  // mirror write can never resurrect a forgotten or replaced server on restart.
+  // Versioned `helyx.servers` is authoritative whenever it parses as a valid list
+  // (including an explicit empty list `[]`), so a stale `helyx.server` key can never
+  // resurrect a forgotten server on restart.
   if (serversRaw) {
     try {
       const parsed = JSON.parse(serversRaw) as Partial<SavedServers>;
@@ -1980,10 +2002,8 @@ function loadSavedServers(
           servers.push(entry);
           if (servers.length >= MAX_SAVED_SERVERS) break;
         }
-        if (servers.length > 0) {
-          const activeKey = typeof parsed.activeKey === "string" ? parsed.activeKey : null;
-          return { servers, activeKey, migratedLegacy: false };
-        }
+        const activeKey = typeof parsed.activeKey === "string" ? parsed.activeKey : null;
+        return { servers, activeKey, migratedLegacy: false };
       }
     } catch {
       // Fall through to legacy single-server key.

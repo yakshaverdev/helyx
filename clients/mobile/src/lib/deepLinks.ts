@@ -136,6 +136,7 @@ export function createDeepLinkCoordinator(store: Store, ui: DeepLinkUiHost): Dee
   let pending: PendingNav | null = null;
   let queuedUrl: { url: string; fromInitialLaunch: boolean } | null = null;
   let nextToken = 1;
+  let latestSwitchToken = 0;
   const listeners = new Set<() => void>();
 
   const emit = () => {
@@ -158,20 +159,26 @@ export function createDeepLinkCoordinator(store: Store, ui: DeepLinkUiHost): Dee
   ) => {
     const key = serverKeyOf(targetServer);
     const token = ++nextToken;
-    if (opts.screen) {
-      setPending({ token, kind: "screen", serverKey: key, screen: opts.screen });
-    } else if (opts.threadId) {
-      setPending({ token, kind: "thread", serverKey: key, id: opts.threadId });
-    } else {
-      setPending(null);
-    }
+    latestSwitchToken = token;
+    const targetNav: PendingNav | null = opts.screen
+      ? { token, kind: "screen", serverKey: key, screen: opts.screen }
+      : opts.threadId
+        ? { token, kind: "thread", serverKey: key, id: opts.threadId }
+        : null;
     store.setAddServerOpen(false);
-    if (opts.fromInitialLaunch && store.isActiveOrConnecting(key)) {
+    if (store.isActiveAndReady(key) || (opts.fromInitialLaunch && store.isActiveOrConnecting(key))) {
       store.setLauncherOpen(false);
+      setPending(targetNav);
       return;
     }
+    // Switching servers or reconnecting a disconnected server: defer queuing `pending`
+    // until `selectServer` finishes so the outgoing Canvas/NavigationContainer never
+    // consumes the navigation target before remounting.
+    setPending(null);
     void store.selectServer(key).then((ok) => {
-      if (!ok) clearPendingIfToken(token);
+      if (ok && latestSwitchToken === token) {
+        setPending(targetNav);
+      }
     });
   };
 
@@ -239,7 +246,7 @@ export function createDeepLinkCoordinator(store: Store, ui: DeepLinkUiHost): Dee
         const active = currentState.server;
         if (!active) {
           store.setLauncherOpen(true);
-          store.showToast("Select a server to open this notification.");
+          store.showToast("Select a server to view its threads.");
           return;
         }
         const activeKey = serverKeyOf(active);

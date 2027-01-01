@@ -88,6 +88,7 @@ export interface ModelInfo {
 }
 
 export type WireReply =
+  | { type: "started"; send: number; session: string }
   | { type: "aside"; text: string }
   | { type: "handoff"; prompt: string; sourceSession: string }
   | { type: "sessionsSearch"; hits: SearchHit[] }
