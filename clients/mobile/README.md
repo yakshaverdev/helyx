@@ -95,10 +95,10 @@ cd clients/mobile && npx expo export --platform ios --output-dir /tmp/helyx-ios-
 # Or with a product entry (e.g. Helyx Code):
 cd clients/mobile && HELYX_APP_ENTRY=../../apps/coding_agent/clients/mobile/App.tsx npx expo export --platform ios --output-dir /tmp/helyx-ios-export
 
-helyx mobile publish --version 0.3.1 --runtime-version 0.3.0 --platform ios --export-dir /tmp/helyx-ios-export
+helyx mobile publish --version 0.4.1 --runtime-version 0.4.0 --platform ios --export-dir /tmp/helyx-ios-export
 ```
 
-OTA bundles ship JS-only changes (new fonts, images, or native modules require a native build). Each server keeps one active OTA bundle across platforms (publishing an Android bundle replaces an active iOS bundle). After two consecutive launches that fail to stay healthy for 30 seconds, the app boots into safe mode (bare shell without product modules) with one-tap rollback and automatic server rollback.
+OTA bundles ship JS-only changes (new fonts, images, native modules, or native storage/deep-link changes require a native build and a bumped `version` in `package.json`). Each server keeps one active OTA bundle across platforms (publishing an Android bundle replaces an active iOS bundle). After two consecutive launches that fail to stay healthy for 30 seconds, the app boots into safe mode (bare shell without product modules) with one-tap rollback and automatic server rollback.
 
 ## Limits of this slice
 

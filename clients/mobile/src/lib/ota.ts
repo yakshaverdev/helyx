@@ -52,6 +52,35 @@ export async function clearOtaServerState(storage: KeyValue): Promise<void> {
   await storage.set(PENDING_FAILURE, "").catch(() => {});
 }
 
+/**
+ * Migrates a legacy server OTA signing pin and scoped version records from
+ * `oldScope` (e.g. `local:127.0.0.1`) to `newScope` (e.g. `local:127.0.0.1:7878`)
+ * without weakening TOFU.
+ */
+export async function migrateLegacyOtaScope(
+  storage: KeyValue,
+  oldScope: string,
+  newScope: string,
+): Promise<void> {
+  if (!oldScope || !newScope || oldScope === newScope) return;
+  const oldKey = pinnedKeyFor(oldScope);
+  const newKey = pinnedKeyFor(newScope);
+  const [oldPin, newPin] = await Promise.all([
+    storage.get(oldKey).catch(() => null),
+    storage.get(newKey).catch(() => null),
+  ]);
+  if (oldPin && !newPin) {
+    await storage.set(newKey, oldPin).catch(() => {});
+  }
+  for (const field of [ATTEMPTED, INSTALLED, PENDING_FAILURE]) {
+    const raw = await storage.get(field).catch(() => null);
+    const parsed = parseScoped(raw);
+    if (parsed && parsed.s === oldScope) {
+      await storage.set(field, encodeScoped(parsed.v, newScope)).catch(() => {});
+    }
+  }
+}
+
 /** Encodes an optional server scope into a SecureStore-safe key matching `/^[\w.-]+$/`. */
 export function pinnedKeyFor(scope?: string | null): string {
   if (!scope) return PINNED_KEY;

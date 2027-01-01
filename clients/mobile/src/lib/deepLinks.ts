@@ -3,7 +3,8 @@
 // - `helyx://thread/<id>[?server=...]` -> open thread
 // - `helyx://server/<name>[?screen=<screenId>]` -> switch directly to a paired app (iOS Shortcuts)
 
-import { serverDisplayName, serverKeyOf, type ServerConfig } from "./store";
+import { parsePairLink } from "./pairing";
+import { findServerByQuery, serverDisplayName, serverKeyOf, type ServerConfig, type Store } from "./store";
 
 const MAX_URL_BYTES = 4_096;
 const MAX_NAME_BYTES = 256;
@@ -69,40 +70,257 @@ function parseQueryParam(query: string, targetKey: string): string | undefined {
 }
 
 /**
- * Resolves a `helyx://server/<name>` target against saved servers:
- * 1. Exact display name match (`label ?? name`)
- * 2. Case-insensitive display name match
- * 3. Exact peer `name` or `pin` match
- * 4. Exact `serverKeyOf(server)` match (disambiguates identically named entries)
+ * Resolves a `helyx://server/<name>` or `?server=` target against saved servers.
  */
-export function findServerByDeepLink(
-  servers: readonly ServerConfig[],
-  query: string,
-): ServerConfig | null {
-  const needle = query.trim();
-  if (!needle) return null;
-  const exactLabel = servers.find((s) => serverDisplayName(s) === needle);
-  if (exactLabel) return exactLabel;
-  const lower = needle.toLowerCase();
-  const ciLabel = servers.find((s) => serverDisplayName(s).toLowerCase() === lower);
-  if (ciLabel) return ciLabel;
-  const byPeerOrPin = servers.find(
-    (s) => s.name === needle || (s.kind === "paired" && s.pin === needle),
-  );
-  if (byPeerOrPin) return byPeerOrPin;
-  return servers.find((s) => serverKeyOf(s) === needle) ?? null;
-}
+export const findServerByDeepLink = findServerByQuery;
 
-/** Builds a copyable `helyx://server/...` Shortcut URL for a saved server. */
+/** Builds a stable, copyable `helyx://server/...` Shortcut URL for a saved server. */
 export function serverShortcutUrl(
   server: ServerConfig,
   allServers?: readonly ServerConfig[],
 ): string {
   const display = serverDisplayName(server);
   const lower = display.toLowerCase();
+  const hasExplicitLabel = Boolean(server.label?.trim());
   const ambiguous =
     Array.isArray(allServers) &&
     allServers.filter((s) => serverDisplayName(s).toLowerCase() === lower).length > 1;
-  const target = ambiguous ? serverKeyOf(server) : display;
+  // Prefer stable serverKey when the server has no explicit app label (peer device names like "iphone"
+  // can change once auto-labeled or collide with another server) or when display names collide.
+  const target = !hasExplicitLabel && server.kind === "paired" && server.pin
+    ? serverKeyOf(server)
+    : ambiguous
+      ? serverKeyOf(server)
+      : display;
   return `helyx://server/${encodeURIComponent(target)}`;
+}
+
+export type PendingNav =
+  | { token: number; kind: "screen"; serverKey: string; screen: string }
+  | { token: number; kind: "thread"; serverKey: string; id: string };
+
+export interface DeepLinkUiHost {
+  alert(title: string, message: string): void;
+  confirmPair(opts: { body: string; destructive: boolean; onConfirm: () => void }): void;
+  confirmUnscopedThread(opts: {
+    activeDisplayName: string;
+    onSwitchApp: () => void;
+    onOpenHere: () => void;
+  }): void;
+}
+
+export interface ConsumePendingNavEnv {
+  showLauncher: boolean;
+  isThreads: boolean;
+  hasScreen: (id: string) => boolean;
+  isThreadsNavReady: () => boolean;
+  navigateThread: (id: string) => void;
+}
+
+export interface DeepLinkCoordinator {
+  subscribe: (listener: () => void) => () => void;
+  getPending: () => PendingNav | null;
+  handleUrl: (rawUrl: string, opts?: { fromInitialLaunch?: boolean }) => void;
+  flushQueued: () => void;
+  consumePending: (env: ConsumePendingNavEnv) => boolean;
+}
+
+/**
+ * Pure, observable coordinator for Mobile deep links (`helyx://pair`, `helyx://server`,
+ * `helyx://thread`) and notification taps. Subscribed by `Root` via `useSyncExternalStore`
+ * so warm links on an already-active server always trigger navigation, repeated taps use
+ * monotonic tokens so cancelled switches never clear newer targets, cold launches reuse
+ * `boot()`'s active connection, and unscoped alerts with 2+ servers require confirmation.
+ */
+export function createDeepLinkCoordinator(store: Store, ui: DeepLinkUiHost): DeepLinkCoordinator {
+  let pending: PendingNav | null = null;
+  let queuedUrl: { url: string; fromInitialLaunch: boolean } | null = null;
+  let nextToken = 1;
+  const listeners = new Set<() => void>();
+
+  const emit = () => {
+    for (const l of listeners) l();
+  };
+
+  const setPending = (next: PendingNav | null) => {
+    if (pending === next) return;
+    pending = next;
+    emit();
+  };
+
+  const clearPendingIfToken = (token: number) => {
+    if (pending?.token === token) setPending(null);
+  };
+
+  const queueOrSwitchServer = (
+    targetServer: ServerConfig,
+    opts: { screen?: string; threadId?: string; fromInitialLaunch?: boolean },
+  ) => {
+    const key = serverKeyOf(targetServer);
+    const token = ++nextToken;
+    if (opts.screen) {
+      setPending({ token, kind: "screen", serverKey: key, screen: opts.screen });
+    } else if (opts.threadId) {
+      setPending({ token, kind: "thread", serverKey: key, id: opts.threadId });
+    } else {
+      setPending(null);
+    }
+    store.setAddServerOpen(false);
+    if (opts.fromInitialLaunch && store.isActiveOrConnecting(key)) {
+      store.setLauncherOpen(false);
+      return;
+    }
+    void store.selectServer(key).then((ok) => {
+      if (!ok) clearPendingIfToken(token);
+    });
+  };
+
+  const dispatchUrl = (rawUrl: string, opts?: { fromInitialLaunch?: boolean }) => {
+    const link = parseDeepLink(rawUrl);
+    if (!link) return;
+
+    if (link.kind === "pair") {
+      const parsed = parsePairLink(link.url);
+      if (!parsed.ok) {
+        ui.alert("Invalid pairing link", parsed.reason);
+        return;
+      }
+      const existing = store.getState().servers;
+      const matched = existing.find((s) => s.kind === "paired" && s.pin === parsed.value.pin);
+      const target = `${matched ? serverDisplayName(matched) : parsed.value.name} (${parsed.value.host}:${parsed.value.port})`;
+      const body = matched
+        ? `Update saved pairing for ${target}?`
+        : existing.length > 0
+          ? `Add ${target} to your paired servers?`
+          : `Pair this device with ${target}?`;
+      ui.confirmPair({
+        body,
+        destructive: Boolean(matched),
+        onConfirm: () => {
+          void store.pair(link.url).then((ok) => {
+            if (!ok && store.getState().phase === "ready") {
+              ui.alert(
+                "Invalid pairing link",
+                store.getState().pairError ?? store.getState().connectError ?? "The pairing link is not valid.",
+              );
+            }
+          });
+        },
+      });
+      return;
+    }
+
+    if (link.kind === "server") {
+      const currentState = store.getState();
+      const match = findServerByDeepLink(currentState.servers, link.name);
+      if (!match) {
+        ui.alert("Server not found", `No paired server named "${link.name}" was found on this device.`);
+        if (currentState.servers.length >= 2) store.setLauncherOpen(true);
+        return;
+      }
+      queueOrSwitchServer(match, { screen: link.screen, fromInitialLaunch: opts?.fromInitialLaunch });
+      return;
+    }
+
+    if (link.kind === "thread") {
+      const currentState = store.getState();
+      if (link.server) {
+        const match = findServerByDeepLink(currentState.servers, link.server);
+        if (!match) {
+          ui.alert("Server not found", `No paired server named "${link.server}" was found on this device.`);
+          return;
+        }
+        queueOrSwitchServer(match, { threadId: link.id, fromInitialLaunch: opts?.fromInitialLaunch });
+        return;
+      }
+      // Unscoped thread link/notification: with multiple saved servers, never send
+      // `follow(id)` to an arbitrary active server without explicit user confirmation.
+      if (currentState.servers.length >= 2) {
+        const active = currentState.server;
+        if (!active) {
+          store.setLauncherOpen(true);
+          store.showToast("Select a server to open this notification.");
+          return;
+        }
+        const activeKey = serverKeyOf(active);
+        ui.confirmUnscopedThread({
+          activeDisplayName: serverDisplayName(active),
+          onSwitchApp: () => {
+            store.setAddServerOpen(false);
+            store.setLauncherOpen(true);
+          },
+          onOpenHere: () => {
+            store.setAddServerOpen(false);
+            store.setLauncherOpen(false);
+            setPending({ token: ++nextToken, kind: "thread", serverKey: activeKey, id: link.id });
+          },
+        });
+        return;
+      }
+      const sole = currentState.server ?? currentState.servers[0];
+      if (!sole) return;
+      store.setAddServerOpen(false);
+      store.setLauncherOpen(false);
+      setPending({ token: ++nextToken, kind: "thread", serverKey: serverKeyOf(sole), id: link.id });
+    }
+  };
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getPending: () => pending,
+    handleUrl: (rawUrl, opts) => {
+      if (store.getState().phase === "booting") {
+        queuedUrl = { url: rawUrl, fromInitialLaunch: Boolean(opts?.fromInitialLaunch) };
+      } else {
+        dispatchUrl(rawUrl, opts);
+      }
+    },
+    flushQueued: () => {
+      if (store.getState().phase === "booting" || !queuedUrl) return;
+      const next = queuedUrl;
+      queuedUrl = null;
+      dispatchUrl(next.url, { fromInitialLaunch: next.fromInitialLaunch });
+    },
+    consumePending: (env) => {
+      const cur = pending;
+      const state = store.getState();
+      if (!cur || env.showLauncher || state.phase !== "ready" || !state.server) return false;
+      if (!state.servers.some((s) => serverKeyOf(s) === cur.serverKey)) {
+        clearPendingIfToken(cur.token);
+        return false;
+      }
+      if (serverKeyOf(state.server) !== cur.serverKey) return false;
+
+      if (cur.kind === "screen") {
+        const nav = store.getShellNav();
+        if (nav && env.hasScreen(cur.screen)) {
+          clearPendingIfToken(cur.token);
+          nav.openScreen(cur.screen);
+          return true;
+        }
+        return false;
+      }
+
+      if (env.isThreads) {
+        if (env.isThreadsNavReady()) {
+          clearPendingIfToken(cur.token);
+          void store.openThread(cur.id);
+          env.navigateThread(cur.id);
+          return true;
+        }
+        return false;
+      }
+
+      const nav = store.getShellNav();
+      if (nav?.openThread) {
+        clearPendingIfToken(cur.token);
+        nav.openThread(cur.id);
+        return true;
+      }
+      return false;
+    },
+  };
 }

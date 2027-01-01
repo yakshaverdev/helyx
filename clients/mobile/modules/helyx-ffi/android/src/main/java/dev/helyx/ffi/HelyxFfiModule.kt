@@ -72,6 +72,10 @@ class HelyxFfiModule : Module() {
       pairingName(link)
     }
 
+    AsyncFunction("pairingPin") { name: String ->
+      KeystorePairing(context).statePin(name)
+    }
+
     AsyncFunction("send") { connId: Int, epoch: Double, frames: List<String> ->
       if (epoch < 0) return@AsyncFunction
       activeTunnel(connId)?.send(epoch.toLong().toULong(), frames)
@@ -170,6 +174,15 @@ private class KeystorePairing(context: Context, private val slotPin: String? = n
 
   fun forget(id: String) {
     prefs.edit().remove("pairing.$id").apply()
+  }
+
+  fun statePin(id: String): String? {
+    val data = load(id) ?: return null
+    return try {
+      JSONObject(String(data, Charsets.UTF_8)).optString("pin", "").ifEmpty { null }
+    } catch (_: Exception) {
+      null
+    }
   }
 
   companion object {

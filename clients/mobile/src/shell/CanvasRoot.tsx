@@ -5,7 +5,7 @@
 // - 5+ screens: 4 primary tabs + "More" sheet.
 
 import { useEffect, useReducer, useRef, useState } from "react";
-import { BackHandler, Modal, Pressable, View } from "react-native";
+import { BackHandler, Modal, Platform, Pressable, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { screenRouteKey } from "../../../shared/screenNav";
@@ -59,6 +59,24 @@ export function CanvasRoot() {
   navRef.current = nav;
   const switcherOpenRef = useRef(switcherOpen);
   switcherOpenRef.current = switcherOpen;
+  const afterChatDismissRef = useRef<null | "add" | "launcher">(null);
+  const wasChatOpenRef = useRef(nav.chatOpen);
+
+  const flushAfterChatDismiss = () => {
+    const action = afterChatDismissRef.current;
+    if (!action) return;
+    afterChatDismissRef.current = null;
+    if (action === "add") store.setAddServerOpen(true);
+    else if (action === "launcher") store.setLauncherOpen(true);
+  };
+
+  useEffect(() => {
+    if (wasChatOpenRef.current && !nav.chatOpen && Platform.OS !== "ios") {
+      flushAfterChatDismiss();
+    }
+    wasChatOpenRef.current = nav.chatOpen;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nav.chatOpen]);
 
   // Keep per-tab stacks in sync when screens hot-reload or change across servers.
   useEffect(() => {
@@ -312,6 +330,7 @@ export function CanvasRoot() {
         <Modal
           visible={nav.chatOpen}
           onRequestClose={() => dispatch({ type: "chat_back" })}
+          onDismiss={Platform.OS === "ios" ? flushAfterChatDismiss : undefined}
           animationType="slide"
           presentationStyle="fullScreen"
         >
@@ -325,6 +344,14 @@ export function CanvasRoot() {
               <ThreadsScreen
                 navigation={{ navigate: (_screen, params) => dispatch({ type: "select_thread", id: params.id }) }}
                 onClose={() => dispatch({ type: "close_chat" })}
+                onRequestAddServer={() => {
+                  afterChatDismissRef.current = "add";
+                  dispatch({ type: "close_chat" });
+                }}
+                onRequestLauncher={() => {
+                  afterChatDismissRef.current = "launcher";
+                  dispatch({ type: "close_chat" });
+                }}
               />
             )}
           </GestureHandlerRootView>

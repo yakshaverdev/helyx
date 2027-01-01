@@ -65,14 +65,24 @@ function checkText(check: UpdateCheck): string {
   }
 }
 
-export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+export function SettingsSheet({
+  visible,
+  onClose,
+  onRequestAddServer,
+  onRequestLauncher,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onRequestAddServer?: () => void;
+  onRequestLauncher?: () => void;
+}) {
   const store = useStore();
   const state = useAppState();
   const products = useProducts();
   const ota = useOta();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
-  const openAddAfterDismiss = useRef(false);
+  const afterDismiss = useRef<null | "add" | "launcher">(null);
   const ctx = createShellContext(store, state, null, {
     openScreen: (id, params) => {
       onClose();
@@ -101,9 +111,15 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
       visible={visible}
       onClose={onClose}
       onDismiss={() => {
-        if (openAddAfterDismiss.current) {
-          openAddAfterDismiss.current = false;
-          store.setAddServerOpen(true);
+        const next = afterDismiss.current;
+        if (!next) return;
+        afterDismiss.current = null;
+        if (next === "add") {
+          if (onRequestAddServer) onRequestAddServer();
+          else store.setAddServerOpen(true);
+        } else if (next === "launcher") {
+          if (onRequestLauncher) onRequestLauncher();
+          else store.setLauncherOpen(true);
         }
       }}
       ground="stage"
@@ -207,8 +223,8 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
               kind="quiet"
               style={{ flex: 1 }}
               onPress={() => {
+                afterDismiss.current = "launcher";
                 onClose();
-                store.setLauncherOpen(true);
               }}
             />
           ) : null}
@@ -217,7 +233,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
             kind="quiet"
             style={{ flex: 1 }}
             onPress={() => {
-              openAddAfterDismiss.current = true;
+              afterDismiss.current = "add";
               onClose();
             }}
           />

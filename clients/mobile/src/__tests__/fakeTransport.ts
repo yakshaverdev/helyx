@@ -304,6 +304,7 @@ export function createFakeMobileBridge(now = () => Math.floor(Date.now() / 1000)
 
   const listeners = new Set<(connId: number, event: TunnelEvent) => void>();
   const subs = new Map<string, string>(); // sessionId -> subId
+  const savedPins = new Map<string, string>([["studio", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]]);
   let activeConnId = 0;
   let nextSub = 1;
   let nextTurn = 1;
@@ -333,6 +334,7 @@ export function createFakeMobileBridge(now = () => Math.floor(Date.now() / 1000)
     connectPair: async (connId, link) => {
       const parsed = parsePairLink(link);
       if (!parsed.ok) throw new Error(parsed.reason);
+      savedPins.set(`pin.${parsed.value.pin}`, parsed.value.pin);
       connect(connId, `${parsed.value.host}:${parsed.value.port}`);
       return parsed.value.name;
     },
@@ -343,12 +345,15 @@ export function createFakeMobileBridge(now = () => Math.floor(Date.now() / 1000)
         subs.clear();
       }
     },
-    forgetPairing: async () => {},
+    forgetPairing: async (name) => {
+      savedPins.delete(name);
+    },
     pairingName: async (link) => {
       const parsed = parsePairLink(link);
       if (!parsed.ok) throw new Error(parsed.reason);
       return parsed.value.name;
     },
+    pairingPin: async (name) => savedPins.get(name) ?? null,
     becameActive: async () => {},
     breakConnection: () => {},
     addEventListener: (l) => {

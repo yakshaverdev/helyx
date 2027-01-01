@@ -8,18 +8,17 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, AppState, Platform, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { nativeBridge } from "../modules/helyx-ffi";
-import { findServerByDeepLink, parseDeepLink } from "./lib/deepLinks";
+import { createDeepLinkCoordinator, parseDeepLink } from "./lib/deepLinks";
 import { loadProductsSafely, type BootState, type OtaController } from "./lib/ota";
 import { createOta, OtaProvider, useOta as useOtaBoot, type OtaState } from "./lib/otaRuntime";
-import { parsePairLink } from "./lib/pairing";
 import { onThreadTap, registrationPayload, requestPushToken } from "./lib/push";
 import { secureStorage } from "./lib/secureStorage";
-import { serverDisplayName, serverKeyOf, Store, StoreProvider, useAppState, useStore } from "./lib/store";
+import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { BrandMark } from "./shell/BrandMark";
 import { CanvasRoot } from "./shell/CanvasRoot";
 import { followTurnEnds, type Product, ProductsProvider, useProducts, workspaceOf } from "./shell/contributions";
@@ -177,7 +176,7 @@ function Themed({ ready, initialUrl }: { ready: boolean; initialUrl: string | nu
   );
 }
 
-function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string | null }) {
+export function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string | null }) {
   const { c, dark } = useTheme();
   const store = useStore();
   const state = useAppState();
@@ -237,145 +236,57 @@ function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string | null
 
   // Deep links & notification taps (`helyx://pair?link=`, `helyx://server/<name>[?screen=]`, `helyx://thread/<id>[?server=]`).
   // Mounted once so repeated taps on the same Shortcut always fire and notification taps never replay across reconnects.
-  const pendingUrlRef = useRef<string | null>(null);
   const consumedInitialUrlRef = useRef<string | null>(null);
-  const pendingScreenRef = useRef<{ serverGen: number; screen: string } | null>(null);
-  const pendingThreadRef = useRef<{ serverGen: number; id: string } | null>(null);
-  const handleDeepLinkRef = useRef<(rawUrl: string) => void>(() => {});
-
-  const queueOrSwitchServer = (
-    targetServer: ReturnType<typeof findServerByDeepLink>,
-    opts: { screen?: string; threadId?: string },
-  ) => {
-    if (!targetServer) return;
-    const currentState = store.getState();
-    const key = serverKeyOf(targetServer);
-    const expectedGen = store.isActiveAndReady(key) ? currentState.serverGen : currentState.serverGen + 1;
-    pendingScreenRef.current = opts.screen ? { serverGen: expectedGen, screen: opts.screen } : null;
-    pendingThreadRef.current = opts.threadId ? { serverGen: expectedGen, id: opts.threadId } : null;
-    store.setAddServerOpen(false);
-    void store.selectServer(key).then((ok) => {
-      if (!ok) {
-        if (pendingScreenRef.current?.serverGen === expectedGen) pendingScreenRef.current = null;
-        if (pendingThreadRef.current?.serverGen === expectedGen) pendingThreadRef.current = null;
-      }
-    });
-  };
-
-  handleDeepLinkRef.current = (rawUrl: string) => {
-    const link = parseDeepLink(rawUrl);
-    if (!link) return;
-
-    if (link.kind === "pair") {
-      const parsed = parsePairLink(link.url);
-      if (!parsed.ok) {
-        Alert.alert("Invalid pairing link", parsed.reason);
-        return;
-      }
-      const existing = store.getState().servers;
-      const matched = existing.find(
-        (s) =>
-          s.kind === "paired" &&
-          (s.pin === parsed.value.pin ||
-            (!s.pin &&
-              s.name === parsed.value.name &&
-              s.routes.some((r) => r.host === parsed.value.host && r.port === parsed.value.port))),
-      );
-      const target = `${matched ? serverDisplayName(matched) : parsed.value.name} (${parsed.value.host}:${parsed.value.port})`;
-      const body = matched
-        ? `Update saved pairing for ${target}?`
-        : existing.length > 0
-          ? `Add ${target} to your paired servers?`
-          : `Pair this device with ${target}?`;
-      Alert.alert("Pair with server?", body, [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Pair",
-          style: matched ? "destructive" : "default",
-          onPress: () =>
-            void store.pair(link.url).then((ok) => {
-              if (!ok && store.getState().phase === "ready") {
-                Alert.alert(
-                  "Invalid pairing link",
-                  store.getState().pairError ?? store.getState().connectError ?? "The pairing link is not valid.",
-                );
-              }
-            }),
+  const deepLinks = useMemo(
+    () =>
+      createDeepLinkCoordinator(store, {
+        alert: (title, message) => Alert.alert(title, message),
+        confirmPair: ({ body, destructive, onConfirm }) => {
+          Alert.alert("Pair with server?", body, [
+            { text: "Cancel", style: "cancel" },
+            { text: "Pair", style: destructive ? "destructive" : "default", onPress: onConfirm },
+          ]);
         },
-      ]);
-      return;
-    }
-
-    if (link.kind === "server") {
-      const currentState = store.getState();
-      const match = findServerByDeepLink(currentState.servers, link.name);
-      if (!match) {
-        Alert.alert("Server not found", `No paired server named "${link.name}" was found on this device.`);
-        if (currentState.servers.length >= 2) store.setLauncherOpen(true);
-        return;
-      }
-      queueOrSwitchServer(match, { screen: link.screen });
-      return;
-    }
-
-    if (link.kind === "thread") {
-      const currentState = store.getState();
-      if (link.server) {
-        const match = findServerByDeepLink(currentState.servers, link.server);
-        if (!match) {
-          Alert.alert("Server not found", `No paired server named "${link.server}" was found on this device.`);
-          return;
-        }
-        queueOrSwitchServer(match, { threadId: link.id });
-        return;
-      }
-      store.setAddServerOpen(false);
-      store.setLauncherOpen(false);
-      pendingThreadRef.current = { serverGen: currentState.serverGen, id: link.id };
-      void store.openThread(link.id);
-    }
-  };
+        confirmUnscopedThread: ({ activeDisplayName, onSwitchApp, onOpenHere }) => {
+          Alert.alert(
+            "Open thread?",
+            `This notification does not specify a server. Open it on "${activeDisplayName}"?`,
+            [
+              { text: "Cancel", style: "cancel" },
+              { text: "Switch app", onPress: onSwitchApp },
+              { text: "Open here", onPress: onOpenHere },
+            ],
+          );
+        },
+      }),
+    [store],
+  );
+  const pendingNav = useSyncExternalStore(deepLinks.subscribe, deepLinks.getPending);
 
   useEffect(() => {
     if (!initialUrl || consumedInitialUrlRef.current === initialUrl) return;
     consumedInitialUrlRef.current = initialUrl;
-    if (store.getState().phase === "booting") {
-      pendingUrlRef.current = initialUrl;
-    } else {
-      handleDeepLinkRef.current(initialUrl);
-    }
-  }, [initialUrl, store]);
+    deepLinks.handleUrl(initialUrl, { fromInitialLaunch: true });
+  }, [initialUrl, deepLinks]);
 
   useEffect(() => {
     const sub = Linking.addEventListener("url", ({ url: nextUrl }) => {
-      if (store.getState().phase === "booting") {
-        pendingUrlRef.current = nextUrl;
-      } else {
-        handleDeepLinkRef.current(nextUrl);
-      }
+      deepLinks.handleUrl(nextUrl);
     });
     const stopPushTap = onThreadTap((tapUrl) => {
       if (ota?.boot.safeMode) return;
-      if (store.getState().phase === "booting") {
-        pendingUrlRef.current = tapUrl;
-      } else {
-        handleDeepLinkRef.current(tapUrl);
-      }
+      deepLinks.handleUrl(tapUrl);
     });
     return () => {
       sub.remove();
       stopPushTap();
     };
-  }, [store, ota?.boot.safeMode]);
+  }, [deepLinks, ota?.boot.safeMode]);
 
   useEffect(() => {
     if (state.phase === "booting") return;
-    if (pendingUrlRef.current) {
-      const queued = pendingUrlRef.current;
-      pendingUrlRef.current = null;
-      handleDeepLinkRef.current(queued);
-    }
-  }, [state.phase]);
+    deepLinks.flushQueued();
+  }, [state.phase, deepLinks]);
 
   const navTheme: NavTheme = useMemo(() => {
     const base = dark ? DarkTheme : DefaultTheme;
@@ -386,44 +297,18 @@ function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string | null
   const isThreads = Boolean(ota?.boot.safeMode) || workspaceOf(products) === "threads";
   const showLauncher = !ota?.boot.safeMode && state.servers.length >= 2 && state.launcherOpen && state.phase !== "unpaired";
 
-  // Consume a queued `?screen=` target ONCE when launcher is closed, screen exists, and ShellNav is registered.
+  // Consume a queued `?screen=` or `helyx://thread/<id>` navigation target ONCE when
+  // the matching server and workspace are mounted and ready.
   useEffect(() => {
-    const pending = pendingScreenRef.current;
-    if (!pending || showLauncher || state.phase !== "ready") return;
-    if (pending.serverGen !== state.serverGen) {
-      pendingScreenRef.current = null;
-      return;
-    }
-    const nav = store.getShellNav();
-    const hasScreen = products.some((p) => p.screens?.some((s) => s.id === pending.screen));
-    if (nav && hasScreen) {
-      pendingScreenRef.current = null;
-      nav.openScreen(pending.screen);
-    }
-  }, [products, state.serverGen, state.phase, showLauncher, store]);
-
-  // Consume a queued `helyx://thread/<id>` / notification tap ONCE when the active workspace is mounted.
-  useEffect(() => {
-    const pending = pendingThreadRef.current;
-    if (!pending || showLauncher || state.phase !== "ready") return;
-    if (pending.serverGen !== state.serverGen) {
-      pendingThreadRef.current = null;
-      return;
-    }
-    if (isThreads) {
-      if (navigation.isReady()) {
-        pendingThreadRef.current = null;
-        void store.openThread(pending.id);
-        navigation.navigate("Thread", { id: pending.id });
-      }
-    } else {
-      const nav = store.getShellNav();
-      if (nav?.openThread) {
-        pendingThreadRef.current = null;
-        nav.openThread(pending.id);
-      }
-    }
-  }, [isThreads, showLauncher, state.serverGen, state.phase, navReadyGen, products, store]);
+    if (!pendingNav) return;
+    deepLinks.consumePending({
+      showLauncher,
+      isThreads,
+      hasScreen: (id) => products.some((p) => p.screens?.some((s) => s.id === id)),
+      isThreadsNavReady: () => navigation.isReady(),
+      navigateThread: (id) => navigation.navigate("Thread", { id }),
+    });
+  }, [pendingNav, deepLinks, isThreads, showLauncher, state.server, state.servers, state.phase, navReadyGen, products]);
 
   useEffect(() => {
     if (!isThreads) return;

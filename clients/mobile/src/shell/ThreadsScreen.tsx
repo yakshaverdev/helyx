@@ -29,9 +29,13 @@ const HOUR = 3600;
 export function ThreadsScreen({
   navigation,
   onClose,
+  onRequestAddServer,
+  onRequestLauncher,
 }: {
   navigation: { navigate: (screen: "Thread", params: { id: string }) => void };
   onClose?: () => void;
+  onRequestAddServer?: () => void;
+  onRequestLauncher?: () => void;
 }) {
   const { c } = useTheme();
   const store = useStore();
@@ -252,7 +256,12 @@ export function ThreadsScreen({
         }}
       />
       <ServerSwitcherSheet visible={sheet?.kind === "switcher"} onClose={() => setSheet(null)} />
-      <SettingsSheet visible={sheet?.kind === "settings"} onClose={() => setSheet(null)} />
+      <SettingsSheet
+        visible={sheet?.kind === "settings"}
+        onClose={() => setSheet(null)}
+        onRequestAddServer={onRequestAddServer}
+        onRequestLauncher={onRequestLauncher}
+      />
     </View>
   );
 }

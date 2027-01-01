@@ -113,6 +113,22 @@ defmodule Helyx.PushTest do
     assert_receive {:posted, _, _, [%{"categoryId" => "turn"}]}
     assert_receive {:posted, _, _, [%{"data" => %{"session_id" => "s2"}}]}
     refute_receive {:posted, _, _, _}, 50
+
+    # When configured with a server_id (e.g. TLS certificate pin), alerts carry server scope.
+    scoped = start(ctx, id: :scoped, cooldown_ms: 0, server_id: "PIN_ABC")
+    :ok = Push.register(scoped, "phone", @token)
+    assert Push.notify(scoped, @alert) == {:ok, 1}
+
+    assert_receive {:posted, "exp.host", "/--/api/v2/push/send",
+                    [
+                      %{
+                        "data" => %{
+                          "session_id" => "s 1",
+                          "server" => "PIN_ABC",
+                          "url" => "helyx://thread/s%201?server=PIN_ABC"
+                        }
+                      }
+                    ]}
   end
 
   test "delivery drops DeviceNotRegistered and warns on HTTP errors without dropping", ctx do
