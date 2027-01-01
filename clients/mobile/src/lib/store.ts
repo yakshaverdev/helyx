@@ -750,6 +750,9 @@ export class Store {
       this.acceptSnapshots = true;
       return false;
     }
+    if (this.state.server && serverKeyOf(this.state.server) === serverKeyOf(server)) {
+      this.saveActiveDrafts();
+    }
     this.reset("connection");
     this.set({
       phase: "connecting",
@@ -1266,7 +1269,6 @@ export class Store {
       const persisted = await this.saveServers(remaining, next);
       if (!persisted) {
         if (myGen === this.cancelGen) {
-          this.saveActiveDrafts();
           await this.connectTarget(target, {
             servers: this.state.servers,
             launcherOpen: false,

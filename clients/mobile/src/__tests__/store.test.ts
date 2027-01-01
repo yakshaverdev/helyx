@@ -1419,6 +1419,7 @@ describe("replies and lifecycle", () => {
       });
     });
     const capConnect = vi.spyOn(capCtx.bridge, "connectPaired");
+    capCtx.store.setDraft("s-hero", "draft kept across cap recovery");
     const capSw = capCtx.store.selectServer(serverKeyOf(capServers[1]));
     await capDiscStarted;
     const capPair = capCtx.store.pair(MOCK_LINK);
@@ -1427,6 +1428,7 @@ describe("replies and lifecycle", () => {
     expect(await capSw).toBe(false);
     expect(await capPair).toBe(false);
     expect(capConnect).toHaveBeenCalledWith(`pin.${"0".padStart(43, "0")}`, []);
+    expect(capCtx.store.getState().drafts["s-hero"]).toBe("draft kept across cap recovery");
     await expect(capCtx.bridge.follow("s-hero")).resolves.toBeUndefined();
 
     // 15. Mid-read server switch during OtaController.checkForUpdate never copies another server's legacy pin,
@@ -1485,6 +1487,63 @@ describe("replies and lifecycle", () => {
     });
     expect(await origIsoGet("helyx.ota.signingKey.local_3a_127.0.0.1")).toBe("pin-of-7878");
     expect(await origIsoGet("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBeNull();
+
+    // Switching servers during the final SERVER_GEN read before enrollment also aborts without writing a pin.
+    const genRaceStorage = memory();
+    const origGenGet = genRaceStorage.get.bind(genRaceStorage);
+    let genReadCount = 0;
+    let genRaceScope = "local:127.0.0.1:7879";
+    let releaseFinalGen!: () => void;
+    let finalGenStarted!: () => void;
+    const waitFinalGen = new Promise<void>((r) => { finalGenStarted = r; });
+    genRaceStorage.get = async (k) => {
+      if (k === "helyx.ota.serverGen") {
+        genReadCount += 1;
+        // 1: start identity, 2: after fetchJson, 3: after keyName read, 4: before enrollment write.
+        if (genReadCount === 4) {
+          await new Promise<void>((r) => {
+            releaseFinalGen = r;
+            finalGenStarted();
+          });
+        }
+      }
+      return origGenGet(k);
+    };
+    const genRaceOta = new OtaController({
+      storage: genRaceStorage,
+      updates: {
+        currentVersion: () => "0.4.0",
+        runtimeVersion: () => "0.4.0",
+        isEnabled: () => true,
+        isEmbedded: () => true,
+        fetchUpdate: async () => true,
+        reload: async () => {},
+        prepareRollback: async () => true,
+      },
+      serverKey: () => genRaceScope,
+      legacyServerKey: () => null,
+      manifestUrl: () => "https://127.0.0.1:7879/ota/manifest",
+      fetchJson: async () => ({
+        version: "0.4.1",
+        runtimeVersion: "0.4.0",
+        platform: "ios",
+        sha256: "ab".repeat(32),
+        signature: "sig",
+        publicKey: "pub-7879",
+      }),
+      verifySignature: () => true,
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+    });
+    const checkingGenRace = genRaceOta.checkForUpdate();
+    await waitFinalGen;
+    genRaceScope = "local:127.0.0.1:7878";
+    releaseFinalGen();
+    expect(await checkingGenRace).toEqual({
+      state: "error",
+      reason: "The paired server changed during update check.",
+    });
+    expect(await origGenGet("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBeNull();
 
     // Even if legacy key deletion failed when :7878 was forgotten, next boot never gives it to :7879.
     const orphanStorage = memory({

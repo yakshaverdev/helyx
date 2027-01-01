@@ -421,17 +421,25 @@ export class OtaController {
     await this.deps.storage.set(LAUNCHES, "0");
   }
 
-  private async serverIdentity(): Promise<{ scope: string | null; legacyScope: string | null; gen: string }> {
+  private async serverIdentity(): Promise<{ scope: string | null; legacyScope: string | null; gen: string; stable: boolean }> {
+    const scopeBefore = this.deps.serverKey?.() ?? null;
+    const legacyBefore = this.deps.legacyServerKey?.() ?? null;
+    const gen = (await this.deps.storage.get(SERVER_GEN)) ?? "0";
+    const scopeAfter = this.deps.serverKey?.() ?? null;
+    const legacyAfter = this.deps.legacyServerKey?.() ?? null;
+    const stable = scopeBefore === scopeAfter && legacyBefore === legacyAfter;
     return {
-      scope: this.deps.serverKey?.() ?? null,
-      legacyScope: this.deps.legacyServerKey?.() ?? null,
-      gen: (await this.deps.storage.get(SERVER_GEN)) ?? "0",
+      scope: scopeAfter,
+      legacyScope: legacyAfter,
+      gen,
+      stable,
     };
   }
 
-  private async sameServer(expected: { scope: string | null; legacyScope: string | null; gen: string }): Promise<boolean> {
+  private async sameServer(expected: { scope: string | null; legacyScope: string | null; gen: string; stable: boolean }): Promise<boolean> {
+    if (!expected.stable) return false;
     const now = await this.serverIdentity();
-    return now.scope === expected.scope && now.gen === expected.gen;
+    return now.stable && now.scope === expected.scope && now.gen === expected.gen;
   }
 
   async checkForUpdate(): Promise<UpdateCheck> {
