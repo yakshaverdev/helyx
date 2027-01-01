@@ -19,6 +19,13 @@ defmodule Helyx.ProductSupervisor.Reloader do
   @safe_app_keys [:description, :vsn, :registered, :applications, :included_applications, :mod]
   @inline_compile_script """
   [project_dir, out_ebin | sources] = System.argv()
+  {:ok, _} = Application.ensure_all_started(:mix)
+  Mix.env(:dev)
+  :code.add_patha(String.to_charlist(out_ebin))
+  app_name = out_ebin |> Path.dirname() |> Path.basename()
+  if File.regular?(Path.join(out_ebin, "\#{app_name}.app")) do
+    _ = Application.load(String.to_atom(app_name))
+  end
   config_path = Path.join([project_dir, "config", "config.exs"])
   if File.regular?(config_path) do
     config_path
@@ -479,7 +486,9 @@ defmodule Helyx.ProductSupervisor.Reloader do
        ) do
     clear_stage_app_output(stage_dir, cfg.app)
 
-    with :ok <- File.mkdir_p(stage_ebin) do
+    with :ok <- File.mkdir_p(stage_ebin),
+         :ok <- sync_priv_link(cfg.project_dir, Path.dirname(stage_ebin)),
+         :ok <- write_runtime_app_spec(stage_ebin, cfg.app, []) do
       env = [{"ERL_LIBS", Path.join(framework_dir, "lib")}]
 
       argv =
@@ -543,26 +552,28 @@ defmodule Helyx.ProductSupervisor.Reloader do
 
   defp write_runtime_app_file(stage_ebin, app) do
     with {:ok, entries} <- read_ebin_beams(stage_ebin) do
-      mods = Enum.map(entries, &elem(&1, 0))
-
-      # Strip `:env` so live runtime.exs secrets are never persisted into `<app>.app`.
-      base =
-        case :application.get_all_key(app) do
-          {:ok, props} ->
-            Keyword.take(props, @safe_app_keys)
-
-          :undefined ->
-            [
-              description: Atom.to_charlist(app),
-              vsn: ~c"0.1.0",
-              applications: [:kernel, :stdlib, :elixir]
-            ]
-        end
-
-      props = Keyword.put(base, :modules, mods)
-      content = :io_lib.format("~tp.~n", [{:application, app, props}]) |> IO.iodata_to_binary()
-      write_atomic(Path.join(stage_ebin, "#{app}.app"), content)
+      write_runtime_app_spec(stage_ebin, app, Enum.map(entries, &elem(&1, 0)))
     end
+  end
+
+  # Strip `:env` so live runtime.exs secrets are never persisted into `<app>.app`.
+  defp write_runtime_app_spec(stage_ebin, app, mods) do
+    base =
+      case :application.get_all_key(app) do
+        {:ok, props} ->
+          Keyword.take(props, @safe_app_keys)
+
+        :undefined ->
+          [
+            description: Atom.to_charlist(app),
+            vsn: ~c"0.1.0",
+            applications: [:kernel, :stdlib, :elixir]
+          ]
+      end
+
+    props = Keyword.put(base, :modules, mods)
+    content = :io_lib.format("~tp.~n", [{:application, app, props}]) |> IO.iodata_to_binary()
+    write_atomic(Path.join(stage_ebin, "#{app}.app"), content)
   end
 
   # Run a full `mix compile` on a cold staging path OR whenever the staging

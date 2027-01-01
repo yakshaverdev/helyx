@@ -7,12 +7,32 @@ defmodule HelyxCLI.ServerRuntime do
   alias HelyxCLI.{Catalog, CodeBridge}
 
   @app_name_re ~r/\A[a-z][a-z0-9_]*\z/
+  @max_app_name_bytes 255
   @tag_re ~r/\A[A-Za-z0-9._-]+\z/
   @sha_re ~r/\A[0-9a-f]{64}\z/
   @stage_pid_re ~r/\A(\d+)-[0-9a-f]+\z/
   @http_marker "__HELYX_HTTP__:"
   @default_base_url "https://github.com/#{Catalog.github_repo()}/releases/download"
   @framework_apps MapSet.new([:helyx, :helyx_plugins])
+  @stripped_otp_apps MapSet.new([
+                       :wx,
+                       :megaco,
+                       :diameter,
+                       :snmp,
+                       :observer,
+                       :debugger,
+                       :et,
+                       :reltool,
+                       :common_test,
+                       :edoc,
+                       :erl_docgen,
+                       :eldap,
+                       :ftp,
+                       :tftp,
+                       :jinterface,
+                       :odbc,
+                       :dialyzer
+                     ])
   @allowed_project_keys MapSet.new([
                           :app,
                           :version,
@@ -47,9 +67,12 @@ defmodule HelyxCLI.ServerRuntime do
           elixir_version: String.t()
         }
 
-  @doc "Validates an OTP application name string before using it in filesystem paths."
+  @doc "Validates an OTP application name string before using it in filesystem paths or atom conversion."
   @spec valid_app_name?(term()) :: boolean()
-  def valid_app_name?(app) when is_binary(app), do: Regex.match?(@app_name_re, app)
+  def valid_app_name?(app) when is_binary(app) do
+    byte_size(app) in 1..@max_app_name_bytes and Regex.match?(@app_name_re, app)
+  end
+
   def valid_app_name?(_other), do: false
 
   @doc "Detects the host OS/architecture triple for prebuilt Helyx server runtimes."
@@ -113,7 +136,10 @@ defmodule HelyxCLI.ServerRuntime do
 
         case run_bounded_cmd(
                runtime.elixir,
-               ["-e", ":ok"],
+               [
+                 "-e",
+                 "1 = byte_size(:crypto.strong_rand_bytes(1)); {:ok, c} = Exqlite.Sqlite3.open(\":memory:\"); :ok = Exqlite.Sqlite3.close(c)"
+               ],
                runtime.root,
                env,
                timeout_ms,
@@ -144,8 +170,10 @@ defmodule HelyxCLI.ServerRuntime do
 
     with {:ok, raw} <- File.read(mix_exs),
          {:ok, ast} <- Code.string_to_quoted(raw),
+         false <- contains_alias?(ast),
          {:ok, proj_kw} <- extract_single_keyword_fn(ast, :project),
          true <- allowed_project_keys?(proj_kw),
+         true <- static_project_metadata?(ast, proj_kw),
          true <- compatible_elixir_req?(Keyword.fetch(proj_kw, :elixir), rt_elixir),
          true <- compatible_application_fn?(ast),
          {:ok, deps_list} <- resolve_project_deps_list(ast, Keyword.fetch(proj_kw, :deps)),
@@ -200,10 +228,11 @@ defmodule HelyxCLI.ServerRuntime do
 
     with :ok <- verify_strict_descendant(ebin, builds_root),
          :ok <- wrap_plain_io(File.mkdir_p(ebin), "could not create #{ebin}"),
+         :ok <- sync_priv_link(project_dir, app_dir),
+         :ok <- write_app_file(project_dir, ebin, app_atom, manifest, []),
          :ok <- run_runtime_compile(runtime, project_dir, ebin, sources, opts),
          {:ok, modules} <- read_compiled_modules(ebin),
-         :ok <- write_app_file(project_dir, ebin, app_atom, manifest, modules),
-         :ok <- sync_priv_link(project_dir, app_dir) do
+         :ok <- write_app_file(project_dir, ebin, app_atom, manifest, modules) do
       {:ok, ebin}
     else
       {:error, _} = err ->
@@ -339,6 +368,52 @@ defmodule HelyxCLI.ServerRuntime do
     clauses
   end
 
+  defp contains_alias?(ast) do
+    {_ast, found?} =
+      Macro.prewalk(ast, false, fn
+        {:alias, _, _} = node, _acc -> {node, true}
+        node, acc -> {node, acc}
+      end)
+
+    found?
+  end
+
+  defp static_project_metadata?(ast, proj_kw) do
+    valid_app? =
+      case Keyword.fetch(proj_kw, :app) do
+        :error -> true
+        {:ok, atom} when is_atom(atom) -> valid_app_name?(Atom.to_string(atom))
+        _ -> false
+      end
+
+    valid_version? =
+      case Keyword.fetch(proj_kw, :version) do
+        :error ->
+          true
+
+        {:ok, vsn} when is_binary(vsn) ->
+          true
+
+        {:ok, {:@, _, [{:version, _, nil}]}} ->
+          is_binary(extract_version_attr(ast))
+
+        _ ->
+          false
+      end
+
+    valid_app? and valid_version?
+  end
+
+  defp extract_version_attr(ast) do
+    {_ast, found} =
+      Macro.prewalk(ast, nil, fn
+        {:@, _, [{:version, _, [v]}]} = node, nil when is_binary(v) -> {node, v}
+        node, acc -> {node, acc}
+      end)
+
+    found
+  end
+
   defp allowed_project_keys?(proj_kw) do
     Enum.all?(proj_kw, fn {k, _v} -> MapSet.member?(@allowed_project_keys, k) end)
   end
@@ -364,8 +439,9 @@ defmodule HelyxCLI.ServerRuntime do
     end
   end
 
-  defp allowed_application_entry?({:extra_applications, apps}) when is_list(apps),
-    do: Enum.all?(apps, &is_atom/1)
+  defp allowed_application_entry?({:extra_applications, apps}) when is_list(apps) do
+    Enum.all?(apps, fn app -> is_atom(app) and not MapSet.member?(@stripped_otp_apps, app) end)
+  end
 
   defp allowed_application_entry?({:mod, {{:__aliases__, _, parts}, []}}) when is_list(parts),
     do: Enum.all?(parts, &is_atom/1)
@@ -516,7 +592,7 @@ defmodule HelyxCLI.ServerRuntime do
     if is_function(runner, 3) do
       env_opts = CodeBridge.clean_cmd_env_opts(extra_env, opts)
       {out, status} = runner.(exe, cmd_args, [cd: cd, stderr_to_stdout: true] ++ env_opts)
-      {:ok, keep_tail(out, max_bytes), status}
+      {:ok, sanitize_tail(out, max_bytes), status}
     else
       sh = System.find_executable("sh") || "/bin/sh"
       args = ["-c", CodeBridge.child_wrapper(), label, System.pid(), exe | cmd_args]
@@ -529,23 +605,32 @@ defmodule HelyxCLI.ServerRuntime do
         )
 
       deadline = System.monotonic_time(:millisecond) + timeout_ms
-      collect_bounded_port(port, "", max_bytes, deadline)
+
+      case collect_bounded_port(port, "", max_bytes, deadline) do
+        {:ok, acc, status} -> {:ok, sanitize_tail(acc, max_bytes), status}
+        {:timeout, acc} -> {:timeout, sanitize_tail(acc, max_bytes)}
+      end
     end
   end
 
   defp collect_bounded_port(port, acc, max_bytes, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-    receive do
-      {^port, {:data, chunk}} ->
-        collect_bounded_port(port, keep_tail(acc <> chunk, max_bytes), max_bytes, deadline)
+    if remaining <= 0 do
+      stop_port(port)
+      {:timeout, acc}
+    else
+      receive do
+        {^port, {:data, chunk}} ->
+          collect_bounded_port(port, keep_tail(acc <> chunk, max_bytes), max_bytes, deadline)
 
-      {^port, {:exit_status, status}} ->
-        {:ok, acc, status}
-    after
-      remaining ->
-        stop_port(port)
-        {:timeout, acc}
+        {^port, {:exit_status, status}} ->
+          {:ok, acc, status}
+      after
+        remaining ->
+          stop_port(port)
+          {:timeout, acc}
+      end
     end
   end
 
@@ -555,6 +640,10 @@ defmodule HelyxCLI.ServerRuntime do
     binary_part(bin, byte_size(bin) - max_bytes, max_bytes)
   end
 
+  defp sanitize_tail(bin, max_bytes) do
+    bin |> keep_tail(max_bytes) |> String.replace_invalid()
+  end
+
   defp stop_port(port) do
     if Port.info(port) != nil do
       os_pid = port_os_pid(port)
@@ -562,7 +651,7 @@ defmodule HelyxCLI.ServerRuntime do
       await_or_kill_port(port, os_pid)
     end
 
-    :ok
+    drain_port_messages(port)
   end
 
   defp port_os_pid(port) do
@@ -578,12 +667,33 @@ defmodule HelyxCLI.ServerRuntime do
   end
 
   defp await_or_kill_port(port, os_pid) do
+    deadline = System.monotonic_time(:millisecond) + 2_000
+    wait_port_exit(port, os_pid, deadline)
+  end
+
+  defp wait_port_exit(port, os_pid, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      if os_pid, do: send_signal("-KILL", os_pid)
+      close_port_quietly(port)
+    else
+      receive do
+        {^port, {:data, _chunk}} -> wait_port_exit(port, os_pid, deadline)
+        {^port, {:exit_status, _}} -> :ok
+      after
+        remaining ->
+          if os_pid, do: send_signal("-KILL", os_pid)
+          close_port_quietly(port)
+      end
+    end
+  end
+
+  defp drain_port_messages(port) do
     receive do
-      {^port, {:exit_status, _}} -> :ok
+      {^port, _msg} -> drain_port_messages(port)
     after
-      2_000 ->
-        if os_pid, do: send_signal("-KILL", os_pid)
-        close_port_quietly(port)
+      0 -> :ok
     end
   end
 
@@ -825,9 +935,8 @@ defmodule HelyxCLI.ServerRuntime do
 
   defp verify_no_escaping_symlinks(root) do
     expanded_root = Path.expand(root)
-    prefix = expanded_root <> "/"
 
-    case check_tree_symlinks(expanded_root, expanded_root, prefix) do
+    case check_tree_symlinks(expanded_root, [], expanded_root) do
       :ok ->
         :ok
 
@@ -836,93 +945,98 @@ defmodule HelyxCLI.ServerRuntime do
     end
   end
 
-  defp check_tree_symlinks(dir, root, prefix) do
+  defp check_tree_symlinks(dir, rel_dir, root) do
     case File.ls(dir) do
-      {:ok, entries} -> check_entries_symlinks(entries, dir, root, prefix)
+      {:ok, entries} -> check_entries_symlinks(entries, dir, rel_dir, root)
       {:error, reason} -> {:error, {dir, reason}}
     end
   end
 
-  defp check_entries_symlinks([], _dir, _root, _prefix), do: :ok
+  defp check_entries_symlinks([], _dir, _rel_dir, _root), do: :ok
 
-  defp check_entries_symlinks([entry | rest], dir, root, prefix) do
-    case check_entry_symlink(Path.join(dir, entry), dir, root, prefix) do
-      :ok -> check_entries_symlinks(rest, dir, root, prefix)
+  defp check_entries_symlinks([entry | rest], dir, rel_dir, root) do
+    case check_entry_symlink(Path.join(dir, entry), rel_dir, entry, root) do
+      :ok -> check_entries_symlinks(rest, dir, rel_dir, root)
       err -> err
     end
   end
 
-  defp check_entry_symlink(full, dir, root, prefix) do
+  defp check_entry_symlink(full, rel_dir, entry, root) do
     case File.lstat(full) do
-      {:ok, %File.Stat{type: :symlink}} -> resolve_symlink_inside(full, dir, root, prefix, 0)
-      {:ok, %File.Stat{type: :directory}} -> check_tree_symlinks(full, root, prefix)
+      {:ok, %File.Stat{type: :symlink}} -> resolve_symlink_from(full, rel_dir, root, 0)
+      {:ok, %File.Stat{type: :directory}} -> check_tree_symlinks(full, rel_dir ++ [entry], root)
       {:ok, %File.Stat{type: :regular}} -> :ok
       {:ok, %File.Stat{type: other}} -> {:error, {full, other}}
       {:error, reason} -> {:error, {full, reason}}
     end
   end
 
-  # Follows chained symlinks component-by-component with bounded depth, verifying
-  # every intermediate step stays strictly inside `root`.
-  defp resolve_symlink_inside(link_path, _dir, _root, _prefix, depth)
+  # Resolves symlink targets component-by-component in filesystem order (never
+  # collapsing `..` before resolving intermediate symlinks) with bounded depth.
+  defp resolve_symlink_from(link_path, _parent_rel, _root, depth)
        when depth >= @max_symlink_depth,
        do: {:error, link_path}
 
-  defp resolve_symlink_inside(link_path, dir, root, prefix, depth) do
-    with {:ok, target} <- File.read_link(link_path),
-         candidate = Path.expand(target, dir),
-         true <- inside_root?(candidate, root, prefix) do
-      walk_segments_inside(root, rel_segments(candidate, root), root, prefix, depth + 1)
-    else
-      _ -> {:error, link_path}
+  defp resolve_symlink_from(link_path, parent_rel, root, depth) do
+    case File.read_link(link_path) do
+      {:ok, "/" <> _} ->
+        {:error, link_path}
+
+      {:ok, target} ->
+        step_path(parent_rel, String.split(target, "/", trim: true), root, depth + 1)
+
+      _ ->
+        {:error, link_path}
     end
   end
 
-  defp walk_segments_inside(_current, [], _root, _prefix, _depth), do: :ok
+  defp step_path(_cur_rel, [], _root, _depth), do: :ok
 
-  defp walk_segments_inside(current, [seg | rest], root, prefix, depth) do
-    next = Path.join(current, seg)
+  defp step_path(cur_rel, ["." | rest], root, depth),
+    do: step_path(cur_rel, rest, root, depth)
 
-    case File.lstat(next) do
+  defp step_path([], [".." | _rest], root, _depth), do: {:error, root}
+
+  defp step_path(cur_rel, [".." | rest], root, depth) do
+    step_path(Enum.drop(cur_rel, -1), rest, root, depth)
+  end
+
+  defp step_path(cur_rel, [seg | rest], root, depth) do
+    next_rel = cur_rel ++ [seg]
+    next_path = Path.join([root | next_rel])
+
+    case File.lstat(next_path) do
       {:ok, %File.Stat{type: :symlink}} ->
-        follow_segment_symlink(next, current, rest, root, prefix, depth)
+        follow_intermediate_symlink(next_path, cur_rel, rest, root, depth)
 
       {:ok, %File.Stat{type: :directory}} ->
-        walk_segments_inside(next, rest, root, prefix, depth)
+        step_path(next_rel, rest, root, depth)
 
       {:ok, %File.Stat{type: :regular}} when rest == [] ->
         :ok
 
-      {:error, :enoent} ->
-        # A dangling relative symlink whose target still resolves inside root is bounded.
+      {:error, :enoent} when rest == [] ->
         :ok
 
       _ ->
-        {:error, next}
+        {:error, next_path}
     end
   end
 
-  defp follow_segment_symlink(link, _parent, _rest, _root, _prefix, depth)
+  defp follow_intermediate_symlink(link_path, _parent_rel, _rest, _root, depth)
        when depth >= @max_symlink_depth,
-       do: {:error, link}
+       do: {:error, link_path}
 
-  defp follow_segment_symlink(link, parent, rest, root, prefix, depth) do
-    with {:ok, target} <- File.read_link(link),
-         base = Path.expand(target, parent),
-         combined = Enum.reduce(rest, base, &Path.join(&2, &1)) |> Path.expand(),
-         true <- inside_root?(combined, root, prefix) do
-      walk_segments_inside(root, rel_segments(combined, root), root, prefix, depth + 1)
-    else
-      _ -> {:error, link}
-    end
-  end
+  defp follow_intermediate_symlink(link_path, parent_rel, rest, root, depth) do
+    case File.read_link(link_path) do
+      {:ok, "/" <> _} ->
+        {:error, link_path}
 
-  defp inside_root?(path, root, prefix), do: path == root or String.starts_with?(path, prefix)
+      {:ok, target} ->
+        step_path(parent_rel, String.split(target, "/", trim: true) ++ rest, root, depth + 1)
 
-  defp rel_segments(path, root) do
-    case Path.relative_to(path, root) do
-      "." -> []
-      rel -> Path.split(rel)
+      _ ->
+        {:error, link_path}
     end
   end
 

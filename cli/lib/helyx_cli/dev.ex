@@ -215,12 +215,15 @@ defmodule HelyxCLI.Dev do
   end
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
-    # Capture baseline snapshot BEFORE compilation or Desktop download so edits
-    # saved while the product is compiling are picked up on the first poll.
-    initial_snap = snapshot_files(project_dir)
+    # Capture source baseline BEFORE compilation or deps.get so edits saved
+    # during startup are picked up on the first poll, then refresh only
+    # mix.exs / mix.lock after prepare_server_launch so `mix deps.get` creating
+    # mix.lock never masks source edits or triggers a false `:deps_changed`.
+    early_snap = snapshot_files(project_dir)
 
     case prepare_server_launch(project_dir, manifest, flags, opts, write) do
       {:ok, launch} ->
+        initial_snap = refresh_dep_snapshots(early_snap, project_dir)
         desktop_worker = maybe_start_desktop_worker(flags, opts, write)
         warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
         write.("Starting #{manifest.name} server (#{data_dir})...")
@@ -278,23 +281,35 @@ defmodule HelyxCLI.Dev do
   defp prepare_server_launch(project_dir, manifest, flags, opts, write) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
     explicit_runtime? = explicit_runtime?(flags, get_env)
-    framework_only? = ServerRuntime.product_uses_only_framework_deps?(project_dir)
     has_deps_dir? = File.dir?(Path.join(project_dir, "deps"))
     runtime_opts = build_runtime_opts(flags, opts, write)
 
     cond do
-      explicit_runtime? and framework_only? ->
+      # Explicit --runtime-dir / --runtime-tag: resolve and classify against that
+      # runtime's manifest.json versions directly (never pre-reject using CLI defaults).
+      explicit_runtime? ->
         compile_for_runtime(runtime_opts, project_dir, manifest, opts, write)
 
-      explicit_runtime? ->
-        prepare_bundled_mix(runtime_opts, project_dir, opts, write)
-
-      framework_only? and not has_deps_dir? ->
+      not has_deps_dir? and ServerRuntime.product_uses_only_framework_deps?(project_dir) ->
         prepare_runtime_or_host_mix(runtime_opts, project_dir, manifest, opts, write)
 
       true ->
         prepare_mix_or_bundled(project_dir, runtime_opts, opts, write)
     end
+  end
+
+  defp refresh_dep_snapshots(snap, project_dir) do
+    base = Map.drop(snap, ["mix.exs", "mix.lock"])
+
+    dep_files =
+      for name <- ["mix.exs", "mix.lock"],
+          full = Path.join(project_dir, name),
+          fp = file_fingerprint(full),
+          into: %{} do
+        {name, fp}
+      end
+
+    Map.merge(base, dep_files)
   end
 
   defp explicit_runtime?(flags, get_env) do
@@ -329,15 +344,6 @@ defmodule HelyxCLI.Dev do
       runtime_tag: flags.runtime_tag,
       write: write
     )
-  end
-
-  defp prepare_bundled_mix(runtime_opts, project_dir, opts, write) do
-    with {:ok, runtime} <- ensure_verified_runtime(runtime_opts, opts),
-         %{mix: mix_exe, env: toolchain_env} =
-           ServerRuntime.bundled_mix_toolchain(runtime, opts),
-         :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
-      {:ok, {:mix, mix_exe, toolchain_env}}
-    end
   end
 
   defp prepare_mix_or_bundled(project_dir, runtime_opts, opts, write) do

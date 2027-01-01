@@ -236,11 +236,22 @@ chmod 0755 "${STAGE}/bin/esbuild"
 echo "==> Writing compile.exs, boot.exs, and manifest.json"
 cat > "${STAGE}/compile.exs" <<'EXS'
 # Helyx prebuilt-runtime product compiler.
-# Loads compile-time config (config/config.exs, env: :dev) before compiling lib/**/*.ex
-# so Application.compile_env/3 matches `mix compile`.
+# Starts Mix (:dev), registers the product ebin/priv for Application.app_dir/2,
+# and loads config/config.exs before compiling lib/**/*.ex so Mix.env() and
+# Application.compile_env/3 match `mix compile`.
 # Usage: ERL_LIBS=<runtime>/framework/lib elixir compile.exs <project_dir> <out_ebin> <sources...>
 
 [project_dir, out_ebin | sources] = System.argv()
+{:ok, _} = Application.ensure_all_started(:mix)
+Mix.env(:dev)
+
+:code.add_patha(String.to_charlist(out_ebin))
+app_name = out_ebin |> Path.dirname() |> Path.basename()
+
+if File.regular?(Path.join(out_ebin, "#{app_name}.app")) do
+  _ = Application.load(String.to_atom(app_name))
+end
+
 config_path = Path.join([project_dir, "config", "config.exs"])
 
 if File.regular?(config_path) do
@@ -266,6 +277,9 @@ cat > "${STAGE}/boot.exs" <<'EXS'
 
 [app_str, project_dir] = System.argv()
 app = String.to_atom(app_str)
+{:ok, _} = Application.ensure_all_started(:mix)
+Mix.env(:dev)
+
 config_dir = Path.join(project_dir, "config")
 config_path = Path.join(config_dir, "config.exs")
 runtime_path = Path.join(config_dir, "runtime.exs")

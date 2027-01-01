@@ -2212,11 +2212,26 @@ defmodule Helyx.ProductSupervisorTest do
         """
       )
 
-      # Seed a runtime secret in Application env; reload must never write :env into `<app>.app`.
-      Application.put_env(app, :api_key, "sk-SECRET-RELOAD-TEST")
+      # Load the OTP app spec and seed a live runtime secret in :env so the test
+      # genuinely exercises the `:application.get_all_key/1` filtering branch.
+      :ok =
+        :application.load(
+          {:application, app,
+           [
+             description: Atom.to_charlist(app),
+             vsn: ~c"0.1.0",
+             modules: [],
+             registered: [],
+             applications: [:kernel, :stdlib, :elixir],
+             env: [api_key: "sk-SECRET-RELOAD-TEST"]
+           ]}
+        )
+
+      {:ok, loaded_keys} = :application.get_all_key(app)
+      assert loaded_keys[:env] == [api_key: "sk-SECRET-RELOAD-TEST"]
 
       on_exit(fn ->
-        Application.delete_env(app, :api_key)
+        _ = Application.unload(app)
         act_ebin = Path.join([build_dir, "active", "lib", Atom.to_string(app), "ebin"])
         _ = :code.del_path(String.to_charlist(act_ebin))
 
@@ -2231,7 +2246,9 @@ defmodule Helyx.ProductSupervisorTest do
         """
         defmodule #{ns}.Helper do
           @region Application.compile_env(#{inspect(app)}, :region, :fallback)
-          def label, do: "v1:\#{@region}"
+          @env Mix.env()
+          @tag File.read!(Application.app_dir(#{inspect(app)}, "priv/tag.txt"))
+          def label, do: "v1:\#{@region}:\#{@env}:\#{@tag}"
         end
         """
       )
@@ -2285,12 +2302,14 @@ defmodule Helyx.ProductSupervisorTest do
       assert prod_mod in loaded1
       assert tool_mod in loaded1
       assert helper_mod in loaded1
-      assert {:ok, "v1:east"} = tool_mod.run(%{}, dir)
+      assert {:ok, "v1:east:dev:runtime-priv"} = tool_mod.run(%{}, dir)
 
       active_app_dir = Path.join([build_dir, "active", "lib", Atom.to_string(app)])
       app_file_path = Path.join([active_app_dir, "ebin", "#{app}.app"])
       assert File.regular?(app_file_path)
-      refute File.read!(app_file_path) =~ "sk-SECRET-RELOAD-TEST"
+      app_file_text = File.read!(app_file_path)
+      refute app_file_text =~ "sk-SECRET-RELOAD-TEST"
+      refute app_file_text =~ "{env,"
       assert File.read!(Path.join(active_app_dir, "priv/tag.txt")) == "runtime-priv"
 
       # 2. Editing a module hot-reloads cleanly while preserving compile_env.
