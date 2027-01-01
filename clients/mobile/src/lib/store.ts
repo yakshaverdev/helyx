@@ -11,7 +11,14 @@
 // store, timers) are injected, so the tests run it in Node.
 
 import { createContext, useContext, useSyncExternalStore } from "react";
+import {
+  createChangesClient,
+  type ChangesClient,
+  type ChangesCursor,
+  type ChangesEvent,
+} from "../../../shared/changes";
 import { parseSlashCommands, type SlashCommand } from "../../../shared/commands";
+import type { ScreenParams, ScreenRoute } from "../../../shared/screenNav";
 import { threadsOf, type Thread } from "./attention";
 import { startSessionFrom, type Bridge } from "./bridge";
 import { EMPTY_MODEL_MEMORY, parseModelMemory, togglePin, touchRecent, type ModelMemory } from "./models";
@@ -52,8 +59,11 @@ export interface OpenChatOptions {
 }
 
 export interface ShellNav {
-  openScreen: (id: string) => void;
+  openScreen: (id: string, params?: ScreenParams) => void;
   openChat: (opts?: OpenChatOptions) => void;
+  goBack?: () => void;
+  canGoBack?: () => boolean;
+  currentRoute?: () => ScreenRoute | null;
 }
 
 export interface Toast {
@@ -71,6 +81,8 @@ export type ResetScope = "connection" | "thread";
 export interface AppState {
   phase: Phase;
   server: ServerConfig | null;
+  /** Increments only when the configured server is replaced or forgotten (not on ordinary reconnect). */
+  serverGen: number;
   /** The reason of the last failed connect, for the gate. */
   connectError: string | null;
   snapshot: Snapshot;
@@ -167,6 +179,8 @@ export class Store {
   private mobileSends = new Set<number>();
   private earlyCommandReplies = new Map<number, string>();
   private earlyOutcomes = new Map<number, { type: "ok" } | { type: "failed"; reason: string }>();
+  private readonly changes: ChangesClient;
+  private lastChangesEpoch = 0;
 
   constructor(deps: StoreDeps) {
     this.deps = {
@@ -175,9 +189,13 @@ export class Store {
       clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
       ...deps,
     };
+    this.changes = createChangesClient((op, params, opts) => this.deps.bridge.invoke(op, params, opts), {
+      active: false,
+    });
     this.state = {
       phase: "booting",
       server: null,
+      serverGen: 0,
       connectError: null,
       snapshot: EMPTY_SNAPSHOT,
       drafts: {},
@@ -228,6 +246,13 @@ export class Store {
     return () => this.resets.delete(listener);
   };
 
+  /** Subscribes to one or more `Helyx.Changes` topics over the single shared `changes.wait` loop. */
+  subscribeChanges = (topics: readonly string[], listener: (event: ChangesEvent) => void): (() => void) =>
+    this.changes.subscribe(topics, listener);
+
+  /** Captures the initial `changes.wait` cursor for the current connection (shares any in-flight snapshot). */
+  ensureChangesCursor = (): Promise<ChangesCursor | null> => this.changes.ensureCursor();
+
   /** Keeps the state of the product `id`; the views draw again. */
   setProductState(id: string, value: unknown): void {
     this.set({ products: { ...this.state.products, [id]: value } });
@@ -273,6 +298,8 @@ export class Store {
     this.earlyCommandReplies.clear();
     if (scope === "connection") {
       this.connectionGen += 1;
+      this.lastChangesEpoch = 0;
+      this.changes.setActive(false);
       this.commandsSends.clear();
       this.mobileSends.clear();
       this.earlyOutcomes.clear();
@@ -302,6 +329,7 @@ export class Store {
         await this.deps.bridge.connectLocal(first.host, first.port, server.token, fallbacks);
       }
       this.set({ phase: "ready" });
+      this.syncChanges(this.state.snapshot);
     } catch (error) {
       this.set({ phase: "ready", connectError: reason(error) });
     }
@@ -324,10 +352,12 @@ export class Store {
     }
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
     const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
+    const prev = this.state.server;
     this.reset("connection");
-    this.set({ phase: "connecting", connectError: null });
+    // Bump serverGen and clear server BEFORE opening the replacement tunnel so
+    // the previous CanvasRoot unmounts immediately and never sends old params to the new server.
+    this.set({ phase: "connecting", server: null, serverGen: this.state.serverGen + 1, connectError: null });
     try {
-      const prev = this.state.server;
       const name = await this.deps.bridge.connectPair(parsed.value.link, userFallbacks);
       const server: ServerConfig = {
         kind: "paired",
@@ -343,6 +373,7 @@ export class Store {
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
       this.set({ phase: "ready", server });
+      this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {
       this.set({ phase: "unpaired", connectError: reason(error) });
@@ -353,10 +384,10 @@ export class Store {
   /** The fallback of the gate: a local server address and its token. */
   async connectLocal(address: string, port: number, token: string, fallbacks: Route[] = []): Promise<boolean> {
     this.listen();
+    const prev = this.state.server;
     this.reset("connection");
-    this.set({ phase: "connecting", connectError: null });
+    this.set({ phase: "connecting", server: null, serverGen: this.state.serverGen + 1, connectError: null });
     try {
-      const prev = this.state.server;
       await this.deps.bridge.connectLocal(address.trim(), port, token.trim(), fallbacks);
       const server: ServerConfig = { kind: "local", name: address.trim(), routes: [{ host: address.trim(), port }, ...fallbacks], token: token.trim() };
       if (prev) await this.deps.storage.set(pinnedKeyFor(`${prev.kind}:${prev.name}`), "").catch(() => {});
@@ -366,6 +397,7 @@ export class Store {
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
       this.set({ phase: "ready", server });
+      this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {
       this.set({ phase: "unpaired", connectError: reason(error) });
@@ -394,6 +426,7 @@ export class Store {
     this.set({
       phase: "unpaired",
       server: null,
+      serverGen: this.state.serverGen + 1,
       connectError: unregisterFailed ? "Signed out locally, but could not unregister push notifications on the server." : null,
       snapshot: EMPTY_SNAPSHOT,
       pending: [],
@@ -449,7 +482,23 @@ export class Store {
 
   // Snapshots.
 
+  private syncChanges(snapshot: Snapshot) {
+    if (this.state.phase !== "ready" || !snapshot.connected) {
+      if (this.lastChangesEpoch !== 0) {
+        this.lastChangesEpoch = 0;
+        this.changes.setActive(false);
+      }
+    } else if (this.lastChangesEpoch === 0) {
+      this.lastChangesEpoch = snapshot.epoch || 1;
+      this.changes.setActive(true);
+    } else if (snapshot.epoch !== 0 && snapshot.epoch !== this.lastChangesEpoch) {
+      this.lastChangesEpoch = snapshot.epoch;
+      this.changes.reset();
+    }
+  }
+
   private onSnapshot(snapshot: Snapshot) {
+    this.syncChanges(snapshot);
     const patch: Partial<AppState> = { snapshot };
     let pending = this.state.pending;
     let drafts = this.state.drafts;

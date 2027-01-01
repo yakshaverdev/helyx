@@ -5,6 +5,18 @@
 // that owns state is a hook in `src/shell/`.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { ChangesClient } from "../../../shared/changes";
+import {
+  canGoBackScreen,
+  currentScreenRoute,
+  initialScreenNav,
+  openScreenRoute,
+  popScreenRoute,
+  reconcileScreenNav,
+  screenRouteKey,
+  selectScreenTab,
+  type ScreenParams,
+} from "../../../shared/screenNav";
 import { version } from "../../package.json";
 import type { Bridge } from "../lib/bridge";
 import { attentionOf, formatDuration, sidebarSections } from "../lib/attention";
@@ -67,6 +79,8 @@ export interface ShellUiBanner {
 
 interface ShellProps {
   bridge: Bridge;
+  /** Optional shared `changes.wait` client per connection (created by `App`). */
+  changes?: ChangesClient;
   /** The products that fill the regions. None: the bare shell. */
   products: Product[];
   /** Changes whenever a dynamically loaded product UI bundle swaps so error guards reset. */
@@ -86,6 +100,7 @@ interface ShellProps {
 /** Waits for the first snapshot, then draws the frame. */
 export function Shell({
   bridge,
+  changes,
   products,
   bundleKey = null,
   uiBanner = null,
@@ -179,6 +194,7 @@ export function Shell({
     <Frame
       key={JSON.stringify(snapshot.state.active_server)}
       bridge={bridge}
+      changes={changes}
       products={products}
       bundleKey={bundleKey}
       uiBanner={uiBanner}
@@ -207,6 +223,7 @@ interface FrameProps extends ShellProps {
 /** The frame of the app for one snapshot. `Shell` draws it. A test draws it to markup. */
 export function Frame({
   bridge,
+  changes,
   products,
   bundleKey = null,
   uiBanner = null,
@@ -225,9 +242,26 @@ export function Frame({
   // Safe Mode always keeps the built-in thread workspace so the user can repair the app.
   const isThreads = safeMode || registry.workspace === "threads";
 
+  const visibleScreens = useMemo(() => registry.screens.filter((s) => !s.hidden), [registry.screens]);
+  const tabIds = useMemo(() => visibleScreens.map((s) => s.id), [visibleScreens]);
+  const allScreenIds = useMemo(() => registry.screens.map((s) => s.id), [registry.screens]);
+  const tabIdsKey = tabIds.join("\u0000");
+  const allScreenIdsKey = allScreenIds.join("\u0000");
+
   const [selected, setSelected] = useState<string | null>(boot.thread ?? null);
   const [stageView, setStageView] = useState<string | null>(null);
-  const [activeScreenId, setActiveScreenId] = useState<string | null>(() => registry.screens[0]?.id ?? null);
+  const [rawScreenNav, setScreenNav] = useState(() => initialScreenNav(tabIds[0] ?? null));
+  const screenNav = useMemo(
+    () => reconcileScreenNav(rawScreenNav, tabIds, allScreenIds),
+    [rawScreenNav, tabIds, allScreenIds],
+  );
+  useEffect(() => {
+    // Skip persisting empty screen lists when no product is loaded (transient disconnect/reload),
+    // while still reconciling when a loaded product intentionally removes all screens.
+    if (products.length === 0) return;
+    setScreenNav((prev) => reconcileScreenNav(prev, tabIds, allScreenIds));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [products.length, tabIdsKey, allScreenIdsKey]);
   const [chatOpen, setChatOpen] = useState(false);
   const [followError, setFollowError] = useState<string | null>(null);
   const [followNonce, setFollowNonce] = useState(0);
@@ -377,10 +411,19 @@ export function Frame({
     }
   };
 
-  const openScreen = (id: string) => {
-    if (!registry.screens.some((s) => s.id === id)) return;
-    setActiveScreenId(id);
+  const openScreen = (id: string, params?: ScreenParams) => {
+    if (!allScreenIds.includes(id)) return;
+    setScreenNav((prev) => openScreenRoute(reconcileScreenNav(prev, tabIds, allScreenIds), id, tabIds, params, allScreenIds));
     setSettings(null);
+  };
+
+  const selectTab = (id: string) => {
+    setScreenNav((prev) => selectScreenTab(reconcileScreenNav(prev, tabIds, allScreenIds), id, tabIds));
+    setSettings(null);
+  };
+
+  const goBack = () => {
+    setScreenNav((prev) => popScreenRoute(reconcileScreenNav(prev, tabIds, allScreenIds)));
   };
 
   const openChat = (opts?: OpenChatOptions) => {
@@ -408,8 +451,12 @@ export function Frame({
   const runRef = useRef<(id: string) => void>(() => {});
   const openScreenRef = useRef(openScreen);
   openScreenRef.current = openScreen;
+  const goBackRef = useRef(goBack);
+  goBackRef.current = goBack;
   const openChatRef = useRef(openChat);
   openChatRef.current = openChat;
+  const activeRoute = currentScreenRoute(screenNav);
+  const canGoBack = canGoBackScreen(screenNav);
   const api: ShellApi = {
     bridge,
     state,
@@ -421,7 +468,11 @@ export function Frame({
     cite: addCiteNow,
     cited,
     toast,
-    openScreen: (id) => openScreenRef.current(id),
+    openScreen: (id, params) => openScreenRef.current(id, params),
+    goBack: () => goBackRef.current(),
+    canGoBack,
+    route: activeRoute,
+    subscribeChanges: (topics, listener) => changes?.subscribe(topics, listener) ?? (() => {}),
     openChat: (opts) => openChatRef.current(opts),
     openInspector,
     newThread,
@@ -433,13 +484,16 @@ export function Frame({
   const opener = pathOpener(registry);
   const hiddenBlocks = useMemo(() => inspectorBlocks(registry), [registry]);
   const openView = registry.stageView.find((v) => v.id === stageView) ?? null;
-  const activeScreen = registry.screens.find((s) => s.id === activeScreenId) ?? registry.screens[0] ?? null;
+  const activeScreen =
+    (activeRoute ? registry.screens.find((s) => s.id === activeRoute.screen) : null) ??
+    visibleScreens[0] ??
+    null;
 
   // --- Layout state ---
 
-  // In canvas mode (0–1 screens): no sidebar at all. 2+ screens earn a screen nav sidebar.
+  // In canvas mode (0–1 screens): no sidebar at all. 2+ visible screens earn a screen nav sidebar.
   // In threads mode (opt-in thread-centric products): full thread sidebar + Inspector.
-  const hasScreenNav = !isThreads && registry.screens.length >= 2;
+  const hasScreenNav = !isThreads && visibleScreens.length >= 2;
   const showCanvasChat = !isThreads && chatEnabled && chatOpen && connected;
   const chatVisible = isThreads || showCanvasChat;
   const inThread = isThreads && !!thread && connected && !openView;
@@ -670,6 +724,7 @@ export function Frame({
         sidebarOpen={sidebarMode !== "0"}
         showSidebarToggle={isThreads || hasScreenNav}
         onToggleSidebar={isThreads || hasScreenNav ? toggleSidebar : undefined}
+        onBack={!isThreads && canGoBack ? goBack : undefined}
         onNewThread={isThreads ? () => newThread() : undefined}
         onSettings={!isThreads && !hasScreenNav ? () => setSettings("appearance") : undefined}
         chat={!isThreads && chatEnabled && connected ? { open: chatOpen, toggle: toggleChat } : null}
@@ -729,11 +784,11 @@ export function Frame({
         )}
         {hasScreenNav && sidebarMode !== "0" && (
           <ScreenNavSidebar
-            screens={registry.screens}
-            activeId={activeScreen?.id ?? null}
+            screens={visibleScreens}
+            activeId={screenNav.activeTabId}
             api={api}
             server={server}
-            onSelect={setActiveScreenId}
+            onSelect={selectTab}
             onSettings={() => setSettings("appearance")}
           />
         )}
@@ -742,7 +797,7 @@ export function Frame({
             gate
           ) : !isThreads ? (
             ScreenComp && activeScreen ? (
-              <Guard key={`${bundleKey ?? "static"}:${activeScreen.id}`} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+              <Guard key={`${bundleKey ?? "static"}:${screenRouteKey(screenNav)}`} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
                 <ScreenComp api={api} />
               </Guard>
             ) : (

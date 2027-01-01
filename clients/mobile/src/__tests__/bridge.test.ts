@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { JsonObject, TunnelEvent } from "../../../shared/wire";
+import { InvokeError } from "../../../shared/invoke";
 import { createWireMobileBridge, encodeAskAnswer, mapUiBlock, type MobileTunnelTransport } from "../lib/bridge";
 import type { Snapshot } from "../lib/types";
 
@@ -446,5 +447,132 @@ describe("createWireMobileBridge", () => {
     await expect(bridge.connectLocal("127.0.0.1", 4001, "tok", [])).rejects.toThrow(/connect failed/);
     expect(snaps.at(-1)?.records).toEqual([]);
     expect(disconnected).toContain(1);
+  });
+
+  it("supports awaitable Bridge.invoke, projects welcome extensions, and decodes ui blocks with safe fallback", async () => {
+    const listeners = new Set<(connId: number, ev: TunnelEvent) => void>();
+    const emit = (connId: number, ev: TunnelEvent) => {
+      for (const l of listeners) l(connId, ev);
+    };
+
+    const transport: MobileTunnelTransport = {
+      connectLocal: async (connId) => {
+        emit(connId, {
+          kind: "status",
+          epoch: 7,
+          status: { kind: "connected", extensions: ["ui", "changes"], remote: null },
+        });
+      },
+      connectPair: async () => "phone",
+      connectPaired: async () => {},
+      disconnect: async () => {},
+      forgetPairing: async () => {},
+      pairingName: async () => "phone",
+      becameActive: async () => {},
+      breakConnection: () => {},
+      addEventListener: (l) => {
+        listeners.add(l);
+        return () => listeners.delete(l);
+      },
+      send: (connId, epoch, frames) => {
+        const out: string[] = [];
+        for (const raw of frames) {
+          const req = JSON.parse(raw) as { id: string; op: string; params?: JsonObject };
+          if (req.op === "records.subscribe") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { records: [], more: false } }));
+          } else if (req.op === "providers.list") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { providers: [] } }));
+          } else if (req.op === "sessions.saved") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { items: [], next: null } }));
+          } else if (req.op === "ui.screens") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { version: 1, screens: [] } }));
+          } else if (req.op === "ui.fail") {
+            out.push(
+              JSON.stringify({
+                type: "res",
+                id: req.id,
+                ok: false,
+                error: { code: "not_found", text: "screen missing" },
+              }),
+            );
+          } else {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { ok: true } }));
+          }
+        }
+        queueMicrotask(() => emit(connId, { kind: "frames", epoch, frames: out }));
+      },
+    };
+
+    const bridge = createWireMobileBridge(transport);
+    let latest: Snapshot | null = null;
+    bridge.addSnapshotListener((s) => {
+      latest = s;
+    });
+
+    // Disconnected invoke rejects with InvokeError("not_connected").
+    await expect(bridge.invoke("ui.screens", {})).rejects.toMatchObject({
+      name: "InvokeError",
+      code: "not_connected",
+    });
+
+    await bridge.connectLocal("127.0.0.1", 4000, "tok", []);
+    await vi.waitFor(() => expect(latest?.connected).toBe(true));
+    expect(latest!.epoch).toBe(7);
+    expect(latest!.extensions).toEqual(["ui", "changes"]);
+
+    // Successful awaitable invoke resolves result directly.
+    const res = await bridge.invoke<{ version: number; screens: unknown[] }>("ui.screens", {});
+    expect(res).toEqual({ version: 1, screens: [] });
+
+    // Wire error rejects with typed InvokeError preserving error code.
+    await expect(bridge.invoke("ui.fail", {})).rejects.toSatisfy(
+      (err: unknown) => err instanceof InvokeError && err.code === "not_found" && err.message === "screen missing",
+    );
+
+    // Invalid ops/params reject before going on the wire.
+    await expect(bridge.invoke("bad op", {})).rejects.toMatchObject({ name: "InvokeError", code: "bad_params" });
+    await expect(bridge.invoke("subscribe", {})).rejects.toMatchObject({ name: "InvokeError", code: "bad_params" });
+
+    // UIBlock kind: "ui" decodes valid payloads and degrades malformed ones to plain text.
+    expect(
+      mapUiBlock({
+        kind: "ui",
+        version: 1,
+        text: "Total: 12",
+        block: { type: "stat", label: "Total", value: "12" },
+      }),
+    ).toEqual({
+      type: "ui",
+      version: 1,
+      text: "Total: 12",
+      block: { type: "stat", label: "Total", value: "12" },
+    });
+
+    expect(
+      mapUiBlock({
+        kind: "ui",
+        version: 0,
+        text: "Fallback text",
+        block: { type: "stat" },
+      }),
+    ).toEqual({
+      type: "text",
+      kind: "ui",
+      text: "Fallback text",
+    });
+
+    // Malformed ui block with empty text still produces a visible fallback instead of dropping.
+    expect(
+      mapUiBlock({
+        kind: "ui",
+        version: 0,
+        text: "",
+        block: { type: "stat", title: "Metric" },
+      }),
+    ).toEqual({
+      type: "text",
+      kind: "ui",
+      text: "Metric",
+    });
   });
 });

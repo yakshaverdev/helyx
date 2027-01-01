@@ -921,7 +921,7 @@ describe("createTauriBridge", () => {
 
     await vi.waitFor(() => expect(tauriCalls.some((c) => c.command === "tunnel_send")).toBe(true));
     const snap = await bridge.getSnapshot();
-    expect(snap.server).toEqual({ kind: "connected", remote: null });
+    expect(snap.server).toEqual({ kind: "connected", remote: null, extensions: ["coding"] });
     expect(snap.initial_project).toBe("/Users/dev/code/helyx");
 
     const menus: string[] = [];

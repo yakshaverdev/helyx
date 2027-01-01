@@ -306,7 +306,7 @@ function Root({ ready }: { ready: boolean }) {
       {state.phase === "unpaired" ? (
         <PairingScreen />
       ) : !isThreads ? (
-        <CanvasRoot />
+        <CanvasRoot key={state.serverGen} />
       ) : (
         <NavigationContainer ref={navigation} theme={navTheme}>
           <Stack.Navigator screenOptions={{ headerShown: false, contentStyle: { backgroundColor: c.shell } }}>

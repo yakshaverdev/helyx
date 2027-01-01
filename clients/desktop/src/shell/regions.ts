@@ -12,12 +12,16 @@
 // can name the head of the thread groups and the heading of the new-thread stage.
 
 import type { ComponentType, ReactNode } from "react";
+import type { ChangesEvent } from "../../../shared/changes";
 import type { PluginDescriptor } from "../../../shared/pluginConfig";
+import type { ScreenParamValue, ScreenParams, ScreenRoute } from "../../../shared/screenNav";
 import type { Bridge } from "../lib/bridge";
 import type { Cite } from "../lib/cites";
 import type { TurnView } from "../lib/turns";
 import type { DesktopState, MenuId, SessionView, StartRequest, Thread, UiBlock } from "../lib/types";
 import type { IconName } from "./icons";
+
+export type { ChangesEvent, ScreenParamValue, ScreenParams, ScreenRoute };
 
 export const REGIONS = ["screens", "stageView", "threadFacets", "contextStrip", "inspector", "settings", "commands"] as const;
 export type Region = (typeof REGIONS)[number];
@@ -41,11 +45,13 @@ export interface OpenChatOptions {
   newThread?: boolean;
 }
 
-/** A top-level full-window screen contributed by a product. */
+/** A top-level or pushed detail screen contributed by a product. */
 export interface ScreenContribution {
   id: string;
   title: string;
   icon?: IconName;
+  /** Hidden detail/auxiliary screens stay out of the sidebar/tab bar and open via `openScreen(id, params)`. */
+  hidden?: boolean;
   badge?: (api: ShellApi) => string | number | null;
   component: ComponentType<{ api: ShellApi }>;
 }
@@ -68,8 +74,16 @@ export interface ShellApi {
   cited: ReadonlySet<string>;
   /** Shows a transient status toast with an optional action button. */
   toast: (message: string, action?: ToastAction) => void;
-  /** Navigates to a contributed screen by `id` in canvas mode. */
-  openScreen: (id: string) => void;
+  /** Navigates to a contributed screen by `id` (with optional params) in canvas mode. */
+  openScreen: (id: string, params?: ScreenParams) => void;
+  /** Pops the active screen's per-tab back stack in canvas mode. */
+  goBack: () => void;
+  /** True when the active tab has at least one pushed screen to pop. */
+  canGoBack: boolean;
+  /** Current `{ screen, params }` route of the active canvas tab, or null when no screen is active. */
+  route: ScreenRoute | null;
+  /** Subscribes to one or more `Helyx.Changes` topics over the shell's shared `changes.wait` loop. */
+  subscribeChanges: (topics: readonly string[], listener: (event: ChangesEvent) => void) => () => void;
   /** Opens the agent chat panel (or focuses chat in threads mode), optionally seeding a prompt. */
   openChat: (opts?: OpenChatOptions) => void;
   /** Opens the detail of an Inspector contribution in the pane. */

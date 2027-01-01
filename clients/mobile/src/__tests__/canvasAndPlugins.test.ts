@@ -15,7 +15,13 @@ import {
   type PluginDescriptor,
 } from "../../../shared/pluginConfig";
 import { Store } from "../lib/store";
-import { canvasNavReducer, initialCanvasNav } from "../shell/canvasNav";
+import { isSupportedUiVersion, resolveUiFallbackText } from "../../../shared/uiFallback";
+import {
+  canGoBackCanvas,
+  canvasNavReducer,
+  currentCanvasRoute,
+  initialCanvasNav,
+} from "../shell/canvasNav";
 import {
   chatEnabledOf,
   createShellContext,
@@ -123,7 +129,7 @@ describe("mobile canvas shell and plugin config", () => {
   it("handles mobile canvas modal, thread selection, Back, handoff, openScreen, and chat opt-out transitions", () => {
     const ids = ["notes", "archive"];
     let nav = initialCanvasNav("notes");
-    expect(nav).toEqual({
+    expect(nav).toMatchObject({
       activeScreenId: "notes",
       settingsOpen: false,
       moreOpen: false,
@@ -163,6 +169,97 @@ describe("mobile canvas shell and plugin config", () => {
 
     // Unknown screen ID is a safe no-op.
     expect(canvasNavReducer(nav, { type: "open_screen", id: "missing", screenIds: ids })).toEqual(nav);
+
+    // Hidden detail screens stay out of bottom tabs, open on per-tab back stacks with params, and survive tab switches.
+    const hiddenDetail: ScreenContribution = { id: "note_detail", title: "Detail", hidden: true, component: NoScreen };
+    expect(partitionMobileScreens([makeScreen(1), hiddenDetail])).toEqual({ showTabs: false, tabs: [], overflow: [] });
+    const allIds = ["notes", "archive", "note_detail"];
+    nav = initialCanvasNav("notes");
+    nav = canvasNavReducer(nav, {
+      type: "open_screen",
+      id: "note_detail",
+      params: { id: "n7" },
+      screenIds: ids,
+      allScreenIds: allIds,
+    });
+    expect(currentCanvasRoute(nav)).toEqual({ screen: "note_detail", params: { id: "n7" } });
+    expect(canGoBackCanvas(nav)).toBe(true);
+
+    // Switching tabs preserves the Notes stack; re-selecting active Notes tab pops back to root.
+    nav = canvasNavReducer(nav, { type: "select_tab", id: "archive", screenIds: ids });
+    expect(currentCanvasRoute(nav)).toEqual({ screen: "archive" });
+    expect(canGoBackCanvas(nav)).toBe(false);
+
+    nav = canvasNavReducer(nav, { type: "select_tab", id: "notes", screenIds: ids });
+    expect(currentCanvasRoute(nav)).toEqual({ screen: "note_detail", params: { id: "n7" } });
+    expect(canGoBackCanvas(nav)).toBe(true);
+
+    nav = canvasNavReducer(nav, { type: "pop_screen" });
+    expect(currentCanvasRoute(nav)).toEqual({ screen: "notes" });
+    expect(canGoBackCanvas(nav)).toBe(false);
+
+    // Reconcile drops removed screens cleanly.
+    nav = canvasNavReducer(nav, {
+      type: "open_screen",
+      id: "note_detail",
+      params: { id: "n9" },
+      screenIds: ids,
+      allScreenIds: allIds,
+    });
+    nav = canvasNavReducer(nav, { type: "reconcile_screens", screenIds: ["archive"], allScreenIds: ["archive"] });
+    expect(currentCanvasRoute(nav)).toEqual({ screen: "archive" });
+
+    // Object.prototype keys like "constructor" never crash stack lookup or reconciliation.
+    let protoNav = initialCanvasNav("home");
+    protoNav = canvasNavReducer(protoNav, { type: "select_tab", id: "constructor", screenIds: ["home", "constructor"] });
+    expect(currentCanvasRoute(protoNav)).toEqual({ screen: "constructor" });
+    protoNav = canvasNavReducer(protoNav, {
+      type: "reconcile_screens",
+      screenIds: ["home", "constructor"],
+      allScreenIds: ["home", "constructor"],
+    });
+    expect(currentCanvasRoute(protoNav)).toEqual({ screen: "constructor" });
+
+    // Forward-compatible UI fallback helper handles future versions and unknown nodes.
+    expect(isSupportedUiVersion(1)).toBe(true);
+    expect(isSupportedUiVersion(99)).toBe(false);
+    expect(resolveUiFallbackText({ type: "future", title: "Forecast" }, "  ")).toBe("Forecast");
+    expect(resolveUiFallbackText({ type: "future" }, "Revenue up 12%")).toBe("Revenue up 12%");
+    expect(resolveUiFallbackText({ type: "future" }, "")).toContain("Unsupported content");
+  });
+
+  it("shares one Store changes.wait loop on Mobile and resets cleanly on disconnect", async () => {
+    let waitResolver: ((r: Record<string, unknown>) => void) | null = null;
+    const bridge = createFakeMobileBridge();
+    const invokeSpy = vi.spyOn(bridge, "invoke").mockImplementation(async (op, params) => {
+      if (op === "changes.wait") {
+        if (!params || !("after" in params)) {
+          return { boot: "m1", revs: { "app.notes": 1 }, changed: false };
+        }
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          waitResolver = resolve;
+        });
+      }
+      return {};
+    });
+
+    const store = new Store({
+      bridge,
+      storage: { get: async () => null, set: async () => {} },
+    });
+    const seen: string[][] = [];
+    const unsub = store.subscribeChanges(["app.notes"], (ev) => seen.push([...ev.changedTopics]));
+
+    await store.pair(MOCK_LINK);
+    await vi.waitFor(() => expect(waitResolver).not.toBeNull());
+    expect(invokeSpy).toHaveBeenCalledTimes(2);
+    // Subscriber joined before connect -> receives cold-start catch-up on initial snapshot.
+    expect(seen).toEqual([["app.notes"]]);
+
+    waitResolver!({ boot: "m1", revs: { "app.notes": 2 }, changed: true });
+    await vi.waitFor(() => expect(seen).toEqual([["app.notes"], ["app.notes"]]));
+
+    unsub();
   });
 
   it("never places React hooks after an early return in App Root or CanvasRoot", () => {

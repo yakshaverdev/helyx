@@ -1,8 +1,10 @@
 import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createChangesClient, type ChangesClient } from "../../shared/changes";
 import { bootParams } from "./lib/boot";
 import { createBridge, type Bridge } from "./lib/bridge";
 import { applyProductCss } from "./lib/productLoader";
 import { beginLaunch, enterSafeMode, HEALTHY_DELAY_MS, leaveSafeMode } from "./lib/safeMode";
+import type { DesktopState } from "./lib/types";
 import { useProductUi, type DynamicProductUiState } from "./lib/useProductUi";
 import type { Product } from "./shell/regions";
 import { Shell, type ShellUiBanner } from "./shell/Shell";
@@ -93,6 +95,7 @@ function isEditableElement(el: Element | null): boolean {
 
 function DynamicShell({
   bridge,
+  changes,
   bare,
   staticProducts,
   dynamic,
@@ -102,6 +105,7 @@ function DynamicShell({
   onLeaveSafeMode,
 }: {
   bridge: Bridge;
+  changes: ChangesClient;
   bare: boolean;
   staticProducts?: Product[];
   dynamic: DynamicProductUiState;
@@ -188,6 +192,7 @@ function DynamicShell({
     <Shell
       key={bare ? "bare" : "full"}
       bridge={bridge}
+      changes={changes}
       products={activeProducts}
       bundleKey={dynamic.bundleSha}
       uiBanner={uiBanner}
@@ -219,10 +224,60 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
   const [attempt, setAttempt] = useState(0);
   const [resumeError, setResumeError] = useState<string | null>(null);
 
+  // Single shared `changes.wait` long-poll client per connection (reused by both
+  // `useProductUi` and declarative `Helyx.UI` screens inside `Shell`).
+  const changes = useMemo(
+    () => createChangesClient((op, params, opts) => bridge.invoke(op, params, opts), { active: false }),
+    [bridge],
+  );
+
+  useEffect(() => {
+    let live = true;
+    let connected = false;
+    let lastEpoch: number | null = null;
+    const syncConnection = (state: DesktopState) => {
+      if (!live) return;
+      if (state.server.kind !== "connected") {
+        if (connected) {
+          connected = false;
+          lastEpoch = null;
+          changes.setActive(false);
+        }
+        return;
+      }
+      const epoch = typeof state.server_epoch === "number" ? state.server_epoch : null;
+      if (!connected) {
+        connected = true;
+        lastEpoch = epoch;
+        changes.setActive(true);
+      } else if (epoch !== null && lastEpoch !== null && epoch !== lastEpoch) {
+        lastEpoch = epoch;
+        changes.reset();
+      } else if (epoch !== null && lastEpoch === null) {
+        lastEpoch = epoch;
+      }
+    };
+
+    let off: (() => void) | null = null;
+    bridge.getSnapshot().then(syncConnection, () => {});
+    bridge.onState(syncConnection).then(
+      (unlisten) => {
+        if (live) off = unlisten;
+        else unlisten();
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+      off?.();
+      changes.setActive(false);
+    };
+  }, [bridge, changes]);
+
   // Run dynamic UI subscription above `<SafeMode>` so an outer error boundary
   // crash stays connected to `changes.wait` and can recover automatically when
   // a fixed bundle hash arrives.
-  const dynamic = useProductUi(bridge, !safe && products === undefined);
+  const dynamic = useProductUi(bridge, !safe && products === undefined, changes);
 
   const onEnterSafeMode = useCallback((showRecovery = false) => {
     try {
@@ -314,6 +369,7 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
       {(bare) => (
         <DynamicShell
           bridge={bridge}
+          changes={changes}
           bare={bare}
           staticProducts={products}
           dynamic={dynamic}

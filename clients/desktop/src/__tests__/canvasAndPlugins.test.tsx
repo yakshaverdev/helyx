@@ -4,7 +4,7 @@
 // Plugin Settings across all 8 typed config_schema fields + write-only secret
 // handling + honest unsupported/blur/account behavior, and offline Safe Mode.
 
-import { act } from "react";
+import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -17,6 +17,8 @@ import {
 import { App } from "../App";
 import type { Bridge } from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
+import { createChangesClient } from "../../../shared/changes";
+import { UiBlockView } from "../shell/Transcript";
 import { createMockBridge } from "../lib/mock";
 import { modelCatalog } from "../lib/models";
 import { leaveSafeMode } from "../lib/safeMode";
@@ -806,5 +808,368 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     });
     expect(host.querySelector('aside[aria-label="Chat"]')?.textContent).toContain("session unavailable");
     expect(host.querySelector('aside[aria-label="Chat"]')?.textContent).toContain("Try again");
+  });
+
+  it("shares one changes.wait loop across subscribers, navigates per-tab {screen, params} stacks with Back, and renders ui block fallbacks", async () => {
+    // 1. Shared ChangesClient: 2 subscribers + ensureCursor share 1 snapshot & 1 long-poll, route topics, and discard stale reset replies.
+    let waitCalls = 0;
+    let snapshotState = { boot: "b1", revs: { "app.notes": 1, "app.tasks": 1 } };
+    const resolvers: Array<(res: Record<string, unknown>) => void> = [];
+    const invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
+      expect(op).toBe("changes.wait");
+      waitCalls++;
+      if (!params || !("after" in params)) {
+        return { boot: snapshotState.boot, revs: { ...snapshotState.revs }, changed: false };
+      }
+      return await new Promise<Record<string, unknown>>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const changes = createChangesClient(invoke, { initialRetryMs: 10, maxRetryMs: 20 });
+    const noteEvents: string[][] = [];
+    const taskEvents: string[][] = [];
+    const unsubNotes = changes.subscribe(["app.notes"], (ev) => noteEvents.push([...ev.changedTopics]));
+    const unsubTasks = changes.subscribe(["app.tasks"], (ev) => taskEvents.push([...ev.changedTopics]));
+
+    const [c1, c2] = await Promise.all([changes.ensureCursor(), changes.ensureCursor()]);
+    expect(c1).toEqual({ boot: "b1", revs: { "app.notes": 1, "app.tasks": 1 } });
+    expect(c2).toEqual(c1);
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    expect(waitCalls).toBe(2); // 1 initial snapshot + 1 shared long-poll
+
+    // Topic-targeted delivery: only app.notes fires.
+    snapshotState = { boot: "b1", revs: { "app.notes": 2, "app.tasks": 1 } };
+    resolvers.shift()!({ boot: "b1", revs: { "app.notes": 2, "app.tasks": 1 }, changed: true });
+    await vi.waitFor(() => expect(noteEvents).toEqual([["app.notes"]]));
+    expect(taskEvents).toEqual([]);
+
+    // Reset discards stale in-flight poll and does not spuriously fire when boot/revs are unchanged.
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    const staleResolve = resolvers.shift()!;
+    changes.reset();
+    staleResolve({ boot: "b1", revs: { "app.notes": 99, "app.tasks": 99 }, changed: true });
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    expect(noteEvents).toHaveLength(1);
+    expect(taskEvents).toHaveLength(0);
+
+    // Offline topic bump across setActive(false) -> setActive(true) catches up existing subscribers.
+    resolvers.shift();
+    changes.setActive(false);
+    snapshotState = { boot: "b1", revs: { "app.notes": 3, "app.tasks": 1 } };
+    changes.setActive(true);
+    await vi.waitFor(() => expect(noteEvents).toHaveLength(2));
+    expect(taskEvents).toHaveLength(0);
+
+    // Boot change notifies all subscribers.
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+    resolvers.shift()!({ boot: "b2", revs: { "app.notes": 1, "app.tasks": 1 }, changed: true });
+    await vi.waitFor(() => expect(taskEvents).toHaveLength(1));
+    expect(noteEvents).toHaveLength(3);
+    unsubNotes();
+    unsubTasks();
+    changes.dispose();
+
+    // Calling subscribe/ensureCursor while inactive or cancelling a pending first snapshot triggers catch-up on resume.
+    const inactiveEvents: boolean[] = [];
+    const inactiveChanges = createChangesClient(
+      async (_op, params) => {
+        if (!params || !("after" in params)) return { boot: "c1", revs: { "helyx.product": 2 } };
+        return await new Promise(() => {});
+      },
+      { active: false },
+    );
+    const offInactive = inactiveChanges.subscribe(["helyx.product"], (ev) => inactiveEvents.push(ev.bootChanged));
+    expect(await inactiveChanges.ensureCursor()).toBeNull();
+    inactiveChanges.setActive(true);
+    await vi.waitFor(() => expect(inactiveEvents).toEqual([true]));
+    offInactive();
+    inactiveChanges.dispose();
+
+    // Resetting while the very first snapshot is still in flight still notifies subscribers on the resumed snapshot,
+    // and a subscriber joining during snapshot backoff also receives catch-up on retry.
+    let firstSnapCalls = 0;
+    const interruptedEvents: boolean[] = [];
+    const backoffEvents: boolean[] = [];
+    let failNextSnap = false;
+    const interruptedChanges = createChangesClient(
+      async (_op, params) => {
+        if (!params || !("after" in params)) {
+          firstSnapCalls++;
+          if (firstSnapCalls === 1) return await new Promise(() => {});
+          if (failNextSnap) {
+            failNextSnap = false;
+            throw new Error("transient snap error");
+          }
+          return { boot: "d1", revs: { "app.notes": 2 } };
+        }
+        return await new Promise(() => {});
+      },
+      { initialRetryMs: 15, maxRetryMs: 20 },
+    );
+    const offInterrupted = interruptedChanges.subscribe(["app.notes"], (ev) => interruptedEvents.push(ev.bootChanged));
+    const pendingCursor = interruptedChanges.ensureCursor();
+    interruptedChanges.reset();
+    expect(await pendingCursor).toBeNull();
+    await vi.waitFor(() => expect(interruptedEvents).toEqual([true]));
+
+    // Synced subscriber preserves baseline across failed reconnect snapshot & offline ensureCursor (no spurious refresh),
+    // while a new subscriber joining during reconnect snapshot + reset or during snapshot backoff still catches up.
+    failNextSnap = true;
+    interruptedChanges.setActive(false);
+    expect(await interruptedChanges.ensureCursor()).toBeNull();
+    interruptedChanges.setActive(true);
+    // Join while the failed reconnect snapshot is backing off -> must still catch up when retry succeeds.
+    await new Promise((r) => setTimeout(r, 5));
+    const offBackoff = interruptedChanges.subscribe(["app.notes"], (ev) => backoffEvents.push(ev.bootChanged));
+    await vi.waitFor(() => expect(backoffEvents).toEqual([true]));
+    // Synced subscriber saw unchanged { boot: "d1", revs: { "app.notes": 2 } } -> no spurious second event!
+    expect(interruptedEvents).toEqual([true]);
+
+    // Joining during an in-flight reconnect snapshot that gets reset before completion still catches up.
+    let holdSnap = true;
+    const midReconnectEvents: boolean[] = [];
+    const midChanges = createChangesClient(async (_op, params) => {
+      if (!params || !("after" in params)) {
+        if (holdSnap) return await new Promise(() => {});
+        return { boot: "m1", revs: { "app.notes": 1 } };
+      }
+      return await new Promise(() => {});
+    });
+    holdSnap = false;
+    const offSynced = midChanges.subscribe(["app.notes"], () => {});
+    await midChanges.ensureCursor();
+    holdSnap = true;
+    midChanges.reset();
+    const offMid = midChanges.subscribe(["app.notes"], (ev) => midReconnectEvents.push(ev.bootChanged));
+    holdSnap = false;
+    midChanges.reset();
+    await vi.waitFor(() => expect(midReconnectEvents).toEqual([true]));
+    offMid();
+    offSynced();
+    midChanges.dispose();
+
+    // Synced subscriber still catches up after an unsupported intermediate reconnect.
+    let unsupPhase: "first" | "unsupported" | "supported" = "first";
+    const unsupReconnectEvents: boolean[] = [];
+    const unsupReconnect = createChangesClient(async (_op, params) => {
+      if (unsupPhase === "unsupported") throw new InvokeError("unknown_op", "unknown operation");
+      if (!params || !("after" in params)) {
+        return unsupPhase === "first"
+          ? { boot: "u1", revs: { "app.notes": 1 } }
+          : { boot: "u2", revs: { "app.notes": 3 } };
+      }
+      return await new Promise(() => {});
+    });
+    const offUnsup = unsupReconnect.subscribe(["app.notes"], (ev) => unsupReconnectEvents.push(ev.bootChanged));
+    expect(await unsupReconnect.ensureCursor()).toEqual({ boot: "u1", revs: { "app.notes": 1 } });
+    unsupPhase = "unsupported";
+    unsupReconnect.reset();
+    expect(await unsupReconnect.ensureCursor()).toBeNull();
+    unsupPhase = "supported";
+    unsupReconnect.reset();
+    await vi.waitFor(() => expect(unsupReconnectEvents).toEqual([true]));
+    offUnsup();
+    unsupReconnect.dispose();
+
+    offBackoff();
+    offInterrupted();
+    interruptedChanges.dispose();
+
+    // Unsupported server stops cleanly without retrying.
+    const unsupportedInvoke = vi.fn(async () => {
+      throw new InvokeError("unknown_op", "unknown operation");
+    });
+    const unsupportedChanges = createChangesClient(unsupportedInvoke, { initialRetryMs: 5, maxRetryMs: 10 });
+    unsupportedChanges.subscribe(["helyx.product"], () => {});
+    expect(await unsupportedChanges.ensureCursor()).toBeNull();
+    expect(unsupportedInvoke).toHaveBeenCalledTimes(1);
+    unsupportedChanges.dispose();
+
+    // 2. Desktop per-tab {screen, params} stack, route-keyed state & ErrorGuard reset, hot-reload persistence, hidden-only empty canvas, and shared api.subscribeChanges.
+    const bridge = createMockBridge();
+    const snap = state();
+    const changesEvents: string[][] = [];
+    let detailDraftState = 0;
+    const prod: Product = {
+      id: "notes",
+      name: "Notes",
+      screens: [
+        {
+          id: "list",
+          title: "Notes",
+          component: ({ api }) => {
+            useEffect(() => api.subscribeChanges(["app.notes"], (ev) => changesEvents.push([...ev.changedTopics])), [api]);
+            return (
+              <div className="list-screen">
+                <button type="button" className="open-detail" onClick={() => api.openScreen("detail", { id: "n42" })}>
+                  Open 42
+                </button>
+              </div>
+            );
+          },
+        },
+        {
+          id: "detail",
+          title: "Note Detail",
+          hidden: true,
+          component: ({ api }) => {
+            const id = String(api.route?.params?.id ?? "");
+            if (id === "bad") throw new Error("detail boom");
+            const [draft, setDraft] = useState(() => `draft-${id}`);
+            detailDraftState = draft.length;
+            return (
+              <div className="detail-screen">
+                detail:{id}|draft:{draft}|back:{String(api.canGoBack)}
+                <button type="button" className="edit-draft" onClick={() => setDraft("edited")}>
+                  Edit
+                </button>
+                <button type="button" className="open-43" onClick={() => api.openScreen("detail", { id: "n43" })}>
+                  Open 43
+                </button>
+                <button type="button" className="open-bad" onClick={() => api.openScreen("detail", { id: "bad" })}>
+                  Open Bad
+                </button>
+              </div>
+            );
+          },
+        },
+        {
+          id: "archive",
+          title: "Archive",
+          component: () => <div className="archive-screen">Archive</div>,
+        },
+      ],
+    };
+
+    let sharedWait: ((r: Record<string, unknown>) => void) | null = null;
+    const sharedChanges = createChangesClient(async (_op, params) => {
+      if (!params || !("after" in params)) return { boot: "d1", revs: { "app.notes": 1 } };
+      return await new Promise<Record<string, unknown>>((resolve) => {
+        sharedWait = resolve;
+      });
+    });
+
+    await act(async () => {
+      root.render(
+        <Frame
+          bridge={bridge}
+          changes={sharedChanges}
+          products={[prod]}
+          state={snap}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+        />,
+      );
+    });
+
+    // api.subscribeChanges shares the shell's ChangesClient loop.
+    await vi.waitFor(() => expect(sharedWait).not.toBeNull());
+    sharedWait!({ boot: "d1", revs: { "app.notes": 2 } });
+    await vi.waitFor(() => expect(changesEvents).toEqual([["app.notes"]]));
+    sharedChanges.dispose();
+
+    // Hidden screen is omitted from sidebar navigation.
+    const navButtons = Array.from(host.querySelectorAll(".sb-nav button")).map((b) => b.textContent);
+    expect(navButtons.some((t) => t?.includes("Note Detail"))).toBe(false);
+    expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    // Open hidden detail screen with params -> Titlebar Back appears and params flow into api.route.
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-detail")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n42|draft:draft-n42|back:true");
+    await act(async () => host.querySelector<HTMLButtonElement>(".edit-draft")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n42|draft:edited|back:true");
+    expect(detailDraftState).toBe("edited".length);
+
+    // Navigating to detail{id:"n43"} remounts component state (never leaks entity n42's draft).
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-43")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+
+    // Navigating to a crashing route and clicking Back recovers cleanly to n43 (Guard remounts).
+    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-bad")!.click());
+    expect(host.querySelector(".detail-screen")).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Back"]')!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+    consoleErr.mockRestore();
+
+    // Switch to Archive tab and back to Notes tab -> Notes tab remembers its detail stack.
+    const archiveTab = Array.from(host.querySelectorAll<HTMLButtonElement>(".sb-nav button")).find((b) => b.textContent?.includes("Archive"))!;
+    const notesTab = Array.from(host.querySelectorAll<HTMLButtonElement>(".sb-nav button")).find((b) => b.textContent?.includes("Notes"))!;
+    await act(async () => archiveTab.click());
+    expect(host.querySelector(".archive-screen")).not.toBeNull();
+    expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    await act(async () => notesTab.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+
+    // Transient empty-product reconnect gap preserves active tab and back stack when bundle returns.
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+
+    // Hot-reload removing detail screen persists reconciled nav so restoring detail later stays on root.
+    const prodWithoutDetail: Product = { ...prod, screens: prod.screens!.filter((s) => s.id !== "detail") };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prodWithoutDetail]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".list-screen")).not.toBeNull();
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".list-screen")).not.toBeNull();
+    expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    // A loaded product that intentionally removes ALL screens still reconciles and drops old detail routes.
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-detail")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n42");
+    const prodWithZeroScreens: Product = { ...prod, screens: [] };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prodWithZeroScreens]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".list-screen")).not.toBeNull();
+    expect(host.querySelector(".detail-screen")).toBeNull();
+
+    // Hidden-only product shows empty canvas instead of a route-less detail screen.
+    const hiddenOnly: Product = { ...prod, screens: prod.screens!.filter((s) => s.hidden) };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[hiddenOnly]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".detail-screen")).toBeNull();
+    expect(host.textContent).toContain("Your app is ready");
+
+    // 3. Forward-compatible Desktop UiBlockView fallback for kind: "ui" (including future schema versions).
+    await act(async () => {
+      root.render(
+        <div>
+          <UiBlockView block={{ kind: "ui", version: 99, text: "Revenue: $42k", block: { type: "future_widget" } }} />
+          <UiBlockView block={{ kind: "ui", version: 99, text: "", block: { type: "future_widget", title: "Q4 Report" } }} />
+        </div>,
+      );
+    });
+    expect(host.textContent).toContain("Revenue: $42k");
+    expect(host.textContent).toContain("Q4 Report");
   });
 });

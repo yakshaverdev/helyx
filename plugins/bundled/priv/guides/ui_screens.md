@@ -103,14 +103,19 @@ HELYX_APP_ENTRY=/path/to/<app>/clients/mobile/App.tsx npx expo export
 Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same thin shell primitives so screens stay declarative without touching shell chrome:
 
 - **Toasts with actions:** `api.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })` (Mobile: `ctx.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })`). Action callbacks run once on click and dismiss the toast.
-- **Screen navigation:** `api.openScreen("people")` / `ctx.openScreen("people")` switches to another contributed screen by `id`.
+- **Screen navigation & per-tab back stacks:** `api.openScreen("note_detail", { id: "42" })` / `ctx.openScreen("note_detail", { id: "42" })` switches tabs or opens a parameterized/detail route on the active tab's back stack. Mark detail screens `hidden: true` on `ScreenContribution` to keep them out of the sidebar/tab bar; read the active `{ screen, params }` via `api.route` / `ctx.route`, check `api.canGoBack` / `ctx.canGoBack`, and pop via `api.goBack()` / `ctx.goBack()` (Desktop renders a Titlebar Back button; Mobile renders a header Back button and wires Android's hardware Back).
 - **Agent chat:** Canvas products include a toggleable agent chat panel by default (Desktop: titlebar chat icon or `⌘J`; Mobile: header chat icon). Open it programmatically with `api.openChat({ prompt: "Summarize my notes", newThread: true })` / `ctx.openChat(...)` (`prompt` only fills an empty draft so unsent user text is preserved). Set `chat: false` on `Product` to hide the canvas chat button (Safe Mode always keeps chat available for recovery).
 
 ## 4. Calling product ops and subscribing to live changes
 
-- **Desktop:** `const res = await api.bridge.invoke<MyResult>("op_name", params);` (resolves with the parsed server reply; rejects with `InvokeError`). If your product registers the opt-in `Helyx.ProductDB.Extension` in `wire_extensions/0`, screens can also run read-only queries via `api.bridge.invoke("data.query", { sql: "SELECT * FROM ..." })`.
-- **Mobile:** `const send = await ctx.store.bridge.invokeOp("op_name", JSON.stringify(params));` (returns a send ID; read replies via `ctx.store.onReplies(...)` or `ctx.state.snapshot.replies`).
-- **Live refresh without polling:** Call `changes.wait` (`{ after?: { boot, revs }, wait_ms?: 25000 }`) in a loop, always echoing the full `revs` map returned by the previous response (sending only a subset causes immediate returns). Whenever server code calls `Helyx.Changes.touch(core, "app.people")`, `Helyx.ProductDB` commits (`"app.data"`), or `ProductSupervisor` bumps `"helyx.product"`, `changes.wait` resolves with `{ boot, revs, changed: true }`; re-fetch only the screens whose topic revision advanced (or all screens if `boot` changed).
-- Note: `welcome.extensions` lists extension IDs present at handshake time; wire ops added by a later `reload` are immediately callable on open connections without reconnecting.
+- **Desktop & Mobile wire ops:** Both clients expose awaitable `invoke`:
+  - Desktop: `const res = await api.bridge.invoke<MyResult>("op_name", params);`
+  - Mobile: `const res = await ctx.store.bridge.invoke<MyResult>("op_name", params);`
+  Both resolve with the parsed server reply and reject with `InvokeError` (preserving server error `code`). If your product registers `Helyx.ProductDB.Extension` in `wire_extensions/0`, screens can run read-only queries via `invoke("data.query", { sql: "SELECT * FROM ..." })`.
+- **Live refresh via the shared `changes.wait` loop:** Do not start your own `changes.wait` loop per screen. Subscribe to the shell's single shared per-connection client instead:
+  - Desktop: `const off = api.subscribeChanges(["app.people"], () => refetch());`
+  - Mobile: `const off = ctx.store.subscribeChanges(["app.people"], () => refetch());`
+  Whenever server code calls `Helyx.Changes.touch(core, "app.people")` or `Helyx.ProductDB` commits (`"app.data"`), matching subscribers are notified (including topic advances that occurred while offline). Subscribers that join while disconnected (or whose initial snapshot was interrupted) receive a catch-up notification (`event.bootChanged: true`) once the connection opens, and server restarts deliver `event.bootChanged: true` to all subscribers; brief drops where both `boot` and `revs` are unchanged stay silent for already-synced subscribers.
+- Note: `welcome.extensions` (available on Desktop `api.state.server.extensions` and Mobile `ctx.state.snapshot.extensions`) lists extension IDs present at handshake time; wire ops added by a later `reload` are immediately callable on open connections without reconnecting.
 
 Keep durable state on the Elixir server; screens should stay thin projections over server ops.

@@ -1,7 +1,22 @@
-// Pure navigation state machine for Mobile's CanvasRoot (screens, sheets, and chat modal).
+// Pure navigation state machine for Mobile's CanvasRoot (per-tab screen stacks,
+// sheets, and chat modal).
+
+import {
+  canGoBackScreen,
+  currentScreenRoute,
+  initialScreenNav,
+  openScreenRoute,
+  popScreenRoute,
+  reconcileScreenNav,
+  selectScreenTab,
+  type ScreenNavState,
+  type ScreenParams,
+  type ScreenRoute,
+} from "../../../shared/screenNav";
 
 export interface CanvasNavState {
   activeScreenId: string | null;
+  screenNav: ScreenNavState;
   settingsOpen: boolean;
   moreOpen: boolean;
   chatOpen: boolean;
@@ -9,7 +24,16 @@ export interface CanvasNavState {
 }
 
 export type CanvasNavAction =
-  | { type: "open_screen"; id: string; screenIds: readonly string[] }
+  | {
+      type: "open_screen";
+      id: string;
+      params?: ScreenParams;
+      screenIds: readonly string[];
+      allScreenIds?: readonly string[];
+    }
+  | { type: "select_tab"; id: string; screenIds: readonly string[] }
+  | { type: "pop_screen" }
+  | { type: "reconcile_screens"; screenIds: readonly string[]; allScreenIds?: readonly string[] }
   | { type: "open_chat"; enabled: boolean; newThread?: boolean }
   | { type: "select_thread"; id: string }
   | { type: "handoff_received"; enabled: boolean }
@@ -19,8 +43,10 @@ export type CanvasNavAction =
   | { type: "set_more"; open: boolean };
 
 export function initialCanvasNav(firstScreenId: string | null): CanvasNavState {
+  const screenNav = initialScreenNav(firstScreenId);
   return {
-    activeScreenId: firstScreenId,
+    activeScreenId: currentScreenRoute(screenNav)?.screen ?? firstScreenId,
+    screenNav,
     settingsOpen: false,
     moreOpen: false,
     chatOpen: false,
@@ -28,17 +54,65 @@ export function initialCanvasNav(firstScreenId: string | null): CanvasNavState {
   };
 }
 
+export function currentCanvasRoute(state: CanvasNavState): ScreenRoute | null {
+  return currentScreenRoute(state.screenNav);
+}
+
+export function canGoBackCanvas(state: CanvasNavState): boolean {
+  return canGoBackScreen(state.screenNav);
+}
+
 export function canvasNavReducer(state: CanvasNavState, action: CanvasNavAction): CanvasNavState {
   switch (action.type) {
-    case "open_screen":
-      if (!action.screenIds.includes(action.id)) return state;
+    case "open_screen": {
+      const allowed = action.allScreenIds ?? action.screenIds;
+      if (!allowed.includes(action.id)) return state;
+      const nextNav = openScreenRoute(
+        reconcileScreenNav(state.screenNav, action.screenIds, allowed),
+        action.id,
+        action.screenIds,
+        action.params,
+        allowed,
+      );
       return {
         ...state,
-        activeScreenId: action.id,
+        activeScreenId: currentScreenRoute(nextNav)?.screen ?? null,
+        screenNav: nextNav,
         settingsOpen: false,
         moreOpen: false,
         chatOpen: false,
       };
+    }
+    case "select_tab": {
+      if (!action.screenIds.includes(action.id)) return state;
+      const nextNav = selectScreenTab(state.screenNav, action.id, action.screenIds);
+      return {
+        ...state,
+        activeScreenId: currentScreenRoute(nextNav)?.screen ?? null,
+        screenNav: nextNav,
+        settingsOpen: false,
+        moreOpen: false,
+        chatOpen: false,
+      };
+    }
+    case "pop_screen": {
+      const nextNav = popScreenRoute(state.screenNav);
+      if (nextNav === state.screenNav) return state;
+      return {
+        ...state,
+        activeScreenId: currentScreenRoute(nextNav)?.screen ?? null,
+        screenNav: nextNav,
+      };
+    }
+    case "reconcile_screens": {
+      const nextNav = reconcileScreenNav(state.screenNav, action.screenIds, action.allScreenIds);
+      if (nextNav === state.screenNav) return state;
+      return {
+        ...state,
+        activeScreenId: currentScreenRoute(nextNav)?.screen ?? null,
+        screenNav: nextNav,
+      };
+    }
     case "open_chat":
       if (!action.enabled) return state;
       return {

@@ -7,6 +7,7 @@
 // and cleans up product CSS on disconnect, server switch, or safe mode.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createChangesClient, type ChangesClient } from "../../../shared/changes";
 import type { Product } from "../shell/regions";
 import type { Bridge } from "./bridge";
 import { InvokeError } from "./invoke";
@@ -38,12 +39,6 @@ interface ProductUiReply {
   js?: string | null;
   css?: string | null;
   error?: string | null;
-}
-
-interface ChangesWaitReply {
-  boot?: string;
-  revs?: Record<string, number>;
-  changed?: boolean;
 }
 
 interface ConnectedTarget {
@@ -122,7 +117,11 @@ function resolveConnectedTarget(state: DesktopState): ConnectedTarget | null {
   };
 }
 
-export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUiState {
+export function useProductUi(
+  bridge: Bridge,
+  enabled: boolean,
+  sharedChanges?: ChangesClient,
+): DynamicProductUiState {
   const [products, setProducts] = useState<Product[]>(NO_PRODUCTS);
   const [bundleSha, setBundleSha] = useState<string | null>(null);
   const [bundleScopeKey, setBundleScopeKey] = useState<string | null>(null);
@@ -421,95 +420,67 @@ export function useProductUi(bridge: Bridge, enabled: boolean): DynamicProductUi
       return "cancelled";
     };
 
-    const runLoop = async () => {
-      let boot: string | undefined;
-      let revs: Record<string, number> | undefined;
-      let changesUnsupported = false;
+    const changes =
+      sharedChanges ??
+      createChangesClient((op, params, opts) => bridge.invoke(op, params, opts), {
+        waitMs: WAIT_TIMEOUT_MS,
+        initialRetryMs: INITIAL_RETRY_MS,
+        maxRetryMs: MAX_RETRY_MS,
+      });
+    const ownsChanges = !sharedChanges;
 
-      // Capture the initial `changes.wait` cursor (empty params = immediate snapshot)
-      // BEFORE pulling `product.ui` so a reload landing between fetch and long-poll
-      // is never missed. Transient errors are retried in the loop below.
-      try {
-        const snap = await bridge.invoke<ChangesWaitReply>("changes.wait", {}, { timeoutMs: 10_000 });
-        if (cancelled) return;
-        if (snap && typeof snap.boot === "string" && snap.revs && typeof snap.revs === "object") {
-          boot = snap.boot;
-          revs = snap.revs;
-        }
-      } catch (err) {
-        if (cancelled) return;
-        if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "bad_params")) {
-          changesUnsupported = true;
-        }
+    let fetching = false;
+    let dirty = false;
+    let unsupported = false;
+    let unsubChanges: (() => void) | null = null;
+
+    const drainFetches = async (): Promise<void> => {
+      if (fetching || unsupported || cancelled) {
+        if (fetching && !unsupported && !cancelled) dirty = true;
+        return;
       }
-
-      const initial = await fetchUntilDone();
-      if (cancelled || initial !== "ok" || changesUnsupported) return;
-
-      let waitRetryMs = INITIAL_RETRY_MS;
-      while (!cancelled) {
-        try {
-          if (boot === undefined || revs === undefined) {
-            // Retry the initial snapshot with backoff after a transient boot timeout,
-            // then catch up with `product.ui` once the cursor is established.
-            const snap = await bridge.invoke<ChangesWaitReply>("changes.wait", {}, { timeoutMs: 10_000 });
-            if (cancelled) return;
-            if (!snap || typeof snap.boot !== "string" || !snap.revs || typeof snap.revs !== "object") {
-              await sleep(waitRetryMs);
-              waitRetryMs = Math.min(waitRetryMs * 2, MAX_RETRY_MS);
-              continue;
-            }
-            waitRetryMs = INITIAL_RETRY_MS;
-            const catchup = await fetchUntilDone();
-            if (catchup !== "ok") return;
-            boot = snap.boot;
-            revs = snap.revs;
-            continue;
-          }
-
-          const waitParams: Record<string, unknown> = {
-            after: { boot, revs },
-            wait_ms: WAIT_TIMEOUT_MS,
-          };
-
-          const waitRes = await bridge.invoke<ChangesWaitReply>("changes.wait", waitParams, {
-            timeoutMs: WAIT_TIMEOUT_MS + 10_000,
-          });
-          if (cancelled) return;
-          if (!waitRes || typeof waitRes.boot !== "string" || !waitRes.revs || typeof waitRes.revs !== "object") {
+      fetching = true;
+      try {
+        do {
+          dirty = false;
+          const status = await fetchUntilDone();
+          if (status !== "ok") {
+            unsupported = status === "unsupported";
+            unsubChanges?.();
+            unsubChanges = null;
             return;
           }
-          waitRetryMs = INITIAL_RETRY_MS;
-
-          const bootChanged = waitRes.boot !== boot;
-          const prevRev = revs[PRODUCT_TOPIC];
-          const nextRev = waitRes.revs[PRODUCT_TOPIC];
-          const productChanged = bootChanged || nextRev !== prevRev;
-
-          if (productChanged) {
-            const status = await fetchUntilDone();
-            if (status !== "ok") return;
-          }
-
-          // Advance cursor ONLY after any triggered product.ui fetch succeeds.
-          boot = waitRes.boot;
-          revs = waitRes.revs;
-        } catch (err) {
-          if (cancelled) return;
-          if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "bad_params")) return;
-          await sleep(waitRetryMs);
-          waitRetryMs = Math.min(waitRetryMs * 2, MAX_RETRY_MS);
-        }
+        } while (dirty && !cancelled);
+      } finally {
+        fetching = false;
       }
     };
 
-    void runLoop();
+    // Subscribe BEFORE pulling `product.ui` and await the initial cursor so a
+    // reload landing between initial fetch and first long-poll is never missed.
+    unsubChanges = changes.subscribe([PRODUCT_TOPIC], () => {
+      void drainFetches();
+    });
+
+    const start = async () => {
+      const initialCursor = await changes.ensureCursor();
+      if (cancelled) return;
+      await drainFetches();
+      if (!cancelled && !unsupported && initialCursor === null && changes.getCursor() === null) {
+        await changes.ensureCursor();
+      }
+    };
+
+    void start();
 
     return () => {
       cancelled = true;
+      unsubChanges?.();
+      unsubChanges = null;
+      if (ownsChanges) changes.dispose();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [bridge, enabled, conn, reloadTick]);
+  }, [bridge, enabled, conn, reloadTick, sharedChanges]);
 
   return {
     products,

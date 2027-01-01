@@ -444,4 +444,131 @@ describe("replies and lifecycle", () => {
     expect(await storage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
     expect(await storage.get("helyx.ota.signingKey")).toBe("");
   });
+
+  it("shares a single changes.wait loop across subscribers and stays active after connectLocal", async () => {
+    const base = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    let emit!: (s: ReturnType<Store["getState"]>["snapshot"]) => void;
+    const orig = base.addSnapshotListener.bind(base);
+    const customBridge = Object.create(base) as typeof base;
+    customBridge.addSnapshotListener = (listener) => {
+      emit = listener;
+      return orig(listener);
+    };
+    const origConnectLocal = base.connectLocal.bind(base);
+    let genDuringConnect = -1;
+    let serverDuringConnect: unknown = "unset";
+    customBridge.connectLocal = async (address, port, token, fallbacks) => {
+      genDuringConnect = store.getState().serverGen;
+      serverDuringConnect = store.getState().server;
+      await origConnectLocal(address, port, token, fallbacks);
+      emit({ ...store.getState().snapshot, connected: true, epoch: 1, extensions: ["changes"] });
+    };
+
+    const calls: Array<{ op: string; params: Record<string, unknown> | undefined }> = [];
+    let releaseWait: ((reply: unknown) => void) | null = null;
+    customBridge.invoke = vi.fn((op: string, params?: Record<string, unknown>) => {
+      calls.push({ op, params });
+      if (op === "changes.wait" && !params?.after) {
+        return Promise.resolve({ boot: "b1", revs: { notes: 1, tasks: 1 } });
+      }
+      if (op === "changes.wait") {
+        return new Promise((resolve) => {
+          releaseWait = resolve;
+        });
+      }
+      return Promise.resolve({});
+    }) as typeof customBridge.invoke;
+
+    const store = new Store({ bridge: customBridge, storage: memory() });
+    const noteEvents: Array<{ topics: string[]; bootChanged: boolean }> = [];
+    const taskEvents: Array<{ topics: string[]; bootChanged: boolean }> = [];
+    // Subscribing before connection (cold start) marks subscribers for catch-up on connect.
+    const offNotes = store.subscribeChanges(["notes"], (ev) =>
+      noteEvents.push({ topics: [...ev.changedTopics], bootChanged: ev.bootChanged }),
+    );
+    const offTasks = store.subscribeChanges(["tasks"], (ev) =>
+      taskEvents.push({ topics: [...ev.changedTopics], bootChanged: ev.bootChanged }),
+    );
+
+    // Disconnected store never polls changes.wait.
+    expect(calls).toHaveLength(0);
+
+    const ok = await store.connectLocal("127.0.0.1", 4000, "tok");
+    expect(ok).toBe(true);
+    // serverGen bumps and old server clears BEFORE connectLocal opens the replacement tunnel.
+    expect(genDuringConnect).toBe(1);
+    expect(serverDuringConnect).toBeNull();
+    expect(store.getState().serverGen).toBe(1);
+
+    // Both subscribers share ONE initial snapshot and ONE in-flight wait call, and get cold-start catch-up.
+    const cursor = await store.ensureChangesCursor();
+    expect(cursor).toEqual({ boot: "b1", revs: { notes: 1, tasks: 1 } });
+    await vi.waitFor(() => expect(releaseWait).not.toBeNull());
+    expect(calls.filter((c) => c.op === "changes.wait")).toHaveLength(2);
+    expect(noteEvents).toHaveLength(1);
+    expect(noteEvents[0].bootChanged).toBe(true);
+    expect(taskEvents).toHaveLength(1);
+    expect(taskEvents[0].bootChanged).toBe(true);
+
+    // Bumping `notes` only notifies the `notes` subscriber.
+    const wake = releaseWait!;
+    releaseWait = null;
+    wake({ boot: "b1", revs: { notes: 2, tasks: 1 } });
+    await vi.waitFor(() => expect(noteEvents).toHaveLength(2));
+    expect(noteEvents[1]).toEqual({ topics: ["notes"], bootChanged: false });
+    expect(taskEvents).toHaveLength(1);
+
+    // Disconnect -> topic rev advances while offline -> reconnect catches up existing subscribers.
+    let reconnectRev = 3;
+    let reconnectBoot = "b1";
+    customBridge.invoke = vi.fn((op: string, params?: Record<string, unknown>) => {
+      calls.push({ op, params });
+      if (op === "changes.wait" && !params?.after) {
+        return Promise.resolve({ boot: reconnectBoot, revs: { notes: reconnectRev, tasks: 1 } });
+      }
+      if (op === "changes.wait") {
+        return new Promise((resolve) => {
+          releaseWait = resolve;
+        });
+      }
+      return Promise.resolve({});
+    }) as typeof customBridge.invoke;
+
+    emit({ ...store.getState().snapshot, connected: false, epoch: 1 });
+    emit({ ...store.getState().snapshot, connected: true, epoch: 2, extensions: ["changes"] });
+    await vi.waitFor(() => expect(noteEvents).toHaveLength(3));
+    expect(noteEvents[2]).toEqual({ topics: ["notes"], bootChanged: false });
+    expect(taskEvents).toHaveLength(1);
+
+    // Reconnecting with identical boot and revs does not emit a spurious refresh for synced subscribers,
+    // while a brand-new subscriber that joined during the outage still catches up.
+    emit({ ...store.getState().snapshot, connected: false, epoch: 2 });
+    const outageEvents: boolean[] = [];
+    const offOutage = store.subscribeChanges(["tasks"], (ev) => outageEvents.push(ev.bootChanged));
+    emit({ ...store.getState().snapshot, connected: true, epoch: 3, extensions: ["changes"] });
+    await vi.waitFor(() => expect(outageEvents).toEqual([true]));
+    expect(noteEvents).toHaveLength(3);
+    expect(taskEvents).toHaveLength(1);
+    offOutage();
+
+    // Server restart (boot changed) notifies all existing subscribers.
+    reconnectBoot = "b2";
+    emit({ ...store.getState().snapshot, connected: false, epoch: 3 });
+    emit({ ...store.getState().snapshot, connected: true, epoch: 4, extensions: ["changes"] });
+    await vi.waitFor(() => expect(taskEvents).toHaveLength(2));
+
+    // Replacing server increments serverGen; ordinary reconnect preserves it.
+    const genAfterConnect = store.getState().serverGen;
+    expect(genAfterConnect).toBe(1);
+
+    // Forgetting the server pauses polling and increments serverGen.
+    await store.forget();
+    expect(store.getState().serverGen).toBe(genAfterConnect + 1);
+    const countAfterForget = calls.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(calls.length).toBe(countAfterForget);
+
+    offNotes();
+    offTasks();
+  });
 });
