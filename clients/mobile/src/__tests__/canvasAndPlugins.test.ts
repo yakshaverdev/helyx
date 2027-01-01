@@ -209,6 +209,17 @@ describe("mobile canvas shell and plugin config", () => {
     nav = canvasNavReducer(nav, { type: "reconcile_screens", screenIds: ["archive"], allScreenIds: ["archive"] });
     expect(currentCanvasRoute(nav)).toEqual({ screen: "archive" });
 
+    // Object.prototype keys like "constructor" never crash stack lookup or reconciliation.
+    let protoNav = initialCanvasNav("home");
+    protoNav = canvasNavReducer(protoNav, { type: "select_tab", id: "constructor", screenIds: ["home", "constructor"] });
+    expect(currentCanvasRoute(protoNav)).toEqual({ screen: "constructor" });
+    protoNav = canvasNavReducer(protoNav, {
+      type: "reconcile_screens",
+      screenIds: ["home", "constructor"],
+      allScreenIds: ["home", "constructor"],
+    });
+    expect(currentCanvasRoute(protoNav)).toEqual({ screen: "constructor" });
+
     // Forward-compatible UI fallback helper handles future versions and unknown nodes.
     expect(isSupportedUiVersion(1)).toBe(true);
     expect(isSupportedUiVersion(99)).toBe(false);

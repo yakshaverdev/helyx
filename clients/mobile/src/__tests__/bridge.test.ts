@@ -560,5 +560,19 @@ describe("createWireMobileBridge", () => {
       kind: "ui",
       text: "Fallback text",
     });
+
+    // Malformed ui block with empty text still produces a visible fallback instead of dropping.
+    expect(
+      mapUiBlock({
+        kind: "ui",
+        version: 0,
+        text: "",
+        block: { type: "stat", title: "Metric" },
+      }),
+    ).toEqual({
+      type: "text",
+      kind: "ui",
+      text: "Metric",
+    });
   });
 });

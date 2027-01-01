@@ -4,7 +4,7 @@
 // Plugin Settings across all 8 typed config_schema fields + write-only secret
 // handling + honest unsupported/blur/account behavior, and offline Safe Mode.
 
-import { act } from "react";
+import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -813,12 +813,13 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
   it("shares one changes.wait loop across subscribers, navigates per-tab {screen, params} stacks with Back, and renders ui block fallbacks", async () => {
     // 1. Shared ChangesClient: 2 subscribers + ensureCursor share 1 snapshot & 1 long-poll, route topics, and discard stale reset replies.
     let waitCalls = 0;
+    let snapshotState = { boot: "b1", revs: { "app.notes": 1, "app.tasks": 1 } };
     const resolvers: Array<(res: Record<string, unknown>) => void> = [];
     const invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
       expect(op).toBe("changes.wait");
       waitCalls++;
       if (!params || !("after" in params)) {
-        return { boot: "b1", revs: { "app.notes": 1, "app.tasks": 1 }, changed: false };
+        return { boot: snapshotState.boot, revs: { ...snapshotState.revs }, changed: false };
       }
       return await new Promise<Record<string, unknown>>((resolve) => {
         resolvers.push(resolve);
@@ -838,11 +839,12 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(waitCalls).toBe(2); // 1 initial snapshot + 1 shared long-poll
 
     // Topic-targeted delivery: only app.notes fires.
+    snapshotState = { boot: "b1", revs: { "app.notes": 2, "app.tasks": 1 } };
     resolvers.shift()!({ boot: "b1", revs: { "app.notes": 2, "app.tasks": 1 }, changed: true });
     await vi.waitFor(() => expect(noteEvents).toEqual([["app.notes"]]));
     expect(taskEvents).toEqual([]);
 
-    // Reset discards stale in-flight poll and opens a fresh snapshot.
+    // Reset discards stale in-flight poll and does not spuriously fire when boot/revs are unchanged.
     await vi.waitFor(() => expect(resolvers).toHaveLength(1));
     const staleResolve = resolvers.shift()!;
     changes.reset();
@@ -851,13 +853,38 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(noteEvents).toHaveLength(1);
     expect(taskEvents).toHaveLength(0);
 
+    // Offline topic bump across setActive(false) -> setActive(true) catches up existing subscribers.
+    resolvers.shift();
+    changes.setActive(false);
+    snapshotState = { boot: "b1", revs: { "app.notes": 3, "app.tasks": 1 } };
+    changes.setActive(true);
+    await vi.waitFor(() => expect(noteEvents).toHaveLength(2));
+    expect(taskEvents).toHaveLength(0);
+
     // Boot change notifies all subscribers.
+    await vi.waitFor(() => expect(resolvers).toHaveLength(1));
     resolvers.shift()!({ boot: "b2", revs: { "app.notes": 1, "app.tasks": 1 }, changed: true });
     await vi.waitFor(() => expect(taskEvents).toHaveLength(1));
-    expect(noteEvents).toHaveLength(2);
+    expect(noteEvents).toHaveLength(3);
     unsubNotes();
     unsubTasks();
     changes.dispose();
+
+    // Calling ensureCursor() while inactive triggers a catch-up notification once setActive(true) gets its snapshot.
+    const inactiveEvents: boolean[] = [];
+    const inactiveChanges = createChangesClient(
+      async (_op, params) => {
+        if (!params || !("after" in params)) return { boot: "c1", revs: { "helyx.product": 2 } };
+        return await new Promise(() => {});
+      },
+      { active: false },
+    );
+    const offInactive = inactiveChanges.subscribe(["helyx.product"], (ev) => inactiveEvents.push(ev.bootChanged));
+    expect(await inactiveChanges.ensureCursor()).toBeNull();
+    inactiveChanges.setActive(true);
+    await vi.waitFor(() => expect(inactiveEvents).toEqual([true]));
+    offInactive();
+    inactiveChanges.dispose();
 
     // Unsupported server stops cleanly without retrying.
     const unsupportedInvoke = vi.fn(async () => {
@@ -869,9 +896,11 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(unsupportedInvoke).toHaveBeenCalledTimes(1);
     unsupportedChanges.dispose();
 
-    // 2. Desktop per-tab {screen, params} stack, hidden detail screen, Titlebar Back button, and tab preservation.
+    // 2. Desktop per-tab {screen, params} stack, route-keyed state & ErrorGuard reset, hot-reload persistence, hidden-only empty canvas, and shared api.subscribeChanges.
     const bridge = createMockBridge();
     const snap = state();
+    const changesEvents: string[][] = [];
+    let detailDraftState = 0;
     const prod: Product = {
       id: "notes",
       name: "Notes",
@@ -879,23 +908,41 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
         {
           id: "list",
           title: "Notes",
-          component: ({ api }) => (
-            <div className="list-screen">
-              <button type="button" className="open-detail" onClick={() => api.openScreen("detail", { id: "n42" })}>
-                Open 42
-              </button>
-            </div>
-          ),
+          component: ({ api }) => {
+            useEffect(() => api.subscribeChanges(["app.notes"], (ev) => changesEvents.push([...ev.changedTopics])), [api]);
+            return (
+              <div className="list-screen">
+                <button type="button" className="open-detail" onClick={() => api.openScreen("detail", { id: "n42" })}>
+                  Open 42
+                </button>
+              </div>
+            );
+          },
         },
         {
           id: "detail",
           title: "Note Detail",
           hidden: true,
-          component: ({ api }) => (
-            <div className="detail-screen">
-              detail:{String(api.route?.params?.id)}|back:{String(api.canGoBack)}
-            </div>
-          ),
+          component: ({ api }) => {
+            const id = String(api.route?.params?.id ?? "");
+            if (id === "bad") throw new Error("detail boom");
+            const [draft, setDraft] = useState(() => `draft-${id}`);
+            detailDraftState = draft.length;
+            return (
+              <div className="detail-screen">
+                detail:{id}|draft:{draft}|back:{String(api.canGoBack)}
+                <button type="button" className="edit-draft" onClick={() => setDraft("edited")}>
+                  Edit
+                </button>
+                <button type="button" className="open-43" onClick={() => api.openScreen("detail", { id: "n43" })}>
+                  Open 43
+                </button>
+                <button type="button" className="open-bad" onClick={() => api.openScreen("detail", { id: "bad" })}>
+                  Open Bad
+                </button>
+              </div>
+            );
+          },
         },
         {
           id: "archive",
@@ -905,11 +952,33 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
       ],
     };
 
+    let sharedWait: ((r: Record<string, unknown>) => void) | null = null;
+    const sharedChanges = createChangesClient(async (_op, params) => {
+      if (!params || !("after" in params)) return { boot: "d1", revs: { "app.notes": 1 } };
+      return await new Promise<Record<string, unknown>>((resolve) => {
+        sharedWait = resolve;
+      });
+    });
+
     await act(async () => {
       root.render(
-        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+        <Frame
+          bridge={bridge}
+          changes={sharedChanges}
+          products={[prod]}
+          state={snap}
+          receivedAt={NOW * 1000}
+          menu={{ current: () => {} }}
+          onState={() => {}}
+        />,
       );
     });
+
+    // api.subscribeChanges shares the shell's ChangesClient loop.
+    await vi.waitFor(() => expect(sharedWait).not.toBeNull());
+    sharedWait!({ boot: "d1", revs: { "app.notes": 2 } });
+    await vi.waitFor(() => expect(changesEvents).toEqual([["app.notes"]]));
+    sharedChanges.dispose();
 
     // Hidden screen is omitted from sidebar navigation.
     const navButtons = Array.from(host.querySelectorAll(".sb-nav button")).map((b) => b.textContent);
@@ -918,9 +987,22 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
 
     // Open hidden detail screen with params -> Titlebar Back appears and params flow into api.route.
     await act(async () => host.querySelector<HTMLButtonElement>(".open-detail")!.click());
-    expect(host.querySelector(".detail-screen")?.textContent).toBe("detail:n42|back:true");
-    const backBtn = host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Back"]');
-    expect(backBtn).not.toBeNull();
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n42|draft:draft-n42|back:true");
+    await act(async () => host.querySelector<HTMLButtonElement>(".edit-draft")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n42|draft:edited|back:true");
+    expect(detailDraftState).toBe("edited".length);
+
+    // Navigating to detail{id:"n43"} remounts component state (never leaks entity n42's draft).
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-43")!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+
+    // Navigating to a crashing route and clicking Back recovers cleanly to n43 (Guard remounts).
+    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
+    await act(async () => host.querySelector<HTMLButtonElement>(".open-bad")!.click());
+    expect(host.querySelector(".detail-screen")).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Back"]')!.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+    consoleErr.mockRestore();
 
     // Switch to Archive tab and back to Notes tab -> Notes tab remembers its detail stack.
     const archiveTab = Array.from(host.querySelectorAll<HTMLButtonElement>(".sb-nav button")).find((b) => b.textContent?.includes("Archive"))!;
@@ -930,12 +1012,33 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
 
     await act(async () => notesTab.click());
-    expect(host.querySelector(".detail-screen")?.textContent).toBe("detail:n42|back:true");
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
 
-    // Clicking Titlebar Back pops back to the Notes root screen.
-    await act(async () => host.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Back"]')!.click());
+    // Hot-reload removing detail screen persists reconciled nav so restoring detail later stays on root.
+    const prodWithoutDetail: Product = { ...prod, screens: prod.screens!.filter((s) => s.id !== "detail") };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prodWithoutDetail]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".list-screen")).not.toBeNull();
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
     expect(host.querySelector(".list-screen")).not.toBeNull();
     expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
+
+    // Hidden-only product shows empty canvas instead of a route-less detail screen.
+    const hiddenOnly: Product = { ...prod, screens: prod.screens!.filter((s) => s.hidden) };
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[hiddenOnly]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    expect(host.querySelector(".detail-screen")).toBeNull();
+    expect(host.textContent).toContain("Your app is ready");
 
     // 3. Forward-compatible Desktop UiBlockView fallback for kind: "ui" (including future schema versions).
     await act(async () => {

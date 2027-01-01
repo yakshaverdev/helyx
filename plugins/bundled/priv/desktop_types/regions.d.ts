@@ -381,6 +381,13 @@ export interface OpenChatOptions {
   newThread?: boolean;
 }
 
+export interface ChangesEvent {
+  boot: string;
+  revs: Record<string, number>;
+  changedTopics: readonly string[];
+  bootChanged: boolean;
+}
+
 export type ScreenParamValue = string | number | boolean | null;
 export type ScreenParams = Record<string, ScreenParamValue>;
 
@@ -413,6 +420,7 @@ export interface ShellApi {
   goBack: () => void;
   canGoBack: boolean;
   route: ScreenRoute | null;
+  subscribeChanges: (topics: readonly string[], listener: (event: ChangesEvent) => void) => () => void;
   openChat: (opts?: OpenChatOptions) => void;
   openInspector: (id: string, arg?: unknown) => void;
   newThread: (values?: Record<string, string>) => void;

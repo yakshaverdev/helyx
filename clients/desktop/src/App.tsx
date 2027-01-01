@@ -233,21 +233,28 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
 
   useEffect(() => {
     let live = true;
-    let lastKey: string | null = null;
+    let connected = false;
+    let lastEpoch: number | null = null;
     const syncConnection = (state: DesktopState) => {
       if (!live) return;
       if (state.server.kind !== "connected") {
-        lastKey = null;
-        changes.setActive(false);
+        if (connected) {
+          connected = false;
+          lastEpoch = null;
+          changes.setActive(false);
+        }
         return;
       }
-      const key = `${state.active_server.kind}:${state.data_dir ?? ""}:${state.server.remote ?? ""}:${state.server.pin ?? ""}:${state.server_epoch ?? ""}`;
-      if (lastKey === null) {
-        lastKey = key;
+      const epoch = typeof state.server_epoch === "number" ? state.server_epoch : null;
+      if (!connected) {
+        connected = true;
+        lastEpoch = epoch;
         changes.setActive(true);
-      } else if (lastKey !== key) {
-        lastKey = key;
+      } else if (epoch !== null && lastEpoch !== null && epoch !== lastEpoch) {
+        lastEpoch = epoch;
         changes.reset();
+      } else if (epoch !== null && lastEpoch === null) {
+        lastEpoch = epoch;
       }
     };
 

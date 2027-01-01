@@ -12,6 +12,7 @@
 // can name the head of the thread groups and the heading of the new-thread stage.
 
 import type { ComponentType, ReactNode } from "react";
+import type { ChangesEvent } from "../../../shared/changes";
 import type { PluginDescriptor } from "../../../shared/pluginConfig";
 import type { ScreenParamValue, ScreenParams, ScreenRoute } from "../../../shared/screenNav";
 import type { Bridge } from "../lib/bridge";
@@ -20,7 +21,7 @@ import type { TurnView } from "../lib/turns";
 import type { DesktopState, MenuId, SessionView, StartRequest, Thread, UiBlock } from "../lib/types";
 import type { IconName } from "./icons";
 
-export type { ScreenParamValue, ScreenParams, ScreenRoute };
+export type { ChangesEvent, ScreenParamValue, ScreenParams, ScreenRoute };
 
 export const REGIONS = ["screens", "stageView", "threadFacets", "contextStrip", "inspector", "settings", "commands"] as const;
 export type Region = (typeof REGIONS)[number];
@@ -81,6 +82,8 @@ export interface ShellApi {
   canGoBack: boolean;
   /** Current `{ screen, params }` route of the active canvas tab, or null when no screen is active. */
   route: ScreenRoute | null;
+  /** Subscribes to one or more `Helyx.Changes` topics over the shell's shared `changes.wait` loop. */
+  subscribeChanges: (topics: readonly string[], listener: (event: ChangesEvent) => void) => () => void;
   /** Opens the agent chat panel (or focuses chat in threads mode), optionally seeding a prompt. */
   openChat: (opts?: OpenChatOptions) => void;
   /** Opens the detail of an Inspector contribution in the pane. */

@@ -8,6 +8,7 @@ import { useEffect, useReducer, useRef } from "react";
 import { BackHandler, Modal, Pressable, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { screenRouteKey } from "../../../shared/screenNav";
 import { useOta } from "../lib/otaRuntime";
 import { useAppState, useStore } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
@@ -51,7 +52,7 @@ export function CanvasRoot() {
   const tabIdsKey = tabIds.join("\u0000");
   const allScreenIdsKey = allScreenIds.join("\u0000");
   const chatEnabled = chatEnabledOf(products);
-  const [nav, dispatch] = useReducer(canvasNavReducer, tabIds[0] ?? allScreenIds[0] ?? null, initialCanvasNav);
+  const [nav, dispatch] = useReducer(canvasNavReducer, tabIds[0] ?? null, initialCanvasNav);
   const navRef = useRef(nav);
   navRef.current = nav;
 
@@ -130,7 +131,6 @@ export function CanvasRoot() {
   const active =
     (activeRoute ? screens.find((s) => s.id === activeRoute.screen) : null) ??
     visibleScreens[0] ??
-    screens[0] ??
     null;
   const appName = products[0]?.word ? `Helyx ${products[0].word}` : "Helyx";
   const title = active?.title ?? appName;
@@ -175,7 +175,7 @@ export function CanvasRoot() {
       <View style={{ flex: 1 }}>
         {ScreenComp && active ? (
           <ErrorGuard
-            key={active.id}
+            key={screenRouteKey(nav.screenNav)}
             name={active.title}
             onUndo={
               ota

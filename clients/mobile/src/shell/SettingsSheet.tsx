@@ -71,14 +71,17 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
   const ctx = createShellContext(store, state, null, {
-    openScreen: (id) => {
+    openScreen: (id, params) => {
       onClose();
-      store.getShellNav()?.openScreen(id);
+      store.getShellNav()?.openScreen(id, params);
     },
     openChat: (opts) => {
       onClose();
       store.getShellNav()?.openChat(opts);
     },
+    goBack: () => store.getShellNav()?.goBack?.(),
+    canGoBack: () => store.getShellNav()?.canGoBack?.() ?? false,
+    currentRoute: () => store.getShellNav()?.currentRoute?.() ?? null,
   });
   const server = state.server;
   const providers = providerStates(state.snapshot.providers);

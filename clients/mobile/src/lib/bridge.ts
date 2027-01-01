@@ -5,6 +5,7 @@
 
 import { normalizeDiffBlock } from "../../../shared/diff";
 import { invokeError } from "../../../shared/invoke";
+import { resolveUiFallbackText } from "../../../shared/uiFallback";
 import {
   HIDDEN_PROVIDER,
   MAX_UI_BLOCK_BYTES,
@@ -317,6 +318,7 @@ function decodeUiBlockUncached(raw: JsonObject): BlockView {
     ) {
       return { type: "ui", text, version, block };
     }
+    return { type: "text", kind, text: resolveUiFallbackText(block, text) };
   }
 
   return { type: "text", kind, text };

@@ -81,6 +81,8 @@ export type ResetScope = "connection" | "thread";
 export interface AppState {
   phase: Phase;
   server: ServerConfig | null;
+  /** Increments only when the configured server is replaced or forgotten (not on ordinary reconnect). */
+  serverGen: number;
   /** The reason of the last failed connect, for the gate. */
   connectError: string | null;
   snapshot: Snapshot;
@@ -193,6 +195,7 @@ export class Store {
     this.state = {
       phase: "booting",
       server: null,
+      serverGen: 0,
       connectError: null,
       snapshot: EMPTY_SNAPSHOT,
       drafts: {},
@@ -367,7 +370,7 @@ export class Store {
       await clearOtaServerState(this.deps.storage);
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
-      this.set({ phase: "ready", server });
+      this.set({ phase: "ready", server, serverGen: this.state.serverGen + 1 });
       this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {
@@ -391,7 +394,7 @@ export class Store {
       await clearOtaServerState(this.deps.storage);
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
-      this.set({ phase: "ready", server });
+      this.set({ phase: "ready", server, serverGen: this.state.serverGen + 1 });
       this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {
@@ -421,6 +424,7 @@ export class Store {
     this.set({
       phase: "unpaired",
       server: null,
+      serverGen: this.state.serverGen + 1,
       connectError: unregisterFailed ? "Signed out locally, but could not unregister push notifications on the server." : null,
       snapshot: EMPTY_SNAPSHOT,
       pending: [],

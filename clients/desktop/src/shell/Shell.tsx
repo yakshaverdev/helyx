@@ -13,6 +13,7 @@ import {
   openScreenRoute,
   popScreenRoute,
   reconcileScreenNav,
+  screenRouteKey,
   selectScreenTab,
   type ScreenParams,
 } from "../../../shared/screenNav";
@@ -222,7 +223,7 @@ interface FrameProps extends ShellProps {
 /** The frame of the app for one snapshot. `Shell` draws it. A test draws it to markup. */
 export function Frame({
   bridge,
-  changes: _changes,
+  changes,
   products,
   bundleKey = null,
   uiBanner = null,
@@ -244,14 +245,20 @@ export function Frame({
   const visibleScreens = useMemo(() => registry.screens.filter((s) => !s.hidden), [registry.screens]);
   const tabIds = useMemo(() => visibleScreens.map((s) => s.id), [visibleScreens]);
   const allScreenIds = useMemo(() => registry.screens.map((s) => s.id), [registry.screens]);
+  const tabIdsKey = tabIds.join("\u0000");
+  const allScreenIdsKey = allScreenIds.join("\u0000");
 
   const [selected, setSelected] = useState<string | null>(boot.thread ?? null);
   const [stageView, setStageView] = useState<string | null>(null);
-  const [rawScreenNav, setScreenNav] = useState(() => initialScreenNav(tabIds[0] ?? allScreenIds[0] ?? null));
+  const [rawScreenNav, setScreenNav] = useState(() => initialScreenNav(tabIds[0] ?? null));
   const screenNav = useMemo(
     () => reconcileScreenNav(rawScreenNav, tabIds, allScreenIds),
     [rawScreenNav, tabIds, allScreenIds],
   );
+  useEffect(() => {
+    setScreenNav((prev) => reconcileScreenNav(prev, tabIds, allScreenIds));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabIdsKey, allScreenIdsKey]);
   const [chatOpen, setChatOpen] = useState(false);
   const [followError, setFollowError] = useState<string | null>(null);
   const [followNonce, setFollowNonce] = useState(0);
@@ -462,6 +469,7 @@ export function Frame({
     goBack: () => goBackRef.current(),
     canGoBack,
     route: activeRoute,
+    subscribeChanges: (topics, listener) => changes?.subscribe(topics, listener) ?? (() => {}),
     openChat: (opts) => openChatRef.current(opts),
     openInspector,
     newThread,
@@ -476,7 +484,6 @@ export function Frame({
   const activeScreen =
     (activeRoute ? registry.screens.find((s) => s.id === activeRoute.screen) : null) ??
     visibleScreens[0] ??
-    registry.screens[0] ??
     null;
 
   // --- Layout state ---
@@ -787,7 +794,7 @@ export function Frame({
             gate
           ) : !isThreads ? (
             ScreenComp && activeScreen ? (
-              <Guard key={`${bundleKey ?? "static"}:${activeScreen.id}`} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+              <Guard key={`${bundleKey ?? "static"}:${screenRouteKey(screenNav)}`} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
                 <ScreenComp api={api} />
               </Guard>
             ) : (

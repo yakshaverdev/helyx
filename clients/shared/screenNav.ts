@@ -16,13 +16,37 @@ export interface ScreenNavState {
 
 export const MAX_SCREEN_STACK_DEPTH = 16;
 
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function getOwn<T>(rec: Record<string, T>, key: string): T | undefined {
+  return hasOwn(rec, key) ? rec[key] : undefined;
+}
+
+function setOwn<T>(rec: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(rec, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function cloneWithOwn<T>(rec: Record<string, T>, key: string, value: T): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [k, v] of Object.entries(rec)) setOwn(out, k, v);
+  setOwn(out, key, value);
+  return out;
+}
+
 function normalizeParams(params?: ScreenParams): ScreenParams | undefined {
   if (!params) return undefined;
   const out: ScreenParams = {};
   let count = 0;
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined) {
-      out[k] = v;
+      setOwn(out, k, v);
       count++;
     }
   }
@@ -39,7 +63,7 @@ export function screenRoutesEqual(a: ScreenRoute | null, b: ScreenRoute | null):
   const aKeys = Object.keys(ap);
   const bKeys = Object.keys(bp);
   if (aKeys.length !== bKeys.length) return false;
-  return aKeys.every((k) => Object.prototype.hasOwnProperty.call(bp, k) && ap[k] === bp[k]);
+  return aKeys.every((k) => hasOwn(bp, k) && ap[k] === bp[k]);
 }
 
 function makeRoute(screen: string, params?: ScreenParams): ScreenRoute {
@@ -55,12 +79,14 @@ function capStack(stack: ScreenRoute[]): ScreenRoute[] {
 
 export function initialScreenNav(firstTabId: string | null): ScreenNavState {
   if (!firstTabId) return { activeTabId: null, stacks: {} };
-  return { activeTabId: firstTabId, stacks: { [firstTabId]: [{ screen: firstTabId }] } };
+  const stacks: Record<string, ScreenRoute[]> = {};
+  setOwn(stacks, firstTabId, [{ screen: firstTabId }]);
+  return { activeTabId: firstTabId, stacks };
 }
 
 export function activeScreenStack(state: ScreenNavState): readonly ScreenRoute[] {
   if (!state.activeTabId) return [];
-  return state.stacks[state.activeTabId] ?? [{ screen: state.activeTabId }];
+  return getOwn(state.stacks, state.activeTabId) ?? [{ screen: state.activeTabId }];
 }
 
 export function currentScreenRoute(state: ScreenNavState): ScreenRoute | null {
@@ -73,6 +99,25 @@ export function canGoBackScreen(state: ScreenNavState): boolean {
 }
 
 /**
+ * Stable React key identifying the active tab, stack depth, screen, and params
+ * so navigating between parameterized routes remounts local state and error guards.
+ */
+export function screenRouteKey(state: ScreenNavState): string {
+  const stack = activeScreenStack(state);
+  const route = stack.length > 0 ? stack[stack.length - 1] : null;
+  if (!route) return "";
+  const params = normalizeParams(route.params);
+  const paramPart = params
+    ? JSON.stringify(
+        Object.keys(params)
+          .sort()
+          .map((k) => [k, params[k]]),
+      )
+    : "";
+  return `${state.activeTabId ?? ""}\0${stack.length}\0${route.screen}\0${paramPart}`;
+}
+
+/**
  * Selects a top-level tab. Switching to another tab preserves its existing
  * back stack; re-selecting the already-active tab pops back to its root.
  */
@@ -82,15 +127,15 @@ export function selectScreenTab(
   tabIds: readonly string[],
 ): ScreenNavState {
   if (!tabIds.includes(tabId)) return state;
-  const existing = state.stacks[tabId];
+  const existing = getOwn(state.stacks, tabId);
   if (state.activeTabId === tabId) {
     if (!existing || existing.length <= 1) return state;
-    return { ...state, stacks: { ...state.stacks, [tabId]: [existing[0]] } };
+    return { ...state, stacks: cloneWithOwn(state.stacks, tabId, [existing[0]]) };
   }
   const nextStack = existing && existing.length > 0 ? existing : [{ screen: tabId }];
   return {
     activeTabId: tabId,
-    stacks: { ...state.stacks, [tabId]: nextStack },
+    stacks: cloneWithOwn(state.stacks, tabId, nextStack),
   };
 }
 
@@ -105,43 +150,24 @@ export function appendScreenRoute(
   if (allowedIds && !allowedIds.includes(screen)) return state;
   const tabId = state.activeTabId ?? fallbackTabId ?? null;
   if (!tabId) return state;
-  const current = state.stacks[tabId] ?? [{ screen: tabId }];
+  const current = getOwn(state.stacks, tabId) ?? [{ screen: tabId }];
   const route = makeRoute(screen, params);
   if (screenRoutesEqual(current[current.length - 1] ?? null, route)) return state;
   const next = capStack([...current, route]);
   return {
     activeTabId: tabId,
-    stacks: { ...state.stacks, [tabId]: next },
-  };
-}
-
-/** Replaces the top entry of the active tab's stack. */
-export function replaceScreenRoute(
-  state: ScreenNavState,
-  screen: string,
-  params?: ScreenParams,
-  allowedIds?: readonly string[],
-): ScreenNavState {
-  if (allowedIds && !allowedIds.includes(screen)) return state;
-  if (!state.activeTabId) return state;
-  const current = state.stacks[state.activeTabId] ?? [{ screen: state.activeTabId }];
-  const route = makeRoute(screen, params);
-  if (screenRoutesEqual(current[current.length - 1] ?? null, route)) return state;
-  const next = [...current.slice(0, -1), route];
-  return {
-    ...state,
-    stacks: { ...state.stacks, [state.activeTabId]: next },
+    stacks: cloneWithOwn(state.stacks, tabId, next),
   };
 }
 
 /** Pops the top route from the active tab's stack (no-op at root). */
 export function popScreenRoute(state: ScreenNavState): ScreenNavState {
   if (!state.activeTabId) return state;
-  const current = state.stacks[state.activeTabId];
+  const current = getOwn(state.stacks, state.activeTabId);
   if (!current || current.length <= 1) return state;
   return {
     ...state,
-    stacks: { ...state.stacks, [state.activeTabId]: current.slice(0, -1) },
+    stacks: cloneWithOwn(state.stacks, state.activeTabId, current.slice(0, -1)),
   };
 }
 
@@ -184,8 +210,8 @@ export function reconcileScreenNav(
 
   for (const [tabId, stack] of Object.entries(state.stacks)) {
     if (!tabSet.has(tabId)) continue;
-    const filtered = stack.filter((r) => allowed.has(r.screen));
-    nextStacks[tabId] = filtered.length > 0 ? filtered : [{ screen: tabId }];
+    const filtered = Array.isArray(stack) ? stack.filter((r) => allowed.has(r.screen)) : [];
+    setOwn(nextStacks, tabId, filtered.length > 0 ? filtered : [{ screen: tabId }]);
   }
 
   const nextActive =
@@ -193,8 +219,8 @@ export function reconcileScreenNav(
       ? state.activeTabId
       : (tabIds[0] ?? null);
 
-  if (nextActive && !nextStacks[nextActive]) {
-    nextStacks[nextActive] = [{ screen: nextActive }];
+  if (nextActive && !getOwn(nextStacks, nextActive)) {
+    setOwn(nextStacks, nextActive, [{ screen: nextActive }]);
   }
 
   const sameActive = nextActive === state.activeTabId;
@@ -204,9 +230,9 @@ export function reconcileScreenNav(
     sameActive &&
     prevKeys.length === nextKeys.length &&
     nextKeys.every((k) => {
-      const a = state.stacks[k];
-      const b = nextStacks[k];
-      return a && a.length === b.length && a.every((r, i) => screenRoutesEqual(r, b[i]));
+      const a = getOwn(state.stacks, k);
+      const b = getOwn(nextStacks, k);
+      return a && b && a.length === b.length && a.every((r, i) => screenRoutesEqual(r, b[i]));
     });
 
   return sameStacks ? state : { activeTabId: nextActive, stacks: nextStacks };

@@ -500,8 +500,47 @@ describe("replies and lifecycle", () => {
     await vi.waitFor(() => expect(noteEvents).toEqual([["notes"]]));
     expect(taskEvents).toEqual([]);
 
-    // Forgetting the server pauses polling so no further changes.wait calls fire.
+    // Disconnect -> topic rev advances while offline -> reconnect catches up existing subscribers.
+    let reconnectRev = 3;
+    let reconnectBoot = "b1";
+    customBridge.invoke = vi.fn((op: string, params?: Record<string, unknown>) => {
+      calls.push({ op, params });
+      if (op === "changes.wait" && !params?.after) {
+        return Promise.resolve({ boot: reconnectBoot, revs: { notes: reconnectRev, tasks: 1 } });
+      }
+      if (op === "changes.wait") {
+        return new Promise((resolve) => {
+          releaseWait = resolve;
+        });
+      }
+      return Promise.resolve({});
+    }) as typeof customBridge.invoke;
+
+    emit({ ...store.getState().snapshot, connected: false, epoch: 1 });
+    emit({ ...store.getState().snapshot, connected: true, epoch: 2, extensions: ["changes"] });
+    await vi.waitFor(() => expect(noteEvents).toEqual([["notes"], ["notes"]]));
+    expect(taskEvents).toEqual([]);
+
+    // Reconnecting with identical boot and revs does not emit a spurious refresh.
+    emit({ ...store.getState().snapshot, connected: false, epoch: 2 });
+    emit({ ...store.getState().snapshot, connected: true, epoch: 3, extensions: ["changes"] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(noteEvents).toEqual([["notes"], ["notes"]]);
+
+    // Server restart (boot changed) notifies all existing subscribers.
+    reconnectBoot = "b2";
+    emit({ ...store.getState().snapshot, connected: false, epoch: 3 });
+    emit({ ...store.getState().snapshot, connected: true, epoch: 4, extensions: ["changes"] });
+    await vi.waitFor(() => expect(taskEvents).toHaveLength(1));
+
+    // Replacing server increments serverGen (resetting CanvasRoot nav); ordinary reconnect preserves it.
+    const genAfterConnect = store.getState().serverGen;
+    expect(genAfterConnect).toBe(1);
+
+    // Forgetting the server pauses polling and increments serverGen.
     await store.forget();
+    expect(store.getState().serverGen).toBe(genAfterConnect + 1);
     const countAfterForget = calls.length;
     await vi.advanceTimersByTimeAsync(5_000);
     expect(calls.length).toBe(countAfterForget);

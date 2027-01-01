@@ -107,6 +107,8 @@ export function createChangesClient(
   let unsupported = false;
   let gen = 0;
   let cursor: ChangesCursor | null = null;
+  let lastCursor: ChangesCursor | null = null;
+  let needsCatchUp = false;
   let runningGen = 0;
   let cursorWaiters: Array<(c: ChangesCursor | null) => void> = [];
   let sleepCancel: (() => void) | null = null;
@@ -165,7 +167,6 @@ export function createChangesClient(
 
   async function runLoop(myGen: number): Promise<void> {
     let retryMs = initialRetryMs;
-    let missedInitialSnapshot = false;
 
     try {
       while (myGen === gen && !disposed && active && !unsupported) {
@@ -177,7 +178,7 @@ export function createChangesClient(
             if (myGen !== gen || disposed || !active) return;
             const parsed = parseReply(raw);
             if (!parsed) {
-              missedInitialSnapshot = true;
+              needsCatchUp = true;
               resolveCursorWaiters(null);
               await sleep(retryMs, myGen);
               retryMs = Math.min(retryMs * 2, maxRetryMs);
@@ -186,14 +187,31 @@ export function createChangesClient(
             cursor = parsed;
             retryMs = initialRetryMs;
             resolveCursorWaiters(cursor);
-            if (missedInitialSnapshot) {
-              missedInitialSnapshot = false;
-              notify({
-                boot: cursor.boot,
-                revs: cursor.revs,
-                changedTopics: Object.keys(cursor.revs),
-                bootChanged: true,
-              });
+            if (needsCatchUp) {
+              needsCatchUp = false;
+              const prev = lastCursor;
+              lastCursor = null;
+              if (prev === null) {
+                notify({
+                  boot: cursor.boot,
+                  revs: cursor.revs,
+                  changedTopics: Object.keys(cursor.revs),
+                  bootChanged: true,
+                });
+              } else {
+                const bootChanged = cursor.boot !== prev.boot;
+                const changedTopics = changedTopicList(prev.revs, cursor.revs);
+                if (bootChanged || changedTopics.length > 0) {
+                  notify({
+                    boot: cursor.boot,
+                    revs: cursor.revs,
+                    changedTopics,
+                    bootChanged,
+                  });
+                }
+              }
+            } else {
+              lastCursor = null;
             }
             // If no subscribers remain after ensureCursor(), stop cleanly.
             if (subscribers.size === 0) break;
@@ -202,10 +220,12 @@ export function createChangesClient(
             if (myGen !== gen || disposed || !active) return;
             if (isUnsupportedError(err)) {
               unsupported = true;
+              needsCatchUp = false;
+              lastCursor = null;
               resolveCursorWaiters(null);
               return;
             }
-            missedInitialSnapshot = true;
+            needsCatchUp = true;
             resolveCursorWaiters(null);
             if (subscribers.size === 0) break;
             await sleep(retryMs, myGen);
@@ -250,7 +270,16 @@ export function createChangesClient(
     }
   }
 
-  function stopAndReset(clearUnsupported: boolean): void {
+  function stopAndReset(clearUnsupported: boolean, keepBaseline: boolean): void {
+    if (keepBaseline && subscribers.size > 0) {
+      if (cursor !== null || lastCursor !== null) {
+        lastCursor = cursor ?? lastCursor;
+        needsCatchUp = true;
+      }
+    } else {
+      lastCursor = null;
+      needsCatchUp = false;
+    }
     gen++;
     runningGen = 0;
     cursor = null;
@@ -267,8 +296,10 @@ export function createChangesClient(
       maybeStart();
       return () => {
         subscribers.delete(sub);
-        if (subscribers.size === 0 && cursorWaiters.length === 0) {
-          cancelSleep();
+        if (subscribers.size === 0) {
+          lastCursor = null;
+          needsCatchUp = false;
+          if (cursorWaiters.length === 0) cancelSleep();
         }
       };
     },
@@ -278,7 +309,11 @@ export function createChangesClient(
     },
 
     ensureCursor() {
-      if (disposed || !active || unsupported) return Promise.resolve(null);
+      if (disposed || unsupported) return Promise.resolve(null);
+      if (!active) {
+        if (subscribers.size > 0) needsCatchUp = true;
+        return Promise.resolve(null);
+      }
       if (cursor) return Promise.resolve({ boot: cursor.boot, revs: { ...cursor.revs } });
       return new Promise((resolve) => {
         cursorWaiters.push((c) => resolve(c ? { boot: c.boot, revs: { ...c.revs } } : null));
@@ -291,13 +326,13 @@ export function createChangesClient(
     setActive(next) {
       if (disposed || active === next) return;
       active = next;
-      stopAndReset(true);
+      stopAndReset(true, true);
       if (active) maybeStart();
     },
 
     reset() {
       if (disposed) return;
-      stopAndReset(true);
+      stopAndReset(true, true);
       if (active) maybeStart();
     },
 
@@ -306,7 +341,7 @@ export function createChangesClient(
       disposed = true;
       active = false;
       subscribers.clear();
-      stopAndReset(false);
+      stopAndReset(false, false);
     },
   };
 }
