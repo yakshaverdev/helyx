@@ -170,6 +170,20 @@ defmodule HelyxCLI.ReleaseArchive do
     end
   end
 
+  @doc "Checks that `dest_dir` is strictly under `cache_root` and no existing path component from `cache_root` through `dest_dir` is a symlink."
+  @spec safe_dest_path?(Path.t(), Path.t()) :: boolean()
+  def safe_dest_path?(cache_root, dest_dir) do
+    root = Path.expand(cache_root)
+    dest = Path.expand(dest_dir)
+    rel = Path.relative_to(dest, root)
+    segments = Path.split(rel)
+
+    dest != root and
+      not String.starts_with?(rel, "/") and
+      ".." not in segments and
+      no_symlink_cache_prefix?(root, segments)
+  end
+
   @doc "Checks `root` is a real directory and `path` is a real file/dir strictly under `root` with no symlink components."
   @spec safe_entry_inside?(Path.t(), Path.t(), :regular | :directory | :executable) :: boolean()
   def safe_entry_inside?(root, path, kind) do
@@ -237,37 +251,104 @@ defmodule HelyxCLI.ReleaseArchive do
   defp maybe_verify_symlinks(false, _root), do: :ok
 
   defp install_extracted(extracted_root, dest_dir, spec) do
-    if spec.valid_extracted?.(extracted_root) do
-      with :ok <- wrap_io(File.mkdir_p(Path.dirname(dest_dir)), "could not create cache dir") do
-        rename_extracted(extracted_root, dest_dir, spec)
-      end
-    else
-      {:error, :failed,
-       "unpacked archive for #{spec.label} is missing safe executable/files under #{extracted_root}"}
+    cond do
+      not safe_dest_path?(spec.cache_root, dest_dir) ->
+        {:error, :failed, "refusing symlinked cache path #{dest_dir}"}
+
+      not spec.valid_extracted?.(extracted_root) ->
+        {:error, :failed,
+         "unpacked archive for #{spec.label} is missing safe executable/files under #{extracted_root}"}
+
+      true ->
+        install_under_lock(extracted_root, dest_dir, spec)
     end
   end
 
-  defp rename_extracted(extracted_root, dest_dir, spec) do
+  defp install_under_lock(extracted_root, dest_dir, spec) do
+    with :ok <- wrap_io(File.mkdir_p(Path.dirname(dest_dir)), "could not create cache dir"),
+         true <- safe_dest_path?(spec.cache_root, dest_dir) do
+      with_dest_lock(dest_dir, fn ->
+        do_locked_install(extracted_root, dest_dir, spec)
+      end)
+    else
+      false -> {:error, :failed, "refusing symlinked cache path #{dest_dir}"}
+      err -> err
+    end
+  end
+
+  defp do_locked_install(extracted_root, dest_dir, spec) do
+    cond do
+      not safe_dest_path?(spec.cache_root, dest_dir) ->
+        {:error, :failed, "refusing symlinked cache path #{dest_dir}"}
+
+      spec.valid_extracted?.(dest_dir) ->
+        {:ok, dest_dir}
+
+      true ->
+        replace_dest_dir(extracted_root, dest_dir, spec)
+    end
+  end
+
+  defp replace_dest_dir(extracted_root, dest_dir, spec) do
     case File.rename(extracted_root, dest_dir) do
-      :ok -> {:ok, dest_dir}
-      {:error, reason} -> handle_rename_conflict(extracted_root, dest_dir, spec, reason)
+      :ok ->
+        {:ok, dest_dir}
+
+      {:error, reason} ->
+        _ = File.rm_rf(dest_dir)
+
+        case File.rename(extracted_root, dest_dir) do
+          :ok ->
+            {:ok, dest_dir}
+
+          {:error, retry_reason} ->
+            {:error, :failed,
+             "could not install #{spec.label} into #{dest_dir}: #{:file.format_error(retry_reason || reason)}"}
+        end
     end
   end
 
-  defp handle_rename_conflict(extracted_root, dest_dir, spec, reason) do
-    if spec.valid_extracted?.(dest_dir) do
-      {:ok, dest_dir}
+  defp with_dest_lock(dest_dir, fun) do
+    lock_dir = dest_dir <> ".lock"
+    deadline = System.monotonic_time(:millisecond) + 15_000
+
+    case acquire_dest_lock(lock_dir, deadline) do
+      :ok ->
+        try do
+          fun.()
+        after
+          _ = File.rm_rf(lock_dir)
+        end
+
+      {:error, reason} ->
+        {:error, :failed, reason}
+    end
+  end
+
+  defp acquire_dest_lock(lock_dir, deadline) do
+    case File.mkdir(lock_dir) do
+      :ok ->
+        _ = File.write(Path.join(lock_dir, "pid"), System.pid())
+        :ok
+
+      {:error, :eexist} ->
+        retry_dest_lock(lock_dir, deadline)
+
+      {:error, reason} ->
+        {:error, "could not acquire cache lock #{lock_dir}: #{:file.format_error(reason)}"}
+    end
+  end
+
+  defp retry_dest_lock(lock_dir, deadline) do
+    if not owner_file_alive?(Path.join(lock_dir, "pid")) do
+      _ = File.rm_rf(lock_dir)
+    end
+
+    if System.monotonic_time(:millisecond) >= deadline do
+      {:error, "timed out waiting for cache lock #{lock_dir}"}
     else
-      _ = File.rm_rf(dest_dir)
-
-      case File.rename(extracted_root, dest_dir) do
-        :ok ->
-          {:ok, dest_dir}
-
-        {:error, retry_reason} ->
-          {:error, :failed,
-           "could not install #{spec.label} into #{dest_dir}: #{:file.format_error(retry_reason || reason)}"}
-      end
+      Process.sleep(25)
+      acquire_dest_lock(lock_dir, deadline)
     end
   end
 
@@ -518,6 +599,26 @@ defmodule HelyxCLI.ReleaseArchive do
       candidate = Path.join(dir, name)
       if executable_file?(candidate), do: candidate
     end)
+  end
+
+  defp no_symlink_cache_prefix?(root, segments) do
+    case File.lstat(root) do
+      {:ok, %File.Stat{type: :directory}} -> check_cache_segments(root, segments)
+      {:error, :enoent} -> true
+      _ -> false
+    end
+  end
+
+  defp check_cache_segments(_acc, []), do: true
+
+  defp check_cache_segments(acc, [seg | rest]) do
+    next = Path.join(acc, seg)
+
+    case File.lstat(next) do
+      {:ok, %File.Stat{type: :directory}} -> check_cache_segments(next, rest)
+      {:error, :enoent} -> true
+      _ -> false
+    end
   end
 
   defp no_symlink_segments?(_acc, [], _leaf_type), do: true

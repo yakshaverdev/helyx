@@ -135,7 +135,8 @@ defmodule HelyxCLI.DesktopRuntime do
       dest_dir = Path.join(cache_root, tag)
       bin = binary_inside(dest_dir, target.kind)
 
-      if ReleaseArchive.safe_entry_inside?(dest_dir, bin, :executable) do
+      if ReleaseArchive.safe_dest_path?(cache_root, dest_dir) and
+           ReleaseArchive.safe_entry_inside?(dest_dir, bin, :executable) do
         {:ok, %{executable: bin, kind: target.kind, tag: tag}}
       end
     end)

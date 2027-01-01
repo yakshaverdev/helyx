@@ -171,27 +171,36 @@ defmodule HelyxCLI.ServerRuntime do
     ReleaseArchive.sweep_stale_stages(cache_root)
     dest_dir = Path.join([cache_root, tag, target.triple])
 
-    if safe_runtime_dir?(dest_dir) do
-      {:ok, build_resolved(dest_dir, tag)}
-    else
-      spec = %{
-        label: "Helyx runtime #{tag} (#{target.triple})",
-        sums_filename: "RUNTIME-SHA256SUMS.txt",
-        archive_name: "helyx-runtime-#{tag}-#{target.triple}.tar.gz",
-        expected_root: "helyx-runtime-#{tag}-#{target.triple}",
-        tag: tag,
-        base_url: ReleaseArchive.resolve_base_url("HELYX_RUNTIME_URL_BASE", opts, get_env),
-        cache_root: cache_root,
-        dest_dir: dest_dir,
-        valid_extracted?: &safe_runtime_dir?/1,
-        check_symlinks?: true,
-        max_time_s: 600
-      }
+    cond do
+      not ReleaseArchive.safe_dest_path?(cache_root, dest_dir) ->
+        {:error, "refusing symlinked cache path #{dest_dir}"}
 
-      case ReleaseArchive.download_and_install(spec, opts) do
-        {:ok, installed_dir} -> {:ok, build_resolved(installed_dir, tag)}
-        {:error, _kind, msg} -> {:error, msg}
-      end
+      safe_runtime_dir?(dest_dir) ->
+        {:ok, build_resolved(dest_dir, tag)}
+
+      true ->
+        download_runtime(cache_root, dest_dir, target, tag, opts, get_env)
+    end
+  end
+
+  defp download_runtime(cache_root, dest_dir, target, tag, opts, get_env) do
+    spec = %{
+      label: "Helyx runtime #{tag} (#{target.triple})",
+      sums_filename: "RUNTIME-SHA256SUMS.txt",
+      archive_name: "helyx-runtime-#{tag}-#{target.triple}.tar.gz",
+      expected_root: "helyx-runtime-#{tag}-#{target.triple}",
+      tag: tag,
+      base_url: ReleaseArchive.resolve_base_url("HELYX_RUNTIME_URL_BASE", opts, get_env),
+      cache_root: cache_root,
+      dest_dir: dest_dir,
+      valid_extracted?: &safe_runtime_dir?/1,
+      check_symlinks?: true,
+      max_time_s: 600
+    }
+
+    case ReleaseArchive.download_and_install(spec, opts) do
+      {:ok, installed_dir} -> {:ok, build_resolved(installed_dir, tag)}
+      {:error, _kind, msg} -> {:error, msg}
     end
   end
 
@@ -208,39 +217,56 @@ defmodule HelyxCLI.ServerRuntime do
     }
   end
 
+  @required_executables [
+    ["elixir", "bin", "elixir"],
+    ["elixir", "bin", "mix"],
+    ["otp", "bin", "erl"],
+    ["bin", "helyx_watchdog"],
+    ["bin", "esbuild"]
+  ]
+
   defp valid_runtime_dir?(root) do
     File.dir?(root) and
-      ReleaseArchive.executable_file?(Path.join([root, "elixir", "bin", "elixir"])) and
-      ReleaseArchive.executable_file?(Path.join([root, "elixir", "bin", "mix"])) and
-      ReleaseArchive.executable_file?(Path.join([root, "otp", "bin", "erl"])) and
-      ReleaseArchive.executable_file?(Path.join([root, "bin", "helyx_watchdog"])) and
+      Enum.all?(@required_executables, &ReleaseArchive.executable_file?(Path.join([root | &1]))) and
       File.regular?(Path.join([root, "bin", "helyx_watchdog.src.sha256"])) and
-      File.dir?(Path.join(root, "mix_home"))
+      has_matching_file?(root, "otp/erts-*/bin/beam.smp", &ReleaseArchive.executable_file?/1) and
+      has_matching_file?(root, "mix_home/archives/hex-*", &File.exists?/1) and
+      has_matching_file?(root, "mix_home/elixir/*/rebar3", &ReleaseArchive.executable_file?/1)
   end
 
   defp safe_runtime_dir?(root) do
-    ReleaseArchive.safe_entry_inside?(
-      root,
-      Path.join([root, "elixir", "bin", "elixir"]),
-      :executable
+    Enum.all?(
+      @required_executables,
+      &ReleaseArchive.safe_entry_inside?(root, Path.join([root | &1]), :executable)
     ) and
-      ReleaseArchive.safe_entry_inside?(
-        root,
-        Path.join([root, "elixir", "bin", "mix"]),
-        :executable
-      ) and
-      ReleaseArchive.safe_entry_inside?(root, Path.join([root, "otp", "bin", "erl"]), :executable) and
-      ReleaseArchive.safe_entry_inside?(
-        root,
-        Path.join([root, "bin", "helyx_watchdog"]),
-        :executable
-      ) and
       ReleaseArchive.safe_entry_inside?(
         root,
         Path.join([root, "bin", "helyx_watchdog.src.sha256"]),
         :regular
       ) and
-      ReleaseArchive.safe_entry_inside?(root, Path.join(root, "mix_home"), :directory)
+      has_matching_file?(
+        root,
+        "otp/erts-*/bin/beam.smp",
+        &ReleaseArchive.safe_entry_inside?(root, &1, :executable)
+      ) and
+      has_matching_file?(root, "mix_home/archives/hex-*", &safe_hex_entry?(root, &1)) and
+      has_matching_file?(
+        root,
+        "mix_home/elixir/*/rebar3",
+        &ReleaseArchive.safe_entry_inside?(root, &1, :executable)
+      )
+  end
+
+  defp has_matching_file?(root, pattern, pred) do
+    root
+    |> Path.join(pattern)
+    |> Path.wildcard()
+    |> Enum.any?(pred)
+  end
+
+  defp safe_hex_entry?(root, path) do
+    ReleaseArchive.safe_entry_inside?(root, path, :directory) or
+      ReleaseArchive.safe_entry_inside?(root, path, :regular)
   end
 
   defp prepend_runtime_path(runtime, opts) do

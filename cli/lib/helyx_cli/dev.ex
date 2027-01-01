@@ -289,10 +289,49 @@ defmodule HelyxCLI.Dev do
   defp resolve_host_or_bundled_mix(project_dir, runtime_opts, opts) do
     case Toolchain.resolve_mix(project_dir, opts) do
       {:ok, resolved} ->
-        {:ok, resolved}
+        {:ok, maybe_attach_prebuilt_watchdog(resolved, runtime_opts, opts)}
 
       {:error, host_err} ->
         fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts)
+    end
+  end
+
+  # When host `mix` is used on a machine without a C compiler, supply the bundled
+  # runtime's prebuilt `helyx_watchdog` so `helyx_plugins` still compiles with zero `cc`.
+  defp maybe_attach_prebuilt_watchdog(%{env: env} = resolved, runtime_opts, opts) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+
+    has_watchdog? =
+      non_empty(env_value(env, "HELYX_PREBUILT_WATCHDOG") || get_env.("HELYX_PREBUILT_WATCHDOG")) !=
+        nil
+
+    if has_watchdog? or c_compiler_available?(env, get_env, opts) do
+      resolved
+    else
+      case ServerRuntime.ensure_installed(runtime_opts) do
+        {:ok, runtime} ->
+          %{resolved | env: env ++ [{"HELYX_PREBUILT_WATCHDOG", runtime.watchdog}]}
+
+        {:error, _} ->
+          resolved
+      end
+    end
+  end
+
+  defp c_compiler_available?(env, get_env, opts) do
+    raw = non_empty(env_value(env, "CC") || get_env.("CC")) || "cc"
+
+    case OptionParser.split(raw) do
+      [cmd | _] -> find_c_compiler(cmd, opts) != nil
+      [] -> false
+    end
+  end
+
+  defp find_c_compiler(cmd, opts) do
+    if String.contains?(cmd, "/") do
+      if HelyxCLI.ReleaseArchive.executable_file?(cmd), do: cmd, else: nil
+    else
+      HelyxCLI.ReleaseArchive.find_tool(cmd, opts)
     end
   end
 

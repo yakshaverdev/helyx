@@ -3011,7 +3011,44 @@ defmodule HelyxCLITest do
                  write: fn _ -> :ok end
                )
 
+      # Removing a critical runtime binary (beam.smp) invalidates the cache and triggers repair.
+      File.rm!(Path.join(resolved.root, "otp/erts-16.4/bin/beam.smp"))
+
+      assert {:ok, ^resolved} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: cache_dir,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: download_good,
+                 write: fn _ -> :ok end
+               )
+
+      assert File.regular?(Path.join(resolved.root, "otp/erts-16.4/bin/beam.smp"))
+      assert Agent.get(calls, & &1) == 4
       Agent.stop(calls)
+
+      # Symlinked cache parent (<cache>/<tag> -> external dir) is refused without touching external files.
+      sym_cache = Path.join(dir, "sym_parent_cache")
+      external_dir = Path.join(dir, "external_victim")
+      File.mkdir_p!(sym_cache)
+      File.mkdir_p!(Path.join(external_dir, triple))
+      victim_file = Path.join([external_dir, triple, "precious.txt"])
+      File.write!(victim_file, "keep-me")
+      File.ln_s!(external_dir, Path.join(sym_cache, tag))
+
+      assert {:error, sym_parent_err} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: sym_cache,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: fn _url, _dest -> flunk("must not download into symlinked cache") end,
+                 write: fn _ -> :ok end
+               )
+
+      assert sym_parent_err =~ "symlinked cache path"
+      assert File.read!(victim_file) == "keep-me"
 
       # SHA mismatch is rejected cleanly with no leftover cache dir.
       bad_cache = Path.join(dir, "bad_sha_cache")
@@ -3182,13 +3219,61 @@ defmodule HelyxCLITest do
                )
 
       assert File.read!(auto_log) =~ "mix:run --no-halt"
+
+      # Compatible host Mix without a C compiler still receives HELYX_PREBUILT_WATCHDOG from runtime.
+      no_cc_mix_log = Path.join(dir, "no_cc_mix.log")
+      no_cc_mix = Path.join(dir, "no_cc_mix")
+
+      File.write!(
+        no_cc_mix,
+        """
+        #!/bin/sh
+        echo "WATCHDOG=${HELYX_PREBUILT_WATCHDOG:-UNSET}" >> "#{no_cc_mix_log}"
+        case "$1" in
+          --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
+          deps.loadpaths|local.hex|local.rebar) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      )
+
+      File.chmod!(no_cc_mix, 0o755)
+
+      assert 1 ==
+               Dev.run(
+                 ["--dir", proj, "--data-dir", Path.join(dir, "rt_data4"), "--no-desktop"],
+                 cache_dir: auto_cache,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 get_env: fn
+                   "CC" -> "nonexistent-cc-binary"
+                   "HOME" -> dir
+                   _ -> nil
+                 end,
+                 find_executable: fn
+                   "mix" -> no_cc_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      assert File.read!(no_cc_mix_log) =~
+               "WATCHDOG=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_watchdog"])}"
     end
   end
 
   defp create_fake_runtime_tree(root, opts \\ []) do
     log_file = Keyword.get(opts, :log_file)
 
-    for rel <- ["bin", "elixir/bin", "otp/bin", "mix_home/archives/hex-2.8.0"] do
+    for rel <- [
+          "bin",
+          "elixir/bin",
+          "otp/bin",
+          "otp/erts-16.4/bin",
+          "mix_home/archives/hex-2.8.0",
+          "mix_home/elixir/1-20-otp-28"
+        ] do
       File.mkdir_p!(Path.join(root, rel))
     end
 
@@ -3228,8 +3313,10 @@ defmodule HelyxCLITest do
           {"elixir/bin/elixir", elixir_script},
           {"elixir/bin/mix", mix_script},
           {"otp/bin/erl", "#!/bin/sh\nexit 0\n"},
+          {"otp/erts-16.4/bin/beam.smp", "#!/bin/sh\nexit 0\n"},
           {"bin/helyx_watchdog", "#!/bin/sh\nexit 0\n"},
-          {"bin/esbuild", "#!/bin/sh\nexit 0\n"}
+          {"bin/esbuild", "#!/bin/sh\nexit 0\n"},
+          {"mix_home/elixir/1-20-otp-28/rebar3", "#!/bin/sh\nexit 0\n"}
         ] do
       path = Path.join(root, rel)
       File.write!(path, body)
