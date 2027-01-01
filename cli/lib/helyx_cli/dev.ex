@@ -322,17 +322,31 @@ defmodule HelyxCLI.Dev do
     raw = non_empty(env_value(env, "CC") || get_env.("CC")) || "cc"
 
     case OptionParser.split(raw) do
-      [cmd | _] -> find_c_compiler(cmd, opts) != nil
+      [cmd | _] -> find_c_compiler(cmd, env, opts) != nil
       [] -> false
     end
   end
 
-  defp find_c_compiler(cmd, opts) do
-    if String.contains?(cmd, "/") do
-      if HelyxCLI.ReleaseArchive.executable_file?(cmd), do: cmd, else: nil
-    else
-      HelyxCLI.ReleaseArchive.find_tool(cmd, opts)
+  defp find_c_compiler(cmd, env, opts) do
+    cond do
+      String.contains?(cmd, "/") ->
+        if HelyxCLI.ReleaseArchive.executable_file?(cmd), do: cmd, else: nil
+
+      is_binary(env_path = env_value(env, "PATH")) ->
+        find_in_path_list(env_path, cmd)
+
+      true ->
+        HelyxCLI.ReleaseArchive.find_tool(cmd, opts)
     end
+  end
+
+  defp find_in_path_list(path, name) do
+    path
+    |> String.split(":", trim: true)
+    |> Enum.find_value(fn dir ->
+      candidate = Path.join(dir, name)
+      if HelyxCLI.ReleaseArchive.executable_file?(candidate), do: candidate
+    end)
   end
 
   defp fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts) do

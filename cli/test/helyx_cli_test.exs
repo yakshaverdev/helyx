@@ -3011,7 +3011,7 @@ defmodule HelyxCLITest do
                  write: fn _ -> :ok end
                )
 
-      # Removing a critical runtime binary (beam.smp) invalidates the cache and triggers repair.
+      # Removing beam.smp or hex.app invalidates the cache and triggers repair.
       File.rm!(Path.join(resolved.root, "otp/erts-16.4/bin/beam.smp"))
 
       assert {:ok, ^resolved} =
@@ -3025,8 +3025,80 @@ defmodule HelyxCLITest do
                )
 
       assert File.regular?(Path.join(resolved.root, "otp/erts-16.4/bin/beam.smp"))
-      assert Agent.get(calls, & &1) == 4
+
+      File.rm!(Path.join(resolved.root, "mix_home/archives/hex-2.8.0/hex-2.8.0/ebin/hex.app"))
+
+      assert {:ok, ^resolved} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: cache_dir,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: download_good,
+                 write: fn _ -> :ok end
+               )
+
+      assert File.regular?(
+               Path.join(resolved.root, "mix_home/archives/hex-2.8.0/hex-2.8.0/ebin/hex.app")
+             )
+
+      assert Agent.get(calls, & &1) == 6
       Agent.stop(calls)
+
+      # Concurrent repair of a corrupt cache succeeds across parallel installers without data loss.
+      race_cache = Path.join(dir, "race_repair_cache")
+      race_dest = Path.join([race_cache, tag, triple])
+      create_fake_runtime_tree(race_dest)
+      File.rm!(Path.join(race_dest, "otp/erts-16.4/bin/beam.smp"))
+
+      race_download = fn url, dest ->
+        if String.ends_with?(url, "RUNTIME-SHA256SUMS.txt"),
+          do: File.write!(dest, "#{good_sha}  #{root_name}.tar.gz\n"),
+          else: File.cp!(good_tar, dest)
+
+        :ok
+      end
+
+      race_results =
+        1..4
+        |> Enum.map(fn _ ->
+          Task.async(fn ->
+            ServerRuntime.ensure_installed(
+              cache_dir: race_cache,
+              runtime_tag: tag,
+              os_type: {:unix, :linux},
+              arch: "x86_64",
+              download: race_download,
+              write: fn _ -> :ok end
+            )
+          end)
+        end)
+        |> Enum.map(&Task.await(&1, 15_000))
+
+      assert Enum.all?(race_results, &match?({:ok, %{root: ^race_dest}}, &1))
+      assert File.regular?(Path.join(race_dest, "otp/erts-16.4/bin/beam.smp"))
+      refute File.exists?(race_dest <> ".lock")
+
+      # Symlinked cache root refuses sweep/download and leaves external .stage-* untouched.
+      external_root = Path.join(dir, "external_cache_root")
+      ext_stage = Path.join(external_root, ".stage-999999-deadbeef")
+      File.mkdir_p!(ext_stage)
+      File.write!(Path.join(ext_stage, "keep.txt"), "do-not-delete")
+      sym_root = Path.join(dir, "sym_cache_root")
+      File.ln_s!(external_root, sym_root)
+
+      assert {:error, sym_root_err} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: sym_root,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: fn _url, _dest -> flunk("must not download into symlinked root") end,
+                 write: fn _ -> :ok end
+               )
+
+      assert sym_root_err =~ "symlinked cache path"
+      assert File.read!(Path.join(ext_stage, "keep.txt")) == "do-not-delete"
 
       # Symlinked cache parent (<cache>/<tag> -> external dir) is refused without touching external files.
       sym_cache = Path.join(dir, "sym_parent_cache")
@@ -3260,6 +3332,80 @@ defmodule HelyxCLITest do
 
       assert File.read!(no_cc_mix_log) =~
                "WATCHDOG=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_watchdog"])}"
+
+      # mise-supplied PATH lacking `cc` still attaches HELYX_PREBUILT_WATCHDOG even if host has /usr/bin/cc.
+      mise_proj = Path.join(dir, "mise_no_cc_proj")
+      File.mkdir_p!(Path.join(mise_proj, "priv"))
+      File.write!(Path.join(mise_proj, ".tool-versions"), "elixir 1.20.5-otp-28\n")
+
+      File.write!(
+        Path.join(mise_proj, "priv/helyx_manifest.json"),
+        JSON.encode!(%{"app" => "mise_app", "name" => "MiseApp"})
+      )
+
+      File.write!(
+        Path.join(mise_proj, "mix.exs"),
+        """
+        defmodule MiseApp.MixProject do
+          use Mix.Project
+          def project, do: [app: :mise_app, version: "0.1.0", elixir: ">= 1.20.5 and < 2.0.0"]
+        end
+        """
+      )
+
+      mise_bin_dir = Path.join(dir, "mise_only_mix_bin")
+      File.mkdir_p!(mise_bin_dir)
+      mise_mix_log = Path.join(dir, "mise_no_cc.log")
+      mise_mix = Path.join(mise_bin_dir, "mix")
+
+      File.write!(
+        mise_mix,
+        """
+        #!/bin/sh
+        echo "WATCHDOG=${HELYX_PREBUILT_WATCHDOG:-UNSET}" >> "#{mise_mix_log}"
+        case "$1" in
+          --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
+          deps.loadpaths|local.hex|local.rebar) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      )
+
+      File.chmod!(mise_mix, 0o755)
+      fake_mise = Path.join(dir, "fake_mise_no_cc")
+
+      File.write!(
+        fake_mise,
+        """
+        #!/bin/sh
+        printf '{"PATH":"%s"}\\n' "#{mise_bin_dir}"
+        """
+      )
+
+      File.chmod!(fake_mise, 0o755)
+
+      assert 1 ==
+               Dev.run(
+                 ["--dir", mise_proj, "--data-dir", Path.join(dir, "rt_data5"), "--no-desktop"],
+                 cache_dir: auto_cache,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 get_env: fn
+                   "HOME" -> dir
+                   "PATH" -> "/usr/bin:/bin"
+                   _ -> nil
+                 end,
+                 find_executable: fn
+                   "mise" -> fake_mise
+                   "cc" -> "/usr/bin/cc"
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      assert File.read!(mise_mix_log) =~
+               "WATCHDOG=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_watchdog"])}"
     end
   end
 
@@ -3271,11 +3417,16 @@ defmodule HelyxCLITest do
           "elixir/bin",
           "otp/bin",
           "otp/erts-16.4/bin",
-          "mix_home/archives/hex-2.8.0",
+          "mix_home/archives/hex-2.8.0/hex-2.8.0/ebin",
           "mix_home/elixir/1-20-otp-28"
         ] do
       File.mkdir_p!(Path.join(root, rel))
     end
+
+    File.write!(
+      Path.join(root, "mix_home/archives/hex-2.8.0/hex-2.8.0/ebin/hex.app"),
+      "{application, hex, []}.\n"
+    )
 
     File.write!(
       Path.join(root, "bin/helyx_watchdog.src.sha256"),

@@ -168,7 +168,6 @@ defmodule HelyxCLI.ServerRuntime do
 
   defp resolve_or_download(target, tag, opts, get_env) do
     cache_root = cache_root(opts, get_env)
-    ReleaseArchive.sweep_stale_stages(cache_root)
     dest_dir = Path.join([cache_root, tag, target.triple])
 
     cond do
@@ -176,9 +175,11 @@ defmodule HelyxCLI.ServerRuntime do
         {:error, "refusing symlinked cache path #{dest_dir}"}
 
       safe_runtime_dir?(dest_dir) ->
+        ReleaseArchive.sweep_stale_stages(cache_root)
         {:ok, build_resolved(dest_dir, tag)}
 
       true ->
+        ReleaseArchive.sweep_stale_stages(cache_root)
         download_runtime(cache_root, dest_dir, target, tag, opts, get_env)
     end
   end
@@ -230,7 +231,7 @@ defmodule HelyxCLI.ServerRuntime do
       Enum.all?(@required_executables, &ReleaseArchive.executable_file?(Path.join([root | &1]))) and
       File.regular?(Path.join([root, "bin", "helyx_watchdog.src.sha256"])) and
       has_matching_file?(root, "otp/erts-*/bin/beam.smp", &ReleaseArchive.executable_file?/1) and
-      has_matching_file?(root, "mix_home/archives/hex-*", &File.exists?/1) and
+      has_matching_file?(root, "mix_home/archives/hex-*/hex-*/ebin/hex.app", &File.regular?/1) and
       has_matching_file?(root, "mix_home/elixir/*/rebar3", &ReleaseArchive.executable_file?/1)
   end
 
@@ -249,7 +250,11 @@ defmodule HelyxCLI.ServerRuntime do
         "otp/erts-*/bin/beam.smp",
         &ReleaseArchive.safe_entry_inside?(root, &1, :executable)
       ) and
-      has_matching_file?(root, "mix_home/archives/hex-*", &safe_hex_entry?(root, &1)) and
+      has_matching_file?(
+        root,
+        "mix_home/archives/hex-*/hex-*/ebin/hex.app",
+        &ReleaseArchive.safe_entry_inside?(root, &1, :regular)
+      ) and
       has_matching_file?(
         root,
         "mix_home/elixir/*/rebar3",
@@ -262,11 +267,6 @@ defmodule HelyxCLI.ServerRuntime do
     |> Path.join(pattern)
     |> Path.wildcard()
     |> Enum.any?(pred)
-  end
-
-  defp safe_hex_entry?(root, path) do
-    ReleaseArchive.safe_entry_inside?(root, path, :directory) or
-      ReleaseArchive.safe_entry_inside?(root, path, :regular)
   end
 
   defp prepend_runtime_path(runtime, opts) do

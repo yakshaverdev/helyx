@@ -46,6 +46,14 @@ defmodule HelyxCLI.ReleaseArchive do
   @spec download_and_install(spec(), keyword()) ::
           {:ok, Path.t()} | {:error, :not_found | :canceled | :failed, String.t()}
   def download_and_install(spec, opts) do
+    if safe_dest_path?(spec.cache_root, spec.dest_dir) do
+      do_download_and_install(spec, opts)
+    else
+      {:error, :failed, "refusing symlinked cache path #{spec.dest_dir}"}
+    end
+  end
+
+  defp do_download_and_install(spec, opts) do
     write = Keyword.get(opts, :write, &IO.puts/1)
     sums_url = "#{spec.base_url}/#{spec.tag}/#{spec.sums_filename}"
     archive_url = "#{spec.base_url}/#{spec.tag}/#{spec.archive_name}"
@@ -70,6 +78,7 @@ defmodule HelyxCLI.ReleaseArchive do
           install_extracted(
             Path.join(extract_dir, spec.expected_root),
             spec.dest_dir,
+            stage_dir,
             spec
           )
         end
@@ -161,12 +170,14 @@ defmodule HelyxCLI.ReleaseArchive do
     end)
   end
 
-  @doc "Removes abandoned `.stage-<dead_pid>-*` directories under `cache_root`."
+  @doc "Removes abandoned `.stage-<dead_pid>-*` directories under `cache_root` (refusing symlinked roots)."
   @spec sweep_stale_stages(Path.t()) :: :ok
   def sweep_stale_stages(cache_root) do
-    case File.ls(cache_root) do
-      {:ok, entries} -> Enum.each(entries, &maybe_remove_stale_stage(cache_root, &1))
-      {:error, _} -> :ok
+    with {:ok, %File.Stat{type: :directory}} <- File.lstat(cache_root),
+         {:ok, entries} <- File.ls(cache_root) do
+      Enum.each(entries, &maybe_remove_stale_stage(cache_root, &1))
+    else
+      _ -> :ok
     end
   end
 
@@ -250,7 +261,7 @@ defmodule HelyxCLI.ReleaseArchive do
   defp maybe_verify_symlinks(true, root), do: verify_no_escaping_symlinks(root)
   defp maybe_verify_symlinks(false, _root), do: :ok
 
-  defp install_extracted(extracted_root, dest_dir, spec) do
+  defp install_extracted(extracted_root, dest_dir, stage_dir, spec) do
     cond do
       not safe_dest_path?(spec.cache_root, dest_dir) ->
         {:error, :failed, "refusing symlinked cache path #{dest_dir}"}
@@ -260,15 +271,15 @@ defmodule HelyxCLI.ReleaseArchive do
          "unpacked archive for #{spec.label} is missing safe executable/files under #{extracted_root}"}
 
       true ->
-        install_under_lock(extracted_root, dest_dir, spec)
+        install_under_lock(extracted_root, dest_dir, stage_dir, spec)
     end
   end
 
-  defp install_under_lock(extracted_root, dest_dir, spec) do
+  defp install_under_lock(extracted_root, dest_dir, stage_dir, spec) do
     with :ok <- wrap_io(File.mkdir_p(Path.dirname(dest_dir)), "could not create cache dir"),
          true <- safe_dest_path?(spec.cache_root, dest_dir) do
-      with_dest_lock(dest_dir, fn ->
-        do_locked_install(extracted_root, dest_dir, spec)
+      with_dest_lock(dest_dir, stage_dir, fn ->
+        do_locked_install(extracted_root, dest_dir, stage_dir, spec)
       end)
     else
       false -> {:error, :failed, "refusing symlinked cache path #{dest_dir}"}
@@ -276,7 +287,7 @@ defmodule HelyxCLI.ReleaseArchive do
     end
   end
 
-  defp do_locked_install(extracted_root, dest_dir, spec) do
+  defp do_locked_install(extracted_root, dest_dir, stage_dir, spec) do
     cond do
       not safe_dest_path?(spec.cache_root, dest_dir) ->
         {:error, :failed, "refusing symlinked cache path #{dest_dir}"}
@@ -285,70 +296,109 @@ defmodule HelyxCLI.ReleaseArchive do
         {:ok, dest_dir}
 
       true ->
-        replace_dest_dir(extracted_root, dest_dir, spec)
+        replace_dest_dir(extracted_root, dest_dir, stage_dir, spec)
     end
   end
 
-  defp replace_dest_dir(extracted_root, dest_dir, spec) do
+  # Never run `rm_rf` on `dest_dir` in place: move any broken existing tree into our
+  # private `stage_dir` first (which is cleaned up by `after`), then rename in the new tree.
+  defp replace_dest_dir(extracted_root, dest_dir, stage_dir, spec) do
     case File.rename(extracted_root, dest_dir) do
       :ok ->
         {:ok, dest_dir}
 
       {:error, reason} ->
-        _ = File.rm_rf(dest_dir)
-
-        case File.rename(extracted_root, dest_dir) do
-          :ok ->
-            {:ok, dest_dir}
-
-          {:error, retry_reason} ->
-            {:error, :failed,
-             "could not install #{spec.label} into #{dest_dir}: #{:file.format_error(retry_reason || reason)}"}
-        end
+        recover_dest_rename(extracted_root, dest_dir, stage_dir, spec, reason)
     end
   end
 
-  defp with_dest_lock(dest_dir, fun) do
+  defp recover_dest_rename(extracted_root, dest_dir, stage_dir, spec, reason) do
+    if spec.valid_extracted?.(dest_dir) do
+      {:ok, dest_dir}
+    else
+      trash = Path.join(stage_dir, "old-#{System.unique_integer([:positive])}")
+      _ = File.rename(dest_dir, trash)
+
+      case File.rename(extracted_root, dest_dir) do
+        :ok ->
+          {:ok, dest_dir}
+
+        {:error, retry_reason} ->
+          {:error, :failed,
+           "could not install #{spec.label} into #{dest_dir}: #{:file.format_error(retry_reason || reason)}"}
+      end
+    end
+  end
+
+  # Atomic lock acquisition via directory rename of a pre-populated private dir
+  # containing `<pid>:<token>` so no waiter ever observes a lock without a pid file.
+  defp with_dest_lock(dest_dir, stage_dir, fun) do
     lock_dir = dest_dir <> ".lock"
+    token = "#{System.pid()}:#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}"
+    my_lock = Path.join(stage_dir, "lock-#{System.unique_integer([:positive])}")
     deadline = System.monotonic_time(:millisecond) + 15_000
 
-    case acquire_dest_lock(lock_dir, deadline) do
-      :ok ->
-        try do
-          fun.()
-        after
-          _ = File.rm_rf(lock_dir)
-        end
-
-      {:error, reason} ->
-        {:error, :failed, reason}
+    with :ok <- wrap_io(File.mkdir_p(my_lock), "could not prepare cache lock"),
+         :ok <- wrap_io(File.write(Path.join(my_lock, "pid"), token), "could not write lock pid"),
+         :ok <- acquire_dest_lock(my_lock, lock_dir, stage_dir, deadline) do
+      try do
+        fun.()
+      after
+        release_dest_lock(lock_dir, token)
+      end
     end
   end
 
-  defp acquire_dest_lock(lock_dir, deadline) do
-    case File.mkdir(lock_dir) do
+  defp acquire_dest_lock(my_lock, lock_dir, stage_dir, deadline) do
+    case File.rename(my_lock, lock_dir) do
       :ok ->
-        _ = File.write(Path.join(lock_dir, "pid"), System.pid())
         :ok
 
-      {:error, :eexist} ->
-        retry_dest_lock(lock_dir, deadline)
+      {:error, reason} when reason in [:eexist, :enotempty] ->
+        retry_dest_lock(my_lock, lock_dir, stage_dir, deadline)
 
       {:error, reason} ->
-        {:error, "could not acquire cache lock #{lock_dir}: #{:file.format_error(reason)}"}
+        {:error, :failed,
+         "could not acquire cache lock #{lock_dir}: #{:file.format_error(reason)}"}
     end
   end
 
-  defp retry_dest_lock(lock_dir, deadline) do
-    if not owner_file_alive?(Path.join(lock_dir, "pid")) do
+  defp retry_dest_lock(my_lock, lock_dir, stage_dir, deadline) do
+    reclaim_if_dead(lock_dir, stage_dir)
+
+    if System.monotonic_time(:millisecond) >= deadline do
+      {:error, :failed, "timed out waiting for cache lock #{lock_dir}"}
+    else
+      Process.sleep(25)
+      acquire_dest_lock(my_lock, lock_dir, stage_dir, deadline)
+    end
+  end
+
+  defp reclaim_if_dead(lock_dir, stage_dir) do
+    case read_lock_pid(Path.join(lock_dir, "pid")) do
+      {:ok, pid_str} ->
+        if not pid_alive?(pid_str) do
+          trash = Path.join(stage_dir, "stale-lock-#{System.unique_integer([:positive])}")
+          _ = File.rename(lock_dir, trash)
+        end
+
+      :missing ->
+        :ok
+    end
+  end
+
+  defp release_dest_lock(lock_dir, token) do
+    if File.read(Path.join(lock_dir, "pid")) == {:ok, token} do
       _ = File.rm_rf(lock_dir)
     end
 
-    if System.monotonic_time(:millisecond) >= deadline do
-      {:error, "timed out waiting for cache lock #{lock_dir}"}
-    else
-      Process.sleep(25)
-      acquire_dest_lock(lock_dir, deadline)
+    :ok
+  end
+
+  defp read_lock_pid(pid_file) do
+    case File.read(pid_file) do
+      {:ok, raw} -> {:ok, raw |> String.trim() |> String.split(":", parts: 2) |> hd()}
+      _ -> :missing
     end
   end
 
