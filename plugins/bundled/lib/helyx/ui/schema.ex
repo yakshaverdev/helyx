@@ -460,8 +460,8 @@ defmodule Helyx.UI.Schema do
   defp validate_children(children, depth, count, path) when is_list(children) do
     children
     |> Enum.with_index()
-    |> Enum.reduce_while({:ok, [], count}, &step_child(&1, &2, depth, path))
-    |> reverse_with_count()
+    |> Enum.reduce_while({:ok, [], MapSet.new(), count}, &step_child(&1, &2, depth, path))
+    |> unwrap_seen_with_count()
   end
 
   defp validate_children(_other, _depth, _count, path),
@@ -471,10 +471,26 @@ defmodule Helyx.UI.Schema do
     {:halt, {:error, "nested \"screen\" node is not allowed at #{path}[#{idx}]"}}
   end
 
-  defp step_child({child, idx}, {:ok, acc, cur_count}, depth, path) do
+  defp step_child({child, idx}, {:ok, acc, seen, cur_count}, depth, path) do
     case validate_node(child, depth, cur_count, "#{path}[#{idx}]") do
-      {:ok, clean, next_count} -> {:cont, {:ok, [clean | acc], next_count}}
-      {:error, _} = err -> {:halt, err}
+      {:ok, clean, next_count} ->
+        case check_unique_node_id(clean["id"], seen, "#{path}[#{idx}]") do
+          {:ok, next_seen} -> {:cont, {:ok, [clean | acc], next_seen, next_count}}
+          {:error, _} = err -> {:halt, err}
+        end
+
+      {:error, _} = err ->
+        {:halt, err}
+    end
+  end
+
+  defp check_unique_node_id(nil, seen, _path), do: {:ok, seen}
+
+  defp check_unique_node_id(id, seen, path) do
+    if MapSet.member?(seen, id) do
+      {:error, "duplicate sibling node id #{inspect(id)} at #{path}"}
+    else
+      {:ok, MapSet.put(seen, id)}
     end
   end
 

@@ -341,10 +341,25 @@ export interface ListPaginationState {
 
 export type PaginationMap = Record<string, ListPaginationState>;
 
-/** Structural path segment for a child node, preferring its stable `id` when present so sibling inserts do not shift keys. */
-export function nodePathSegment(node: UiNode, index: number): string {
+/**
+ * Structural path segment for a child node. Uses its stable `id` when unique among
+ * `siblings` (so sibling inserts do not shift keys), falling back to `index` if
+ * absent or duplicated in raw wire JSON so duplicate sibling IDs never collide.
+ */
+export function nodePathSegment(node: UiNode, index: number, siblings?: readonly UiNode[]): string {
   const id = (node as { id?: unknown }).id;
-  return typeof id === "string" && id.length > 0 ? `id:${id}` : String(index);
+  if (typeof id === "string" && id.length > 0) {
+    if (!siblings) return `id:${id}`;
+    let matches = 0;
+    for (const s of siblings) {
+      if ((s as { id?: unknown }).id === id) {
+        matches += 1;
+        if (matches > 1) return String(index);
+      }
+    }
+    return `id:${id}`;
+  }
+  return String(index);
 }
 
 /** Deterministic list key combining structural path and optional `list.id` so duplicate IDs never collide. */
@@ -406,7 +421,7 @@ export function findListByKey(
       if (fromOwn) return fromOwn;
       for (let i = 0; i < container.children.length; i++) {
         const child = container.children[i];
-        const found = inNode(child, `${path}/${nodePathSegment(child, i)}`);
+        const found = inNode(child, `${path}/${nodePathSegment(child, i, container.children)}`);
         if (found) return found;
       }
       return null;
@@ -450,7 +465,7 @@ export function findSheetByKey(
       if (fromOwn) return fromOwn;
       for (let i = 0; i < container.children.length; i++) {
         const child = container.children[i];
-        const found = inNode(child, `${path}/${nodePathSegment(child, i)}`);
+        const found = inNode(child, `${path}/${nodePathSegment(child, i, container.children)}`);
         if (found) return found;
       }
       return null;

@@ -63,8 +63,14 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     };
 
     let uiPhase: "unknown" | "transient" | "unavailable" | "reload_unknown" | "ready" = "unknown";
+    let reloadingStatus = false;
     let waitResolver: ((reply: Record<string, unknown>) => void) | null = null;
     bridge.invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
+      if (op === "product.status") {
+        const cur = reloadingStatus;
+        reloadingStatus = false;
+        return { mode: "full", running: true, reloading: cur };
+      }
       if (op === "changes.wait") {
         if (!params || !("after" in params)) return { boot: "m1", revs: { "helyx.product": 1 } };
         return await new Promise<Record<string, unknown>>((resolve) => {
@@ -127,14 +133,15 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const discovered = replies[1]!;
     expect(discovered.screens.map((s) => s.id)).toEqual(["notes", "archive", "note_detail"]);
 
-    // Reload with temporary `unavailable` or transient `unknown_op` during ProductSupervisor reload
-    // retries WITHOUT publishing null (preserving open drafts)!
+    // Reload with temporary `unknown_op` while `product.status` reports `reloading: true`
+    // retries WITHOUT publishing null (preserving open drafts across arbitrary reload durations)!
     await vi.waitFor(() => expect(waitResolver).not.toBeNull());
     uiPhase = "reload_unknown";
+    reloadingStatus = true;
     const wakeReload = waitResolver!;
     waitResolver = null;
     wakeReload({ boot: "m1", revs: { "helyx.product": 3 }, changed: true });
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 1_700));
     expect(replies).toHaveLength(2);
     expect(replies[1]).not.toBeNull();
     stop();
@@ -303,6 +310,26 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(isSafeExternalUrl("file:///etc/passwd")).toBe(false);
     expect(isSafeExternalUrl("https://example.com/\n")).toBe(false);
     expect(isSafeExternalUrl("https:// foo")).toBe(false);
+
+    // Duplicate sibling node IDs in raw wire JSON still resolve distinct keys via index fallback!
+    const dupTree: UiScreenNode = {
+      type: "screen",
+      title: "Dup",
+      children: [
+        { type: "list", id: "same", items: [{ id: "a", title: "A" }] },
+        { type: "list", id: "same", items: [{ id: "b", title: "B" }] },
+      ],
+    };
+    const dupKey0 = listKeyOf(
+      dupTree.children[0] as Extract<UiScreenNode["children"][number], { type: "list" }>,
+      `root/${nodePathSegment(dupTree.children[0], 0, dupTree.children)}`,
+    );
+    const dupKey1 = listKeyOf(
+      dupTree.children[1] as Extract<UiScreenNode["children"][number], { type: "list" }>,
+      `root/${nodePathSegment(dupTree.children[1], 1, dupTree.children)}`,
+    );
+    expect(dupKey0).not.toBe(dupKey1);
+    expect(findListByKey(dupTree, dupKey1)?.items.map((i) => i.id)).toEqual(["b"]);
 
     // Boundary parsers reject malformed known nodes, non-screen roots, and unsupported versions, while accepting unknown future nodes.
     expect(parseUiScreensReply({ version: 99, screens: [] })).toBeNull();

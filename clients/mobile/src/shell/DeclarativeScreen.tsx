@@ -80,6 +80,23 @@ function stableParamsKey(params?: ScreenParams | Record<string, unknown>): strin
   );
 }
 
+interface FormBaseSnapshot {
+  screen: string | undefined;
+  action: string;
+  params: Record<string, unknown>;
+}
+
+function sameFormRecordIdentity(base: FormBaseSnapshot, incoming: UiFormNode): boolean {
+  if (base.screen !== incoming.screen || base.action !== incoming.action) return false;
+  const inParams = incoming.params ?? {};
+  const keys = new Set([...Object.keys(base.params), ...Object.keys(inParams)]);
+  for (const k of keys) {
+    if (k === "rev" || k === "version" || k === "etag") continue;
+    if (base.params[k] !== inParams[k]) return false;
+  }
+  return true;
+}
+
 interface MobileActionHandlers {
   screenId: string;
   ctx: ShellContext;
@@ -101,6 +118,7 @@ interface MobileActionHandlers {
   }) => void;
   onCloseSheet?: () => void;
   sheetInstance?: number;
+  sheetLive?: boolean;
 }
 
 function ActionButton({
@@ -138,6 +156,7 @@ function MobileDeclarativeForm({
   onCancel,
   inSheet = false,
   sheetInstance,
+  sheetLive = true,
 }: {
   form: UiFormNode;
   defaultScreenId: string;
@@ -147,14 +166,21 @@ function MobileDeclarativeForm({
   onCancel?: () => void;
   inSheet?: boolean;
   sheetInstance?: number;
+  sheetLive?: boolean;
 }) {
   const { c } = useTheme();
   const [draft, setDraft] = useState<Record<string, UiFieldValue>>(() => initialFormValues(form));
   const latestFormRef = useRef<UiFormNode>(form);
   latestFormRef.current = form;
-  const baseParamsRef = useRef<Record<string, unknown> | undefined>(form.params);
+  const baseRef = useRef<FormBaseSnapshot>({
+    screen: form.screen,
+    action: form.action,
+    params: form.params ?? {},
+  });
   const awaitingPostSaveRefreshRef = useRef(false);
+  const [awaitingPostSaveRefresh, setAwaitingPostSaveRefresh] = useState(false);
   const dirtyRef = useRef<Set<string>>(new Set());
+  const [hasDirty, setHasDirty] = useState(false);
   const prevFormIdRef = useRef<string>(form.id);
   const submittingRef = useRef(false);
   const pendingReqRef = useRef<{ key: string; id: string } | null>(null);
@@ -166,8 +192,10 @@ function MobileDeclarativeForm({
     if (prevFormIdRef.current !== form.id) {
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
-      baseParamsRef.current = form.params;
+      setHasDirty(false);
+      baseRef.current = { screen: form.screen, action: form.action, params: form.params ?? {} };
       awaitingPostSaveRefreshRef.current = false;
+      setAwaitingPostSaveRefresh(false);
       pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
@@ -176,25 +204,41 @@ function MobileDeclarativeForm({
     }
     if (awaitingPostSaveRefreshRef.current) {
       awaitingPostSaveRefreshRef.current = false;
-      baseParamsRef.current = form.params;
-      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      setAwaitingPostSaveRefresh(false);
+      if (dirtyRef.current.size === 0 || sameFormRecordIdentity(baseRef.current, form)) {
+        baseRef.current = { screen: form.screen, action: form.action, params: form.params ?? {} };
+        setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      }
       return;
     }
     if (dirtyRef.current.size === 0) {
-      baseParamsRef.current = form.params;
+      baseRef.current = { screen: form.screen, action: form.action, params: form.params ?? {} };
       setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
       return;
     }
-    if (stableParamsKey(form.params) === stableParamsKey(baseParamsRef.current)) {
+    const inParams = form.params ?? {};
+    if (
+      baseRef.current.screen === form.screen &&
+      baseRef.current.action === form.action &&
+      stableParamsKey(inParams) === stableParamsKey(baseRef.current.params)
+    ) {
       setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
     }
   }, [form]);
 
   const reloadLatest = () => {
+    if (inSheet && !sheetLive) {
+      onCancel?.();
+      onRefresh?.();
+      ctx.toast("Reloaded — reopen the item to continue editing.");
+      return;
+    }
     const latest = latestFormRef.current;
     dirtyRef.current = new Set();
+    setHasDirty(false);
     awaitingPostSaveRefreshRef.current = false;
-    baseParamsRef.current = latest.params;
+    setAwaitingPostSaveRefresh(false);
+    baseRef.current = { screen: latest.screen, action: latest.action, params: latest.params ?? {} };
     pendingReqRef.current = null;
     setDraft(initialFormValues(latest));
     setErrors({});
@@ -204,6 +248,7 @@ function MobileDeclarativeForm({
 
   const setField = (name: string, value: UiFieldValue) => {
     dirtyRef.current.add(name);
+    setHasDirty(true);
     pendingReqRef.current = null;
     setDraft((prev) => ({ ...prev, [name]: value }));
     setErrors((prev) => {
@@ -215,15 +260,17 @@ function MobileDeclarativeForm({
   };
 
   const handleSubmit = async () => {
-    if (submittingRef.current) return;
+    if (submittingRef.current || (awaitingPostSaveRefreshRef.current && dirtyRef.current.size === 0)) return;
     const localErrors = validateFormLocally(form, draft);
     if (Object.keys(localErrors).length > 0) {
       setErrors(localErrors);
       setBanner(null);
       return;
     }
-    const submitParams = buildFormSubmitParams(form, draft, baseParamsRef.current);
-    const submitKey = `${form.screen ?? defaultScreenId}:${form.action}:${JSON.stringify(submitParams)}`;
+    const targetScreen = baseRef.current.screen ?? defaultScreenId;
+    const targetAction = baseRef.current.action;
+    const submitParams = buildFormSubmitParams(form, draft, baseRef.current.params);
+    const submitKey = `${targetScreen}:${targetAction}:${JSON.stringify(submitParams)}`;
     const reqId =
       pendingReqRef.current && pendingReqRef.current.key === submitKey
         ? pendingReqRef.current.id
@@ -238,8 +285,8 @@ function MobileDeclarativeForm({
       const raw = await ctx.store.bridge.invoke(
         "ui.action",
         {
-          screen: form.screen ?? defaultScreenId,
-          action: form.action,
+          screen: targetScreen,
+          action: targetAction,
           params: submitParams,
           request_id: reqId,
         },
@@ -254,11 +301,13 @@ function MobileDeclarativeForm({
       if (outcome.status === "ok") {
         const shouldRefresh = outcome.refresh !== false;
         dirtyRef.current = new Set();
+        setHasDirty(false);
         if (shouldRefresh) {
           awaitingPostSaveRefreshRef.current = true;
+          setAwaitingPostSaveRefresh(true);
         } else {
           const latest = latestFormRef.current;
-          baseParamsRef.current = latest.params;
+          baseRef.current = { screen: latest.screen, action: latest.action, params: latest.params ?? {} };
           setDraft(initialFormValues(latest));
         }
         onSuccess({
@@ -287,6 +336,8 @@ function MobileDeclarativeForm({
       setSubmitting(false);
     }
   };
+
+  const submitDisabled = submitting || (awaitingPostSaveRefresh && !hasDirty);
 
   return (
     <View style={{ gap: 14 }}>
@@ -320,7 +371,7 @@ function MobileDeclarativeForm({
         <Button
           label={submitting ? "Saving…" : (form.submit_label ?? "Save")}
           kind={form.tone === "danger" ? "you" : "ink"}
-          disabled={submitting}
+          disabled={submitDisabled}
           onPress={() => void handleSubmit()}
         />
       </View>
@@ -707,14 +758,17 @@ function MobileRenderNode({
               </View>
             ) : null}
           </View>
-          {sec.children.map((child, i) => (
-            <MobileRenderNode
-              key={(child as { id?: string }).id ?? i}
-              node={child}
-              nodePath={`${nodePath}/${nodePathSegment(child, i)}`}
-              handlers={handlers}
-            />
-          ))}
+          {sec.children.map((child, i) => {
+            const seg = nodePathSegment(child, i, sec.children);
+            return (
+              <MobileRenderNode
+                key={seg}
+                node={child}
+                nodePath={`${nodePath}/${seg}`}
+                handlers={handlers}
+              />
+            );
+          })}
         </View>
       );
     }
@@ -733,6 +787,7 @@ function MobileRenderNode({
           onCancel={handlers.onCloseSheet}
           inSheet={Boolean(handlers.onCloseSheet)}
           sheetInstance={handlers.sheetInstance}
+          sheetLive={handlers.sheetLive}
         />
       );
 
@@ -1058,17 +1113,25 @@ export function MobileDeclarativeScreenView({
     return findSheetByKey(reply.tree, activeSheetRefState.key, paginationByList);
   }, [activeSheetRefState, reply, paginationByList]);
 
-  const resolvedSheet: UiSheetAction | null = useMemo(() => {
-    if (!activeSheetRefState) return null;
-    if (
-      liveSheet &&
-      activeSheetRefState.snapshot.content.type === "form" &&
-      (liveSheet.content.type !== "form" ||
-        (liveSheet.content as UiFormNode).id !== (activeSheetRefState.snapshot.content as UiFormNode).id)
-    ) {
-      return activeSheetRefState.snapshot;
+  const { resolvedSheet, sheetLive } = useMemo(() => {
+    if (!activeSheetRefState) return { resolvedSheet: null as UiSheetAction | null, sheetLive: false };
+    if (!liveSheet) return { resolvedSheet: activeSheetRefState.snapshot, sheetLive: false };
+    if (activeSheetRefState.snapshot.content.type === "form") {
+      const snapForm = activeSheetRefState.snapshot.content as UiFormNode;
+      if (liveSheet.content.type !== "form") {
+        return { resolvedSheet: activeSheetRefState.snapshot, sheetLive: false };
+      }
+      const liveForm = liveSheet.content as UiFormNode;
+      const snapBase: FormBaseSnapshot = {
+        screen: snapForm.screen,
+        action: snapForm.action,
+        params: snapForm.params ?? {},
+      };
+      if (liveForm.id !== snapForm.id || !sameFormRecordIdentity(snapBase, liveForm)) {
+        return { resolvedSheet: activeSheetRefState.snapshot, sheetLive: false };
+      }
     }
-    return liveSheet ?? activeSheetRefState.snapshot;
+    return { resolvedSheet: liveSheet, sheetLive: true };
   }, [activeSheetRefState, liveSheet]);
 
   const surfaceFeedback = useCallback(
@@ -1343,14 +1406,17 @@ export function MobileDeclarativeScreenView({
             </T>
           </View>
         ) : null}
-        {tree.children.map((child, idx) => (
-          <MobileRenderNode
-            key={(child as { id?: string }).id ?? idx}
-            node={child}
-            nodePath={`root/${nodePathSegment(child, idx)}`}
-            handlers={handlers}
-          />
-        ))}
+        {tree.children.map((child, idx) => {
+          const seg = nodePathSegment(child, idx, tree.children);
+          return (
+            <MobileRenderNode
+              key={seg}
+              node={child}
+              nodePath={`root/${seg}`}
+              handlers={handlers}
+            />
+          );
+        })}
       </ScrollView>
 
       <Sheet
@@ -1376,6 +1442,7 @@ export function MobileDeclarativeScreenView({
               handlers={{
                 ...handlers,
                 sheetInstance: activeSheetRefState.instance,
+                sheetLive,
                 onCloseSheet: () => {
                   setActiveSheetRefState(null);
                   setSheetNotice(null);

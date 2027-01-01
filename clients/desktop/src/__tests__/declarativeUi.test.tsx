@@ -45,7 +45,9 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     let uiEnabled = false;
     let screensUnavailable = false;
     let screensTransientUnknownOp = false;
+    let productReloading = false;
     let failNextRenderOnce = false;
+    let holdRenderOnce: (() => void) | null = null;
     let productRev = 1;
     let notesRev = 1;
     let formRev = 1;
@@ -55,8 +57,11 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     let calloutRecord = { id: "rec-A", rev: 1, title: "Record A", body: "Body A" };
     let prependSection = false;
     let inlineRev = 1;
+    let inlineRecordId: string | undefined = undefined;
+    let inlineAction = "save_inline";
     let inlineConflictOnce = false;
     let holdInlineSave: ((reply: Record<string, unknown>) => void) | null = null;
+    let updateConflictOnce = false;
     let failNextCreateMode: "none" | "timeout" | "action_failed" = "none";
     let holdCreate: ((reply: Record<string, unknown>) => void) | null = null;
     let holdLoadMore: ((reply: Record<string, unknown>) => void) | null = null;
@@ -87,6 +92,11 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     };
 
     const invoke = vi.fn(async (op: string, params: Record<string, unknown> = {}) => {
+      if (op === "product.status") {
+        const wasReloading = productReloading;
+        productReloading = false;
+        return { mode: "full", running: true, reloading: wasReloading };
+      }
       if (op === "product.ui") {
         return { mode: "full", status: "none", sha: null };
       }
@@ -133,6 +143,11 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
           if (failNextRenderOnce) {
             failNextRenderOnce = false;
             throw new InvokeError("unavailable", "transient render drop");
+          }
+          if (holdRenderOnce) {
+            await new Promise<void>((resolve) => {
+              holdRenderOnce = resolve;
+            });
           }
           const q = typeof p.q === "string" ? p.q.trim().toLowerCase() : "";
           if (failSearchQuery && q === failSearchQuery) {
@@ -228,11 +243,43 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                     ],
                   },
                   {
+                    type: "callout",
+                    id: "dup_callout",
+                    title: "Dup A",
+                    body: "First dup",
+                    actions: [
+                      {
+                        type: "sheet",
+                        id: "dup_sheet",
+                        label: "Open Dup A",
+                        title: "Sheet Dup A",
+                        content: { type: "markdown", text: "Content A" },
+                      },
+                    ],
+                  },
+                  {
+                    type: "callout",
+                    id: "dup_callout",
+                    title: "Dup B",
+                    body: "Second dup",
+                    actions: [
+                      {
+                        type: "sheet",
+                        id: "dup_sheet",
+                        label: "Open Dup B",
+                        title: "Sheet Dup B",
+                        content: { type: "markdown", text: "Content B" },
+                      },
+                    ],
+                  },
+                  {
                     type: "form",
                     id: "inline_form",
-                    action: "save_inline",
+                    action: inlineAction,
                     submit_label: "Save Inline",
-                    params: { inline_rev: inlineRev },
+                    ...(inlineRecordId !== undefined
+                      ? { params: { id: inlineRecordId, inline_rev: inlineRev } }
+                      : {}),
                     values: { memo: `Memo v${inlineRev}` },
                     fields: [{ name: "memo", type: "text", label: "Memo", required: true }],
                   },
@@ -372,6 +419,10 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
           return { version: 1, status: "ok", toast: "Saved inline" };
         }
         if (req.action === "update") {
+          if (updateConflictOnce) {
+            updateConflictOnce = false;
+            return { version: 1, status: "conflict", message: "Row updated on server." };
+          }
           return { version: 1, status: "ok", toast: "Updated", close_sheet: true, refresh: false };
         }
         if (req.action === "delete") {
@@ -449,6 +500,28 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     const editRow3Btn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Edit 3")!;
     await act(async () => editRow3Btn.click());
     expect(host.querySelector(".hui-modal h3")?.textContent).toBe("Edit Gamma note");
+    // Refresh clears page 2 while page-2 sheet is open -> conflict + "Reload latest" closes stale snapshot sheet cleanly!
+    await vi.waitFor(() => expect(changesResolver).not.toBeNull());
+    const wakeClearP2 = changesResolver!;
+    changesResolver = null;
+    await act(async () => {
+      wakeClearP2({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": ++notesRev }, changed: true });
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain(`Rev ${notesRev}`));
+    updateConflictOnce = true;
+    await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[type="submit"]')!.click());
+    await vi.waitFor(() => expect(host.querySelector(".hui-modal")?.textContent).toContain("Row updated on server."));
+    const reloadP2Btn = Array.from(host.querySelectorAll<HTMLButtonElement>(".hui-modal button")).find(
+      (b) => b.textContent === "Reload latest",
+    )!;
+    await act(async () => reloadP2Btn.click());
+    await vi.waitFor(() => expect(host.querySelector(".hui-modal")).toBeNull());
+
+    // Duplicate sibling node IDs in raw wire JSON still open the exact clicked sheet ("Dup B", not "Dup A")!
+    const openDupB = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Open Dup B")!;
+    await act(async () => openDupB.click());
+    expect(host.querySelector(".hui-modal h3")?.textContent).toBe("Sheet Dup B");
+    expect(host.querySelector(".hui-modal")?.textContent).toContain("Content B");
     await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[aria-label="Close"]')!.click());
 
     // Pagination inside an open sheet works!
@@ -531,6 +604,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     renderBanner = "v2-hot";
     notesTopic = "app.notes_v2";
     screensTransientUnknownOp = true;
+    productReloading = true;
     failNextRenderOnce = true;
     const wakeHot = changesResolver!;
     changesResolver = null;
@@ -627,16 +701,17 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
       t3.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => emitOverride({ server: { kind: "reconnecting" } }));
-    // Click outside (on document body / reconnect gate) while disconnected -> hidden sheet must NOT dismiss!
+    // Click outside (on document body / reconnect gate) via real mousedown while disconnected
+    // -> hidden sheet must NOT dismiss!
     await act(async () => {
-      document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     });
     await act(async () => emitOverride(null));
     expect(host.querySelector<HTMLInputElement>("#hui-note_form-title")?.value).toBe("Survives reconnect");
     await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[aria-label="Close"]')!.click());
 
     // Callout / section shift while sheet is dirty: record switches from A -> N on refresh,
-    // dirty form stays frozen at record A (both params AND untouched body!) so N cannot contaminate A.
+    // dirty form stays frozen at record A (title, params, AND untouched body!) so N cannot contaminate A.
     const editSpotlightBtn = Array.from(host.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Edit Spotlight"),
     )!;
@@ -656,6 +731,8 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
       wakeShift({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev - 1, "app.notes_v2": notesRev }, changed: true });
     });
     await vi.waitFor(() => expect(host.textContent).toContain("Inserted Section"));
+    // Sheet title MUST still name Record A (not Record N)!
+    expect(host.querySelector(".hui-modal h3")?.textContent).toBe("Edit Record A");
     await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[type="submit"]')!.click());
     await vi.waitFor(() => expect(actionRequests.at(-1)?.action).toBe("save_callout"));
     expect(actionRequests.at(-1)!.params).toEqual({
@@ -665,23 +742,62 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
       body: "Body A",
     });
 
-    // Inline form conflict recovery ("Reload latest") + inline form close_sheet cannot close a newly opened sheet!
-    inlineConflictOnce = true;
+    // Inline form:
+    // 1) Starts with NO `params` -> background refresh adds `params` & changes `action` while dirty ->
+    //    dirty draft STILL submits to original `save_inline` with NO added `id`!
+    // 2) Conflict recovery ("Reload latest") reloads latest values & target.
+    // 3) Second click after successful inline save while post-save refresh is held MUST NOT double-submit!
+    // 4) Inline form `close_sheet: true` cannot close a newly opened sheet!
     const inlineInput = host.querySelector<HTMLInputElement>("#hui-inline_form-memo")!;
     const inlineSubmit = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent === "Save Inline",
     )!;
     await act(async () => {
-      setVal.call(inlineInput, "Edited memo");
+      setVal.call(inlineInput, "Dirty without params");
       inlineInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    await vi.waitFor(() => expect(changesResolver).not.toBeNull());
+    inlineRecordId = "rec-B";
+    inlineAction = "dangerous_other_action";
+    const wakeInlineDrift = changesResolver!;
+    changesResolver = null;
+    await act(async () => {
+      wakeInlineDrift({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev - 1, "app.notes_v2": ++notesRev }, changed: true });
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain(`Rev ${notesRev}`));
+    inlineConflictOnce = true;
     await act(async () => inlineSubmit.click());
     await vi.waitFor(() => expect(host.textContent).toContain("Inline record changed concurrently."));
+    expect(actionRequests.at(-1)!.action).toBe("save_inline");
+    expect(actionRequests.at(-1)!.params).toEqual({ memo: "Dirty without params" });
+    inlineAction = "save_inline";
     const reloadLatestBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
       (b) => b.textContent === "Reload latest",
     )!;
     await act(async () => reloadLatestBtn.click());
     await vi.waitFor(() => expect(host.querySelector<HTMLInputElement>("#hui-inline_form-memo")!.value).toBe("Memo v2"));
+
+    // Hold post-save refresh -> second click while awaiting refresh MUST be ignored (no duplicate save)!
+    holdRenderOnce = () => {};
+    const beforeInlineSave = actionRequests.filter((r) => r.action === "save_inline").length;
+    await act(async () => inlineSubmit.click());
+    await vi.waitFor(() => expect(actionRequests.filter((r) => r.action === "save_inline").length).toBe(beforeInlineSave + 1));
+    expect(inlineSubmit.disabled).toBe(true);
+    await act(async () => inlineSubmit.click());
+    expect(actionRequests.filter((r) => r.action === "save_inline").length).toBe(beforeInlineSave + 1);
+    // Edit before refresh completes, while refresh returns record C -> edits stay pinned to rec-B (NOT rec-C)!
+    inlineRecordId = "rec-C";
+    await act(async () => {
+      setVal.call(inlineInput, "Still editing B");
+      inlineInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const finishHeldRender = holdRenderOnce!;
+    holdRenderOnce = null;
+    await act(async () => finishHeldRender());
+    await vi.waitFor(() => expect(inlineSubmit.disabled).toBe(false));
+    await act(async () => inlineSubmit.click());
+    await vi.waitFor(() => expect(actionRequests.filter((r) => r.action === "save_inline").length).toBe(beforeInlineSave + 2));
+    expect(actionRequests.at(-1)!.params).toMatchObject({ id: "rec-B", memo: "Still editing B" });
 
     // Submit inline form -> open a sheet while inline save is in flight -> resolve inline save with close_sheet: true
     // -> newly opened sheet MUST stay open!

@@ -81,6 +81,19 @@ export function startDeclarativeUiDiscovery(opts: DiscoveryRunnerOptions): () =>
       retryTimer = setTimeout(done, ms);
     });
 
+  const isProductReloading = async (): Promise<"reloading" | "idle" | "transient"> => {
+    try {
+      const raw = await opts.invoke("product.status", {}, { timeoutMs });
+      if (raw && typeof raw === "object" && (raw as { reloading?: unknown }).reloading === true) {
+        return "reloading";
+      }
+      return "idle";
+    } catch (err) {
+      if (err instanceof InvokeError && err.code === "unknown_op") return "idle";
+      return "transient";
+    }
+  };
+
   const fetchOnce = async (): Promise<"done" | "retry" | "confirm_removal"> => {
     try {
       const raw = await opts.invoke("ui.screens", {}, { timeoutMs });
@@ -92,11 +105,20 @@ export function startDeclarativeUiDiscovery(opts: DiscoveryRunnerOptions): () =>
       if (cancelled) return "done";
       if (err instanceof InvokeError && err.code === "unknown_op") {
         // During a product reload, `ProductSupervisor` briefly clears dynamic extensions
-        // before re-registering them. If screens were already discovered, confirm removal
-        // once after a brief delay before publishing `null` and unmounting open drafts.
-        if (lastReply !== null && unknownOpStreak < 2) {
-          unknownOpStreak += 1;
-          return "confirm_removal";
+        // before re-registering them (which can take longer than 1 s during child shutdown).
+        // When screens were already discovered, check `product.status` reload state before
+        // publishing `null` and unmounting open drafts.
+        if (lastReply !== null) {
+          const reloadState = await isProductReloading();
+          if (cancelled) return "done";
+          if (reloadState === "reloading" || reloadState === "transient") {
+            unknownOpStreak = 0;
+            return "retry";
+          }
+          if (unknownOpStreak < 1) {
+            unknownOpStreak += 1;
+            return "confirm_removal";
+          }
         }
         unknownOpStreak = 0;
         publish(null);

@@ -383,6 +383,11 @@ defmodule Helyx.UITest do
        ])},
       {"duplicate list item ids",
        UI.screen("S", [UI.list([UI.list_item("1", "A"), UI.list_item("1", "B")])])},
+      {"duplicate sibling node ids",
+       UI.screen("S", [
+         UI.list([UI.list_item("1", "A")], id: "dup"),
+         UI.list([UI.list_item("2", "B")], id: "dup")
+       ])},
       {"duplicate field names",
        UI.screen("S", [
          UI.form("f", "save", [UI.field("a", "text", "A"), UI.field("a", "text", "A2")])

@@ -69,6 +69,23 @@ function stableParamsKey(params?: ScreenParams | Record<string, unknown>): strin
   );
 }
 
+interface FormBaseSnapshot {
+  screen: string | undefined;
+  action: string;
+  params: Record<string, unknown>;
+}
+
+function sameFormRecordIdentity(base: FormBaseSnapshot, incoming: UiFormNode): boolean {
+  if (base.screen !== incoming.screen || base.action !== incoming.action) return false;
+  const inParams = incoming.params ?? {};
+  const keys = new Set([...Object.keys(base.params), ...Object.keys(inParams)]);
+  for (const k of keys) {
+    if (k === "rev" || k === "version" || k === "etag") continue;
+    if (base.params[k] !== inParams[k]) return false;
+  }
+  return true;
+}
+
 interface ActionHandlers {
   screenId: string;
   api: ShellApi;
@@ -92,6 +109,7 @@ interface ActionHandlers {
   }) => void;
   onCloseSheet?: () => void;
   sheetInstance?: number;
+  sheetLive?: boolean;
 }
 
 function ActionButton({
@@ -132,6 +150,7 @@ function DeclarativeForm({
   onCancel,
   inSheet = false,
   sheetInstance,
+  sheetLive = true,
 }: {
   form: UiFormNode;
   defaultScreenId: string;
@@ -141,14 +160,21 @@ function DeclarativeForm({
   onCancel?: () => void;
   inSheet?: boolean;
   sheetInstance?: number;
+  sheetLive?: boolean;
 }) {
   const [draft, setDraft] = useState<Record<string, UiFieldValue>>(() => initialFormValues(form));
   const latestFormRef = useRef<UiFormNode>(form);
   latestFormRef.current = form;
-  // Pin hidden params (such as optimistic concurrency tokens) while the draft is dirty.
-  const baseParamsRef = useRef<Record<string, unknown> | undefined>(form.params);
+  // Pin submission target (screen, action) and explicit params map (never undefined) while dirty.
+  const baseRef = useRef<FormBaseSnapshot>({
+    screen: form.screen,
+    action: form.action,
+    params: form.params ?? {},
+  });
   const awaitingPostSaveRefreshRef = useRef(false);
+  const [awaitingPostSaveRefresh, setAwaitingPostSaveRefresh] = useState(false);
   const dirtyRef = useRef<Set<string>>(new Set());
+  const [hasDirty, setHasDirty] = useState(false);
   const prevFormIdRef = useRef<string>(form.id);
   const submittingRef = useRef(false);
   const pendingReqRef = useRef<{ key: string; id: string } | null>(null);
@@ -156,15 +182,15 @@ function DeclarativeForm({
   const [banner, setBanner] = useState<{ kind: "invalid" | "conflict" | "error"; message: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Preserve dirty field edits and concurrency params when background `ui.render` updates this form.
-  // When `form.params` changes while dirty (new revision or different record), freeze both params
-  // and untouched fields so another record's values can never contaminate this draft.
+  // Preserve dirty edits, target (screen/action), and explicit params map across background refreshes.
   useEffect(() => {
     if (prevFormIdRef.current !== form.id) {
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
-      baseParamsRef.current = form.params;
+      setHasDirty(false);
+      baseRef.current = { screen: form.screen, action: form.action, params: form.params ?? {} };
       awaitingPostSaveRefreshRef.current = false;
+      setAwaitingPostSaveRefresh(false);
       pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
@@ -173,25 +199,41 @@ function DeclarativeForm({
     }
     if (awaitingPostSaveRefreshRef.current) {
       awaitingPostSaveRefreshRef.current = false;
-      baseParamsRef.current = form.params;
-      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      setAwaitingPostSaveRefresh(false);
+      if (dirtyRef.current.size === 0 || sameFormRecordIdentity(baseRef.current, form)) {
+        baseRef.current = { screen: form.screen, action: form.action, params: form.params ?? {} };
+        setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      }
       return;
     }
     if (dirtyRef.current.size === 0) {
-      baseParamsRef.current = form.params;
+      baseRef.current = { screen: form.screen, action: form.action, params: form.params ?? {} };
       setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
       return;
     }
-    if (stableParamsKey(form.params) === stableParamsKey(baseParamsRef.current)) {
+    const inParams = form.params ?? {};
+    if (
+      baseRef.current.screen === form.screen &&
+      baseRef.current.action === form.action &&
+      stableParamsKey(inParams) === stableParamsKey(baseRef.current.params)
+    ) {
       setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
     }
   }, [form]);
 
   const reloadLatest = () => {
+    if (inSheet && !sheetLive) {
+      onCancel?.();
+      onRefresh?.();
+      api.toast("Reloaded — reopen the item to continue editing.");
+      return;
+    }
     const latest = latestFormRef.current;
     dirtyRef.current = new Set();
+    setHasDirty(false);
     awaitingPostSaveRefreshRef.current = false;
-    baseParamsRef.current = latest.params;
+    setAwaitingPostSaveRefresh(false);
+    baseRef.current = { screen: latest.screen, action: latest.action, params: latest.params ?? {} };
     pendingReqRef.current = null;
     setDraft(initialFormValues(latest));
     setErrors({});
@@ -201,6 +243,7 @@ function DeclarativeForm({
 
   const setField = (name: string, value: UiFieldValue) => {
     dirtyRef.current.add(name);
+    setHasDirty(true);
     pendingReqRef.current = null;
     setDraft((prev) => ({ ...prev, [name]: value }));
     setErrors((prev) => {
@@ -214,16 +257,19 @@ function DeclarativeForm({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (api.state.server.kind !== "connected") return;
-    // Synchronous guard prevents duplicate submissions before React commits `submitting`.
-    if (submittingRef.current) return;
+    // Synchronous guard prevents duplicate submissions before React commits `submitting`,
+    // and prevents resending identical inline data before a post-save refresh completes.
+    if (submittingRef.current || (awaitingPostSaveRefreshRef.current && dirtyRef.current.size === 0)) return;
     const localErrors = validateFormLocally(form, draft);
     if (Object.keys(localErrors).length > 0) {
       setErrors(localErrors);
       setBanner(null);
       return;
     }
-    const submitParams = buildFormSubmitParams(form, draft, baseParamsRef.current);
-    const submitKey = `${form.screen ?? defaultScreenId}:${form.action}:${JSON.stringify(submitParams)}`;
+    const targetScreen = baseRef.current.screen ?? defaultScreenId;
+    const targetAction = baseRef.current.action;
+    const submitParams = buildFormSubmitParams(form, draft, baseRef.current.params);
+    const submitKey = `${targetScreen}:${targetAction}:${JSON.stringify(submitParams)}`;
     const reqId =
       pendingReqRef.current && pendingReqRef.current.key === submitKey
         ? pendingReqRef.current.id
@@ -238,8 +284,8 @@ function DeclarativeForm({
       const raw = await api.bridge.invoke(
         "ui.action",
         {
-          screen: form.screen ?? defaultScreenId,
-          action: form.action,
+          screen: targetScreen,
+          action: targetAction,
           params: submitParams,
           request_id: reqId,
         },
@@ -255,13 +301,15 @@ function DeclarativeForm({
       if (outcome.status === "ok") {
         const shouldRefresh = outcome.refresh !== false;
         dirtyRef.current = new Set();
+        setHasDirty(false);
         if (shouldRefresh) {
           // Wait for the post-save refresh to deliver the new revision & defaults instead of
-          // flashing stale pre-save values or re-pinning the old concurrency token.
+          // flashing stale pre-save values or re-submitting identical data.
           awaitingPostSaveRefreshRef.current = true;
+          setAwaitingPostSaveRefresh(true);
         } else {
           const latest = latestFormRef.current;
-          baseParamsRef.current = latest.params;
+          baseRef.current = { screen: latest.screen, action: latest.action, params: latest.params ?? {} };
           setDraft(initialFormValues(latest));
         }
         onSuccess({
@@ -291,6 +339,8 @@ function DeclarativeForm({
       setSubmitting(false);
     }
   };
+
+  const submitDisabled = submitting || (awaitingPostSaveRefresh && !hasDirty);
 
   return (
     <form className="hui-form" onSubmit={(e) => void handleSubmit(e)} noValidate>
@@ -327,7 +377,7 @@ function DeclarativeForm({
         <button
           type="submit"
           className={`hui-btn ${form.tone === "danger" ? "hui-btn-danger" : "hui-btn-accent"}`}
-          disabled={submitting}
+          disabled={submitDisabled}
         >
           {submitting ? "Saving…" : (form.submit_label ?? "Save")}
         </button>
@@ -657,14 +707,17 @@ function RenderNode({
             )}
           </div>
           <div className="hui-stack">
-            {sec.children.map((child, i) => (
-              <RenderNode
-                key={(child as { id?: string }).id ?? i}
-                node={child}
-                nodePath={`${nodePath}/${nodePathSegment(child, i)}`}
-                ctx={ctx}
-              />
-            ))}
+            {sec.children.map((child, i) => {
+              const seg = nodePathSegment(child, i, sec.children);
+              return (
+                <RenderNode
+                  key={seg}
+                  node={child}
+                  nodePath={`${nodePath}/${seg}`}
+                  ctx={ctx}
+                />
+              );
+            })}
           </div>
         </section>
       );
@@ -684,6 +737,7 @@ function RenderNode({
           onCancel={ctx.onCloseSheet}
           inSheet={Boolean(ctx.onCloseSheet)}
           sheetInstance={ctx.sheetInstance}
+          sheetLive={ctx.sheetLive}
         />
       );
 
@@ -773,6 +827,7 @@ function SheetDialog({
   sheet,
   sheetKey,
   sheetInstance,
+  sheetLive,
   dismissEnabled,
   ctx,
   onClose,
@@ -780,6 +835,7 @@ function SheetDialog({
   sheet: UiSheetAction;
   sheetKey: string;
   sheetInstance: number;
+  sheetLive: boolean;
   dismissEnabled: boolean;
   ctx: ActionHandlers;
   onClose: () => void;
@@ -798,7 +854,7 @@ function SheetDialog({
           <RenderNode
             node={sheet.content}
             nodePath={sheetContentPath(sheetKey)}
-            ctx={{ ...ctx, onCloseSheet: onClose, sheetInstance }}
+            ctx={{ ...ctx, onCloseSheet: onClose, sheetInstance, sheetLive }}
           />
         </div>
       </div>
@@ -1034,17 +1090,25 @@ export function DeclarativeScreenView({
     return findSheetByKey(reply.tree, activeSheetRefState.key, paginationByList);
   }, [activeSheetRefState, reply, paginationByList]);
 
-  const resolvedSheet = useMemo(() => {
-    if (!activeSheetRefState) return null;
-    if (
-      liveSheet &&
-      activeSheetRefState.snapshot.content.type === "form" &&
-      (liveSheet.content.type !== "form" ||
-        (liveSheet.content as UiFormNode).id !== (activeSheetRefState.snapshot.content as UiFormNode).id)
-    ) {
-      return activeSheetRefState.snapshot;
+  const { resolvedSheet, sheetLive } = useMemo(() => {
+    if (!activeSheetRefState) return { resolvedSheet: null, sheetLive: false };
+    if (!liveSheet) return { resolvedSheet: activeSheetRefState.snapshot, sheetLive: false };
+    if (activeSheetRefState.snapshot.content.type === "form") {
+      const snapForm = activeSheetRefState.snapshot.content as UiFormNode;
+      if (liveSheet.content.type !== "form") {
+        return { resolvedSheet: activeSheetRefState.snapshot, sheetLive: false };
+      }
+      const liveForm = liveSheet.content as UiFormNode;
+      const snapBase: FormBaseSnapshot = {
+        screen: snapForm.screen,
+        action: snapForm.action,
+        params: snapForm.params ?? {},
+      };
+      if (liveForm.id !== snapForm.id || !sameFormRecordIdentity(snapBase, liveForm)) {
+        return { resolvedSheet: activeSheetRefState.snapshot, sheetLive: false };
+      }
     }
-    return liveSheet ?? activeSheetRefState.snapshot;
+    return { resolvedSheet: liveSheet, sheetLive: true };
   }, [activeSheetRefState, liveSheet]);
 
   const executeActionCall = useCallback(
@@ -1295,14 +1359,17 @@ export function DeclarativeScreenView({
         </div>
       )}
       <div className="hui-stack">
-        {tree.children.map((child, idx) => (
-          <RenderNode
-            key={(child as { id?: string }).id ?? idx}
-            node={child}
-            nodePath={`root/${nodePathSegment(child, idx)}`}
-            ctx={ctx}
-          />
-        ))}
+        {tree.children.map((child, idx) => {
+          const seg = nodePathSegment(child, idx, tree.children);
+          return (
+            <RenderNode
+              key={seg}
+              node={child}
+              nodePath={`root/${seg}`}
+              ctx={ctx}
+            />
+          );
+        })}
       </div>
     </div>
   );
@@ -1330,6 +1397,7 @@ export function DeclarativeScreenView({
           sheet={resolvedSheet}
           sheetKey={activeSheetRefState.key}
           sheetInstance={activeSheetRefState.instance}
+          sheetLive={sheetLive}
           dismissEnabled={connected && pendingConfirm === null}
           ctx={ctx}
           onClose={() => setActiveSheetRefState(null)}
