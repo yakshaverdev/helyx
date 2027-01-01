@@ -445,14 +445,9 @@ export function findListByKey(
 }
 
 /**
- * Finds a `sheet` action by its deterministic `sheetKey` across the rendered tree
- * AND any paginated list items so duplicate sheet IDs and page-2 rows resolve accurately.
+ * Finds a `sheet` action by its deterministic `sheetKey` across the rendered tree.
  */
-export function findSheetByKey(
-  tree: UiScreenNode,
-  targetKey: string,
-  paginationByList?: PaginationMap,
-): UiSheetAction | null {
+export function findSheetByKey(tree: UiScreenNode, targetKey: string): UiSheetAction | null {
   function inActions(actions: readonly UiAction[] | undefined, ownerPath: string): UiSheetAction | null {
     if (!actions) return null;
     for (let i = 0; i < actions.length; i++) {
@@ -485,10 +480,7 @@ export function findSheetByKey(
       const lKey = listKeyOf(list, path);
       const fromOwn = inActions(list.actions, path);
       if (fromOwn) return fromOwn;
-      const allItems = paginationByList?.[lKey]?.items
-        ? [...list.items, ...paginationByList[lKey].items]
-        : list.items;
-      for (const item of allItems) {
+      for (const item of list.items) {
         const fromItem = inActions(item.actions, `${lKey}:item:${item.id}`);
         if (fromItem) return fromItem;
       }
@@ -503,8 +495,21 @@ export function findSheetByKey(
   return inNode(tree, "root");
 }
 
-/** Finds a `form` node at `targetPath` in `tree` (root or inside sections) using the same O(n) path indexing as rendering. */
-export function findFormByPath(tree: UiScreenNode, targetPath: string): UiFormNode | null {
+/** Returns true if `node` is a `form` or contains any descendant `form` inside sections. */
+export function nodeContainsForm(node: UiNode): boolean {
+  if (node.type === "form") return true;
+  if (node.type === "screen" || node.type === "section") {
+    return (node as Extract<UiNode, { type: "screen" | "section" }>).children.some(nodeContainsForm);
+  }
+  return false;
+}
+
+/** Finds a `form` node at `targetPath` under `rootNode` using the same O(n) path indexing as rendering. */
+export function findFormByPath(
+  rootNode: UiNode,
+  targetPath: string,
+  rootPath = "root",
+): UiFormNode | null {
   function inNode(node: UiNode, path: string): UiFormNode | null {
     if (node.type === "form" && path === targetPath) {
       return node as UiFormNode;
@@ -520,7 +525,7 @@ export function findFormByPath(tree: UiScreenNode, targetPath: string): UiFormNo
     }
     return null;
   }
-  return inNode(tree, "root");
+  return inNode(rootNode, rootPath);
 }
 
 /** Validates external URLs to `https:`, `http:`, or `mailto:` with no control characters or whitespace. */
@@ -571,25 +576,6 @@ export function initialFormValues(form: UiFormNode): Record<string, UiFieldValue
       out[field.name] = field.options?.[0]?.value ?? "";
     } else {
       out[field.name] = "";
-    }
-  }
-  return out;
-}
-
-/**
- * Merges fresh server form defaults into an active draft while preserving every
- * field the user has already edited (`dirtyFields`).
- */
-export function mergeFormDraft(
-  prevDraft: Record<string, UiFieldValue>,
-  dirtyFields: ReadonlySet<string>,
-  form: UiFormNode,
-): Record<string, UiFieldValue> {
-  const fresh = initialFormValues(form);
-  const out: Record<string, UiFieldValue> = { ...fresh };
-  for (const field of form.fields) {
-    if (dirtyFields.has(field.name) && Object.prototype.hasOwnProperty.call(prevDraft, field.name)) {
-      out[field.name] = prevDraft[field.name];
     }
   }
   return out;

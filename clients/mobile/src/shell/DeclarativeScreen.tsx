@@ -26,6 +26,7 @@ import {
   stableParamsKey,
   type DeclarativeFormController,
   type DeclarativeScreenController,
+  type FormRefreshResult,
   type FormSuccessEvent,
   type ListPaginationState,
   type UiAction,
@@ -55,8 +56,8 @@ interface MobileRenderContext {
   onLoadMore: (targetListKey: string, cursor: string) => void;
   loadingMoreKey: string | null;
   paginationByList: Record<string, ListPaginationState>;
-  onFormSuccess: (opts: FormSuccessEvent) => Promise<UiFormNode | null>;
-  onReloadForm: (formPath: string, formId: string) => Promise<UiFormNode | null>;
+  onFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
+  onReloadForm: (formPath: string, formId: string) => Promise<FormRefreshResult>;
   onCloseSheet?: () => void;
   sheetInstance?: number;
 }
@@ -268,7 +269,7 @@ function MobileDeclarativeForm({
           <T variant="ui" tone="youInk">
             {state.banner.message}
           </T>
-          {state.banner.kind === "conflict" ? (
+          {state.banner.kind === "conflict" || state.refreshBlocked ? (
             <View style={{ flexDirection: "row" }}>
               <Button
                 label="Reload latest"
@@ -298,7 +299,7 @@ function MobileDeclarativeForm({
         <Button
           label={state.submitting ? "Saving…" : (active.submit_label ?? "Save")}
           kind={active.tone === "danger" ? "you" : "ink"}
-          disabled={state.submitting}
+          disabled={state.submitting || state.refreshBlocked}
           onPress={() => void ctrl.submit()}
         />
       </View>

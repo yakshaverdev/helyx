@@ -43,19 +43,6 @@ defmodule Helyx.Transport.WebSocket.ProductExtensions do
   end
 
   @doc false
-  @spec reloading?(Helyx.Core.name() | nil) :: boolean()
-  def reloading?(nil), do: false
-
-  def reloading?(core) when is_atom(core) do
-    case :ets.lookup(@table, core) do
-      [{^core, :reloading}] -> true
-      _ -> false
-    end
-  rescue
-    ArgumentError -> false
-  end
-
-  @doc false
   @spec clear(Helyx.Core.name() | nil) :: :ok
   def clear(nil), do: :ok
 
@@ -66,16 +53,26 @@ defmodule Helyx.Transport.WebSocket.ProductExtensions do
   end
 
   @doc false
-  @spec get(Helyx.Core.name() | nil) :: {reference(), map()} | nil
-  def get(nil), do: nil
+  @spec lookup(Helyx.Core.name() | nil) :: {:ok, reference(), map()} | :reloading | nil
+  def lookup(nil), do: nil
 
-  def get(core) when is_atom(core) do
+  def lookup(core) when is_atom(core) do
     case :ets.lookup(@table, core) do
-      [{^core, gen, indexed}] when is_reference(gen) -> {gen, indexed}
+      [{^core, gen, indexed}] when is_reference(gen) -> {:ok, gen, indexed}
+      [{^core, :reloading}] -> :reloading
       _ -> nil
     end
   rescue
     ArgumentError -> nil
+  end
+
+  @doc false
+  @spec get(Helyx.Core.name() | nil) :: {reference(), map()} | nil
+  def get(core) do
+    case lookup(core) do
+      {:ok, gen, indexed} -> {gen, indexed}
+      _ -> nil
+    end
   end
 
   @doc false

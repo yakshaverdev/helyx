@@ -13,9 +13,11 @@ import {
   isDefiniteServerError,
   isSafeExternalUrl,
   makeRequestId,
+  nodeContainsForm,
   parseUiActionOutcome,
   parseUiRenderReply,
   sheetActionKey,
+  sheetContentPath,
   validateFormLocally,
   type PaginationMap,
 } from "./helpers";
@@ -110,6 +112,11 @@ export interface ScreenControllerDeps {
   maxRetryMs?: number;
 }
 
+export interface FormRefreshResult {
+  ok: boolean;
+  form: UiFormNode | null;
+}
+
 export interface DeclarativeScreenController {
   start: (initialRouteParams?: ScreenParams) => void;
   stop: () => void;
@@ -117,15 +124,15 @@ export interface DeclarativeScreenController {
   getSnapshot: () => ScreenControllerSnapshot;
   setRouteParams: (params?: ScreenParams) => void;
   setSearchQuery: (paramName: string, query: string) => void;
-  /** Runs a fresh `ui.render` starting AFTER this call and resolves when that render settles. */
-  refresh: (opts?: { manual?: boolean }) => Promise<void>;
+  /** Runs a fresh `ui.render` starting AFTER this call and resolves true iff that render succeeded. */
+  refresh: (opts?: { manual?: boolean }) => Promise<boolean>;
   loadMore: (targetListKey: string, cursor: string) => Promise<void>;
   triggerAction: (act: UiAction, ownerPath: string, actionIndex: number) => void;
   confirmPendingAction: () => void;
   cancelPendingConfirm: () => void;
   closeSheet: () => void;
-  handleFormSuccess: (opts: FormSuccessEvent) => Promise<UiFormNode | null>;
-  reloadFormAt: (formPath: string, formId: string) => Promise<UiFormNode | null>;
+  handleFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
+  reloadFormAt: (formPath: string, formId: string) => Promise<FormRefreshResult>;
 }
 
 export function createDeclarativeScreenController(
@@ -169,8 +176,8 @@ export function createDeclarativeScreenController(
 
   let inFlight = false;
   let dirty = false;
-  let activeWaiters: Array<() => void> = [];
-  let nextCycleWaiters: Array<() => void> = [];
+  let activeWaiters: Array<(ok: boolean) => void> = [];
+  let nextCycleWaiters: Array<(ok: boolean) => void> = [];
 
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDelay = initialRetryMs;
@@ -190,8 +197,8 @@ export function createDeclarativeScreenController(
     }
   };
 
-  const flushWaiters = (list: Array<() => void>) => {
-    for (const resolve of list) resolve();
+  const flushWaiters = (list: Array<(ok: boolean) => void>, ok: boolean) => {
+    for (const resolve of list) resolve(ok);
   };
 
   const surfaceFeedback = (msg: string) => {
@@ -257,7 +264,7 @@ export function createDeclarativeScreenController(
           const parsed = parseUiRenderReply(raw);
           if (!parsed) {
             update({ error: "Unsupported screen payload.", loading: false, refreshing: false });
-            flushWaiters(activeWaiters);
+            flushWaiters(activeWaiters, false);
             activeWaiters = [];
             continue;
           }
@@ -265,8 +272,18 @@ export function createDeclarativeScreenController(
           renderGen += 1;
           renderedParams = params;
           renderedQueryKey = appliedQueryKey;
+          // Non-form sheets (e.g. searchable lists, detail panels) stay live across renders,
+          // while form sheets remain immutable snapshots until submit or close.
+          let nextActiveSheet = snapshot.activeSheet;
+          if (nextActiveSheet && !nodeContainsForm(nextActiveSheet.sheet.content)) {
+            const refreshedSheet = findSheetByKey(parsed.tree, nextActiveSheet.key);
+            if (refreshedSheet && !nodeContainsForm(refreshedSheet.content)) {
+              nextActiveSheet = { ...nextActiveSheet, sheet: refreshedSheet };
+            }
+          }
           update({
             reply: parsed,
+            activeSheet: nextActiveSheet,
             paginationByList: {},
             queryMismatch: false,
             error: null,
@@ -274,7 +291,7 @@ export function createDeclarativeScreenController(
             refreshing: false,
           });
           syncSubscriptions(parsed.topics);
-          flushWaiters(activeWaiters);
+          flushWaiters(activeWaiters, true);
           activeWaiters = [];
         } catch (err) {
           if (!mounted) return;
@@ -289,7 +306,7 @@ export function createDeclarativeScreenController(
             loading: false,
             refreshing: false,
           });
-          flushWaiters(activeWaiters);
+          flushWaiters(activeWaiters, false);
           activeWaiters = [];
           if (!isDefiniteServerError(err) && !dirty && mounted) {
             const delay = retryDelay;
@@ -304,18 +321,18 @@ export function createDeclarativeScreenController(
       } while (dirty && mounted);
     } finally {
       inFlight = false;
-      flushWaiters(activeWaiters);
+      flushWaiters(activeWaiters, false);
       activeWaiters = [];
-      flushWaiters(nextCycleWaiters);
+      flushWaiters(nextCycleWaiters, false);
       nextCycleWaiters = [];
       if (mounted) update({ rendering: false });
     }
   };
 
-  const refresh = (opts?: { manual?: boolean }): Promise<void> => {
-    if (!mounted) return Promise.resolve();
+  const refresh = (opts?: { manual?: boolean }): Promise<boolean> => {
+    if (!mounted) return Promise.resolve(false);
     if (opts?.manual) update({ refreshing: true });
-    return new Promise<void>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       nextCycleWaiters.push(resolve);
       if (inFlight) {
         dirty = true;
@@ -414,9 +431,9 @@ export function createDeclarativeScreenController(
       clearRetry();
       unsubChanges?.();
       unsubChanges = null;
-      flushWaiters(activeWaiters);
+      flushWaiters(activeWaiters, false);
       activeWaiters = [];
-      flushWaiters(nextCycleWaiters);
+      flushWaiters(nextCycleWaiters, false);
       nextCycleWaiters = [];
     },
 
@@ -567,41 +584,50 @@ export function createDeclarativeScreenController(
         if (opts.navigate) deps.onOpenScreen(opts.navigate.screen, opts.navigate.params);
       }
 
-      if (opts.refresh && mounted) {
-        await refresh();
-        if (!snapshot.reply) return null;
-        // Stay-open sheet (`close_sheet: false`): refresh its snapshot cleanly from the new tree
-        // so subsequent saves receive the server's updated params/revision tokens.
-        if (
-          !ownsClose &&
-          opts.sheetInstance !== undefined &&
-          snapshot.activeSheet?.instance === opts.sheetInstance
-        ) {
-          const updated = findSheetByKey(snapshot.reply.tree, snapshot.activeSheet.key);
-          if (
-            updated &&
-            updated.content.type === "form" &&
-            (updated.content as UiFormNode).id === opts.formId
-          ) {
-            update({ activeSheet: { ...snapshot.activeSheet, sheet: updated } });
-            return updated.content as UiFormNode;
-          }
-          return null;
+      if (!opts.refresh) return { ok: true, form: null };
+      if (!mounted) return { ok: false, form: null };
+
+      const ok = await refresh();
+      if (!ok || !snapshot.reply) return { ok: false, form: null };
+
+      // Stay-open sheet (`close_sheet: false`): resolve the submitted form by exact `formPath`
+      // inside the refreshed sheet (handling both direct forms and forms inside sections).
+      // If the sheet or form is no longer in the refreshed tree (e.g. a page-2 sheet cleared on
+      // refresh), close the stale sheet so obsolete revisions or duplicate creates cannot be sent.
+      if (
+        !ownsClose &&
+        opts.sheetInstance !== undefined &&
+        snapshot.activeSheet?.instance === opts.sheetInstance
+      ) {
+        const updatedSheet = findSheetByKey(snapshot.reply.tree, snapshot.activeSheet.key);
+        const updatedForm = updatedSheet
+          ? findFormByPath(
+              updatedSheet.content,
+              opts.formPath,
+              sheetContentPath(snapshot.activeSheet.key),
+            )
+          : null;
+        if (updatedSheet && updatedForm && updatedForm.id === opts.formId) {
+          update({ activeSheet: { ...snapshot.activeSheet, sheet: updatedSheet } });
+          return { ok: true, form: updatedForm };
         }
-        // Inline form: return the freshly rendered form at `formPath` (when same form id).
-        if (opts.sheetInstance === undefined) {
-          const updated = findFormByPath(snapshot.reply.tree, opts.formPath);
-          if (updated && updated.id === opts.formId) return updated;
-        }
+        update({ activeSheet: null, sheetNotice: null });
+        return { ok: true, form: null };
       }
-      return null;
+
+      // Inline form: return the freshly rendered form at `formPath` (when same form id).
+      if (opts.sheetInstance === undefined) {
+        const updated = findFormByPath(snapshot.reply.tree, opts.formPath);
+        return { ok: true, form: updated && updated.id === opts.formId ? updated : null };
+      }
+      return { ok: true, form: null };
     },
 
     async reloadFormAt(formPath, formId) {
-      await refresh();
-      if (!snapshot.reply) return null;
+      const ok = await refresh();
+      if (!ok || !snapshot.reply) return { ok: false, form: null };
       const updated = findFormByPath(snapshot.reply.tree, formPath);
-      return updated && updated.id === formId ? updated : null;
+      return { ok: true, form: updated && updated.id === formId ? updated : null };
     },
   };
 }
@@ -621,6 +647,8 @@ export interface FormControllerSnapshot {
   errors: Record<string, string>;
   banner: FormBanner | null;
   submitting: boolean;
+  /** True after a successful save whose post-save refresh failed; blocks duplicate submits until refreshed. */
+  refreshBlocked: boolean;
 }
 
 export interface FormControllerDeps {
@@ -631,8 +659,8 @@ export interface FormControllerDeps {
   sheetInstance?: number;
   invoke: (op: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number }) => Promise<unknown>;
   isConnected?: () => boolean;
-  onSuccess: (opts: FormSuccessEvent) => Promise<UiFormNode | null>;
-  onRefresh: () => Promise<UiFormNode | null>;
+  onSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
+  onRefresh: () => Promise<FormRefreshResult>;
   onCloseSheet?: () => void;
   onToast: (msg: string) => void;
 }
@@ -660,6 +688,7 @@ export function createDeclarativeFormController(
     errors: {},
     banner: null,
     submitting: false,
+    refreshBlocked: false,
   };
 
   const listeners = new Set<() => void>();
@@ -681,6 +710,7 @@ export function createDeclarativeFormController(
     },
 
     syncForm(incoming) {
+      const changedRef = incoming !== latestForm;
       latestForm = incoming;
       if (incoming.id !== snapshot.form.id) {
         pendingReq = null;
@@ -688,6 +718,19 @@ export function createDeclarativeFormController(
           form: incoming,
           draft: initialFormValues(incoming),
           dirty: false,
+          refreshBlocked: false,
+          errors: {},
+          banner: null,
+        });
+        return;
+      }
+      // Recover from a failed post-save refresh once a genuinely new form render arrives.
+      if (snapshot.refreshBlocked && changedRef && !snapshot.submitting) {
+        update({
+          form: incoming,
+          draft: initialFormValues(incoming),
+          dirty: false,
+          refreshBlocked: false,
           errors: {},
           banner: null,
         });
@@ -696,7 +739,7 @@ export function createDeclarativeFormController(
       // Clean and idle -> adopt the latest form definition and server defaults.
       // Dirty or submitting -> freeze the ENTIRE form (screen, action, params, fields, draft)
       // so background refreshes can never overwrite concurrency tokens or swap records mid-edit.
-      if (!snapshot.dirty && !snapshot.submitting) {
+      if (!snapshot.dirty && !snapshot.submitting && !snapshot.refreshBlocked) {
         update({
           form: incoming,
           draft: initialFormValues(incoming),
@@ -721,7 +764,7 @@ export function createDeclarativeFormController(
     },
 
     async submit() {
-      if (!isConnected() || snapshot.submitting) return;
+      if (!isConnected() || snapshot.submitting || snapshot.refreshBlocked) return;
       const active = snapshot.form;
       const localErrors = validateFormLocally(active, snapshot.draft);
       if (Object.keys(localErrors).length > 0) {
@@ -762,7 +805,7 @@ export function createDeclarativeFormController(
           const shouldRefresh = outcome.refresh !== false;
           // Keep `submitting = true` across the post-save refresh so duplicate clicks are
           // impossible and the fresh server form lands before the form becomes interactive again.
-          const refreshed = await deps.onSuccess({
+          const result = await deps.onSuccess({
             formId: active.id,
             formPath: deps.formPath,
             sheetInstance: deps.sheetInstance,
@@ -771,20 +814,34 @@ export function createDeclarativeFormController(
             toast: outcome.toast,
             navigate: outcome.navigate,
           });
-          if (refreshed) {
-            latestForm = refreshed;
-            update({
-              form: refreshed,
-              draft: initialFormValues(refreshed),
-              dirty: false,
-              errors: {},
-              banner: null,
-            });
-          } else if (!closeSheet && !shouldRefresh) {
+          if (!closeSheet && shouldRefresh) {
+            if (!result.ok) {
+              // Post-save refresh failed -> keep submit blocked until a fresh render arrives
+              // so the user cannot accidentally duplicate-create or re-send an obsolete revision.
+              update({
+                dirty: false,
+                refreshBlocked: true,
+                banner: { kind: "error", message: "Saved, but could not refresh the screen." },
+              });
+            } else if (result.form) {
+              latestForm = result.form;
+              update({
+                form: result.form,
+                draft: initialFormValues(result.form),
+                dirty: false,
+                refreshBlocked: false,
+                errors: {},
+                banner: null,
+              });
+            } else {
+              update({ dirty: false, refreshBlocked: true });
+            }
+          } else if (!closeSheet) {
             update({
               form: latestForm,
               draft: initialFormValues(latestForm),
               dirty: false,
+              refreshBlocked: false,
               errors: {},
               banner: null,
             });
@@ -823,17 +880,23 @@ export function createDeclarativeFormController(
         return;
       }
       pendingReq = null;
-      update({ submitting: true, errors: {}, banner: null });
+      update({ submitting: true });
       try {
-        const refreshed = await deps.onRefresh();
-        if (refreshed) latestForm = refreshed;
-        update({
-          form: latestForm,
-          draft: initialFormValues(latestForm),
-          dirty: false,
-          errors: {},
-          banner: null,
-        });
+        const res = await deps.onRefresh();
+        if (res.ok && res.form) {
+          latestForm = res.form;
+          update({
+            form: res.form,
+            draft: initialFormValues(res.form),
+            dirty: false,
+            refreshBlocked: false,
+            errors: {},
+            banner: null,
+          });
+        } else {
+          // Failed reload preserves the user's draft and conflict banner instead of discarding them.
+          deps.onToast("Could not reload latest data.");
+        }
       } finally {
         update({ submitting: false });
       }

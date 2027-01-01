@@ -16,6 +16,7 @@ import {
   stableParamsKey,
   type DeclarativeFormController,
   type DeclarativeScreenController,
+  type FormRefreshResult,
   type FormSuccessEvent,
   type ListPaginationState,
   type UiAction,
@@ -49,8 +50,8 @@ interface RenderContext {
   onLoadMore: (targetListKey: string, cursor: string) => void;
   loadingMoreKey: string | null;
   paginationByList: Record<string, ListPaginationState>;
-  onFormSuccess: (opts: FormSuccessEvent) => Promise<UiFormNode | null>;
-  onReloadForm: (formPath: string, formId: string) => Promise<UiFormNode | null>;
+  onFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
+  onReloadForm: (formPath: string, formId: string) => Promise<FormRefreshResult>;
   onCloseSheet?: () => void;
   sheetInstance?: number;
 }
@@ -290,7 +291,7 @@ function DeclarativeForm({
       {state.banner && (
         <div className={`hui-callout tone-${state.banner.kind === "conflict" ? "warning" : "danger"}`} role="alert">
           <div className="hui-callout-body">{state.banner.message}</div>
-          {state.banner.kind === "conflict" && (
+          {(state.banner.kind === "conflict" || state.refreshBlocked) && (
             <div className="hui-actions">
               <button
                 type="button"
@@ -324,7 +325,7 @@ function DeclarativeForm({
         <button
           type="submit"
           className={`hui-btn ${active.tone === "danger" ? "hui-btn-danger" : "hui-btn-accent"}`}
-          disabled={state.submitting}
+          disabled={state.submitting || state.refreshBlocked}
         >
           {state.submitting ? "Saving…" : (active.submit_label ?? "Save")}
         </button>

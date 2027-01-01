@@ -17,7 +17,6 @@ import {
   isDefiniteServerError,
   isSafeExternalUrl,
   listKeyOf,
-  mergeFormDraft,
   nodePathSegment,
   parseUiActionOutcome,
   parseUiRenderReply,
@@ -25,7 +24,6 @@ import {
   sheetActionKey,
   sheetContentPath,
   validateFormLocally,
-  type PaginationMap,
   type UiFormNode,
   type UiScreenNode,
   type UiScreensReply,
@@ -200,23 +198,13 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const draft = initialFormValues(formV1);
     expect(draft).toEqual({ title: "Old title", priority: 2, status: "draft", pinned: false });
 
-    // User edits title; background refresh updates priority and pinned -> dirty title stays intact!
-    const dirty = new Set(["title"]);
-    const edited = { ...draft, title: "User draft" };
-    const formV2: UiFormNode = {
-      ...formV1,
-      values: { title: "Server title", priority: 4, pinned: true },
-    };
-    const merged = mergeFormDraft(edited, dirty, formV2);
-    expect(merged).toEqual({ title: "User draft", priority: 4, status: "draft", pinned: true });
-
     // Local validation catches blank required fields, out-of-range numbers, and invalid options.
     expect(validateFormLocally(formV1, { title: "  ", priority: 9, status: "bogus", pinned: false })).toEqual({
       title: "Title is required.",
       priority: "Priority must be at most 5.",
       status: "Choose a valid option for Status.",
     });
-    expect(validateFormLocally(formV1, merged)).toEqual({});
+    expect(validateFormLocally(formV1, draft)).toEqual({});
     // form.params (id, rev) are merged underneath declared fields, and pinned baseParams wins when dirty!
     expect(buildFormSubmitParams(formV1, { title: "Hi", priority: "3", status: "published", pinned: true })).toEqual({
       id: "note-7",
@@ -239,11 +227,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(isDefiniteServerError(new InvokeError("timeout", "timed out"))).toBe(false);
     expect(isDefiniteServerError(new InvokeError("unavailable", "reloading"))).toBe(false);
 
-    // Live sheet & per-list lookups distinguish duplicate sheet IDs across rows,
-    // resolve sheets on paginated page-2 rows, AND locate lists inside open sheets!
-    const sheetFormA: UiFormNode = { ...formV2, params: { id: "1" } };
-    const sheetFormB: UiFormNode = { ...formV2, params: { id: "2" } };
-    const sheetFormPage2: UiFormNode = { ...formV2, params: { id: "3" } };
+    // Live sheet & per-list lookups distinguish duplicate sheet IDs across rows
+    // AND locate lists inside open sheets!
+    const sheetFormA: UiFormNode = { ...formV1, params: { id: "1" } };
+    const sheetFormB: UiFormNode = { ...formV1, params: { id: "2" } };
     const nestedListKey = listKeyOf(
       { type: "list", id: "sheet_items", items: [] },
       sheetContentPath(sheetActionKey("root", 0, "nested_sheet")),
@@ -274,16 +261,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     };
     const primaryList = tree.children[0] as Extract<UiScreenNode["children"][number], { type: "list" }>;
     const primaryKey = listKeyOf(primaryList, `root/${nodePathSegment(primaryList, 0)}`);
-    const pagination: PaginationMap = {
-      [primaryKey]: {
-        items: [
-          { id: "3", title: "C (page 2)", actions: [{ type: "sheet", id: "edit", label: "Edit", content: sheetFormPage2 }] },
-        ],
-        next: null,
-      },
-    };
-    expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:2`, 0, "edit"), pagination)?.content).toEqual(sheetFormB);
-    expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:3`, 0, "edit"), pagination)?.content).toEqual(sheetFormPage2);
+    expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:2`, 0, "edit"))?.content).toEqual(sheetFormB);
     expect(findListByKey(tree, "root/id:secondary#secondary")?.items.map((i) => i.id)).toEqual(["2"]);
     expect(findListByKey(tree, nestedListKey)?.items.map((i) => i.id)).toEqual(["s1"]);
 
@@ -356,68 +334,118 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     let rev = 1;
     let lockVersion = 1;
     let createdId: string | null = null;
+    let failNextRender = false;
+    let removeStaySheet = false;
+    let listSheetItems = [
+      { id: "a", title: "apple" },
+      { id: "b", title: "banana" },
+    ];
     let holdFirstRender: (() => void) | null = null;
     let renderCount = 0;
     const subscribedLog: string[][] = [];
     const actions: Array<{ action: string; params: Record<string, unknown> }> = [];
     let changeHandler: (() => void) | null = null;
 
-    const makeTree = () => ({
-      version: 1,
-      screen: "items",
-      topics: [topic],
-      tree: {
-        type: "screen",
-        title: `Items v${rev}`,
-        actions: [
-          {
-            type: "sheet",
-            id: "stay_sheet",
-            label: "Stay",
-            content: {
-              type: "form",
-              id: "stay_form",
-              action: createdId ? "update" : "create",
-              params: createdId
-                ? { id: createdId, lock_version: lockVersion, scope: { ws: 1 } }
-                : {},
-              values: { name: `Item ${lockVersion}` },
-              fields: [{ name: "name", type: "text", label: "Name", required: true }],
+    const makeTree = (q = "") => {
+      const needle = q.trim().toLowerCase();
+      const filtered = needle
+        ? listSheetItems.filter((i) => i.title.toLowerCase().includes(needle))
+        : listSheetItems;
+      return {
+        version: 1,
+        screen: "items",
+        topics: [topic],
+        tree: {
+          type: "screen",
+          title: `Items v${rev}`,
+          actions: [
+            ...(removeStaySheet
+              ? []
+              : [
+                  {
+                    type: "sheet",
+                    id: "stay_sheet",
+                    label: "Stay",
+                    // Form nested inside a section inside the sheet!
+                    content: {
+                      type: "section",
+                      id: "stay_sec",
+                      title: "Editor",
+                      children: [
+                        {
+                          type: "form",
+                          id: "stay_form",
+                          action: createdId ? "update" : "create",
+                          params: createdId
+                            ? { id: createdId, lock_version: lockVersion, scope: { ws: 1 } }
+                            : {},
+                          values: { name: `Item ${lockVersion}` },
+                          fields: [{ name: "name", type: "text", label: "Name", required: true }],
+                        },
+                      ],
+                    },
+                  },
+                ]),
+            {
+              type: "sheet",
+              id: "list_sheet",
+              label: "Browse",
+              content: {
+                type: "list",
+                id: "fruits",
+                searchable: true,
+                search_param: "q",
+                search_query: q,
+                items: filtered.map((i) => ({
+                  id: i.id,
+                  title: i.title,
+                  actions: [{ type: "action", action: "del_fruit", label: "Del", params: { id: i.id } }],
+                })),
+              },
             },
-          },
-        ],
-        children: [
-          {
-            type: "form",
-            id: "inline",
-            action: rev === 1 ? "save_a" : "save_b",
-            params: rev === 1 ? {} : { id: "rec-B", rev },
-            values: rev === 1 ? { memo: "A1" } : { body: "B2" },
-            fields:
-              rev === 1
-                ? [{ name: "memo", type: "text", label: "Memo", required: true }]
-                : [{ name: "body", type: "text", label: "Body", required: true }],
-          },
-        ],
-      },
-    });
+          ],
+          children: [
+            {
+              type: "form",
+              id: "inline",
+              action: rev === 1 ? "save_a" : "save_b",
+              params: rev === 1 ? {} : { id: "rec-B", rev },
+              values: rev === 1 ? { memo: "A1" } : { body: "B2" },
+              fields:
+                rev === 1
+                  ? [{ name: "memo", type: "text", label: "Memo", required: true }]
+                  : [{ name: "body", type: "text", label: "Body", required: true }],
+            },
+          ],
+        },
+      };
+    };
 
     const screen = createDeclarativeScreenController({
       screenId: "items",
       invoke: async (op, params = {}) => {
         if (op === "ui.render") {
           renderCount += 1;
+          if (failNextRender) {
+            failNextRender = false;
+            throw new InvokeError("unavailable", "render failed");
+          }
           if (holdFirstRender) {
             await new Promise<void>((r) => {
               holdFirstRender = r;
             });
           }
-          return makeTree();
+          const p = (params.params ?? {}) as Record<string, unknown>;
+          return makeTree(typeof p.q === "string" ? p.q : "");
         }
         if (op === "ui.action") {
           const act = String(params.action ?? "");
           const p = (params.params ?? {}) as Record<string, unknown>;
           actions.push({ action: act, params: p });
+          if (act === "del_fruit") {
+            listSheetItems = listSheetItems.filter((i) => i.id !== String(p.id));
+            return { version: 1, status: "ok" };
+          }
           if (act === "create") {
             createdId = "new-1";
             return { version: 1, status: "ok", close_sheet: false };
@@ -505,14 +533,56 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(formCtrl.getSnapshot().submitting).toBe(false);
     expect(formCtrl.getSnapshot().form.action).toBe("save_b");
 
-    // 3) Stay-open sheet (`close_sheet: false`): Save 1 creates (`{}` -> `{ id: "new-1", lock_version: 1, scope: { ws: 1 } }`),
-    //    Save 2 updates with `lock_version: 1`, Save 3 updates with `lock_version: 2`!
+    // 3) Failed post-save refresh blocks duplicate submit (`refreshBlocked: true`) until a fresh render arrives,
+    //    AND failed `reloadLatest` after a conflict preserves the user's draft and conflict banner!
+    let nextInlineOutcome: Record<string, unknown> = { version: 1, status: "ok" };
+    const inlineCtrl2 = createDeclarativeFormController({
+      initialForm: screen.getSnapshot().reply!.tree.children[0] as UiFormNode,
+      formPath: "root/id:inline",
+      defaultScreenId: "items",
+      inSheet: false,
+      invoke: async (_op, params = {}) => {
+        actions.push({ action: String(params.action ?? ""), params: (params.params ?? {}) as Record<string, unknown> });
+        return nextInlineOutcome;
+      },
+      onSuccess: (ev) => screen.handleFormSuccess(ev),
+      onRefresh: () => screen.reloadFormAt("root/id:inline", "inline"),
+      onToast: () => {},
+    });
+    failNextRender = true;
+    const countBeforeFailedRefresh = actions.length;
+    await inlineCtrl2.submit();
+    expect(inlineCtrl2.getSnapshot().refreshBlocked).toBe(true);
+    // Second submit while refreshBlocked MUST be ignored (no duplicate create)!
+    await inlineCtrl2.submit();
+    expect(actions.length).toBe(countBeforeFailedRefresh + 1);
+    // Once a fresh render succeeds and syncForm runs, form unlocks cleanly!
+    await screen.refresh();
+    inlineCtrl2.syncForm(screen.getSnapshot().reply!.tree.children[0] as UiFormNode);
+    expect(inlineCtrl2.getSnapshot().refreshBlocked).toBe(false);
+
+    // Conflict + failed reloadLatest preserves draft, dirty flag, and conflict banner!
+    inlineCtrl2.setField("body", "Unsaved draft");
+    nextInlineOutcome = { version: 1, status: "conflict", message: "Version mismatch" };
+    await inlineCtrl2.submit();
+    expect(inlineCtrl2.getSnapshot().banner).toEqual({ kind: "conflict", message: "Version mismatch" });
+    failNextRender = true;
+    await inlineCtrl2.reloadLatest();
+    expect(inlineCtrl2.getSnapshot().draft.body).toBe("Unsaved draft");
+    expect(inlineCtrl2.getSnapshot().dirty).toBe(true);
+    expect(inlineCtrl2.getSnapshot().banner).toEqual({ kind: "conflict", message: "Version mismatch" });
+
+    // 4) Stay-open sheet with a form INSIDE A SECTION (`close_sheet: false`):
+    //    Save 1 creates (`{}` -> `{ id: "new-1", lock_version: 1, scope: { ws: 1 } }`),
+    //    Save 2 updates with `lock_version: 1`, Save 3 removes sheet from tree -> sheet closes cleanly!
     const sheetAct = screen.getSnapshot().reply!.tree.actions![0];
     screen.triggerAction(sheetAct, "root", 0);
     const openSheet = screen.getSnapshot().activeSheet!;
+    const nestedForm = (openSheet.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
+    const nestedFormPath = `${sheetContentPath(openSheet.key)}/id:stay_form`;
     const sheetFormCtrl = createDeclarativeFormController({
-      initialForm: openSheet.sheet.content as UiFormNode,
-      formPath: sheetContentPath(openSheet.key),
+      initialForm: nestedForm,
+      formPath: nestedFormPath,
       defaultScreenId: "items",
       inSheet: true,
       sheetInstance: openSheet.instance,
@@ -528,7 +598,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         return { version: 1, status: "ok", close_sheet: false };
       },
       onSuccess: (ev) => screen.handleFormSuccess(ev),
-      onRefresh: async () => null,
+      onRefresh: async () => ({ ok: true, form: null }),
       onCloseSheet: () => screen.closeSheet(),
       onToast: () => {},
     });
@@ -540,11 +610,37 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       action: "update",
       params: { id: "new-1", lock_version: 1, scope: { ws: 1 }, name: "Item 1" },
     });
+    // Source sheet disappears on next save -> stay-open sheet closes cleanly so obsolete rev cannot be re-sent!
+    removeStaySheet = true;
     await sheetFormCtrl.submit();
-    expect(actions.at(-1)).toEqual({
-      action: "update",
-      params: { id: "new-1", lock_version: 2, scope: { ws: 1 }, name: "Item 2" },
-    });
+    expect(screen.getSnapshot().activeSheet).toBeNull();
+
+    // 5) Non-form sheet containing a searchable list updates live on server search AND row delete!
+    const browseAct = screen.getSnapshot().reply!.tree.actions![0];
+    screen.triggerAction(browseAct, "root", 0);
+    expect((screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title)).toEqual([
+      "apple",
+      "banana",
+    ]);
+    screen.setSearchQuery("q", "ban");
+    await vi.waitFor(() =>
+      expect(
+        (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title),
+      ).toEqual(["banana"]),
+    );
+    screen.setSearchQuery("q", "");
+    await vi.waitFor(() =>
+      expect(
+        (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title),
+      ).toEqual(["apple", "banana"]),
+    );
+    const delAppleAct = (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items[0].actions![0];
+    screen.triggerAction(delAppleAct, "root", 0);
+    await vi.waitFor(() =>
+      expect(
+        (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title),
+      ).toEqual(["banana"]),
+    );
 
     screen.stop();
   });

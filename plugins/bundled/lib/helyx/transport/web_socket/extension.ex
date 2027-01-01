@@ -141,11 +141,18 @@ defmodule Helyx.Transport.WebSocket.Extension do
   end
 
   defp resolve_dynamic_op(core, op) do
-    with {gen, %{ops: dyn_ops}} <- ProductExtensions.get(core),
-         {:ok, spec} <- Map.fetch(dyn_ops, op) do
-      {:dynamic, gen, spec}
-    else
-      _ -> nil
+    case ProductExtensions.lookup(core) do
+      {:ok, gen, %{ops: dyn_ops}} ->
+        case Map.fetch(dyn_ops, op) do
+          {:ok, spec} -> {:dynamic, gen, spec}
+          :error -> nil
+        end
+
+      :reloading ->
+        :reloading
+
+      nil ->
+        nil
     end
   end
 

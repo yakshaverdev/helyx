@@ -237,6 +237,16 @@ defmodule Helyx.UITest do
     def plugins, do: []
 
     def children(%{data_dir: data_dir, core: core}) do
+      if probe = :persistent_term.get({__MODULE__, :reload_probe}, nil) do
+        send(probe, {:starting_children, self()})
+
+        receive do
+          :continue_children -> :ok
+        after
+          5_000 -> :ok
+        end
+      end
+
       [
         {DBServer,
          data_dir: data_dir,
@@ -379,6 +389,15 @@ defmodule Helyx.UITest do
            "save",
            [UI.field("extra_field", "text", "Extra")],
            params: Map.new(1..64, fn i -> {"p#{i}", i} end)
+         )
+       ])},
+      {"form nested params plus fields exceed recursive max_params_keys",
+       UI.screen("S", [
+         UI.form(
+           "f",
+           "save",
+           [UI.field("extra_field", "text", "Extra")],
+           params: %{"scope" => Map.new(1..63, fn i -> {"k#{i}", i} end)}
          )
        ])},
       {"duplicate list item ids",
@@ -528,7 +547,16 @@ defmodule Helyx.UITest do
     core_name = unique_name(:ui_core)
     sup_name = unique_name(:ui_sup)
     data_dir = Path.join(dir, "data")
+    build_dir = Path.join(dir, "build")
     File.mkdir_p!(data_dir)
+    fake_compiler = Path.join(dir, "noop_mix.sh")
+
+    File.write!(
+      fake_compiler,
+      "#!/bin/sh\nmkdir -p \"${MIX_BUILD_PATH}/lib/notes_ui_test/ebin\"\nexit 0\n"
+    )
+
+    File.chmod!(fake_compiler, 0o755)
 
     # ops/1 is pure and never evaluates BrokenMetaScreen.meta/0.
     assert %{"ui.screens" => _, "ui.render" => _, "ui.action" => _} =
@@ -550,7 +578,11 @@ defmodule Helyx.UITest do
        name: sup_name,
        core: core_name,
        product_module: NotesProduct,
-       app: :helyx_plugins,
+       app: :notes_ui_test,
+       namespace: NotesReloadTest,
+       project_dir: dir,
+       build_dir: build_dir,
+       compiler: fake_compiler,
        data_dir: data_dir,
        state_file: Path.join(data_dir, "safe_mode.json")}
     )
@@ -699,17 +731,29 @@ defmodule Helyx.UITest do
     %{"ok" => false, "error" => %{"code" => "not_found"}} =
       ws_call(sock, "nf1", "ui.render", %{"screen" => "missing"})
 
-    # While ProductSupervisor marks dynamic extensions as reloading, ui.screens returns
-    # `unavailable` (transient retry) rather than `unknown_op` (permanent removal).
-    :ok = Helyx.Transport.WebSocket.ProductExtensions.mark_reloading(core_name, self())
+    # Real ProductSupervisor.reload/2 keeps extensions marked as reloading throughout
+    # child startup so wire clients receive `unavailable` (retry) instead of `unknown_op`.
+    :persistent_term.put({NotesProduct, :reload_probe}, self())
 
-    %{"ok" => false, "error" => %{"code" => "unavailable"}} =
-      ws_call(sock, "rel1", "ui.screens")
+    try do
+      reload_task =
+        Task.async(fn ->
+          ProductSupervisor.reload(sup_name, scope: :server)
+        end)
 
-    :ok = Helyx.Transport.WebSocket.ProductExtensions.clear(core_name)
+      assert_receive {:starting_children, sup_pid}, 5_000
 
-    %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
-      ws_call(sock, "rel2", "ui.screens")
+      %{"ok" => false, "error" => %{"code" => "unavailable"}} =
+        ws_call(sock, "rel1", "ui.screens")
+
+      send(sup_pid, :continue_children)
+      assert {:ok, _} = Task.await(reload_task, 5_000)
+
+      %{"ok" => true, "result" => %{"screens" => _}} =
+        ws_call(sock, "rel2", "ui.screens")
+    after
+      :persistent_term.erase({NotesProduct, :reload_probe})
+    end
 
     :gen_tcp.close(sock)
   end

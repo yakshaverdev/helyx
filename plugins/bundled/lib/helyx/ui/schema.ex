@@ -673,14 +673,15 @@ defmodule Helyx.UI.Schema do
   defp check_form_submission_keys(nil, _fields, _path), do: :ok
 
   defp check_form_submission_keys(params, fields, path) do
-    param_keys = MapSet.new(Map.keys(params))
-    field_keys = MapSet.new(fields, & &1["name"])
+    preview = Map.merge(params, Map.new(fields, &{&1["name"], nil}))
 
-    if MapSet.size(MapSet.union(param_keys, field_keys)) <= @max_params_keys do
-      :ok
-    else
-      {:error,
-       "#{path} combined params and fields exceed maximum of #{@max_params_keys} submission keys"}
+    case check_json_map(preview, 0, 0) do
+      {:ok, _count} ->
+        :ok
+
+      :error ->
+        {:error,
+         "#{path} combined params and fields exceed maximum of #{@max_params_keys} submission keys"}
     end
   end
 

@@ -984,7 +984,7 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp finish_reload_start(updated, loaded, unloaded, was_full?) do
-    case start_full(updated) do
+    case start_full(updated, reloading: was_full?) do
       {:ok, next} ->
         # A `:server` reload recovering from `:safe` mode (where boot skipped UI)
         # starts the initial UI build; a `:server` reload already in `:full` mode
@@ -1021,7 +1021,7 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp maybe_restore_after_abort(state, true, had_ui_boot_worker?) do
-    case start_full(state) do
+    case start_full(state, reloading: true) do
       {:ok, restored} ->
         if had_ui_boot_worker?, do: maybe_start_ui_boot_worker(restored), else: restored
 
@@ -1030,8 +1030,8 @@ defmodule Helyx.ProductSupervisor do
     end
   end
 
-  defp start_full(state) do
-    state = stop_and_disable(state, reloading: state.reloading != nil)
+  defp start_full(state, opts \\ []) do
+    state = stop_and_disable(state, reloading: Keyword.get(opts, :reloading, false))
 
     with :ok <- check_product_module(state.product_module),
          {:ok, plugins} <- resolve_plugins(state),
@@ -1128,15 +1128,8 @@ defmodule Helyx.ProductSupervisor do
       pid when is_pid(pid) ->
         ref = Process.monitor(pid)
 
-        cond do
-          state.mode == :full and state.indexed_wire_extensions != nil ->
-            ProductExtensions.put_indexed(state.core, self(), state.indexed_wire_extensions)
-
-          state.reloading != nil ->
-            ProductExtensions.mark_reloading(state.core, self())
-
-          true ->
-            :ok
+        if state.mode == :full and state.indexed_wire_extensions != nil do
+          ProductExtensions.put_indexed(state.core, self(), state.indexed_wire_extensions)
         end
 
         %{state | ext_store_ref: ref, ext_store_timer: nil}

@@ -219,7 +219,10 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def bind(state, op, params) do
     case Extension.resolve_op(state, op) do
       nil ->
-        bind_builtin(state, op, params)
+        bind_builtin(state, op, params, false)
+
+      :reloading ->
+        bind_builtin(state, op, params, true)
 
       {:static, spec} ->
         bind_extension(state.core, op, params, spec, nil)
@@ -229,13 +232,13 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp bind_builtin(state, op, params) do
+  defp bind_builtin(state, op, params, reloading?) do
     case builtin(state, op, params) do
       {:ok, call} ->
         {:ok, %{call: call, access: nil, slot?: slot?(op), deadline: deadline(op)}}
 
-      :unknown_op ->
-        if ProductExtensions.reloading?(state.core), do: :unavailable, else: :unknown_op
+      :unknown_op when reloading? ->
+        :unavailable
 
       other ->
         other
