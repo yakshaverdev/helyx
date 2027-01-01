@@ -22,14 +22,50 @@ const fail = (reason: string): ParseResult => ({ ok: false, reason });
 
 const MAX_ROUTES = 8;
 
+function parseIpv6(host: string): number[] | null {
+  if (!host || !host.includes(":")) return null;
+  const halves = host.split("::");
+  if (halves.length > 2) return null;
+  const parseSide = (part: string, allowV4Tail: boolean): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (allowV4Tail && i === tokens.length - 1 && tok.includes(".")) {
+        const v4 = ipv4(tok);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
+        out.push(parseInt(tok, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const left = parseSide(halves[0], halves.length === 1);
+  const right = halves.length === 2 ? parseSide(halves[1], true) : [];
+  if (!left || !right) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const fill = 8 - (left.length + right.length);
+  if (fill < 1) return null;
+  return [...left, ...new Array<number>(fill).fill(0), ...right];
+}
+
 function validHost(rawHost: string, bracketed: boolean): string | null {
   const host = rawHost.trim().toLowerCase();
   if (!host || host.length > 253 || /\s/.test(host)) return null;
   if (bracketed) {
-    if (!/^[0-9a-f:.]+$/.test(host) || !host.includes(":")) return null;
-    if (host === "::" || host === "::ffff:0.0.0.0" || host.startsWith("ff")) return null;
-    const mapped = host.startsWith("::ffff:") ? ipv4(host.slice(7)) : null;
-    if (mapped && (mapped.every((n) => n === 0) || (mapped[0] >= 224 && mapped[0] <= 239))) return null;
+    const groups = parseIpv6(host);
+    if (!groups) return null;
+    if (groups.every((g) => g === 0) || (groups[0] & 0xff00) === 0xff00) return null;
+    const isMapped =
+      groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff;
+    if (isMapped) {
+      const hi = groups[6] >> 8;
+      if ((groups[6] === 0 && groups[7] === 0) || (hi >= 224 && hi <= 239)) return null;
+    }
     return host;
   }
   if (host.includes(":") || host.includes("[") || host.includes("]")) return null;
@@ -102,8 +138,9 @@ export type RouteKind = "LAN" | "Tailscale" | "Local" | "Internet";
 function ipv4(host: string): number[] | null {
   const parts = host.split(".");
   if (parts.length !== 4) return null;
+  if (!parts.every((p) => /^(?:0|[1-9]\d{0,2})$/.test(p))) return null;
   const nums = parts.map(Number);
-  return nums.every((x, i) => Number.isInteger(x) && x >= 0 && x <= 255 && parts[i] !== "") ? nums : null;
+  return nums.every((x) => x >= 0 && x <= 255) ? nums : null;
 }
 
 /** What kind of network a host is on, for the route badge. */
