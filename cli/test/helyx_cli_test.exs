@@ -3224,7 +3224,14 @@ defmodule HelyxCLITest do
         defmodule CompApp.MixProject do
           use Mix.Project
           @version "0.4.2"
-          def project, do: [app: :comp_app, version: @version, deps: deps()]
+          def project do
+            [
+              app: :comp_app,
+              version: @version,
+              deps: deps(),
+              releases: [comp_app: [version: "9.9.9"]]
+            ]
+          end
           def application, do: [extra_applications: [:logger, :crypto, :inets], mod: {CompApp.Application, []}]
           defp deps, do: [{:helyx, github: "yakshaverdev/helyx", branch: "master", override: true}]
         end

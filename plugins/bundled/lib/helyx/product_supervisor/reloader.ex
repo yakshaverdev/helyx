@@ -446,8 +446,8 @@ defmodule Helyx.ProductSupervisor.Reloader do
   defp active_ebin(build_dir, app), do: ebin_dir(Path.join(build_dir, "active"), app)
   defp ebin_dir(root, app), do: Path.join([root, "lib", Atom.to_string(app), "ebin"])
 
-  defp run_compile({:elixirc, elixirc_exe, framework_dir}, cfg, stage_dir, stage_ebin) do
-    run_elixirc_compile(elixirc_exe, framework_dir, cfg, stage_dir, stage_ebin)
+  defp run_compile({:elixirc, elixirc_exe, framework_dir}, cfg, _stage_dir, stage_ebin) do
+    run_elixirc_compile(elixirc_exe, framework_dir, cfg, stage_ebin)
   end
 
   defp run_compile(mix_exe, cfg, stage_dir, stage_ebin) when is_binary(mix_exe) do
@@ -456,7 +456,7 @@ defmodule Helyx.ProductSupervisor.Reloader do
 
   # Fast zero-Mix compilation against the prebuilt framework runtime (`ERL_LIBS`).
   # Cleans the app's staging ebin on every run so deleted/renamed modules never linger.
-  defp run_elixirc_compile(elixirc_exe, framework_dir, cfg, stage_dir, stage_ebin) do
+  defp run_elixirc_compile(elixirc_exe, framework_dir, cfg, stage_ebin) do
     current_sources = source_hashes(cfg.project_dir)
     source_files = current_sources |> Map.keys() |> Enum.sort()
 
@@ -467,7 +467,6 @@ defmodule Helyx.ProductSupervisor.Reloader do
         elixirc_exe,
         framework_dir,
         cfg,
-        stage_dir,
         stage_ebin,
         current_sources,
         source_files
@@ -479,12 +478,14 @@ defmodule Helyx.ProductSupervisor.Reloader do
          elixirc_exe,
          framework_dir,
          cfg,
-         stage_dir,
          stage_ebin,
          current_sources,
          source_files
        ) do
-    clear_stage_app_output(stage_dir, cfg.app)
+    # Clear only `stage_ebin` (never the sibling `priv` symlink) so any module
+    # that cached `Application.app_dir(app, "priv/...")` at compile time keeps
+    # a valid path even if a subsequent reload fails compilation.
+    _ = File.rm_rf(stage_ebin)
 
     with :ok <- File.mkdir_p(stage_ebin),
          :ok <- sync_priv_link(cfg.project_dir, Path.dirname(stage_ebin)),
@@ -506,30 +507,30 @@ defmodule Helyx.ProductSupervisor.Reloader do
              keep: {:tail, @max_compile_output_bytes}
            ) do
         {:ok, _output, 0} ->
-          finish_elixirc_compile(cfg, stage_dir, stage_ebin, current_sources)
+          finish_elixirc_compile(cfg, stage_ebin, current_sources)
 
         {:ok, output, status} ->
-          clear_stage_app_output(stage_dir, cfg.app)
+          _ = File.rm_rf(stage_ebin)
           {:error, {:compile_failed, status, String.trim(output)}}
 
         {:timeout, output} ->
-          clear_stage_app_output(stage_dir, cfg.app)
+          _ = File.rm_rf(stage_ebin)
           {:error, {:compile_timeout, String.trim(output)}}
 
         {:error, reason} ->
-          clear_stage_app_output(stage_dir, cfg.app)
+          _ = File.rm_rf(stage_ebin)
           {:error, {:compile_failed, reason}}
       end
     end
   end
 
-  defp finish_elixirc_compile(cfg, stage_dir, stage_ebin, current_sources) do
+  defp finish_elixirc_compile(cfg, stage_ebin, current_sources) do
     case verify_inputs_stable(cfg, current_sources) do
       :ok ->
         write_runtime_app_file(stage_ebin, cfg.app)
 
       {:error, _} = err ->
-        clear_stage_app_output(stage_dir, cfg.app)
+        _ = File.rm_rf(stage_ebin)
         err
     end
   end

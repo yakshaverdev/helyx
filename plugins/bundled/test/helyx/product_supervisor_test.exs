@@ -2247,7 +2247,9 @@ defmodule Helyx.ProductSupervisorTest do
         defmodule #{ns}.Helper do
           @region Application.compile_env(#{inspect(app)}, :region, :fallback)
           @env Mix.env()
-          @tag File.read!(Application.app_dir(#{inspect(app)}, "priv/tag.txt"))
+          @tag_path Application.app_dir(#{inspect(app)}, "priv/tag.txt")
+          @tag File.read!(@tag_path)
+          def tag_path, do: @tag_path
           def label, do: "v1:\#{@region}:\#{@env}:\#{@tag}"
         end
         """
@@ -2312,12 +2314,14 @@ defmodule Helyx.ProductSupervisorTest do
       refute app_file_text =~ "{env,"
       assert File.read!(Path.join(active_app_dir, "priv/tag.txt")) == "runtime-priv"
 
-      # 2. Editing a module hot-reloads cleanly while preserving compile_env.
+      # 2. Editing a module hot-reloads cleanly while preserving compile_env and cached priv path.
       File.write!(
         Path.join(project_dir, "lib/helper.ex"),
         """
         defmodule #{ns}.Helper do
           @region Application.compile_env(#{inspect(app)}, :region, :fallback)
+          @tag_path Application.app_dir(#{inspect(app)}, "priv/tag.txt")
+          def tag_path, do: @tag_path
           def label, do: "v2:\#{@region}"
         end
         """
@@ -2326,11 +2330,12 @@ defmodule Helyx.ProductSupervisorTest do
       assert {:ok, %{loaded: [^helper_mod], unloaded: []}} = ProductSupervisor.reload(sup)
       assert {:ok, "v2:east"} = tool_mod.run(%{}, dir)
 
-      # 3. Syntax error fails compile without disturbing the live product.
+      # 3. Syntax error fails compile without disturbing the live product or cached priv path.
       File.write!(Path.join(project_dir, "lib/helper.ex"), "defmodule #{ns}.Helper do (\n")
       assert {:error, {:compile_failed, status, _out}} = ProductSupervisor.reload(sup)
       assert status != 0
       assert {:ok, "v2:east"} = tool_mod.run(%{}, dir)
+      assert File.read!(helper_mod.tag_path()) == "runtime-priv"
 
       # 4. Forbidden Helyx.* namespace is rejected and never loaded.
       File.write!(

@@ -188,7 +188,11 @@ defmodule HelyxCLI.ServerRuntime do
   @spec compile_product(
           resolved(),
           Path.t(),
-          %{app: String.t(), module: String.t() | nil},
+          %{
+            required(:app) => String.t(),
+            optional(:module) => String.t() | nil,
+            optional(atom()) => term()
+          },
           keyword()
         ) :: {:ok, Path.t()} | {:error, String.t()}
   def compile_product(runtime, project_dir, manifest, opts \\ []) do
@@ -371,8 +375,16 @@ defmodule HelyxCLI.ServerRuntime do
   defp contains_alias?(ast) do
     {_ast, found?} =
       Macro.prewalk(ast, false, fn
-        {:alias, _, _} = node, _acc -> {node, true}
-        node, acc -> {node, acc}
+        {:alias, _, _} = node, _acc ->
+          {node, true}
+
+        {:require, _, [_, opts]} = node, acc when is_list(opts) ->
+          if Keyword.keyword?(opts) and Keyword.has_key?(opts, :as),
+            do: {node, true},
+            else: {node, acc}
+
+        node, acc ->
+          {node, acc}
       end)
 
     found?
@@ -516,19 +528,18 @@ defmodule HelyxCLI.ServerRuntime do
   end
 
   defp extract_version(ast) do
-    {_ast, {attr_vsn, proj_vsn}} =
-      Macro.prewalk(ast, {nil, nil}, fn
-        {:@, _, [{:version, _, [v]}]} = node, {nil, pv} when is_binary(v) ->
-          {node, {v, pv}}
+    case extract_single_keyword_fn(ast, :project) do
+      {:ok, proj_kw} -> extract_project_version(ast, proj_kw)
+      :error -> nil
+    end
+  end
 
-        {:version, v} = node, {av, nil} when is_binary(v) ->
-          {node, {av, v}}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    proj_vsn || attr_vsn
+  defp extract_project_version(ast, proj_kw) do
+    case Keyword.get(proj_kw, :version) do
+      v when is_binary(v) -> v
+      {:@, _, [{:version, _, nil}]} -> extract_version_attr(ast)
+      _ -> nil
+    end
   end
 
   defp extract_app_mod(ast) do
@@ -963,7 +974,7 @@ defmodule HelyxCLI.ServerRuntime do
 
   defp check_entry_symlink(full, rel_dir, entry, root) do
     case File.lstat(full) do
-      {:ok, %File.Stat{type: :symlink}} -> resolve_symlink_from(full, rel_dir, root, 0)
+      {:ok, %File.Stat{type: :symlink}} -> resolve_symlink_from(full, rel_dir, root)
       {:ok, %File.Stat{type: :directory}} -> check_tree_symlinks(full, rel_dir ++ [entry], root)
       {:ok, %File.Stat{type: :regular}} -> :ok
       {:ok, %File.Stat{type: other}} -> {:error, {full, other}}
@@ -973,17 +984,13 @@ defmodule HelyxCLI.ServerRuntime do
 
   # Resolves symlink targets component-by-component in filesystem order (never
   # collapsing `..` before resolving intermediate symlinks) with bounded depth.
-  defp resolve_symlink_from(link_path, _parent_rel, _root, depth)
-       when depth >= @max_symlink_depth,
-       do: {:error, link_path}
-
-  defp resolve_symlink_from(link_path, parent_rel, root, depth) do
+  defp resolve_symlink_from(link_path, parent_rel, root) do
     case File.read_link(link_path) do
       {:ok, "/" <> _} ->
         {:error, link_path}
 
       {:ok, target} ->
-        step_path(parent_rel, String.split(target, "/", trim: true), root, depth + 1)
+        step_path(parent_rel, String.split(target, "/", trim: true), root, 1)
 
       _ ->
         {:error, link_path}
@@ -1380,7 +1387,6 @@ defmodule HelyxCLI.ServerRuntime do
     do: {:error, :failed, "#{prefix}: #{:file.format_error(reason)}"}
 
   defp wrap_plain_io(:ok, _prefix), do: :ok
-  defp wrap_plain_io({:ok, val}, _prefix), do: {:ok, val}
 
   defp wrap_plain_io({:error, reason}, prefix),
     do: {:error, "#{prefix}: #{:file.format_error(reason)}"}

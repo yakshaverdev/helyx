@@ -223,7 +223,7 @@ defmodule HelyxCLI.Dev do
 
     case prepare_server_launch(project_dir, manifest, flags, opts, write) do
       {:ok, launch} ->
-        initial_snap = refresh_dep_snapshots(early_snap, project_dir)
+        initial_snap = refresh_mix_lock_snapshot(early_snap, project_dir, launch)
         desktop_worker = maybe_start_desktop_worker(flags, opts, write)
         warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
         write.("Starting #{manifest.name} server (#{data_dir})...")
@@ -298,19 +298,17 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  defp refresh_dep_snapshots(snap, project_dir) do
-    base = Map.drop(snap, ["mix.exs", "mix.lock"])
-
-    dep_files =
-      for name <- ["mix.exs", "mix.lock"],
-          full = Path.join(project_dir, name),
-          fp = file_fingerprint(full),
-          into: %{} do
-        {name, fp}
-      end
-
-    Map.merge(base, dep_files)
+  # In Mix mode, `mix deps.get` may create or update `mix.lock` during startup;
+  # refresh only `mix.lock` so source and `mix.exs` edits made during startup
+  # are still observed. In Runtime mode, preserve the full early baseline.
+  defp refresh_mix_lock_snapshot(snap, project_dir, {:mix, _mix, _env}) do
+    case file_fingerprint(Path.join(project_dir, "mix.lock")) do
+      nil -> Map.delete(snap, "mix.lock")
+      fp -> Map.put(snap, "mix.lock", fp)
+    end
   end
+
+  defp refresh_mix_lock_snapshot(snap, _project_dir, {:runtime, _runtime, _ebin}), do: snap
 
   defp explicit_runtime?(flags, get_env) do
     Enum.any?(
