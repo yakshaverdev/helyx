@@ -165,10 +165,31 @@ defmodule MyProduct.Screens.Items do
 end
 ```
 
-Register the extension in your product's `wire_extensions/0`:
+Register the database migration and `Helyx.UI.Extension` in your product module (`children/1` and `wire_extensions/0`):
 
 ```elixir
 defmodule MyProduct.UIExtensionExample do
+  def children(%{data_dir: data_dir}) do
+    [
+      {Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, migrations: migrations()}
+    ]
+  end
+
+  def migrations do
+    [
+      """
+      CREATE TABLE IF NOT EXISTS items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS item_requests (
+        request_id TEXT PRIMARY KEY,
+        payload_hash TEXT NOT NULL
+      );
+      """
+    ]
+  end
+
   def wire_extensions do
     [
       {Helyx.UI.Extension,

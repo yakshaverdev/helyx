@@ -1139,13 +1139,12 @@ defmodule Helyx.ProductSupervisorTest do
       # create, idempotent retry, mismatched-input conflict, render, delete, post-delete retry.
       assert :ok =
                Helyx.ProductDB.transaction(guide_core, fn conn ->
-                 Helyx.DB.exec(
-                   conn,
-                   """
-                   CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);
-                   CREATE TABLE IF NOT EXISTS item_requests (request_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL);
-                   """
-                 )
+                 Enum.reduce_while(ui_ext_example_mod.migrations(), :ok, fn sql, :ok ->
+                   case Helyx.DB.exec(conn, sql) do
+                     :ok -> {:cont, :ok}
+                     err -> {:halt, err}
+                   end
+                 end)
                end)
 
       assert {:ok, _meta} = Helyx.UI.Schema.validate_meta(items_screen_mod.meta())
