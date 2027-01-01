@@ -428,7 +428,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
             return { version: 1, status: "conflict", message: "Inline record changed concurrently." };
           }
           inlineRev += 1;
-          return { version: 1, status: "ok", toast: "Saved inline" };
+          return { version: 1, status: "ok", toast: "Saved inline", close_sheet: true };
         }
         if (req.action === "update") {
           if (updateConflictOnce) {

@@ -312,7 +312,7 @@ function DeclarativeForm({
           field={field}
           value={state.draft[field.name]}
           error={state.errors[field.name]}
-          disabled={state.submitting}
+          disabled={state.submitting || state.refreshBlocked}
           onChange={(v) => ctrl.setField(field.name, v)}
         />
       ))}

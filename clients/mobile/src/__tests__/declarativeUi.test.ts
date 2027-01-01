@@ -336,6 +336,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     let createdId: string | null = null;
     let failNextRender = false;
     let removeStaySheet = false;
+    let removeListSheet = false;
     let listSheetItems = [
       { id: "a", title: "apple" },
       { id: "b", title: "banana" },
@@ -386,23 +387,27 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
                     },
                   },
                 ]),
-            {
-              type: "sheet",
-              id: "list_sheet",
-              label: "Browse",
-              content: {
-                type: "list",
-                id: "fruits",
-                searchable: true,
-                search_param: "q",
-                search_query: q,
-                items: filtered.map((i) => ({
-                  id: i.id,
-                  title: i.title,
-                  actions: [{ type: "action", action: "del_fruit", label: "Del", params: { id: i.id } }],
-                })),
-              },
-            },
+            ...(removeListSheet
+              ? []
+              : [
+                  {
+                    type: "sheet",
+                    id: "list_sheet",
+                    label: "Browse",
+                    content: {
+                      type: "list",
+                      id: "fruits",
+                      searchable: true,
+                      search_param: "q",
+                      search_query: q,
+                      items: filtered.map((i) => ({
+                        id: i.id,
+                        title: i.title,
+                        actions: [{ type: "action", action: "del_fruit", label: "Del", params: { id: i.id } }],
+                      })),
+                    },
+                  },
+                ]),
           ],
           children: [
             {
@@ -533,9 +538,9 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(formCtrl.getSnapshot().submitting).toBe(false);
     expect(formCtrl.getSnapshot().form.action).toBe("save_b");
 
-    // 3) Failed post-save refresh blocks duplicate submit (`refreshBlocked: true`) until a fresh render arrives,
-    //    AND failed `reloadLatest` after a conflict preserves the user's draft and conflict banner!
-    let nextInlineOutcome: Record<string, unknown> = { version: 1, status: "ok" };
+    // 3) Failed post-save refresh blocks duplicate submit AND blocks edits (`refreshBlocked: true`) even when
+    //    the action returns `close_sheet: true`, AND failed `reloadLatest` preserves draft and conflict banner!
+    let nextInlineOutcome: Record<string, unknown> = { version: 1, status: "ok", close_sheet: true };
     const inlineCtrl2 = createDeclarativeFormController({
       initialForm: screen.getSnapshot().reply!.tree.children[0] as UiFormNode,
       formPath: "root/id:inline",
@@ -553,7 +558,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const countBeforeFailedRefresh = actions.length;
     await inlineCtrl2.submit();
     expect(inlineCtrl2.getSnapshot().refreshBlocked).toBe(true);
-    // Second submit while refreshBlocked MUST be ignored (no duplicate create)!
+    // Edits and duplicate submits while refreshBlocked MUST be ignored!
+    inlineCtrl2.setField("body", "Ignored while blocked");
+    expect(inlineCtrl2.getSnapshot().draft.body).toBe("B2");
+    expect(inlineCtrl2.getSnapshot().dirty).toBe(false);
     await inlineCtrl2.submit();
     expect(actions.length).toBe(countBeforeFailedRefresh + 1);
     // Once a fresh render succeeds and syncForm runs, form unlocks cleanly!
@@ -580,6 +588,8 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const openSheet = screen.getSnapshot().activeSheet!;
     const nestedForm = (openSheet.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
     const nestedFormPath = `${sheetContentPath(openSheet.key)}/id:stay_form`;
+    const sheetToasts: string[] = [];
+    let sheetConflictOnce = false;
     const sheetFormCtrl = createDeclarativeFormController({
       initialForm: nestedForm,
       formPath: nestedFormPath,
@@ -590,6 +600,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         const act = String(params.action ?? "");
         const p = (params.params ?? {}) as Record<string, unknown>;
         actions.push({ action: act, params: p });
+        if (sheetConflictOnce) {
+          sheetConflictOnce = false;
+          return { version: 1, status: "conflict", message: "Sheet conflict" };
+        }
         if (act === "create") {
           createdId = "new-1";
           return { version: 1, status: "ok", close_sheet: false };
@@ -598,9 +612,9 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         return { version: 1, status: "ok", close_sheet: false };
       },
       onSuccess: (ev) => screen.handleFormSuccess(ev),
-      onRefresh: async () => ({ ok: true, form: null }),
+      onRefresh: () => screen.reloadFormAt(nestedFormPath, nestedForm.id),
       onCloseSheet: () => screen.closeSheet(),
-      onToast: () => {},
+      onToast: (m) => sheetToasts.push(m),
     });
 
     await sheetFormCtrl.submit();
@@ -610,12 +624,46 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       action: "update",
       params: { id: "new-1", lock_version: 1, scope: { ws: 1 }, name: "Item 1" },
     });
-    // Source sheet disappears on next save -> stay-open sheet closes cleanly so obsolete rev cannot be re-sent!
-    removeStaySheet = true;
+    // Failed sheet reloadLatest MUST keep sheet open, keep draft & conflict banner, and toast failure!
+    sheetFormCtrl.setField("name", "Draft on conflict");
+    sheetConflictOnce = true;
     await sheetFormCtrl.submit();
+    expect(sheetFormCtrl.getSnapshot().banner).toEqual({ kind: "conflict", message: "Sheet conflict" });
+    failNextRender = true;
+    await sheetFormCtrl.reloadLatest();
+    expect(screen.getSnapshot().activeSheet).not.toBeNull();
+    expect(sheetFormCtrl.getSnapshot().draft.name).toBe("Draft on conflict");
+    expect(sheetFormCtrl.getSnapshot().banner).toEqual({ kind: "conflict", message: "Sheet conflict" });
+    expect(sheetToasts.at(-1)).toBe("Could not reload latest data.");
+    // Successful sheet reloadLatest awaits the refresh FIRST, then closes the sheet cleanly!
+    const rendersBeforeSheetReload = renderCount;
+    await sheetFormCtrl.reloadLatest();
+    expect(renderCount).toBeGreaterThan(rendersBeforeSheetReload);
+    expect(screen.getSnapshot().activeSheet).toBeNull();
+    expect(sheetToasts.at(-1)).toMatch(/Reloaded/);
+
+    // Reopen stay-open sheet and verify disappearing source closes it cleanly on stay-open save!
+    screen.triggerAction(screen.getSnapshot().reply!.tree.actions![0], "root", 0);
+    const openSheet2 = screen.getSnapshot().activeSheet!;
+    const nestedForm2 = (openSheet2.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
+    const sheetFormCtrl2 = createDeclarativeFormController({
+      initialForm: nestedForm2,
+      formPath: `${sheetContentPath(openSheet2.key)}/id:stay_form`,
+      defaultScreenId: "items",
+      inSheet: true,
+      sheetInstance: openSheet2.instance,
+      invoke: async () => ({ version: 1, status: "ok", close_sheet: false }),
+      onSuccess: (ev) => screen.handleFormSuccess(ev),
+      onRefresh: () => screen.reloadFormAt(`${sheetContentPath(openSheet2.key)}/id:stay_form`, nestedForm2.id),
+      onCloseSheet: () => screen.closeSheet(),
+      onToast: () => {},
+    });
+    removeStaySheet = true;
+    await sheetFormCtrl2.submit();
     expect(screen.getSnapshot().activeSheet).toBeNull();
 
-    // 5) Non-form sheet containing a searchable list updates live on server search AND row delete!
+    // 5) Non-form sheet containing a searchable list updates live on server search AND row delete,
+    //    and closes cleanly when its source disappears from a refreshed tree!
     const browseAct = screen.getSnapshot().reply!.tree.actions![0];
     screen.triggerAction(browseAct, "root", 0);
     expect((screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title)).toEqual([
@@ -641,6 +689,9 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title),
       ).toEqual(["banana"]),
     );
+    removeListSheet = true;
+    await screen.refresh();
+    expect(screen.getSnapshot().activeSheet).toBeNull();
 
     screen.stop();
   });

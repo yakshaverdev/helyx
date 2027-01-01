@@ -274,16 +274,21 @@ export function createDeclarativeScreenController(
           renderedQueryKey = appliedQueryKey;
           // Non-form sheets (e.g. searchable lists, detail panels) stay live across renders,
           // while form sheets remain immutable snapshots until submit or close.
+          // If a non-form sheet's source disappears (or becomes a form sheet) on refresh,
+          // close it rather than leaving stale items/actions on screen.
           let nextActiveSheet = snapshot.activeSheet;
           if (nextActiveSheet && !nodeContainsForm(nextActiveSheet.sheet.content)) {
             const refreshedSheet = findSheetByKey(parsed.tree, nextActiveSheet.key);
             if (refreshedSheet && !nodeContainsForm(refreshedSheet.content)) {
               nextActiveSheet = { ...nextActiveSheet, sheet: refreshedSheet };
+            } else {
+              nextActiveSheet = null;
             }
           }
           update({
             reply: parsed,
             activeSheet: nextActiveSheet,
+            ...(nextActiveSheet === null ? { sheetNotice: null } : {}),
             paginationByList: {},
             queryMismatch: false,
             error: null,
@@ -748,6 +753,7 @@ export function createDeclarativeFormController(
     },
 
     setField(name, value) {
+      if (snapshot.submitting || snapshot.refreshBlocked) return;
       pendingReq = null;
       const nextErrors = Object.prototype.hasOwnProperty.call(snapshot.errors, name)
         ? (() => {
@@ -801,7 +807,7 @@ export function createDeclarativeFormController(
         // Definite server outcome received -> rotate request_id for any future submission.
         pendingReq = null;
         if (outcome.status === "ok") {
-          const closeSheet = outcome.close_sheet ?? deps.inSheet;
+          const closeSheet = deps.inSheet && outcome.close_sheet !== false;
           const shouldRefresh = outcome.refresh !== false;
           // Keep `submitting = true` across the post-save refresh so duplicate clicks are
           // impossible and the fresh server form lands before the form becomes interactive again.
@@ -873,17 +879,21 @@ export function createDeclarativeFormController(
 
     async reloadLatest() {
       if (snapshot.submitting) return;
-      if (deps.inSheet) {
-        deps.onCloseSheet?.();
-        void deps.onRefresh();
-        deps.onToast("Reloaded — reopen the item to continue editing.");
-        return;
-      }
       pendingReq = null;
       update({ submitting: true });
       try {
         const res = await deps.onRefresh();
-        if (res.ok && res.form) {
+        if (!res.ok) {
+          // Failed reload preserves the user's sheet/draft/conflict/blocked state instead of discarding it.
+          deps.onToast("Could not reload latest data.");
+          return;
+        }
+        if (deps.inSheet) {
+          deps.onCloseSheet?.();
+          deps.onToast("Reloaded — reopen the item to continue editing.");
+          return;
+        }
+        if (res.form) {
           latestForm = res.form;
           update({
             form: res.form,
@@ -894,8 +904,7 @@ export function createDeclarativeFormController(
             banner: null,
           });
         } else {
-          // Failed reload preserves the user's draft and conflict banner instead of discarding them.
-          deps.onToast("Could not reload latest data.");
+          update({ dirty: false, refreshBlocked: true });
         }
       } finally {
         update({ submitting: false });
