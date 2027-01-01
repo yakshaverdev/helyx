@@ -256,6 +256,9 @@ export function Frame({
     [rawScreenNav, tabIds, allScreenIds],
   );
   useEffect(() => {
+    // Skip persisting empty screen lists during transient disconnect/reload gaps so
+    // reconnecting to the same bundle preserves the user's active tab and back stacks.
+    if (allScreenIds.length === 0) return;
     setScreenNav((prev) => reconcileScreenNav(prev, tabIds, allScreenIds));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabIdsKey, allScreenIdsKey]);

@@ -870,7 +870,7 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     unsubTasks();
     changes.dispose();
 
-    // Calling ensureCursor() while inactive triggers a catch-up notification once setActive(true) gets its snapshot.
+    // Calling subscribe/ensureCursor while inactive or cancelling a pending first snapshot triggers catch-up on resume.
     const inactiveEvents: boolean[] = [];
     const inactiveChanges = createChangesClient(
       async (_op, params) => {
@@ -885,6 +885,25 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     await vi.waitFor(() => expect(inactiveEvents).toEqual([true]));
     offInactive();
     inactiveChanges.dispose();
+
+    // Resetting while the very first snapshot is still in flight still notifies subscribers on the resumed snapshot.
+    let firstSnapCalls = 0;
+    const interruptedEvents: boolean[] = [];
+    const interruptedChanges = createChangesClient(async (_op, params) => {
+      if (!params || !("after" in params)) {
+        firstSnapCalls++;
+        if (firstSnapCalls === 1) return await new Promise(() => {});
+        return { boot: "d1", revs: { "app.notes": 2 } };
+      }
+      return await new Promise(() => {});
+    });
+    const offInterrupted = interruptedChanges.subscribe(["app.notes"], (ev) => interruptedEvents.push(ev.bootChanged));
+    const pendingCursor = interruptedChanges.ensureCursor();
+    interruptedChanges.reset();
+    expect(await pendingCursor).toBeNull();
+    await vi.waitFor(() => expect(interruptedEvents).toEqual([true]));
+    offInterrupted();
+    interruptedChanges.dispose();
 
     // Unsupported server stops cleanly without retrying.
     const unsupportedInvoke = vi.fn(async () => {
@@ -1012,6 +1031,19 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     expect(host.querySelector('.titlebar button[aria-label="Back"]')).toBeNull();
 
     await act(async () => notesTab.click());
+    expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
+
+    // Transient empty-product reconnect gap preserves active tab and back stack when bundle returns.
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <Frame bridge={bridge} products={[prod]} state={snap} receivedAt={NOW * 1000} menu={{ current: () => {} }} onState={() => {}} />,
+      );
+    });
     expect(host.querySelector(".detail-screen")?.textContent).toContain("detail:n43|draft:draft-n43|back:true");
 
     // Hot-reload removing detail screen persists reconciled nav so restoring detail later stays on root.

@@ -352,10 +352,12 @@ export class Store {
     }
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
     const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
+    const prev = this.state.server;
     this.reset("connection");
-    this.set({ phase: "connecting", connectError: null });
+    // Bump serverGen and clear server BEFORE opening the replacement tunnel so
+    // the previous CanvasRoot unmounts immediately and never sends old params to the new server.
+    this.set({ phase: "connecting", server: null, serverGen: this.state.serverGen + 1, connectError: null });
     try {
-      const prev = this.state.server;
       const name = await this.deps.bridge.connectPair(parsed.value.link, userFallbacks);
       const server: ServerConfig = {
         kind: "paired",
@@ -370,7 +372,7 @@ export class Store {
       await clearOtaServerState(this.deps.storage);
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
-      this.set({ phase: "ready", server, serverGen: this.state.serverGen + 1 });
+      this.set({ phase: "ready", server });
       this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {
@@ -382,10 +384,10 @@ export class Store {
   /** The fallback of the gate: a local server address and its token. */
   async connectLocal(address: string, port: number, token: string, fallbacks: Route[] = []): Promise<boolean> {
     this.listen();
+    const prev = this.state.server;
     this.reset("connection");
-    this.set({ phase: "connecting", connectError: null });
+    this.set({ phase: "connecting", server: null, serverGen: this.state.serverGen + 1, connectError: null });
     try {
-      const prev = this.state.server;
       await this.deps.bridge.connectLocal(address.trim(), port, token.trim(), fallbacks);
       const server: ServerConfig = { kind: "local", name: address.trim(), routes: [{ host: address.trim(), port }, ...fallbacks], token: token.trim() };
       if (prev) await this.deps.storage.set(pinnedKeyFor(`${prev.kind}:${prev.name}`), "").catch(() => {});
@@ -394,7 +396,7 @@ export class Store {
       await clearOtaServerState(this.deps.storage);
       await this.deps.storage.set(SERVER_KEY, JSON.stringify(server));
       this.reset("connection");
-      this.set({ phase: "ready", server, serverGen: this.state.serverGen + 1 });
+      this.set({ phase: "ready", server });
       this.syncChanges(this.state.snapshot);
       return true;
     } catch (error) {

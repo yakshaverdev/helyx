@@ -253,9 +253,11 @@ describe("mobile canvas shell and plugin config", () => {
     await store.pair(MOCK_LINK);
     await vi.waitFor(() => expect(waitResolver).not.toBeNull());
     expect(invokeSpy).toHaveBeenCalledTimes(2);
+    // Subscriber joined before connect -> receives cold-start catch-up on initial snapshot.
+    expect(seen).toEqual([["app.notes"]]);
 
     waitResolver!({ boot: "m1", revs: { "app.notes": 2 }, changed: true });
-    await vi.waitFor(() => expect(seen).toEqual([["app.notes"]]));
+    await vi.waitFor(() => expect(seen).toEqual([["app.notes"], ["app.notes"]]));
 
     unsub();
   });
