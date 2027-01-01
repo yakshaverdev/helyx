@@ -19,7 +19,8 @@ defmodule CodingAgent.Hub.RefusalTest do
                 hub.projects.list worktrees.list worktrees.remove git.diff git.commit git.push
                 sessions.search push.register push.unregister
                 hub.projects.create pair.create pair.revoke pair.list
-                records.subscribe records.unsubscribe)
+                records.subscribe records.unsubscribe
+                changes.wait ui.screens ui.render ui.action data.query)
 
   @bare_session_ops ~w(abort stop checkpoints.list resume hub.records.get hub.records.delete
                        hub.schedules.list hub.subscriptions.list)
