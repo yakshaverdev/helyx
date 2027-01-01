@@ -158,36 +158,26 @@ defmodule HelyxCLITest do
       assert crm_ex =~ "Helyx.Hook.PathBoundary"
       assert crm_ex =~ "Helyx.Tool.DataQuery"
       assert crm_ex =~ "Helyx.Tool.DataWrite"
-      assert crm_ex =~ "CREATE TABLE IF NOT EXISTS items"
+
+      assert crm_ex =~
+               "{Helyx.DB.Server, data_dir: data_dir, name: db_name(core), migrations: []}"
+
       assert crm_ex =~ "Helyx.UI.Extension"
       assert crm_ex =~ "Crm.Screens.Home"
 
-      # Default cross-platform scaffold generates declarative Helyx.UI screens without Node/TS boilerplate.
+      # Default cross-platform scaffold generates a clean schema-free Helyx.UI screen without Node/TS boilerplate.
       home_ex = File.read!(Path.join(target, "lib/crm/screens/home.ex"))
       assert home_ex =~ "@behaviour Helyx.UI.Screen"
       assert home_ex =~ "Remember people I meet and when to follow up."
-      assert home_ex =~ "ProductDB.transaction"
-      assert home_ex =~ "DB.read_transaction"
-      assert home_ex =~ "Elixir.Crm.db_name(core)"
-      assert home_ex =~ ~s|params: %{"id" => id_str}|
-      assert home_ex =~ "substr(title, 1, 257)"
-      assert home_ex =~ "payload_hash"
-      assert home_ex =~ "take_utf8_bytes(256)"
-      assert crm_ex =~ "CREATE TABLE IF NOT EXISTS item_requests"
-      assert crm_ex =~ "payload_hash TEXT NOT NULL"
+      assert home_ex =~ "Elixir.Crm.runtime_versions()"
+      assert home_ex =~ "app.db (ready)"
       refute File.exists?(Path.join(target, "clients/desktop/index.tsx"))
       refute File.exists?(Path.join(target, "clients/desktop/tsconfig.json"))
       refute File.exists?(Path.join(target, "clients/mobile/App.tsx"))
 
-      # Product names colliding with aliased Helyx modules (`DB`, `UI`) stay fully qualified.
-      db_app_dir = Path.join(dir, "d_b")
-      assert {:ok, _} = Scaffold.generate("d_b", dir: db_app_dir)
-
-      assert File.read!(Path.join(db_app_dir, "lib/d_b/screens/home.ex")) =~
-               "Elixir.DB.db_name(core)"
-
+      # Product names colliding with aliased Helyx modules (`UI`) stay fully qualified.
       ui_app_dir = Path.join(dir, "u_i")
-      assert {:ok, _} = Scaffold.generate("u_i", dir: ui_app_dir, db: false)
+      assert {:ok, _} = Scaffold.generate("u_i", dir: ui_app_dir)
 
       assert File.read!(Path.join(ui_app_dir, "lib/u_i/screens/home.ex")) =~
                "Elixir.UI.runtime_versions()"
@@ -230,7 +220,7 @@ defmodule HelyxCLITest do
       assert nodb_mod =~ "def children(_ctx), do: []"
       assert nodb_mod =~ "Helyx.UI.Extension"
       assert nodb_home =~ "@behaviour Helyx.UI.Screen"
-      refute nodb_home =~ "ProductDB.transaction"
+      assert nodb_home =~ ~s|"disabled"|
 
       assert {:error, conflict_db} =
                Scaffold.generate("crm_nodb_bad",
