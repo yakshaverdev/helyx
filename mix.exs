@@ -7,7 +7,7 @@ defmodule Helyx.MixProject do
   def project do
     [
       app: :helyx,
-      version: "0.1.3",
+      version: "0.1.4",
       elixir: ">= 1.20.5 and < 2.0.0",
       description: "BEAM-native substrate for malleable, agent-native software.",
       package: package(),
