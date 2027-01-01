@@ -58,7 +58,8 @@ interface MobileRenderContext {
   paginationByList: Record<string, ListPaginationState>;
   onFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   onReloadForm: (formPath: string, formId: string) => Promise<FormRefreshResult>;
-  onCloseSheet?: () => void;
+  onFeedback: (msg: string, expectedSheetInstance?: number) => void;
+  onCloseSheet?: (expectedInstance?: number) => boolean | void;
   sheetInstance?: number;
 }
 
@@ -219,6 +220,7 @@ function MobileDeclarativeForm({
   ctx,
   onSuccess,
   onReload,
+  onFeedback,
   onCancel,
   inSheet = false,
   sheetInstance,
@@ -229,13 +231,14 @@ function MobileDeclarativeForm({
   ctx: ShellContext;
   onSuccess: MobileRenderContext["onFormSuccess"];
   onReload: MobileRenderContext["onReloadForm"];
-  onCancel?: () => void;
+  onFeedback: MobileRenderContext["onFeedback"];
+  onCancel?: MobileRenderContext["onCloseSheet"];
   inSheet?: boolean;
   sheetInstance?: number;
 }) {
   const { c } = useTheme();
-  const latestDeps = useRef({ ctx, onSuccess, onReload, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
-  latestDeps.current = { ctx, onSuccess, onReload, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
+  const latestDeps = useRef({ ctx, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
+  latestDeps.current = { ctx, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
 
   const ctrlRef = useRef<DeclarativeFormController | null>(null);
   if (!ctrlRef.current) {
@@ -249,8 +252,8 @@ function MobileDeclarativeForm({
       onSuccess: (ev) => latestDeps.current.onSuccess(ev),
       onRefresh: () =>
         latestDeps.current.onReload(latestDeps.current.formPath, ctrlRef.current!.getSnapshot().form.id),
-      onCloseSheet: () => latestDeps.current.onCancel?.(),
-      onToast: (msg) => latestDeps.current.ctx.toast(msg),
+      onCloseSheet: (inst) => latestDeps.current.onCancel?.(inst),
+      onToast: (msg, inst) => latestDeps.current.onFeedback(msg, inst),
     });
   }
   const ctrl = ctrlRef.current;
@@ -294,7 +297,7 @@ function MobileDeclarativeForm({
       ))}
       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 10, paddingTop: 4 }}>
         {onCancel ? (
-          <Button label={active.cancel_label ?? "Cancel"} kind="quiet" disabled={state.submitting} onPress={onCancel} />
+          <Button label={active.cancel_label ?? "Cancel"} kind="quiet" disabled={state.submitting} onPress={() => onCancel(sheetInstance)} />
         ) : null}
         <Button
           label={state.submitting ? "Saving…" : (active.submit_label ?? "Save")}
@@ -573,6 +576,7 @@ function MobileRenderNode({
           ctx={handlers.ctx}
           onSuccess={handlers.onFormSuccess}
           onReload={handlers.onReloadForm}
+          onFeedback={handlers.onFeedback}
           onCancel={handlers.onCloseSheet}
           inSheet={Boolean(handlers.onCloseSheet)}
           sheetInstance={handlers.sheetInstance}
@@ -836,6 +840,7 @@ export function MobileDeclarativeScreenView({
     paginationByList: state.paginationByList,
     onFormSuccess: (ev) => ctrl.handleFormSuccess(ev),
     onReloadForm: (formPath, formId) => ctrl.reloadFormAt(formPath, formId),
+    onFeedback: (msg, inst) => ctrl.showFeedback(msg, inst),
   };
 
   return (
@@ -896,7 +901,7 @@ export function MobileDeclarativeScreenView({
               handlers={{
                 ...handlers,
                 sheetInstance: state.activeSheet.instance,
-                onCloseSheet: () => ctrl.closeSheet(),
+                onCloseSheet: (inst) => ctrl.closeSheet(inst),
               }}
             />
           </View>

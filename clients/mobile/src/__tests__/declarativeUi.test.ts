@@ -426,6 +426,9 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       };
     };
 
+    const screenToasts: string[] = [];
+    const openedScreens: string[] = [];
+    let holdDeleteAction: ((reply: Record<string, unknown>) => void) | null = null;
     const screen = createDeclarativeScreenController({
       screenId: "items",
       invoke: async (op, params = {}) => {
@@ -449,6 +452,11 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
           actions.push({ action: act, params: p });
           if (act === "del_fruit") {
             listSheetItems = listSheetItems.filter((i) => i.id !== String(p.id));
+            if (holdDeleteAction) {
+              return await new Promise<Record<string, unknown>>((resolve) => {
+                holdDeleteAction = resolve;
+              });
+            }
             return { version: 1, status: "ok" };
           }
           if (act === "create") {
@@ -469,11 +477,12 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         return () => {};
       },
       getInitialTopics: () => ["app.v1"],
-      onOpenScreen: () => {},
+      onOpenScreen: (s) => openedScreens.push(s),
       onOpenChat: () => {},
-      onToast: () => {},
+      onToast: (m) => screenToasts.push(m),
       onCopy: () => {},
       onOpenUrl: () => {},
+      surfaceSheetNotice: true,
       initialRetryMs: 20,
     });
 
@@ -588,7 +597,6 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const openSheet = screen.getSnapshot().activeSheet!;
     const nestedForm = (openSheet.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
     const nestedFormPath = `${sheetContentPath(openSheet.key)}/id:stay_form`;
-    const sheetToasts: string[] = [];
     let sheetConflictOnce = false;
     const sheetFormCtrl = createDeclarativeFormController({
       initialForm: nestedForm,
@@ -613,8 +621,8 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       },
       onSuccess: (ev) => screen.handleFormSuccess(ev),
       onRefresh: () => screen.reloadFormAt(nestedFormPath, nestedForm.id),
-      onCloseSheet: () => screen.closeSheet(),
-      onToast: (m) => sheetToasts.push(m),
+      onCloseSheet: (inst) => screen.closeSheet(inst),
+      onToast: (m, inst) => screen.showFeedback(m, inst),
     });
 
     await sheetFormCtrl.submit();
@@ -624,7 +632,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       action: "update",
       params: { id: "new-1", lock_version: 1, scope: { ws: 1 }, name: "Item 1" },
     });
-    // Failed sheet reloadLatest MUST keep sheet open, keep draft & conflict banner, and toast failure!
+    // Failed sheet reloadLatest MUST keep sheet open, keep draft & conflict banner, and surface `sheetNotice` inside the modal!
     sheetFormCtrl.setField("name", "Draft on conflict");
     sheetConflictOnce = true;
     await sheetFormCtrl.submit();
@@ -634,16 +642,24 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(screen.getSnapshot().activeSheet).not.toBeNull();
     expect(sheetFormCtrl.getSnapshot().draft.name).toBe("Draft on conflict");
     expect(sheetFormCtrl.getSnapshot().banner).toEqual({ kind: "conflict", message: "Sheet conflict" });
-    expect(sheetToasts.at(-1)).toBe("Could not reload latest data.");
-    // Successful sheet reloadLatest awaits the refresh FIRST, then closes the sheet cleanly!
-    const rendersBeforeSheetReload = renderCount;
-    await sheetFormCtrl.reloadLatest();
-    expect(renderCount).toBeGreaterThan(rendersBeforeSheetReload);
-    expect(screen.getSnapshot().activeSheet).toBeNull();
-    expect(sheetToasts.at(-1)).toMatch(/Reloaded/);
+    expect(screen.getSnapshot().sheetNotice).toBe("Could not reload latest data.");
+    // Delayed reloadLatest from sheet A must NOT close a newly opened sheet B or emit a stale toast!
+    let resolveDelayedReload!: () => void;
+    holdFirstRender = () => {};
+    const delayedReload = sheetFormCtrl.reloadLatest();
+    await vi.waitFor(() => expect(holdFirstRender).not.toBeNull());
+    resolveDelayedReload = holdFirstRender!;
+    holdFirstRender = null;
+    screen.closeSheet();
+    screen.triggerAction(screen.getSnapshot().reply!.tree.actions![0], "root", 0);
+    const sheetBInstance = screen.getSnapshot().activeSheet!.instance;
+    const toastsBeforeDelayedSettle = screenToasts.length;
+    resolveDelayedReload();
+    await delayedReload;
+    expect(screen.getSnapshot().activeSheet?.instance).toBe(sheetBInstance);
+    expect(screenToasts.length).toBe(toastsBeforeDelayedSettle);
 
     // Reopen stay-open sheet and verify disappearing source closes it cleanly on stay-open save!
-    screen.triggerAction(screen.getSnapshot().reply!.tree.actions![0], "root", 0);
     const openSheet2 = screen.getSnapshot().activeSheet!;
     const nestedForm2 = (openSheet2.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
     const sheetFormCtrl2 = createDeclarativeFormController({
@@ -655,15 +671,16 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       invoke: async () => ({ version: 1, status: "ok", close_sheet: false }),
       onSuccess: (ev) => screen.handleFormSuccess(ev),
       onRefresh: () => screen.reloadFormAt(`${sheetContentPath(openSheet2.key)}/id:stay_form`, nestedForm2.id),
-      onCloseSheet: () => screen.closeSheet(),
-      onToast: () => {},
+      onCloseSheet: (inst) => screen.closeSheet(inst),
+      onToast: (m, inst) => screen.showFeedback(m, inst),
     });
     removeStaySheet = true;
     await sheetFormCtrl2.submit();
     expect(screen.getSnapshot().activeSheet).toBeNull();
 
-    // 5) Non-form sheet containing a searchable list updates live on server search AND row delete,
-    //    and closes cleanly when its source disappears from a refreshed tree!
+    // 5) Non-form sheet containing a searchable list updates live on server search AND row delete;
+    //    when an in-flight delete's own change event removes the sheet BEFORE the action returns,
+    //    auto-close defers so the reply's toast & navigation still run, then closes even with `refresh: false`!
     const browseAct = screen.getSnapshot().reply!.tree.actions![0];
     screen.triggerAction(browseAct, "root", 0);
     expect((screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title)).toEqual([
@@ -689,8 +706,27 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items.map((i) => i.title),
       ).toEqual(["banana"]),
     );
+    const delBananaAct = (screen.getSnapshot().activeSheet!.sheet.content as Extract<UiScreenNode["children"][number], { type: "list" }>).items[0].actions![0];
+    holdDeleteAction = () => {};
+    screen.triggerAction(delBananaAct, "root", 0);
+    await vi.waitFor(() => expect(screen.getSnapshot().actionBusy).toBe(true));
+    const resolveDelete = holdDeleteAction!;
+    holdDeleteAction = null;
+    // Server publishes removal before returning the action reply!
     removeListSheet = true;
     await screen.refresh();
+    // Sheet stays open while the delete reply is in flight so it retains toast/navigation ownership!
+    expect(screen.getSnapshot().activeSheet).not.toBeNull();
+    resolveDelete({
+      version: 1,
+      status: "ok",
+      toast: "Deleted banana",
+      navigate: { screen: "home" },
+      refresh: false,
+    });
+    await vi.waitFor(() => expect(screen.getSnapshot().actionBusy).toBe(false));
+    expect(screenToasts.at(-1)).toBe("Deleted banana");
+    expect(openedScreens.at(-1)).toBe("home");
     expect(screen.getSnapshot().activeSheet).toBeNull();
 
     screen.stop();

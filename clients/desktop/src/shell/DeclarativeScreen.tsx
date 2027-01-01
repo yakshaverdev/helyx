@@ -52,7 +52,8 @@ interface RenderContext {
   paginationByList: Record<string, ListPaginationState>;
   onFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   onReloadForm: (formPath: string, formId: string) => Promise<FormRefreshResult>;
-  onCloseSheet?: () => void;
+  onFeedback: (msg: string, expectedSheetInstance?: number) => void;
+  onCloseSheet?: (expectedInstance?: number) => boolean | void;
   sheetInstance?: number;
 }
 
@@ -236,6 +237,7 @@ function DeclarativeForm({
   api,
   onSuccess,
   onReload,
+  onFeedback,
   onCancel,
   inSheet = false,
   sheetInstance,
@@ -246,12 +248,13 @@ function DeclarativeForm({
   api: ShellApi;
   onSuccess: RenderContext["onFormSuccess"];
   onReload: RenderContext["onReloadForm"];
-  onCancel?: () => void;
+  onFeedback: RenderContext["onFeedback"];
+  onCancel?: RenderContext["onCloseSheet"];
   inSheet?: boolean;
   sheetInstance?: number;
 }) {
-  const latestDeps = useRef({ api, onSuccess, onReload, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
-  latestDeps.current = { api, onSuccess, onReload, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
+  const latestDeps = useRef({ api, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
+  latestDeps.current = { api, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
 
   const ctrlRef = useRef<DeclarativeFormController | null>(null);
   if (!ctrlRef.current) {
@@ -266,8 +269,8 @@ function DeclarativeForm({
       onSuccess: (ev) => latestDeps.current.onSuccess(ev),
       onRefresh: () =>
         latestDeps.current.onReload(latestDeps.current.formPath, ctrlRef.current!.getSnapshot().form.id),
-      onCloseSheet: () => latestDeps.current.onCancel?.(),
-      onToast: (msg) => latestDeps.current.api.toast(msg),
+      onCloseSheet: (inst) => latestDeps.current.onCancel?.(inst),
+      onToast: (msg, inst) => latestDeps.current.onFeedback(msg, inst),
     });
   }
   const ctrl = ctrlRef.current;
@@ -318,7 +321,7 @@ function DeclarativeForm({
       ))}
       <div className="hui-form-actions">
         {onCancel && (
-          <button type="button" className="hui-btn" disabled={state.submitting} onClick={onCancel}>
+          <button type="button" className="hui-btn" disabled={state.submitting} onClick={() => onCancel(sheetInstance)}>
             {active.cancel_label ?? "Cancel"}
           </button>
         )}
@@ -548,6 +551,7 @@ function RenderNode({
           api={ctx.api}
           onSuccess={ctx.onFormSuccess}
           onReload={ctx.onReloadForm}
+          onFeedback={ctx.onFeedback}
           onCancel={ctx.onCloseSheet}
           inSheet={Boolean(ctx.onCloseSheet)}
           sheetInstance={ctx.sheetInstance}
@@ -649,15 +653,15 @@ function SheetDialog({
   sheetInstance: number;
   dismissEnabled: boolean;
   ctx: RenderContext;
-  onClose: () => void;
+  onClose: (expectedInstance?: number) => boolean | void;
 }) {
-  const ref = useDismiss<HTMLDivElement>(dismissEnabled, onClose);
+  const ref = useDismiss<HTMLDivElement>(dismissEnabled, () => onClose(sheetInstance));
   return (
     <div className="hui-modal-backdrop" role="presentation">
       <div ref={ref} className="hui-modal" role="dialog" aria-modal="true" aria-label={sheet.title ?? sheet.label}>
         <div className="hui-modal-head">
           <h3>{sheet.title ?? sheet.label}</h3>
-          <button type="button" className="ib sm" aria-label="Close" onClick={onClose}>
+          <button type="button" className="ib sm" aria-label="Close" onClick={() => onClose(sheetInstance)}>
             <Icon name="x" small />
           </button>
         </div>
@@ -834,6 +838,7 @@ export function DeclarativeScreenView({
     paginationByList: state.paginationByList,
     onFormSuccess: (ev) => ctrl.handleFormSuccess(ev),
     onReloadForm: (formPath, formId) => ctrl.reloadFormAt(formPath, formId),
+    onFeedback: (msg, inst) => ctrl.showFeedback(msg, inst),
   };
 
   const mainPane = (
@@ -898,7 +903,7 @@ export function DeclarativeScreenView({
           sheetInstance={state.activeSheet.instance}
           dismissEnabled={connected && state.pendingConfirm === null}
           ctx={ctx}
-          onClose={() => ctrl.closeSheet()}
+          onClose={(inst) => ctrl.closeSheet(inst)}
         />
       )}
       {state.pendingConfirm && state.pendingConfirm.confirm && (

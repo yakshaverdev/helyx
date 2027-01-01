@@ -130,7 +130,8 @@ export interface DeclarativeScreenController {
   triggerAction: (act: UiAction, ownerPath: string, actionIndex: number) => void;
   confirmPendingAction: () => void;
   cancelPendingConfirm: () => void;
-  closeSheet: () => void;
+  closeSheet: (expectedInstance?: number) => boolean;
+  showFeedback: (msg: string, expectedSheetInstance?: number) => void;
   handleFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   reloadFormAt: (formPath: string, formId: string) => Promise<FormRefreshResult>;
 }
@@ -187,6 +188,7 @@ export function createDeclarativeScreenController(
   let unsubChanges: (() => void) | null = null;
 
   let sheetInstanceSeq = 0;
+  let pendingAutoCloseSheetInstance: number | null = null;
   let actionBusy = false;
   let pendingActionReq: { key: string; id: string } | null = null;
 
@@ -202,7 +204,11 @@ export function createDeclarativeScreenController(
   };
 
   const surfaceFeedback = (msg: string) => {
-    if (deps.surfaceSheetNotice && snapshot.activeSheet) {
+    if (
+      deps.surfaceSheetNotice &&
+      snapshot.activeSheet &&
+      pendingAutoCloseSheetInstance !== snapshot.activeSheet.instance
+    ) {
       update({ sheetNotice: msg });
     }
     deps.onToast(msg);
@@ -281,8 +287,16 @@ export function createDeclarativeScreenController(
             const refreshedSheet = findSheetByKey(parsed.tree, nextActiveSheet.key);
             if (refreshedSheet && !nodeContainsForm(refreshedSheet.content)) {
               nextActiveSheet = { ...nextActiveSheet, sheet: refreshedSheet };
+              if (pendingAutoCloseSheetInstance === nextActiveSheet.instance) {
+                pendingAutoCloseSheetInstance = null;
+              }
+            } else if (actionBusy) {
+              // Defer auto-close while an action is still in flight so its reply retains
+              // ownership of toast and navigation before the obsolete sheet closes.
+              pendingAutoCloseSheetInstance = nextActiveSheet.instance;
             } else {
               nextActiveSheet = null;
+              pendingAutoCloseSheetInstance = null;
             }
           }
           update({
@@ -418,7 +432,16 @@ export function createDeclarativeScreenController(
       if (mounted) surfaceFeedback(err instanceof Error ? err.message : String(err));
     } finally {
       actionBusy = false;
-      if (mounted) update({ actionBusy: false });
+      const shouldAutoClose =
+        pendingAutoCloseSheetInstance !== null &&
+        snapshot.activeSheet?.instance === pendingAutoCloseSheetInstance;
+      pendingAutoCloseSheetInstance = null;
+      if (mounted) {
+        update({
+          actionBusy: false,
+          ...(shouldAutoClose ? { activeSheet: null, sheetNotice: null } : {}),
+        });
+      }
     }
   };
 
@@ -433,6 +456,7 @@ export function createDeclarativeScreenController(
 
     stop() {
       mounted = false;
+      pendingAutoCloseSheetInstance = null;
       clearRetry();
       unsubChanges?.();
       unsubChanges = null;
@@ -529,6 +553,7 @@ export function createDeclarativeScreenController(
           return;
         case "sheet": {
           const instance = ++sheetInstanceSeq;
+          pendingAutoCloseSheetInstance = null;
           update({
             sheetNotice: null,
             activeSheet: {
@@ -566,10 +591,26 @@ export function createDeclarativeScreenController(
       if (snapshot.pendingConfirm) update({ pendingConfirm: null });
     },
 
-    closeSheet() {
-      if (snapshot.activeSheet || snapshot.sheetNotice) {
-        update({ activeSheet: null, sheetNotice: null });
+    closeSheet(expectedInstance) {
+      if (expectedInstance !== undefined && snapshot.activeSheet?.instance !== expectedInstance) {
+        return false;
       }
+      if (snapshot.activeSheet || snapshot.sheetNotice) {
+        pendingAutoCloseSheetInstance = null;
+        update({ activeSheet: null, sheetNotice: null });
+        return true;
+      }
+      return false;
+    },
+
+    showFeedback(msg, expectedSheetInstance) {
+      if (expectedSheetInstance !== undefined) {
+        if (snapshot.activeSheet?.instance !== expectedSheetInstance) return;
+        if (deps.surfaceSheetNotice) update({ sheetNotice: msg });
+        deps.onToast(msg);
+        return;
+      }
+      surfaceFeedback(msg);
     },
 
     async handleFormSuccess(opts) {
@@ -666,8 +707,8 @@ export interface FormControllerDeps {
   isConnected?: () => boolean;
   onSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   onRefresh: () => Promise<FormRefreshResult>;
-  onCloseSheet?: () => void;
-  onToast: (msg: string) => void;
+  onCloseSheet?: (expectedInstance?: number) => boolean | void;
+  onToast: (msg: string, expectedSheetInstance?: number) => void;
 }
 
 export interface DeclarativeFormController {
@@ -885,12 +926,17 @@ export function createDeclarativeFormController(
         const res = await deps.onRefresh();
         if (!res.ok) {
           // Failed reload preserves the user's sheet/draft/conflict/blocked state instead of discarding it.
-          deps.onToast("Could not reload latest data.");
+          deps.onToast(
+            "Could not reload latest data.",
+            deps.inSheet ? deps.sheetInstance : undefined,
+          );
           return;
         }
         if (deps.inSheet) {
-          deps.onCloseSheet?.();
-          deps.onToast("Reloaded — reopen the item to continue editing.");
+          const closed = deps.onCloseSheet?.(deps.sheetInstance);
+          if (closed !== false) {
+            deps.onToast("Reloaded — reopen the item to continue editing.");
+          }
           return;
         }
         if (res.form) {
