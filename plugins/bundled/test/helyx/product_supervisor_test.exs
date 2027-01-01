@@ -2297,9 +2297,16 @@ defmodule Helyx.ProductSupervisorTest do
            compiler: {:elixirc, elixirc, framework_dir}}
         )
 
-      # 1. Initial compile via elixirc against ERL_LIBS framework dir loads all modules + .app + priv.
+      # 1. Initial compile via elixirc against ERL_LIBS framework dir loads all modules + .app + priv
+      # and wipes any stale `.mix` manifest left by an earlier Mix-mode reload.
+      stale_mix_dir = Path.join([build_dir, "stage", "lib", Atom.to_string(app), ".mix"])
+      File.mkdir_p!(stale_mix_dir)
+      File.write!(Path.join(stale_mix_dir, "compile.elixir"), "stale")
+
       assert {:ok, %{loaded: loaded1, unloaded: [], plugins: [^tool_mod]}} =
                ProductSupervisor.reload(sup)
+
+      refute File.exists?(stale_mix_dir)
 
       assert prod_mod in loaded1
       assert tool_mod in loaded1

@@ -216,9 +216,9 @@ defmodule HelyxCLI.Dev do
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
     # Capture source baseline BEFORE compilation or deps.get so edits saved
-    # during startup are picked up on the first poll, then refresh only
-    # mix.exs / mix.lock after prepare_server_launch so `mix deps.get` creating
-    # mix.lock never masks source edits or triggers a false `:deps_changed`.
+    # during startup are picked up on the first poll, then in Mix mode refresh
+    # only `mix.lock` after prepare_server_launch so `mix deps.get` creating
+    # mix.lock never masks source/`mix.exs` edits or triggers a false `:deps_changed`.
     early_snap = snapshot_files(project_dir)
 
     case prepare_server_launch(project_dir, manifest, flags, opts, write) do

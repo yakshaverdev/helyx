@@ -3178,6 +3178,12 @@ defmodule HelyxCLITest do
            def application, do: [mod: {App, []}]
            defp deps, do: [{:helyx, "~> #{rt_ver}"}]
          end|, false},
+        {"require_as_in_mix_exs", ~s|defmodule G4b.MixProject do
+           require G4b.Application, as: App
+           def project, do: [app: :g4b, version: "0.1.0", deps: deps()]
+           def application, do: [mod: {App, []}]
+           defp deps, do: [{:helyx, "~> #{rt_ver}"}]
+         end|, false},
         {"dynamic_version_expr", ~s|defmodule G5.MixProject do
            def project, do: [app: :g5, version: String.trim("1.3.0\n"), deps: deps()]
            defp deps, do: [{:helyx, "~> #{rt_ver}"}]

@@ -482,10 +482,12 @@ defmodule Helyx.ProductSupervisor.Reloader do
          current_sources,
          source_files
        ) do
-    # Clear only `stage_ebin` (never the sibling `priv` symlink) so any module
-    # that cached `Application.app_dir(app, "priv/...")` at compile time keeps
-    # a valid path even if a subsequent reload fails compilation.
+    # Clear `stage_ebin` and any stale `.mix` manifest (preserving the sibling
+    # `priv` symlink) so switching between Mix and Runtime modes never leaves a
+    # stale manifest while compile-time `Application.app_dir(app, "priv/...")`
+    # paths remain valid across failed reloads.
     _ = File.rm_rf(stage_ebin)
+    _ = File.rm_rf(Path.join(Path.dirname(stage_ebin), ".mix"))
 
     with :ok <- File.mkdir_p(stage_ebin),
          :ok <- sync_priv_link(cfg.project_dir, Path.dirname(stage_ebin)),
