@@ -34,7 +34,7 @@ cd my_app
 helyx dev
 ```
 
-`helyx dev` fetches deps on first run, boots the Elixir server, bundles `clients/desktop/index.tsx` via `:esbuild`, caches the matching Desktop binary in `~/.helyx/desktop/` (macOS arm64/Intel and Linux x86_64; pass `helyx dev --no-desktop` on Linux arm64), opens the app, and reloads `lib/` and `clients/desktop/` on save.
+`helyx dev` fetches deps on first run, boots the Elixir server, caches the matching Desktop binary in `~/.helyx/desktop/` (macOS arm64/Intel and Linux x86_64; pass `helyx dev --no-desktop` on Linux arm64), opens the app rendering `lib/my_app/screens/home.ex` (`Helyx.UI`), and reloads `lib/` (plus optional `clients/desktop/` when scaffolded with `--custom-ui`) on save. Pass `helyx dev --public` to pair Helyx Mobile over QR so the exact same `Helyx.UI` screens run natively on iOS/Android.
 
 ## Using with Claude Code / Codex
 
@@ -57,22 +57,23 @@ defmodule MyApp do
   # keep generated bare_plugins/0 intact
   def plugins, do: [MyApp.Tools.Notes]
   def children(%{data_dir: dir}), do: [{Helyx.DB.Server, data_dir: dir, name: MyApp.DB}]
-  def wire_extensions, do: [MyApp.Extensions.Notes]
+
+  def wire_extensions do
+    [{Helyx.UI.Extension, title: "My App", workspace: :canvas, screens: [MyApp.Screens.Home]}]
+  end
 end
 ```
 
-`clients/desktop/index.tsx` contributes React screens rendered inside the prebuilt Desktop shell:
+`lib/my_app/screens/home.ex` declares cross-platform screens rendered natively on both Desktop and Mobile (`helyx new --custom-ui` also scaffolds optional custom Desktop TSX / Mobile RN templates):
 
-```tsx
-import type { Product, ScreenContribution } from "@helyx/desktop-shell/shell/regions";
+```elixir
+defmodule MyApp.Screens.Home do
+  @behaviour Helyx.UI.Screen
+  alias Helyx.UI
 
-function HomeScreen() {
-  return <section className="screen-pad"><h1>My App</h1></section>;
-}
-
-const home: ScreenContribution = { id: "home", title: "Home", component: HomeScreen };
-
-export const product: Product = { id: "my_app", name: "My App", workspace: "canvas", screens: [home] };
+  def meta, do: %{id: "home", title: "Home", icon: "list", default: true}
+  def render(_params, _ctx), do: UI.screen("My App", [UI.callout("Ready", "Edit lib/my_app/screens/home.ex")])
+end
 ```
 
 ## Architecture

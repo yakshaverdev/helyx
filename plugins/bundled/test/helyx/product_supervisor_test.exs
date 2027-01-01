@@ -1102,11 +1102,6 @@ defmodule Helyx.ProductSupervisorTest do
       assert items_screen_mod in compiled_mods
       assert ui_ext_example_mod in compiled_mods
 
-      assert {:ok, _meta} = Helyx.UI.Schema.validate_meta(items_screen_mod.meta())
-
-      assert {:ok, %{"type" => "screen"}} =
-               Helyx.UI.Schema.validate_tree(items_screen_mod.render(%{}, %{core: :unused}))
-
       for {topic, snippet} <- snippet_blocks do
         {_val, diagnostics} =
           Code.with_diagnostics(fn ->
@@ -1131,6 +1126,11 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert %{mode: :full, running: true} = ProductSupervisor.status(guide_sup)
       assert File.regular?(Path.join(dir, "app.db"))
+
+      assert {:ok, _meta} = Helyx.UI.Schema.validate_meta(items_screen_mod.meta())
+
+      assert {:ok, %{"type" => "screen"}} =
+               Helyx.UI.Schema.validate_tree(items_screen_mod.render(%{}, %{core: guide_core}))
 
       assert {:ok, indexed} =
                Helyx.Transport.WebSocket.Extension.index_product(registry_mod.wire_extensions())

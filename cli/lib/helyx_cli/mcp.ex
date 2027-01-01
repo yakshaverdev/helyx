@@ -291,6 +291,7 @@ defmodule HelyxCLI.MCP do
           "products" => products,
           "product_ops" => filtered_ops,
           "ui_catalog" => Catalog.ui_catalog(),
+          "ui_catalog_source" => "helyx_cli",
           "pairing" => @pairing_guide
         }
         |> maybe_put_map("ops_target", ops_target)

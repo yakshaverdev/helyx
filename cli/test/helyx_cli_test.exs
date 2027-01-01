@@ -167,9 +167,39 @@ defmodule HelyxCLITest do
       assert home_ex =~ "@behaviour Helyx.UI.Screen"
       assert home_ex =~ "Remember people I meet and when to follow up."
       assert home_ex =~ "ProductDB.transaction"
+      assert home_ex =~ "Elixir.Crm.db_name(core)"
+      assert home_ex =~ ~s|params: %{"id" => id_str}|
+      assert crm_ex =~ "CREATE TABLE IF NOT EXISTS item_requests"
       refute File.exists?(Path.join(target, "clients/desktop/index.tsx"))
       refute File.exists?(Path.join(target, "clients/desktop/tsconfig.json"))
       refute File.exists?(Path.join(target, "clients/mobile/App.tsx"))
+
+      # Product names colliding with aliased Helyx modules (`DB`, `UI`) stay fully qualified.
+      db_app_dir = Path.join(dir, "d_b")
+      assert {:ok, _} = Scaffold.generate("d_b", dir: db_app_dir)
+
+      assert File.read!(Path.join(db_app_dir, "lib/d_b/screens/home.ex")) =~
+               "Elixir.DB.db_name(core)"
+
+      ui_app_dir = Path.join(dir, "u_i")
+      assert {:ok, _} = Scaffold.generate("u_i", dir: ui_app_dir, db: false)
+
+      assert File.read!(Path.join(ui_app_dir, "lib/u_i/screens/home.ex")) =~
+               "Elixir.UI.runtime_versions()"
+
+      # Mobile-only `--custom-ui` README does not reference a non-existent Desktop template.
+      mob_custom_dir = Path.join(dir, "mob_custom")
+
+      assert {:ok, _} =
+               Scaffold.generate("mob_custom",
+                 dir: mob_custom_dir,
+                 platforms: "mobile",
+                 custom_ui: true
+               )
+
+      refute File.read!(Path.join(mob_custom_dir, "README.md")) =~ "clients/desktop/index.tsx"
+      refute File.exists?(Path.join(mob_custom_dir, "clients/desktop/index.tsx"))
+      assert File.regular?(Path.join(mob_custom_dir, "clients/mobile/App.tsx"))
 
       # CLI packaged UI catalog stays byte-identical to plugins/bundled/priv/ui/catalog.json.
       cli_catalog_path = Path.expand("../priv/ui/catalog.json", __DIR__)
@@ -243,8 +273,9 @@ defmodule HelyxCLITest do
 
       desktop_ui = File.read!(Path.join(custom_target, "clients/desktop/index.tsx"))
       assert desktop_ui =~ ~s|workspace: "canvas"|
-      assert desktop_ui =~ "function HomeScreen"
-      assert desktop_ui =~ "screens: [homeScreen]"
+      assert desktop_ui =~ "function CustomScreen"
+      assert desktop_ui =~ ~s|id: "custom"|
+      assert desktop_ui =~ "screens: [customScreen]"
       refute File.exists?(Path.join(custom_target, "clients/desktop/main.tsx"))
 
       desktop_tsconfig_path = Path.join(custom_target, "clients/desktop/tsconfig.json")
@@ -343,6 +374,8 @@ defmodule HelyxCLITest do
       assert File.read!(Path.join(server_dir, "lib/daemon_app.ex")) =~
                "def wire_extensions, do: []"
 
+      refute File.read!(Path.join(server_dir, "README.md")) =~ "Your `Helyx.UI` screens"
+      refute File.read!(Path.join(server_dir, "AGENTS.md")) =~ "lib/daemon_app/screens/"
       refute File.exists?(Path.join(server_dir, "clients/desktop/index.tsx"))
       refute File.exists?(Path.join(server_dir, "clients/desktop/tsconfig.json"))
       refute File.exists?(Path.join(server_dir, "clients/mobile/App.tsx"))
@@ -1116,6 +1149,7 @@ defmodule HelyxCLITest do
                "guide_topics" => ["extend", "ui_screens", "reload_and_safety"],
                "api_modules" => ["Helyx.Changes", "Helyx.Transport.WebSocket.Extension"],
                "ui_catalog" => %{"version" => 1, "icons" => icons},
+               "ui_catalog_source" => "helyx_cli",
                "pairing" => %{"command" => "helyx dev --public"}
              } = JSON.decode!(disc_text)
 

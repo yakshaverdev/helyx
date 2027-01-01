@@ -12,7 +12,7 @@ Implement `@behaviour Helyx.UI.Screen` (`meta/0`, `render/2`, optional `handle_a
 - **Actions:** `UI.action/3`, `UI.navigate/3`, `UI.sheet/3`, `UI.open_chat/2`, `UI.copy/3`, and `UI.open_url/3`.
 - **Action outcomes (`handle_action/3`):** return `:ok`, `{:ok, %{"toast" => ..., "close_sheet" => true, "navigate" => %{"screen" => ..., "params" => %{}}}}`, `{:invalid, %{"field" => "reason"}}`, `{:invalid, "summary", %{"field" => "reason"}}`, `{:conflict, "reason"}`, or `{:error, "reason"}`.
 - **Reactive updates:** list `"app.data"` (or custom topics touched with `Helyx.Changes.touch/2`) in `meta/0`'s `:topics`. Both `Helyx.ProductDB.transaction/3` and the agent's `data_write` tool touch `"app.data"` on commit, refreshing every connected Desktop and Mobile screen automatically.
-- **Idempotency:** `ctx[:request_id]` carries the client's per-submission UUID when a user retries a form or action.
+- **Idempotency:** `ctx[:request_id]` carries an opaque per-submission string (for example `ui_...`) sent by the client when retrying a form or action. Store it durably (outside the mutable item row so retries after delete never resurrect deleted items) and reject reuse with different input via `{:conflict, ...}`.
 
 `lib/my_product/screens/items.ex`:
 
@@ -20,7 +20,7 @@ Implement `@behaviour Helyx.UI.Screen` (`meta/0`, `render/2`, optional `handle_a
 defmodule MyProduct.Screens.Items do
   @behaviour Helyx.UI.Screen
 
-  alias Helyx.UI
+  alias Helyx.{DB, ProductDB, UI}
 
   @impl true
   def meta do
@@ -34,35 +34,40 @@ defmodule MyProduct.Screens.Items do
   end
 
   @impl true
-  def render(params, _ctx) do
-    filter = params |> Map.get("q", "") |> to_string() |> String.trim()
+  def render(_params, ctx) do
+    rows =
+      case ProductDB.query(ctx.core, "SELECT id, title FROM items ORDER BY id DESC LIMIT 50") do
+        {:ok, %{rows: r}} -> r
+        {:error, _} -> []
+      end
 
     add_form =
       UI.form(
         "new_item",
         "create",
         [
-          UI.field("title", "text", "Title", required: true, placeholder: "Follow up with Alex"),
-          UI.field("notes", "textarea", "Notes", placeholder: "Optional context")
+          UI.field("title", "text", "Title", required: true, placeholder: "Follow up with Alex")
         ],
         title: "New Item",
         submit_label: "Save"
       )
 
+    items =
+      Enum.map(rows, fn [id, title] ->
+        id_str = Integer.to_string(id)
+
+        UI.list_item(id_str, title,
+          actions: [UI.action("delete", "Delete", params: %{"id" => id_str}, tone: "danger")]
+        )
+      end)
+
     UI.screen(
       "Items",
       [
-        UI.stat("Filter", if(filter == "", do: "All", else: filter)),
+        UI.stat("Count", length(items)),
         UI.list(
-          [
-            UI.list_item("1", "Welcome item",
-              subtitle: "Rendered natively on Desktop and Mobile",
-              badge: "ready",
-              actions: [UI.action("archive", "Archive", params: %{"id" => "1"}, tone: "danger")]
-            )
-          ],
+          items,
           searchable: true,
-          search_query: filter,
           empty_title: "No items yet",
           empty_body: "Create an item or ask the assistant to add one."
         )
@@ -77,19 +82,39 @@ defmodule MyProduct.Screens.Items do
 
   @impl true
   def handle_action("create", params, ctx) do
-    title = params |> Map.get("title", "") |> to_string() |> String.trim()
+    case Map.get(params, "title") do
+      raw when is_binary(raw) ->
+        title = String.trim(raw)
 
-    if title == "" do
-      {:invalid, %{"title" => "Title is required"}}
-    else
-      Helyx.Changes.touch(ctx.core, "app.data")
-      {:ok, %{"toast" => "Added #{title}", "close_sheet" => true}}
+        if title == "" do
+          {:invalid, %{"title" => "Title is required"}}
+        else
+          case ProductDB.transaction(ctx.core, fn conn ->
+                 DB.run(conn, "INSERT INTO items (title) VALUES (?1)", [title])
+               end) do
+            :ok -> {:ok, %{"toast" => "Added item", "close_sheet" => true}}
+            {:error, reason} -> {:error, "save failed: #{inspect(reason)}"}
+          end
+        end
+
+      _ ->
+        {:invalid, %{"title" => "Title must be text"}}
     end
   end
 
-  def handle_action("archive", %{"id" => id}, ctx) when is_binary(id) do
-    Helyx.Changes.touch(ctx.core, "app.data")
-    {:ok, %{"toast" => "Archived item #{id}"}}
+  def handle_action("delete", %{"id" => raw_id}, ctx) when is_binary(raw_id) do
+    case Integer.parse(raw_id) do
+      {id, ""} when id > 0 ->
+        case ProductDB.transaction(ctx.core, fn conn ->
+               DB.run(conn, "DELETE FROM items WHERE id = ?1", [id])
+             end) do
+          :ok -> {:ok, %{"toast" => "Deleted item"}}
+          {:error, reason} -> {:error, "delete failed: #{inspect(reason)}"}
+        end
+
+      _ ->
+        {:error, "invalid item id"}
+    end
   end
 
   def handle_action(other, _params, _ctx), do: {:error, "unknown action #{inspect(other)}"}

@@ -649,11 +649,17 @@ defmodule HelyxCLI.Scaffold do
             \"\"\"
             CREATE TABLE IF NOT EXISTS items (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
+              title TEXT NOT NULL CHECK (typeof(title) = 'text' AND length(trim(title)) > 0),
+              notes TEXT NOT NULL DEFAULT '' CHECK (typeof(notes) = 'text'),
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              CHECK (id > 0)
+            );
+            CREATE TABLE IF NOT EXISTS item_requests (
+              request_id TEXT PRIMARY KEY,
               title TEXT NOT NULL,
-              notes TEXT NOT NULL DEFAULT '',
-              request_id TEXT UNIQUE,
+              notes TEXT NOT NULL,
               created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
+            );
             \"\"\"
           ]
         """
@@ -1193,6 +1199,8 @@ defmodule HelyxCLI.Scaffold do
       alias Helyx.{DB, ProductDB, UI}
 
       @subtitle #{inspect(subtitle, printable_limit: :infinity)}
+      @page_size 50
+      @max_sqlite_int 9_223_372_036_854_775_807
 
       @impl true
       def meta do
@@ -1206,8 +1214,10 @@ defmodule HelyxCLI.Scaffold do
       end
 
       @impl true
-      def render(_params, ctx) do
-        {total, rows, db_error} = load_items(ctx.core)
+      def render(params, ctx) do
+        query = extract_query(params)
+        cursor = parse_cursor(Map.get(params, "cursor"))
+        {total, rows, next_cursor, db_error} = load_items(ctx.core, query, cursor)
 
         add_form =
           UI.form(
@@ -1225,35 +1235,20 @@ defmodule HelyxCLI.Scaffold do
           if db_error do
             [UI.callout("Database unavailable", db_error, tone: "warning")]
           else
-            list_items =
-              Enum.map(rows, fn [id, title, notes] ->
-                opts =
-                  [
-                    actions: [
-                      UI.action("delete", "Delete",
-                        params: %{"id" => id},
-                        tone: "danger",
-                        confirm: %{
-                          title: "Delete item?",
-                          body: "Remove this item from #{spec.display_name}?",
-                          confirm_label: "Delete",
-                          tone: "danger"
-                        }
-                      )
-                    ]
-                  ] ++ if(is_binary(notes) and notes != "", do: [subtitle: notes], else: [])
+            list_items = Enum.flat_map(rows, &format_item/1)
 
-                UI.list_item(Integer.to_string(id), title, opts)
-              end)
+            list_opts =
+              [
+                searchable: true,
+                search_param: "q",
+                search_query: query,
+                empty_title: "No items yet",
+                empty_body: "Click Add Item or ask the assistant to create one."
+              ] ++ if(next_cursor, do: [next: next_cursor], else: [])
 
             [
               UI.stat("Items", total),
-              UI.list(
-                list_items,
-                searchable: true,
-                empty_title: "No items yet",
-                empty_body: "Click Add Item or ask the assistant to create one."
-              )
+              UI.list(list_items, list_opts)
             ]
           end
 
@@ -1270,37 +1265,25 @@ defmodule HelyxCLI.Scaffold do
 
       @impl true
       def handle_action("create", params, ctx) do
-        title = params |> Map.get("title", "") |> to_string() |> String.trim()
-        notes = params |> Map.get("notes", "") |> to_string() |> String.trim()
+        with {:ok, title} <- validate_title(Map.get(params, "title")),
+             {:ok, notes} <- validate_notes(Map.get(params, "notes")) do
+          request_id = normalize_request_id(ctx[:request_id])
 
-        cond do
-          title == "" ->
-            {:invalid, %{"title" => "Title is required"}}
+          case ProductDB.transaction(ctx.core, &insert_item(&1, title, notes, request_id)) do
+            :ok ->
+              {:ok, %{"toast" => "Added \#{truncate_utf8(title, 80)}", "close_sheet" => true}}
 
-          byte_size(title) > 256 ->
-            {:invalid, %{"title" => "Title must be 256 bytes or fewer"}}
+            {:error, :request_id_conflict} ->
+              {:conflict, "request_id already used with different input"}
 
-          byte_size(notes) > 4_096 ->
-            {:invalid, %{"notes" => "Notes must be 4,096 bytes or fewer"}}
-
-          true ->
-            request_id = normalize_request_id(ctx[:request_id])
-
-            case ProductDB.transaction(ctx.core, fn conn ->
-                   DB.run(
-                     conn,
-                     "INSERT OR IGNORE INTO items (title, notes, request_id) VALUES (?1, ?2, ?3)",
-                     [title, notes, request_id]
-                   )
-                 end) do
-              :ok -> {:ok, %{"toast" => "Added \#{title}", "close_sheet" => true}}
-              {:error, reason} -> {:error, "could not save item: \#{inspect(reason)}"}
-            end
+            {:error, reason} ->
+              {:error, "could not save item: \#{inspect(reason)}"}
+          end
         end
       end
 
-      def handle_action("delete", %{"id" => raw_id}, ctx) do
-        case parse_positive_int(raw_id) do
+      def handle_action("delete", params, ctx) do
+        case parse_positive_int(Map.get(params, "id")) do
           {:ok, id} ->
             case ProductDB.transaction(ctx.core, fn conn ->
                    DB.run(conn, "DELETE FROM items WHERE id = ?1", [id])
@@ -1316,33 +1299,239 @@ defmodule HelyxCLI.Scaffold do
 
       def handle_action(other, _params, _ctx), do: {:error, "unknown action \#{inspect(other)}"}
 
-      defp load_items(core) do
-        db = #{spec.module}.db_name(core)
+      defp format_item([id, raw_title, raw_notes]) when is_integer(id) and id > 0 do
+        id_str = Integer.to_string(id)
+        title = normalize_display_title(raw_title)
+        notes = normalize_display_notes(raw_notes)
+
+        opts =
+          [
+            actions: [
+              UI.action("delete", "Delete",
+                params: %{"id" => id_str},
+                tone: "danger",
+                confirm: %{
+                  title: "Delete item?",
+                  body: "Remove this item from #{spec.display_name}?",
+                  confirm_label: "Delete",
+                  tone: "danger"
+                }
+              )
+            ]
+          ] ++ if(notes != "", do: [subtitle: notes], else: [])
+
+        [UI.list_item(id_str, title, opts)]
+      end
+
+      defp format_item(_other), do: []
+
+      defp load_items(core, query, cursor) do
+        db = Elixir.#{spec.module}.db_name(core)
 
         case DB.read(db, fn conn ->
-               with {:ok, [count]} <- DB.one(conn, "SELECT COUNT(*) FROM items", []),
-                    {:ok, rows} <-
-                      DB.all(
-                        conn,
-                        "SELECT id, title, notes FROM items ORDER BY id DESC LIMIT 200",
-                        []
-                      ) do
+               with {:ok, [count]} <- count_items(conn, query),
+                    {:ok, rows} <- query_page(conn, query, cursor) do
                  {:ok, count, rows}
                end
              end) do
-          {:ok, count, rows} -> {count, rows, nil}
-          {:error, reason} -> {0, [], "Could not query items (\#{inspect(reason)})"}
+          {:ok, count, rows} ->
+            {page_rows, next_cursor} = split_page(rows)
+            {count, page_rows, next_cursor, nil}
+
+          {:error, reason} ->
+            {0, [], nil, "Could not query items (\#{inspect(reason)})"}
+        end
+      end
+
+      defp count_items(conn, "") do
+        DB.one(conn, "SELECT COUNT(*) FROM items WHERE id > 0", [])
+      end
+
+      defp count_items(conn, query) do
+        pattern = "%\#{escape_like(query)}%"
+
+        DB.one(
+          conn,
+          "SELECT COUNT(*) FROM items WHERE id > 0 AND (title LIKE ?1 ESCAPE '\\\\' OR notes LIKE ?1 ESCAPE '\\\\')",
+          [pattern]
+        )
+      end
+
+      defp query_page(conn, "", nil) do
+        DB.all(
+          conn,
+          "SELECT id, title, notes FROM items WHERE id > 0 ORDER BY id DESC LIMIT ?1",
+          [@page_size + 1]
+        )
+      end
+
+      defp query_page(conn, "", cursor) do
+        DB.all(
+          conn,
+          "SELECT id, title, notes FROM items WHERE id > 0 AND id < ?1 ORDER BY id DESC LIMIT ?2",
+          [cursor, @page_size + 1]
+        )
+      end
+
+      defp query_page(conn, query, nil) do
+        pattern = "%\#{escape_like(query)}%"
+
+        DB.all(
+          conn,
+          "SELECT id, title, notes FROM items WHERE id > 0 AND (title LIKE ?1 ESCAPE '\\\\' OR notes LIKE ?1 ESCAPE '\\\\') ORDER BY id DESC LIMIT ?2",
+          [pattern, @page_size + 1]
+        )
+      end
+
+      defp query_page(conn, query, cursor) do
+        pattern = "%\#{escape_like(query)}%"
+
+        DB.all(
+          conn,
+          "SELECT id, title, notes FROM items WHERE id > 0 AND id < ?1 AND (title LIKE ?2 ESCAPE '\\\\' OR notes LIKE ?2 ESCAPE '\\\\') ORDER BY id DESC LIMIT ?3",
+          [cursor, pattern, @page_size + 1]
+        )
+      end
+
+      defp split_page(rows) do
+        if length(rows) > @page_size do
+          page = Enum.take(rows, @page_size)
+          [last_id | _] = List.last(page)
+          {page, Integer.to_string(last_id)}
+        else
+          {rows, nil}
+        end
+      end
+
+      defp insert_item(conn, title, notes, nil) do
+        DB.run(conn, "INSERT INTO items (title, notes) VALUES (?1, ?2)", [title, notes])
+      end
+
+      defp insert_item(conn, title, notes, request_id) do
+        case DB.one(conn, "SELECT title, notes FROM item_requests WHERE request_id = ?1", [
+               request_id
+             ]) do
+          {:ok, [^title, ^notes]} ->
+            :ok
+
+          {:ok, [_other_title, _other_notes]} ->
+            {:error, :request_id_conflict}
+
+          {:ok, nil} ->
+            with :ok <-
+                   DB.run(
+                     conn,
+                     "INSERT INTO item_requests (request_id, title, notes) VALUES (?1, ?2, ?3)",
+                     [request_id, title, notes]
+                   ) do
+              DB.run(conn, "INSERT INTO items (title, notes) VALUES (?1, ?2)", [title, notes])
+            end
+
+          {:error, _} = err ->
+            err
+        end
+      end
+
+      defp validate_title(nil), do: {:invalid, %{"title" => "Title is required"}}
+
+      defp validate_title(raw) when is_binary(raw) do
+        if String.valid?(raw) do
+          trimmed = String.trim(raw)
+
+          cond do
+            trimmed == "" -> {:invalid, %{"title" => "Title is required"}}
+            byte_size(trimmed) > 256 -> {:invalid, %{"title" => "Title must be 256 bytes or fewer"}}
+            true -> {:ok, trimmed}
+          end
+        else
+          {:invalid, %{"title" => "Title must be valid UTF-8"}}
+        end
+      end
+
+      defp validate_title(_other), do: {:invalid, %{"title" => "Title must be text"}}
+
+      defp validate_notes(nil), do: {:ok, ""}
+
+      defp validate_notes(raw) when is_binary(raw) do
+        if String.valid?(raw) do
+          trimmed = String.trim(raw)
+
+          if byte_size(trimmed) > 4_096 do
+            {:invalid, %{"notes" => "Notes must be 4,096 bytes or fewer"}}
+          else
+            {:ok, trimmed}
+          end
+        else
+          {:invalid, %{"notes" => "Notes must be valid UTF-8"}}
+        end
+      end
+
+      defp validate_notes(_other), do: {:invalid, %{"notes" => "Notes must be text"}}
+
+      defp normalize_display_title(raw) when is_binary(raw) do
+        clean = raw |> String.replace_invalid() |> String.trim()
+        if clean == "", do: "(untitled)", else: truncate_utf8(clean, 128)
+      end
+
+      defp normalize_display_title(_), do: "(untitled)"
+
+      defp normalize_display_notes(raw) when is_binary(raw) do
+        clean = raw |> String.replace_invalid() |> String.trim()
+        if clean == "", do: "", else: truncate_utf8(clean, 200)
+      end
+
+      defp normalize_display_notes(_), do: ""
+
+      defp truncate_utf8(str, max_bytes) when byte_size(str) <= max_bytes, do: str
+
+      defp truncate_utf8(str, max_bytes) do
+        str
+        |> String.graphemes()
+        |> Enum.reduce_while({[], 0}, fn g, {acc, used} ->
+          size = byte_size(g)
+
+          if used + size + 3 <= max_bytes do
+            {:cont, {[g | acc], used + size}}
+          else
+            {:halt, {acc, used}}
+          end
+        end)
+        |> elem(0)
+        |> Enum.reverse()
+        |> IO.iodata_to_binary()
+        |> Kernel.<>("…")
+      end
+
+      defp extract_query(params) do
+        case Map.get(params, "q") do
+          q when is_binary(q) -> q |> String.replace_invalid() |> String.trim() |> truncate_utf8(128)
+          _ -> ""
+        end
+      end
+
+      defp escape_like(str) do
+        str
+        |> String.replace("\\\\", "\\\\\\\\")
+        |> String.replace("%", "\\\\%")
+        |> String.replace("_", "\\\\_")
+      end
+
+      defp parse_cursor(raw) do
+        case parse_positive_int(raw) do
+          {:ok, id} -> id
+          :error -> nil
         end
       end
 
       defp normalize_request_id(id) when is_binary(id) and id != "", do: id
       defp normalize_request_id(_), do: nil
 
-      defp parse_positive_int(id) when is_integer(id) and id > 0, do: {:ok, id}
+      defp parse_positive_int(id) when is_integer(id) and id > 0 and id <= @max_sqlite_int,
+        do: {:ok, id}
 
       defp parse_positive_int(id) when is_binary(id) do
         case Integer.parse(id) do
-          {n, ""} when n > 0 -> {:ok, n}
+          {n, ""} when n > 0 and n <= @max_sqlite_int -> {:ok, n}
           _ -> :error
         end
       end
@@ -1384,7 +1573,7 @@ defmodule HelyxCLI.Scaffold do
 
       @impl true
       def render(_params, _ctx) do
-        versions = #{spec.module}.runtime_versions()
+        versions = Elixir.#{spec.module}.runtime_versions()
 
         UI.screen(
           #{inspect(spec.display_name)},
@@ -1578,6 +1767,36 @@ defmodule HelyxCLI.Scaffold do
                    "action" => "delete",
                    "params" => %{"id" => item_id}
                  })
+
+        assert {:ok,
+                %{
+                  "tree" => %{
+                    "children" => [
+                      %{"type" => "stat", "value" => "0"},
+                      %{"type" => "list", "items" => []}
+                    ]
+                  }
+                }} = Helyx.ProductControl.invoke(core_name, "ui.render", %{"screen" => "home"})
+
+        # Retrying the same request_id after delete is a safe no-op; reusing it with new input conflicts.
+        assert {:ok, %{"status" => "ok"}} =
+                 Helyx.ProductControl.invoke(core_name, "ui.action", %{
+                   "screen" => "home",
+                   "action" => "create",
+                   "params" => %{"title" => "First item"},
+                   "request_id" => "boot-req-1"
+                 })
+
+        assert {:ok, %{"tree" => %{"children" => [%{"value" => "0"}, %{"items" => []}]}}} =
+                 Helyx.ProductControl.invoke(core_name, "ui.render", %{"screen" => "home"})
+
+        assert {:ok, %{"status" => "conflict"}} =
+                 Helyx.ProductControl.invoke(core_name, "ui.action", %{
+                   "screen" => "home",
+                   "action" => "create",
+                   "params" => %{"title" => "Different item"},
+                   "request_id" => "boot-req-1"
+                 })
       """
       |> String.trim_trailing()
     else
@@ -1688,7 +1907,7 @@ defmodule HelyxCLI.Scaffold do
     import { Icon } from "@helyx/desktop-shell/shell/icons";
     import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
 
-    function HomeScreen({ api }: { api: ShellApi }) {
+    function CustomScreen({ api }: { api: ShellApi }) {
       const [count, setCount] = useState(0);
       const connected = api.state.server.kind === "connected";
 
@@ -1708,17 +1927,17 @@ defmodule HelyxCLI.Scaffold do
       );
     }
 
-    const homeScreen: ScreenContribution = {
-      id: "home",
-      title: "Home",
-      component: HomeScreen,
+    const customScreen: ScreenContribution = {
+      id: "custom",
+      title: "Custom",
+      component: CustomScreen,
     };
 
     export const product: Product = {
       id: #{inspect(spec.app)},
       name: #{inspect(spec.display_name)},
       workspace: "canvas",
-      screens: [homeScreen],
+      screens: [customScreen],
     };
     """
   end
@@ -1766,17 +1985,26 @@ defmodule HelyxCLI.Scaffold do
   defp render_readme(spec) do
     intent_line = if spec.intent == "", do: "", else: "\n#{spec.intent}\n"
     default_data_dir = "~/.helyx/products/#{spec.app}"
+    has_ui? = has_ui_platform?(spec.platforms)
+    has_custom_desktop? = spec.custom_ui and "desktop" in spec.platforms
 
     ui_summary =
       cond do
-        spec.custom_ui ->
+        has_custom_desktop? ->
           "opens the prebuilt Helyx Desktop app showing `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`) and `clients/desktop/index.tsx`, and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save."
 
-        has_ui_platform?(spec.platforms) ->
+        has_ui? ->
           "opens the prebuilt Helyx Desktop app rendering `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`), and hot-reloads Elixir (`lib/`) changes on save across Desktop and paired Mobile devices."
 
         true ->
           "and hot-reloads Elixir (`lib/`) changes on save."
+      end
+
+    mobile_note =
+      if has_ui? do
+        " Your `Helyx.UI` screens appear immediately on Mobile with zero Expo build."
+      else
+        ""
       end
 
     """
@@ -1812,7 +2040,7 @@ defmodule HelyxCLI.Scaffold do
     helyx dev --public
     ```
 
-    Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan the QR code with Helyx Mobile. Your `Helyx.UI` screens appear immediately on Mobile with zero Expo build.
+    Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan the QR code with Helyx Mobile.#{mobile_note}
 
     ## Configuration (runtime environment variables)
 
@@ -1840,7 +2068,36 @@ defmodule HelyxCLI.Scaffold do
         helyx_path -> Path.join([helyx_path, "plugins", "bundled", "priv", "guides"]) <> "/"
       end
 
-    client_lines =
+    client_block = render_agents_client_block(spec)
+    ui_section = render_agents_ui_section(spec)
+
+    """
+    # AGENTS.md
+
+    #{spec.display_name} (`:#{spec.app}`, module `#{spec.module}`) is a standalone Helyx product.
+    `CLAUDE.md` imports this file; treat this file as developer-owned project policy.
+
+    ## Project layout
+
+    - `priv/helyx_manifest.json` — product metadata and dependency requirements
+    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/1`, `wire_extensions/0`)
+    - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}#{ui_section}
+
+    ## Versioned Helyx guides & live control (read before modifying this app)
+
+    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"` | an allowlisted `Helyx.*` API module such as `"Helyx.UI"` or `"Helyx.Transport.WebSocket.Extension"`) and `product` (`action: "status"` / `"reload"`).
+    - **From an external coding agent (CLI or MCP):** prefer `helyx guide <topic>` or MCP `helyx_run` (`action: "guide"`) to get version-matched guides with live BEAM API signatures, or read `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`). Start the dev loop with `helyx dev`, and inspect, hot-reload, or invoke product ops via `helyx status`, `helyx reload`, `helyx ops`, `helyx op <name> [json]` (or `helyx mcp` with `helyx_discover` + `helyx_run`).
+
+    ## Guardrails
+
+    - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
+    - `.tool-versions` pins Elixir `#{Catalog.elixir_version()}` and Erlang `#{Catalog.erlang_version()}`. Run `mix test` (or `mise x -- mix test` if your default shell `mix` is older) to verify changes.
+    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code (including `Helyx.UI` screens) and optional Desktop TSX (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart.
+    """
+  end
+
+  defp render_agents_client_block(spec) do
+    lines =
       [
         if(has_ui_platform?(spec.platforms),
           do:
@@ -1855,40 +2112,27 @@ defmodule HelyxCLI.Scaffold do
         )
       ]
       |> Enum.reject(&is_nil/1)
-      |> Enum.join("\n")
 
-    client_block = if client_lines == "", do: "", else: "\n" <> client_lines
+    case lines do
+      [] -> ""
+      items -> "\n" <> Enum.join(items, "\n")
+    end
+  end
 
-    """
-    # AGENTS.md
+  defp render_agents_ui_section(spec) do
+    if has_ui_platform?(spec.platforms) do
+      """
 
-    #{spec.display_name} (`:#{spec.app}`, module `#{spec.module}`) is a standalone Helyx product.
-    `CLAUDE.md` imports this file; treat this file as developer-owned project policy.
+      ## UI & Cross-Platform Model
 
-    ## Project layout
-
-    - `priv/helyx_manifest.json` — product metadata and dependency requirements
-    - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/1`, `wire_extensions/0`)
-    - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
-
-    ## UI & Cross-Platform Model
-
-    - **Prefer `Helyx.UI` first:** define screens once in `lib/#{spec.app}/screens/` (`@behaviour Helyx.UI.Screen`) and register them in `Helyx.UI.Extension`. Both Helyx Desktop and Helyx Mobile render them natively on hot reload with zero Node/Expo build step.
-    - **Inline chat visuals:** return display-only blocks via `Helyx.UI.to_ui_block/2`, or sandboxed custom HTML widgets via `Helyx.UIBlocks.html/3`.
-    - **Custom client UI (escape hatch):** only add `clients/desktop/index.tsx` or `clients/mobile/` (or scaffold with `--custom-ui`) when you need bespoke native/React components.
-    - **Mobile pairing:** run `helyx dev --public` (or `--public-address <host:port>`) and scan the QR code from Desktop **Settings → Servers & Devices → Create pairing QR**.
-
-    ## Versioned Helyx guides & live control (read before modifying this app)
-
-    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"` | an allowlisted `Helyx.*` API module such as `"Helyx.UI"` or `"Helyx.Transport.WebSocket.Extension"`) and `product` (`action: "status"` / `"reload"`).
-    - **From an external coding agent (CLI or MCP):** prefer `helyx guide <topic>` or MCP `helyx_run` (`action: "guide"`) to get version-matched guides with live BEAM API signatures, or read `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`). Start the dev loop with `helyx dev`, and inspect, hot-reload, or invoke product ops via `helyx status`, `helyx reload`, `helyx ops`, `helyx op <name> [json]` (or `helyx mcp` with `helyx_discover` + `helyx_run`).
-
-    ## Guardrails
-
-    - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
-    - `.tool-versions` pins Elixir `#{Catalog.elixir_version()}` and Erlang `#{Catalog.erlang_version()}`. Run `mix test` (or `mise x -- mix test` if your default shell `mix` is older) to verify changes.
-    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code (including `Helyx.UI` screens) and optional Desktop TSX (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart.
-    """
+      - **Prefer `Helyx.UI` first:** define screens once in `lib/#{spec.app}/screens/` (`@behaviour Helyx.UI.Screen`) and register them in `Helyx.UI.Extension`. Both Helyx Desktop and Helyx Mobile render them natively on hot reload with zero Node/Expo build step.
+      - **Inline chat visuals:** return display-only blocks via `Helyx.UI.to_ui_block/2`, or sandboxed custom HTML widgets via `Helyx.UIBlocks.html/3`.
+      - **Custom client UI (escape hatch):** only add `clients/desktop/index.tsx` or `clients/mobile/` (or scaffold with `--custom-ui`) when you need bespoke native/React components.
+      - **Mobile pairing:** run `helyx dev --public` (or `--public-address <host:port>`) and scan the QR code from Desktop **Settings → Servers & Devices → Create pairing QR**.
+      """
+    else
+      ""
+    end
   end
 
   defp encode_json_pretty(map) when is_map(map) do
