@@ -949,6 +949,29 @@ describe("canvas shell, calm failures, declarative Plugin Settings, and offline 
     offSynced();
     midChanges.dispose();
 
+    // Synced subscriber still catches up after an unsupported intermediate reconnect.
+    let unsupPhase: "first" | "unsupported" | "supported" = "first";
+    const unsupReconnectEvents: boolean[] = [];
+    const unsupReconnect = createChangesClient(async (_op, params) => {
+      if (unsupPhase === "unsupported") throw new InvokeError("unknown_op", "unknown operation");
+      if (!params || !("after" in params)) {
+        return unsupPhase === "first"
+          ? { boot: "u1", revs: { "app.notes": 1 } }
+          : { boot: "u2", revs: { "app.notes": 3 } };
+      }
+      return await new Promise(() => {});
+    });
+    const offUnsup = unsupReconnect.subscribe(["app.notes"], (ev) => unsupReconnectEvents.push(ev.bootChanged));
+    expect(await unsupReconnect.ensureCursor()).toEqual({ boot: "u1", revs: { "app.notes": 1 } });
+    unsupPhase = "unsupported";
+    unsupReconnect.reset();
+    expect(await unsupReconnect.ensureCursor()).toBeNull();
+    unsupPhase = "supported";
+    unsupReconnect.reset();
+    await vi.waitFor(() => expect(unsupReconnectEvents).toEqual([true]));
+    offUnsup();
+    unsupReconnect.dispose();
+
     offBackoff();
     offInterrupted();
     interruptedChanges.dispose();

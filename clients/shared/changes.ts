@@ -183,7 +183,7 @@ export function createChangesClient(
         deliver(sub, {
           boot: next.boot,
           revs: next.revs,
-          changedTopics: wasSynced && prev ? changedTopics : allTopics,
+          changedTopics: allTopics,
           bootChanged: true,
         });
         continue;
@@ -246,7 +246,10 @@ export function createChangesClient(
             if (isUnsupportedError(err)) {
               unsupported = true;
               lastCursor = null;
-              for (const sub of subscribers) sub.pendingCatchUp = false;
+              for (const sub of subscribers) {
+                sub.synced = false;
+                sub.pendingCatchUp = false;
+              }
               resolveCursorWaiters(null);
               return;
             }
