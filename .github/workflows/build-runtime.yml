@@ -1,0 +1,166 @@
+name: Build Server Runtime (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag label (empty falls back to v<version>)"
+        required: false
+        type: string
+        default: ""
+      require_tag_match:
+        description: "Require tag to equal v<version> exactly"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      tag:
+        description: "Validated server runtime release tag"
+        value: ${{ jobs.meta.outputs.tag }}
+      version:
+        description: "Validated Helyx version"
+        value: ${{ jobs.meta.outputs.version }}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run artifacts (default: v<version>)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: resolve-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate Helyx release version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REQUIRE_MATCH: ${{ inputs.require_tag_match || 'false' }}
+        run: |
+          PKG_VER="$(python3 - <<'PY'
+          import re, sys
+
+          def read_ver(path):
+              text = open(path, encoding="utf-8").read()
+              m = re.search(r'@version\s+"([^"]+)"', text) or re.search(r'version:\s+"([^"]+)"', text)
+              assert m, f"could not read version from {path}"
+              return m.group(1)
+
+          root_ver = read_ver("mix.exs")
+          bundled_ver = read_ver("plugins/bundled/mix.exs")
+          cli_ver = read_ver("cli/mix.exs")
+
+          if not (root_ver == bundled_ver == cli_ver):
+              sys.stderr.write(
+                  f"Version mismatch: mix.exs={root_ver}, "
+                  f"plugins/bundled/mix.exs={bundled_ver}, cli/mix.exs={cli_ver}\n"
+              )
+              sys.exit(1)
+
+          sys.stdout.write(root_ver)
+          PY
+          )"
+
+          TAG="${INPUT_TAG:-v${PKG_VER}}"
+          if [ "$REQUIRE_MATCH" = "true" ] && [ "$TAG" != "v${PKG_VER}" ]; then
+            echo "Tag ($TAG) does not match Helyx version ($PKG_VER); expected v${PKG_VER}" >&2
+            exit 1
+          fi
+
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.triple }})
+    needs: meta
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triple: aarch64-apple-darwin, os: macos-latest }
+          - { triple: x86_64-apple-darwin, os: macos-15-intel }
+          - { triple: x86_64-unknown-linux-gnu, os: ubuntu-latest }
+          - { triple: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - name: Build relocatable server runtime archive
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          scripts/build_runtime.sh --tag "$TAG" --triple "$TRIPLE" --out-dir dist
+
+      - name: Verify archive under stripped PATH (no host Elixir/Erlang)
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          ARCHIVE="dist/helyx-runtime-${TAG}-${TRIPLE}.tar.gz"
+          test -f "$ARCHIVE"
+
+          SMOKE_DIR="${RUNNER_TEMP}/runtime-smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR/home"
+          tar -xzf "$ARCHIVE" -C "$SMOKE_DIR"
+          RT="${SMOKE_DIR}/helyx-runtime-${TAG}-${TRIPLE}"
+
+          env -i HOME="${SMOKE_DIR}/home" LANG="C.UTF-8" PATH="/usr/bin:/bin" \
+            RT="$RT" \
+            bash -euo pipefail -c '
+              command -v erl && exit 1 || true
+              command -v elixir && exit 1 || true
+              command -v mix && exit 1 || true
+
+              "$RT/bin/esbuild" --version
+
+              MIX_VER="$(MIX_HOME="$RT/mix_home" HEX_HOME="$HOME/.helyx/hex" PATH="$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" "$RT/elixir/bin/mix" --version)"
+              echo "$MIX_VER"
+              ls "$RT/mix_home/archives"/hex-* >/dev/null
+
+              ERL_LIBS="$RT/framework/lib" \
+              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
+              "$RT/elixir/bin/elixir" -e '\''
+                {:ok, _} = Application.ensure_all_started(:helyx_plugins)
+                :ok = Helyx.Watchdog.check()
+                {:ok, conn} = Exqlite.Sqlite3.open(":memory:")
+                {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, "SELECT 40 + 2")
+                {:row, [42]} = Exqlite.Sqlite3.step(conn, stmt)
+                :ok = Exqlite.Sqlite3.release(conn, stmt)
+                :ok = Exqlite.Sqlite3.close(conn)
+                1 = Helyx.UI.schema_version()
+                IO.puts("runtime smoke OK (Elixir #{System.version()}, OTP #{System.otp_release()})")
+              '\''
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.triple }}
+          path: dist/helyx-runtime-${{ needs.meta.outputs.tag }}-${{ matrix.triple }}.tar.gz
+          if-no-files-found: error

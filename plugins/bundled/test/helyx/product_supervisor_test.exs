@@ -2176,5 +2176,176 @@ defmodule Helyx.ProductSupervisorTest do
         assert real_js =~ ~s|require("@helyx/desktop-shell/shell/icons")|
       end
     end
+
+    test "elixirc prebuilt-runtime mode compiles, reloads, unloads, and enforces guards",
+         %{tmp_dir: dir} do
+      elixirc = System.find_executable("elixirc")
+      assert is_binary(elixirc)
+      framework_dir = Mix.Project.build_path()
+
+      assert {:ok, {:elixirc, ^elixirc, ^framework_dir}} =
+               Reloader.resolve_compiler({:elixirc, elixirc, framework_dir})
+
+      assert {:error, :compiler_unavailable} =
+               Reloader.resolve_compiler({:elixirc, elixirc, Path.join(dir, "missing")})
+
+      uid = System.unique_integer([:positive])
+      app = :"elixirc_prod_#{uid}"
+      ns = "ElixircProd#{uid}"
+      prod_mod = Module.concat(Elixir, ns)
+      tool_mod = Module.concat(prod_mod, "EchoTool")
+      helper_mod = Module.concat(prod_mod, "Helper")
+
+      project_dir = Path.join(dir, "proj")
+      build_dir = Path.join(dir, "build")
+      File.mkdir_p!(Path.join(project_dir, "lib"))
+      File.mkdir_p!(Path.join(project_dir, "priv"))
+      File.write!(Path.join(project_dir, "priv/tag.txt"), "runtime-priv")
+      File.write!(Path.join(project_dir, "mix.exs"), "defmodule #{ns}.MixProject do end\n")
+
+      on_exit(fn ->
+        act_ebin = Path.join([build_dir, "active", "lib", Atom.to_string(app), "ebin"])
+        _ = :code.del_path(String.to_charlist(act_ebin))
+
+        for mod <- [prod_mod, tool_mod, helper_mod] do
+          :code.delete(mod)
+          :code.purge(mod)
+        end
+      end)
+
+      File.write!(
+        Path.join(project_dir, "lib/helper.ex"),
+        """
+        defmodule #{ns}.Helper do
+          def label, do: "v1"
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/echo_tool.ex"),
+        """
+        defmodule #{ns}.EchoTool do
+          @behaviour Helyx.Tool
+          @impl true
+          def name, do: "rt_echo"
+          @impl true
+          def description, do: "runtime echo"
+          @impl true
+          def parameters, do: %{"type" => "object", "properties" => %{}}
+          @impl true
+          def run(_args, _cwd), do: {:ok, #{ns}.Helper.label()}
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(project_dir, "lib/product.ex"),
+        """
+        defmodule #{ns} do
+          def plugins, do: [#{ns}.EchoTool]
+          def children, do: []
+        end
+        """
+      )
+
+      core = :"elixirc_core_#{uid}"
+      start_supervised!({Core, name: core, plugins: [Fake]})
+
+      sup =
+        start_supervised!(
+          {ProductSupervisor,
+           core: core,
+           product_module: prod_mod,
+           project_dir: project_dir,
+           app: app,
+           build_dir: build_dir,
+           namespace: ns,
+           compiler: {:elixirc, elixirc, framework_dir}}
+        )
+
+      # 1. Initial compile via elixirc against ERL_LIBS framework dir loads all modules + .app + priv.
+      assert {:ok, %{loaded: loaded1, unloaded: [], plugins: [^tool_mod]}} =
+               ProductSupervisor.reload(sup)
+
+      assert prod_mod in loaded1
+      assert tool_mod in loaded1
+      assert helper_mod in loaded1
+      assert {:ok, "v1"} = tool_mod.run(%{}, dir)
+
+      active_app_dir = Path.join([build_dir, "active", "lib", Atom.to_string(app)])
+      assert File.regular?(Path.join([active_app_dir, "ebin", "#{app}.app"]))
+      assert File.read!(Path.join(active_app_dir, "priv/tag.txt")) == "runtime-priv"
+
+      # 2. Editing a module hot-reloads cleanly.
+      File.write!(
+        Path.join(project_dir, "lib/helper.ex"),
+        """
+        defmodule #{ns}.Helper do
+          def label, do: "v2"
+        end
+        """
+      )
+
+      assert {:ok, %{loaded: [^helper_mod], unloaded: []}} = ProductSupervisor.reload(sup)
+      assert {:ok, "v2"} = tool_mod.run(%{}, dir)
+
+      # 3. Syntax error fails compile without disturbing the live product.
+      File.write!(Path.join(project_dir, "lib/helper.ex"), "defmodule #{ns}.Helper do (\n")
+      assert {:error, {:compile_failed, status, _out}} = ProductSupervisor.reload(sup)
+      assert status != 0
+      assert {:ok, "v2"} = tool_mod.run(%{}, dir)
+
+      # 4. Forbidden Helyx.* namespace is rejected and never loaded.
+      File.write!(
+        Path.join(project_dir, "lib/helper.ex"),
+        """
+        defmodule Helyx.RuntimeSpoof#{uid} do
+          def nope, do: :bad
+        end
+        defmodule #{ns}.Helper do
+          def label, do: "v2"
+        end
+        """
+      )
+
+      spoof = Module.concat(Helyx, "RuntimeSpoof#{uid}")
+      assert {:error, {:forbidden_namespace, [^spoof]}} = ProductSupervisor.reload(sup)
+      assert {:error, :nofile} = Code.ensure_loaded(spoof)
+
+      # 5. Deleting a module unloads it and removes its .beam from active ebin.
+      File.rm!(Path.join(project_dir, "lib/helper.ex"))
+
+      File.write!(
+        Path.join(project_dir, "lib/echo_tool.ex"),
+        """
+        defmodule #{ns}.EchoTool do
+          @behaviour Helyx.Tool
+          @impl true
+          def name, do: "rt_echo"
+          @impl true
+          def description, do: "runtime echo"
+          @impl true
+          def parameters, do: %{"type" => "object", "properties" => %{}}
+          @impl true
+          def run(_args, _cwd), do: {:ok, "standalone"}
+        end
+        """
+      )
+
+      assert {:ok, %{loaded: [^tool_mod], unloaded: [^helper_mod]}} =
+               ProductSupervisor.reload(sup)
+
+      assert {:error, :nofile} = Code.ensure_loaded(helper_mod)
+      assert {:ok, "standalone"} = tool_mod.run(%{}, dir)
+
+      # 6. Editing mix.exs triggers :deps_changed.
+      File.write!(
+        Path.join(project_dir, "mix.exs"),
+        "defmodule #{ns}.MixProject do # changed\nend\n"
+      )
+
+      assert {:error, :deps_changed} = ProductSupervisor.reload(sup)
+    end
   end
 end

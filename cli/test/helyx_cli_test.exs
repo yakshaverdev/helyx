@@ -2908,6 +2908,457 @@ defmodule HelyxCLITest do
     end
   end
 
+  describe "ServerRuntime" do
+    alias HelyxCLI.ServerRuntime
+
+    test "resolves targets, validates tarballs/checksums/symlinks, inspects mix.exs safely, compiles, and wires Dev launch modes",
+         %{tmp_dir: dir} do
+      # 1. Platform triple matrix
+      assert {:ok, %{triple: "aarch64-apple-darwin", kind: :macos}} =
+               ServerRuntime.target_triple(os_type: {:unix, :darwin}, arch: "aarch64")
+
+      assert {:ok, %{triple: "x86_64-apple-darwin", kind: :macos}} =
+               ServerRuntime.target_triple(os_type: {:unix, :darwin}, arch: "x86_64")
+
+      assert {:ok, %{triple: "x86_64-unknown-linux-gnu", kind: :linux}} =
+               ServerRuntime.target_triple(os_type: {:unix, :linux}, arch: "x86_64")
+
+      assert {:ok, %{triple: "aarch64-unknown-linux-gnu", kind: :linux}} =
+               ServerRuntime.target_triple(os_type: {:unix, :linux}, arch: "aarch64")
+
+      assert {:error, msg} =
+               ServerRuntime.target_triple(os_type: {:win32, :nt}, arch: "x86_64")
+
+      assert msg =~ "not available"
+
+      # 2. Checksum and tar entry validation
+      valid_sha = String.duplicate("a", 64)
+      sums = "#{valid_sha}  helyx-runtime-v0.1.5-x86_64-unknown-linux-gnu.tar.gz\n"
+
+      assert {:ok, ^valid_sha} =
+               ServerRuntime.parse_checksum(
+                 sums,
+                 "helyx-runtime-v0.1.5-x86_64-unknown-linux-gnu.tar.gz"
+               )
+
+      assert {:error, _} = ServerRuntime.parse_checksum(sums, "missing.tar.gz")
+
+      assert :ok =
+               ServerRuntime.validate_tar_entries(
+                 ["helyx-runtime-v0.1.5-x86_64-unknown-linux-gnu/boot.exs"],
+                 "helyx-runtime-v0.1.5-x86_64-unknown-linux-gnu"
+               )
+
+      for bad <- [
+            "/etc/passwd",
+            "helyx-runtime-v0.1.5-x86_64-unknown-linux-gnu/../escape",
+            "other-root/boot.exs",
+            ""
+          ] do
+        assert {:error, _} =
+                 ServerRuntime.validate_tar_entries(
+                   [bad],
+                   "helyx-runtime-v0.1.5-x86_64-unknown-linux-gnu"
+                 )
+      end
+
+      # 3. Download, SHA-256 verification, atomic cache install, and symlink-escape rejection
+      tag = "v9.9.9"
+      triple = "x86_64-unknown-linux-gnu"
+      root_name = "helyx-runtime-#{tag}-#{triple}"
+      src_parent = Path.join(dir, "tar_src")
+      src_root = Path.join(src_parent, root_name)
+      create_fake_runtime_tree(src_root)
+
+      good_tar = Path.join(dir, "#{root_name}.tar.gz")
+      {_, 0} = System.cmd("tar", ["-C", src_parent, "-czf", good_tar, root_name])
+      {:ok, good_sha} = ServerRuntime.sha256_file(good_tar)
+
+      cache_dir = Path.join(dir, "rt_cache")
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      download_good = fn url, dest ->
+        Agent.update(calls, &(&1 + 1))
+
+        if String.ends_with?(url, "RUNTIME-SHA256SUMS.txt") do
+          File.write!(dest, "#{good_sha}  #{root_name}.tar.gz\n")
+        else
+          File.cp!(good_tar, dest)
+        end
+
+        :ok
+      end
+
+      assert {:ok, resolved} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: cache_dir,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: download_good,
+                 write: fn _ -> :ok end
+               )
+
+      assert resolved.tag == tag
+      assert resolved.root == Path.join(cache_dir, tag)
+      assert Agent.get(calls, & &1) == 2
+
+      # Second call hits cache with zero downloads.
+      assert {:ok, ^resolved} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: cache_dir,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: fn _url, _dest -> flunk("unexpected download on cache hit") end,
+                 write: fn _ -> :ok end
+               )
+
+      Agent.stop(calls)
+
+      # SHA mismatch is rejected and leaves cache untouched.
+      bad_cache = Path.join(dir, "bad_sha_cache")
+
+      assert {:error, sha_err} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: bad_cache,
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: fn url, dest ->
+                   if String.ends_with?(url, "RUNTIME-SHA256SUMS.txt"),
+                     do: File.write!(dest, "#{String.duplicate("0", 64)}  #{root_name}.tar.gz\n"),
+                     else: File.cp!(good_tar, dest)
+
+                   :ok
+                 end,
+                 write: fn _ -> :ok end
+               )
+
+      assert sha_err =~ "SHA-256 mismatch"
+      refute File.exists?(Path.join(bad_cache, tag))
+
+      # Escaping symlink inside tarball is rejected.
+      esc_parent = Path.join(dir, "esc_src")
+      esc_root = Path.join(esc_parent, root_name)
+      create_fake_runtime_tree(esc_root)
+      File.ln_s!("/etc/hosts", Path.join(esc_root, "framework/lib/escape"))
+      esc_tar = Path.join(dir, "esc.tar.gz")
+      {_, 0} = System.cmd("tar", ["-C", esc_parent, "-czf", esc_tar, root_name])
+      {:ok, esc_sha} = ServerRuntime.sha256_file(esc_tar)
+
+      assert {:error, esc_err} =
+               ServerRuntime.ensure_installed(
+                 cache_dir: Path.join(dir, "esc_cache"),
+                 runtime_tag: tag,
+                 os_type: {:unix, :linux},
+                 arch: "x86_64",
+                 download: fn url, dest ->
+                   if String.ends_with?(url, "RUNTIME-SHA256SUMS.txt"),
+                     do: File.write!(dest, "#{esc_sha}  #{root_name}.tar.gz\n"),
+                     else: File.cp!(esc_tar, dest)
+
+                   :ok
+                 end,
+                 write: fn _ -> :ok end
+               )
+
+      assert esc_err =~ "symlink escaping runtime root"
+
+      # Override validation accepts complete dir and rejects incomplete dir.
+      assert {:ok, %{tag: :custom}} = ServerRuntime.ensure_installed(runtime_dir: src_root)
+      assert {:error, _} = ServerRuntime.ensure_installed(runtime_dir: Path.join(dir, "empty"))
+
+      # 4. Safe AST inspection of mix.exs (never executes side effects)
+      marker = Path.join(dir, "must_not_eval")
+
+      cases = [
+        {"default_scaffold", ~s|defmodule A.MixProject do
+           use Mix.Project
+           def project, do: [app: :a, version: "0.1.0", deps: deps()]
+           defp deps do
+             [
+               {:helyx, github: "yakshaverdev/helyx", branch: "master", override: true},
+               {:helyx_plugins, github: "yakshaverdev/helyx", branch: "master", subdir: "plugins/bundled"}
+             ]
+           end
+         end|, true},
+        {"hex_versions", ~s|defmodule B.MixProject do
+           use Mix.Project
+           def project, do: [app: :b, deps: deps()]
+           defp deps, do: [{:helyx, "~> 0.1.5", override: true}, {:helyx_plugins, "~> 0.1.5"}]
+         end|, true},
+        {"local_path", ~s|defmodule C.MixProject do
+           defp deps, do: [{:helyx, path: "../helyx"}, {:helyx_plugins, path: "../helyx/plugins/bundled"}]
+         end|, false},
+        {"custom_ref", ~s|defmodule D.MixProject do
+           defp deps, do: [{:helyx, github: "yakshaverdev/helyx", ref: "abc123"}]
+         end|, false},
+        {"fork_repo", ~s|defmodule E.MixProject do
+           defp deps, do: [{:helyx, github: "someone/helyx", branch: "master"}]
+         end|, false},
+        {"extra_hex_dep", ~s|defmodule F.MixProject do
+           defp deps do
+             [
+               {:helyx, github: "yakshaverdev/helyx", branch: "master", override: true},
+               {:helyx_plugins, github: "yakshaverdev/helyx", branch: "master", subdir: "plugins/bundled"},
+               {:jason, "~> 1.4"}
+             ]
+           end
+         end|, false},
+        {"custom_elixirc_paths", ~s|defmodule G.MixProject do
+           def project, do: [app: :g, elixirc_paths: ["lib", "extra"], deps: deps()]
+           defp deps, do: [{:helyx, "~> 0.1.5"}]
+         end|, false},
+        {"side_effect_untrusted", ~s|File.write!(#{inspect(marker)}, "pwned")
+         defmodule H.MixProject do
+           defp deps, do: [{:helyx, "~> 0.1.5"}]
+         end|, true}
+      ]
+
+      for {name, content, expected} <- cases do
+        pdir = Path.join(dir, "ast_#{name}")
+        File.mkdir_p!(pdir)
+        File.write!(Path.join(pdir, "mix.exs"), content)
+
+        assert ServerRuntime.product_uses_only_framework_deps?(pdir) == expected,
+               "expected #{expected} for #{name}"
+      end
+
+      refute File.exists?(marker)
+
+      # 5. compile_product builds .beam + .app (preserving vsn, mod, extra_applications) + priv symlink
+      comp_proj = Path.join(dir, "comp_proj")
+      File.mkdir_p!(Path.join(comp_proj, "lib/comp_app"))
+      File.mkdir_p!(Path.join(comp_proj, "priv"))
+      File.write!(Path.join(comp_proj, "priv/hello.txt"), "hi")
+
+      File.write!(
+        Path.join(comp_proj, "mix.exs"),
+        """
+        defmodule CompApp.MixProject do
+          use Mix.Project
+          @version "0.4.2"
+          def project, do: [app: :comp_app, version: @version, deps: deps()]
+          def application, do: [extra_applications: [:logger, :crypto, :inets], mod: {CompApp.Application, []}]
+          defp deps, do: [{:helyx, github: "yakshaverdev/helyx", branch: "master", override: true}]
+        end
+        """
+      )
+
+      File.write!(
+        Path.join(comp_proj, "lib/comp_app.ex"),
+        "defmodule CompApp do\n  def hi, do: :ok\nend\n"
+      )
+
+      File.write!(
+        Path.join(comp_proj, "lib/comp_app/application.ex"),
+        "defmodule CompApp.Application do\n  def start(_, _), do: {:ok, self()}\nend\n"
+      )
+
+      real_elixirc = System.find_executable("elixirc")
+      assert is_binary(real_elixirc)
+      comp_rt_root = Path.join(dir, "comp_rt_empty")
+      File.mkdir_p!(Path.join(comp_rt_root, "framework/lib"))
+      comp_rt = %{resolved | root: comp_rt_root, elixirc: real_elixirc}
+
+      assert {:ok, ebin} =
+               ServerRuntime.compile_product(
+                 comp_rt,
+                 comp_proj,
+                 %{app: "comp_app", module: "CompApp"}
+               )
+
+      assert File.regular?(Path.join(ebin, "Elixir.CompApp.beam"))
+      assert File.regular?(Path.join(ebin, "Elixir.CompApp.Application.beam"))
+      assert File.read!(Path.join(Path.dirname(ebin), "priv/hello.txt")) == "hi"
+
+      {:ok, [{:application, :comp_app, app_props}]} =
+        :file.consult(String.to_charlist(Path.join(ebin, "comp_app.app")))
+
+      assert app_props[:vsn] == ~c"0.4.2"
+      assert app_props[:mod] == {CompApp.Application, []}
+      assert :inets in app_props[:applications]
+      assert :helyx_plugins in app_props[:applications]
+      assert CompApp in app_props[:modules]
+
+      # runtime_env vs bundled_mix_toolchain env isolation
+      rt_env =
+        Map.new(
+          ServerRuntime.runtime_env(resolved,
+            get_env: fn
+              "HOME" -> dir
+              _ -> nil
+            end
+          )
+        )
+
+      assert rt_env["ERL_LIBS"] == resolved.framework_lib
+      assert rt_env["HELYX_RUNTIME_FRAMEWORK_DIR"] == resolved.framework_dir
+      assert rt_env["HEX_HOME"] == Path.join([dir, ".helyx", "hex"])
+
+      mix_tc =
+        ServerRuntime.bundled_mix_toolchain(resolved,
+          get_env: fn
+            "HOME" -> dir
+            _ -> nil
+          end
+        )
+
+      assert mix_tc.mix == resolved.mix
+      mix_env = Map.new(mix_tc.env)
+      assert mix_env["ERL_LIBS"] == nil
+      assert mix_env["HELYX_RUNTIME_FRAMEWORK_DIR"] == nil
+      assert mix_env["MIX_HOME"] == resolved.mix_home
+
+      # 6. Dev.run with --runtime-dir launches Runtime Mode for framework-only products
+      # and bundled Mix Mode for custom-dep products (with ERL_LIBS unset).
+      launch_rt = Path.join(dir, "launch_rt")
+      launch_log = Path.join(dir, "launch_rt.log")
+      create_fake_runtime_tree(launch_rt, log_file: launch_log)
+
+      fw_proj = Path.join(dir, "fw_proj")
+      File.mkdir_p!(Path.join(fw_proj, "lib"))
+      File.mkdir_p!(Path.join(fw_proj, "priv"))
+
+      File.write!(
+        Path.join(fw_proj, "priv/helyx_manifest.json"),
+        JSON.encode!(%{"app" => "fw_app", "module" => "FwApp", "name" => "FW"})
+      )
+
+      File.write!(Path.join(fw_proj, "lib/fw_app.ex"), "defmodule FwApp do end\n")
+
+      File.write!(
+        Path.join(fw_proj, "mix.exs"),
+        """
+        defmodule FwApp.MixProject do
+          defp deps, do: [{:helyx, github: "yakshaverdev/helyx", branch: "master", override: true}]
+        end
+        """
+      )
+
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   fw_proj,
+                   "--data-dir",
+                   Path.join(dir, "fw_data"),
+                   "--no-desktop",
+                   "--runtime-dir",
+                   launch_rt
+                 ],
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      fw_log = File.read!(launch_log)
+      assert fw_log =~ "elixirc:"
+      assert fw_log =~ "elixir:--no-halt -pa "
+      assert fw_log =~ "boot.exs fw_app "
+      assert fw_log =~ "ERL_LIBS=#{Path.join(launch_rt, "framework/lib")}"
+
+      # Adding a custom Hex dep switches --runtime-dir to bundled Mix Mode with ERL_LIBS unset.
+      File.write!(launch_log, "")
+
+      File.write!(
+        Path.join(fw_proj, "mix.exs"),
+        """
+        defmodule FwApp.MixProject do
+          defp deps do
+            [
+              {:helyx, github: "yakshaverdev/helyx", branch: "master", override: true},
+              {:jason, "~> 1.4"}
+            ]
+          end
+        end
+        """
+      )
+
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   fw_proj,
+                   "--data-dir",
+                   Path.join(dir, "fw_data2"),
+                   "--no-desktop",
+                   "--runtime-dir",
+                   launch_rt
+                 ],
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      mix_log = File.read!(launch_log)
+      assert mix_log =~ "mix:deps.loadpaths --no-compile"
+      assert mix_log =~ "mix:run --no-halt"
+      assert mix_log =~ "ERL_LIBS=UNSET"
+      assert mix_log =~ "HELYX_RUNTIME_FRAMEWORK_DIR=UNSET"
+    end
+  end
+
+  defp create_fake_runtime_tree(root, opts \\ []) do
+    log_file = Keyword.get(opts, :log_file)
+
+    for rel <- ["bin", "elixir/bin", "otp/bin", "framework/lib", "mix_home/archives/hex-2.8.0"] do
+      File.mkdir_p!(Path.join(root, rel))
+    end
+
+    File.write!(Path.join(root, "boot.exs"), "# boot\n")
+
+    elixirc_script =
+      if is_binary(log_file) do
+        """
+        #!/bin/sh
+        echo "elixirc:$*" >> "#{log_file}"
+        exit 0
+        """
+      else
+        "#!/bin/sh\nexit 0\n"
+      end
+
+    elixir_script =
+      if is_binary(log_file) do
+        """
+        #!/bin/sh
+        echo "elixir:$*" >> "#{log_file}"
+        echo "ERL_LIBS=${ERL_LIBS:-UNSET}" >> "#{log_file}"
+        exit 9
+        """
+      else
+        "#!/bin/sh\nexit 0\n"
+      end
+
+    mix_script =
+      if is_binary(log_file) do
+        """
+        #!/bin/sh
+        echo "mix:$*" >> "#{log_file}"
+        echo "ERL_LIBS=${ERL_LIBS:-UNSET}" >> "#{log_file}"
+        echo "HELYX_RUNTIME_FRAMEWORK_DIR=${HELYX_RUNTIME_FRAMEWORK_DIR:-UNSET}" >> "#{log_file}"
+        case "$1" in
+          deps.loadpaths) exit 0 ;;
+          *) exit 9 ;;
+        esac
+        """
+      else
+        "#!/bin/sh\nexit 0\n"
+      end
+
+    for {rel, body} <- [
+          {"elixir/bin/elixir", elixir_script},
+          {"elixir/bin/elixirc", elixirc_script},
+          {"elixir/bin/mix", mix_script},
+          {"otp/bin/erl", "#!/bin/sh\nexit 0\n"},
+          {"bin/esbuild", "#!/bin/sh\nexit 0\n"}
+        ] do
+      path = Path.join(root, rel)
+      File.write!(path, body)
+      File.chmod!(path, 0o755)
+    end
+  end
+
   defp wait_for_file(path, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_for_file(path, deadline)

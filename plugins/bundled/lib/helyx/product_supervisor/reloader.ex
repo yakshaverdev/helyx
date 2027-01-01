@@ -15,6 +15,7 @@ defmodule Helyx.ProductSupervisor.Reloader do
   alias Helyx.Watchdog
 
   @max_compile_output_bytes 16_384
+  @runtime_framework_env "HELYX_RUNTIME_FRAMEWORK_DIR"
 
   @type beam_entry :: {module(), Path.t(), binary(), binary()}
   @type plan :: %{
@@ -103,14 +104,38 @@ defmodule Helyx.ProductSupervisor.Reloader do
 
   def normalize_namespace(other), do: {:error, {:invalid_namespace, other}}
 
-  @spec resolve_compiler(:auto | nil | Path.t()) ::
-          {:ok, Path.t()} | {:error, :compiler_unavailable}
+  @type compiler :: Path.t() | {:elixirc, Path.t(), Path.t()}
+
+  @spec resolve_compiler(:auto | nil | Path.t() | {:elixirc, Path.t(), Path.t()}) ::
+          {:ok, compiler()} | {:error, :compiler_unavailable}
   def resolve_compiler(nil), do: {:error, :compiler_unavailable}
 
   def resolve_compiler(:auto) do
+    case runtime_framework_dir() do
+      {:ok, framework_dir} ->
+        with :ok <- Watchdog.check(),
+             exe when is_binary(exe) <- System.find_executable("elixirc") do
+          {:ok, {:elixirc, exe, framework_dir}}
+        else
+          _other -> {:error, :compiler_unavailable}
+        end
+
+      :none ->
+        with :ok <- Watchdog.check(),
+             exe when is_binary(exe) <- System.find_executable("mix") do
+          {:ok, exe}
+        else
+          _other -> {:error, :compiler_unavailable}
+        end
+    end
+  end
+
+  def resolve_compiler({:elixirc, exe, framework_dir})
+      when is_binary(exe) and exe != "" and is_binary(framework_dir) and framework_dir != "" do
     with :ok <- Watchdog.check(),
-         exe when is_binary(exe) <- System.find_executable("mix") do
-      {:ok, exe}
+         true <- File.regular?(exe),
+         true <- File.dir?(Path.join(framework_dir, "lib")) do
+      {:ok, {:elixirc, exe, framework_dir}}
     else
       _other -> {:error, :compiler_unavailable}
     end
@@ -127,6 +152,17 @@ defmodule Helyx.ProductSupervisor.Reloader do
 
   def resolve_compiler(_other), do: {:error, :compiler_unavailable}
 
+  defp runtime_framework_dir do
+    case System.get_env(@runtime_framework_env) do
+      dir when is_binary(dir) and dir != "" ->
+        expanded = Path.expand(dir)
+        if File.dir?(Path.join(expanded, "lib")), do: {:ok, expanded}, else: :none
+
+      _ ->
+        :none
+    end
+  end
+
   @doc "Compiles the project into mutable `<build_dir>/stage` and returns the validated load plan."
   @spec compile_and_plan(map()) :: {:ok, plan()} | {:error, term()}
   def compile_and_plan(%{compiler: nil}), do: {:error, :compiler_unavailable}
@@ -138,9 +174,9 @@ defmodule Helyx.ProductSupervisor.Reloader do
     stage_ebin = ebin_dir(stage_dir, cfg.app)
     act_ebin = active_ebin(cfg.build_dir, cfg.app)
 
-    with {:ok, mix_exe} <- resolve_compiler(cfg.compiler),
+    with {:ok, compiler} <- resolve_compiler(cfg.compiler),
          :ok <- check_deps_unchanged(cfg.project_dir, cfg.deps_fingerprint),
-         :ok <- run_mix_compile(mix_exe, cfg, stage_dir, stage_ebin),
+         :ok <- run_compile(compiler, cfg, stage_dir, stage_ebin),
          {:ok, entries} <- read_ebin_beams(stage_ebin),
          :ok <- check_namespaces(entries, cfg.namespace) do
       {:ok,
@@ -387,6 +423,107 @@ defmodule Helyx.ProductSupervisor.Reloader do
   defp stage_dir(build_dir), do: Path.join(build_dir, "stage")
   defp active_ebin(build_dir, app), do: ebin_dir(Path.join(build_dir, "active"), app)
   defp ebin_dir(root, app), do: Path.join([root, "lib", Atom.to_string(app), "ebin"])
+
+  defp run_compile({:elixirc, elixirc_exe, framework_dir}, cfg, stage_dir, stage_ebin) do
+    run_elixirc_compile(elixirc_exe, framework_dir, cfg, stage_dir, stage_ebin)
+  end
+
+  defp run_compile(mix_exe, cfg, stage_dir, stage_ebin) when is_binary(mix_exe) do
+    run_mix_compile(mix_exe, cfg, stage_dir, stage_ebin)
+  end
+
+  # Fast zero-Mix compilation against the prebuilt framework runtime (`ERL_LIBS`).
+  # Cleans the app's staging ebin on every run so deleted/renamed modules never linger.
+  defp run_elixirc_compile(elixirc_exe, framework_dir, cfg, stage_dir, stage_ebin) do
+    current_sources = source_hashes(cfg.project_dir)
+    source_files = current_sources |> Map.keys() |> Enum.sort()
+
+    if source_files == [] do
+      {:error, {:compile_failed, :no_source_files}}
+    else
+      do_elixirc_compile(
+        elixirc_exe,
+        framework_dir,
+        cfg,
+        stage_dir,
+        stage_ebin,
+        current_sources,
+        source_files
+      )
+    end
+  end
+
+  defp do_elixirc_compile(
+         elixirc_exe,
+         framework_dir,
+         cfg,
+         stage_dir,
+         stage_ebin,
+         current_sources,
+         source_files
+       ) do
+    clear_stage_app_output(stage_dir, cfg.app)
+
+    with :ok <- File.mkdir_p(stage_ebin) do
+      env = [{"ERL_LIBS", Path.join(framework_dir, "lib")}]
+      argv = [elixirc_exe, "--ignore-module-conflict", "-o", stage_ebin | source_files]
+
+      case Watchdog.run(argv, cfg.project_dir, cfg.compile_timeout_ms,
+             hold: false,
+             env: env,
+             keep: {:tail, @max_compile_output_bytes}
+           ) do
+        {:ok, _output, 0} ->
+          finish_elixirc_compile(cfg, stage_dir, stage_ebin, current_sources)
+
+        {:ok, output, status} ->
+          clear_stage_app_output(stage_dir, cfg.app)
+          {:error, {:compile_failed, status, String.trim(output)}}
+
+        {:timeout, output} ->
+          clear_stage_app_output(stage_dir, cfg.app)
+          {:error, {:compile_timeout, String.trim(output)}}
+
+        {:error, reason} ->
+          clear_stage_app_output(stage_dir, cfg.app)
+          {:error, {:compile_failed, reason}}
+      end
+    end
+  end
+
+  defp finish_elixirc_compile(cfg, stage_dir, stage_ebin, current_sources) do
+    case verify_inputs_stable(cfg, current_sources) do
+      :ok ->
+        write_runtime_app_file(stage_ebin, cfg.app)
+
+      {:error, _} = err ->
+        clear_stage_app_output(stage_dir, cfg.app)
+        err
+    end
+  end
+
+  defp write_runtime_app_file(stage_ebin, app) do
+    with {:ok, entries} <- read_ebin_beams(stage_ebin) do
+      mods = Enum.map(entries, &elem(&1, 0))
+
+      base =
+        case :application.get_all_key(app) do
+          {:ok, props} ->
+            props
+
+          :undefined ->
+            [
+              description: Atom.to_charlist(app),
+              vsn: ~c"0.1.0",
+              applications: [:kernel, :stdlib, :elixir]
+            ]
+        end
+
+      props = Keyword.put(base, :modules, mods)
+      content = :io_lib.format("~tp.~n", [{:application, app, props}]) |> IO.iodata_to_binary()
+      write_atomic(Path.join(stage_ebin, "#{app}.app"), content)
+    end
+  end
 
   # Run a full `mix compile` on a cold staging path OR whenever the staging
   # dependency fingerprint differs from the current `mix.exs`/`mix.lock`

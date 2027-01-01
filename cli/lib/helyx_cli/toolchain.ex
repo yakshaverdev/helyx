@@ -5,7 +5,7 @@ defmodule HelyxCLI.Toolchain do
 
   alias HelyxCLI.{Catalog, CodeBridge}
 
-  @type resolved :: %{mix: Path.t(), env: [{String.t(), String.t()}]}
+  @type resolved :: %{mix: Path.t(), env: [{String.t(), String.t() | nil}]}
 
   @doc "Resolves `mix` and any required env overrides (such as `mise`'s PATH) for `project_dir`."
   @spec resolve_mix(Path.t() | nil, keyword()) :: {:ok, resolved()} | {:error, String.t()}
