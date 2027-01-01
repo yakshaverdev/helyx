@@ -561,7 +561,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       },
       onSuccess: (ev) => screen.handleFormSuccess(ev),
       onRefresh: () => screen.reloadFormAt("root/id:inline", "inline"),
-      onToast: () => {},
+      onToast: (m, inst) => screen.showFeedback(m, inst),
     });
     failNextRender = true;
     const countBeforeFailedRefresh = actions.length;
@@ -588,6 +588,15 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(inlineCtrl2.getSnapshot().draft.body).toBe("Unsaved draft");
     expect(inlineCtrl2.getSnapshot().dirty).toBe(true);
     expect(inlineCtrl2.getSnapshot().banner).toEqual({ kind: "conflict", message: "Version mismatch" });
+
+    // Failed inline reloadLatest after opening an unrelated sheet must NOT pollute that sheet's sheetNotice!
+    screen.triggerAction(screen.getSnapshot().reply!.tree.actions![0], "root", 0);
+    const toastsBeforeInlineReloadFail = screenToasts.length;
+    failNextRender = true;
+    await inlineCtrl2.reloadLatest();
+    expect(screen.getSnapshot().sheetNotice).toBeNull();
+    expect(screenToasts.length).toBe(toastsBeforeInlineReloadFail);
+    screen.closeSheet();
 
     // 4) Stay-open sheet with a form INSIDE A SECTION (`close_sheet: false`):
     //    Save 1 creates (`{}` -> `{ id: "new-1", lock_version: 1, scope: { ws: 1 } }`),
@@ -659,7 +668,8 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(screen.getSnapshot().activeSheet?.instance).toBe(sheetBInstance);
     expect(screenToasts.length).toBe(toastsBeforeDelayedSettle);
 
-    // Reopen stay-open sheet and verify disappearing source closes it cleanly on stay-open save!
+    // Reopen stay-open sheet, verify successful reloadLatest closes its own sheet & toasts,
+    // then verify disappearing source closes it cleanly on stay-open save!
     const openSheet2 = screen.getSnapshot().activeSheet!;
     const nestedForm2 = (openSheet2.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
     const sheetFormCtrl2 = createDeclarativeFormController({
@@ -674,8 +684,29 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       onCloseSheet: (inst) => screen.closeSheet(inst),
       onToast: (m, inst) => screen.showFeedback(m, inst),
     });
+    const rendersBeforeOwnedReload = renderCount;
+    await sheetFormCtrl2.reloadLatest();
+    expect(renderCount).toBeGreaterThan(rendersBeforeOwnedReload);
+    expect(screen.getSnapshot().activeSheet).toBeNull();
+    expect(screenToasts.at(-1)).toMatch(/Reloaded/);
+
+    screen.triggerAction(screen.getSnapshot().reply!.tree.actions![0], "root", 0);
+    const openSheet3 = screen.getSnapshot().activeSheet!;
+    const nestedForm3 = (openSheet3.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
+    const sheetFormCtrl3 = createDeclarativeFormController({
+      initialForm: nestedForm3,
+      formPath: `${sheetContentPath(openSheet3.key)}/id:stay_form`,
+      defaultScreenId: "items",
+      inSheet: true,
+      sheetInstance: openSheet3.instance,
+      invoke: async () => ({ version: 1, status: "ok", close_sheet: false }),
+      onSuccess: (ev) => screen.handleFormSuccess(ev),
+      onRefresh: () => screen.reloadFormAt(`${sheetContentPath(openSheet3.key)}/id:stay_form`, nestedForm3.id),
+      onCloseSheet: (inst) => screen.closeSheet(inst),
+      onToast: (m, inst) => screen.showFeedback(m, inst),
+    });
     removeStaySheet = true;
-    await sheetFormCtrl2.submit();
+    await sheetFormCtrl3.submit();
     expect(screen.getSnapshot().activeSheet).toBeNull();
 
     // 5) Non-form sheet containing a searchable list updates live on server search AND row delete;
@@ -729,6 +760,29 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(openedScreens.at(-1)).toBe("home");
     expect(screen.getSnapshot().activeSheet).toBeNull();
 
+    // Unmounting (`stop()`) while a sheet reload is pending must NOT emit a post-unmount failure toast!
+    removeStaySheet = false;
+    await screen.refresh();
+    screen.triggerAction(screen.getSnapshot().reply!.tree.actions![0], "root", 0);
+    const openSheetUnmount = screen.getSnapshot().activeSheet!;
+    const nestedFormUnmount = (openSheetUnmount.sheet.content as Extract<UiScreenNode["children"][number], { type: "section" }>).children[0] as UiFormNode;
+    const sheetFormUnmount = createDeclarativeFormController({
+      initialForm: nestedFormUnmount,
+      formPath: `${sheetContentPath(openSheetUnmount.key)}/id:stay_form`,
+      defaultScreenId: "items",
+      inSheet: true,
+      sheetInstance: openSheetUnmount.instance,
+      invoke: async () => ({ version: 1, status: "ok" }),
+      onSuccess: (ev) => screen.handleFormSuccess(ev),
+      onRefresh: () => screen.reloadFormAt(`${sheetContentPath(openSheetUnmount.key)}/id:stay_form`, nestedFormUnmount.id),
+      onCloseSheet: (inst) => screen.closeSheet(inst),
+      onToast: (m, inst) => screen.showFeedback(m, inst),
+    });
+    holdFirstRender = () => {};
+    const pendingUnmountReload = sheetFormUnmount.reloadLatest();
+    const toastsBeforeStop = screenToasts.length;
     screen.stop();
+    await pendingUnmountReload;
+    expect(screenToasts.length).toBe(toastsBeforeStop);
   });
 });

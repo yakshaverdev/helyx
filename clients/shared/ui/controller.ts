@@ -415,7 +415,11 @@ export function createDeclarativeScreenController(
           (startSheetInstance !== undefined
             ? snapshot.activeSheet?.instance === startSheetInstance
             : snapshot.activeSheet === null);
-        if (ownsClose) update({ activeSheet: null, sheetNotice: null });
+        if (ownsClose) {
+        update({ activeSheet: null, sheetNotice: null });
+      } else if (ownsRoute && snapshot.sheetNotice !== null) {
+        update({ sheetNotice: null });
+      }
         if (ownsRoute) {
           if (outcome.toast) deps.onToast(outcome.toast);
           if (outcome.navigate) deps.onOpenScreen(outcome.navigate.screen, outcome.navigate.params);
@@ -604,13 +608,12 @@ export function createDeclarativeScreenController(
     },
 
     showFeedback(msg, expectedSheetInstance) {
-      if (expectedSheetInstance !== undefined) {
-        if (snapshot.activeSheet?.instance !== expectedSheetInstance) return;
-        if (deps.surfaceSheetNotice) update({ sheetNotice: msg });
-        deps.onToast(msg);
-        return;
+      if (!mounted) return;
+      if (snapshot.activeSheet?.instance !== expectedSheetInstance) return;
+      if (expectedSheetInstance !== undefined && deps.surfaceSheetNotice) {
+        update({ sheetNotice: msg });
       }
-      surfaceFeedback(msg);
+      deps.onToast(msg);
     },
 
     async handleFormSuccess(opts) {
@@ -624,7 +627,11 @@ export function createDeclarativeScreenController(
           ? snapshot.activeSheet?.instance === opts.sheetInstance
           : snapshot.activeSheet === null);
 
-      if (ownsClose) update({ activeSheet: null, sheetNotice: null });
+      if (ownsClose) {
+        update({ activeSheet: null, sheetNotice: null });
+      } else if (ownsRoute && snapshot.sheetNotice !== null) {
+        update({ sheetNotice: null });
+      }
       if (ownsRoute) {
         if (opts.toast) deps.onToast(opts.toast);
         if (opts.navigate) deps.onOpenScreen(opts.navigate.screen, opts.navigate.params);
@@ -654,7 +661,7 @@ export function createDeclarativeScreenController(
             )
           : null;
         if (updatedSheet && updatedForm && updatedForm.id === opts.formId) {
-          update({ activeSheet: { ...snapshot.activeSheet, sheet: updatedSheet } });
+          update({ activeSheet: { ...snapshot.activeSheet, sheet: updatedSheet }, sheetNotice: null });
           return { ok: true, form: updatedForm };
         }
         update({ activeSheet: null, sheetNotice: null });
