@@ -134,13 +134,33 @@ defmodule Helyx.ProductSupervisorTest do
       {:ok, session} = Session.start(core, model: "fake/#{model}", cwd: dir)
       {:ok, _snap, ref} = Session.subscribe(session)
 
-      # Crash the product worker with a real exception past max_restarts (1 in 5s).
-      for _ <- 1..3 do
-        if pid = Process.whereis(worker_name), do: GenServer.cast(pid, :crash_with_reason)
-        Process.sleep(30)
-      end
+      # Crash the product worker deterministically past max_restarts (1 in 5s) without blind sleeps.
+      # First crash restarts the worker; wait for the new pid before triggering the second crash.
+      pid1 = Process.whereis(worker_name)
+      assert is_pid(pid1)
+      ref1 = Process.monitor(pid1)
+      GenServer.cast(pid1, :crash_with_reason)
+      assert_receive {:DOWN, ^ref1, :process, ^pid1, _}, 2_000
 
-      assert_receive {:product_err, {:child_crashed, DemoWorker, _}}, 2_000
+      wait_until(fn ->
+        case Process.whereis(worker_name) do
+          pid when is_pid(pid) and pid != pid1 ->
+            case Process.info(pid, :monitored_by) do
+              {:monitored_by, pids} -> sup in pids
+              _ -> false
+            end
+
+          _ ->
+            false
+        end
+      end)
+
+      pid2 = Process.whereis(worker_name)
+      ref2 = Process.monitor(pid2)
+      GenServer.cast(pid2, :crash_with_reason)
+      assert_receive {:DOWN, ^ref2, :process, ^pid2, _}, 2_000
+
+      assert_receive {:product_err, {:child_crashed, DemoWorker, _}}, 5_000
 
       wait_until(fn ->
         ProductSupervisor.status(sup).mode == :safe

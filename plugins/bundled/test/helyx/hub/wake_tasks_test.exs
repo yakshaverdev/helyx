@@ -12,20 +12,30 @@ defmodule Helyx.Hub.WakeTasksTest do
 
   setup context, do: serve(context)
 
-  # Polls inside the Wake process and suspends every spawned Task before its first write.
+  # Polls inside the Wake process and gates every spawned Task before its first write.
   defp poll_suspended(hub) do
     test = self()
     wake = Hub.wake(hub)
 
     :sys.replace_state(wake, fn state ->
-      state = Wake.poll(state)
+      orig = state.deliver
+
+      gated = fn h, c, d, r ->
+        send(test, {:delivery_gated, self()})
+
+        receive do
+          :go -> orig.(h, c, d, r)
+        end
+      end
+
+      state = Wake.poll(%{state | deliver: gated})
       tasks = for {ref, t} <- state.tasks, do: Map.merge(t, %{pid: t.task.pid, ref: ref})
-      Enum.each(tasks, &:erlang.suspend_process(&1.pid))
       send(test, {:polled, tasks})
-      state
+      %{state | deliver: orig}
     end)
 
     assert_received {:polled, tasks}
+    for %{pid: pid} <- tasks, do: assert_receive({:delivery_gated, ^pid}, 2_000)
     tasks
   end
 
@@ -54,10 +64,7 @@ defmodule Helyx.Hub.WakeTasksTest do
     assert length(tasks) == 4
     assert tasks |> Enum.map(& &1.session) |> Enum.uniq() |> length() == 4
 
-    :sys.replace_state(Hub.wake(context.hub), fn state ->
-      Enum.each(tasks, &:erlang.resume_process(&1.pid))
-      state
-    end)
+    Enum.each(tasks, &send(&1.pid, :go))
 
     session = %Session{core: context.core, id: hd(sessions)}
     Events.wait_until(fn -> idle?(context.hub) and Events.snapshot(session).turn == nil end)
