@@ -29,6 +29,7 @@ defmodule HelyxCLI.Scaffold do
           platforms: [String.t()],
           plugins: [String.t()],
           db: boolean(),
+          custom_ui: boolean(),
           intent: String.t(),
           helyx_path: Path.t() | nil,
           helyx_ref: String.t() | nil,
@@ -58,6 +59,8 @@ defmodule HelyxCLI.Scaffold do
     with {:ok, app} <- validate_name(name),
          {:ok, platforms} <- resolve_platforms(Keyword.get(opts, :platforms)),
          {:ok, db_opt} <- validate_db_opt(Keyword.get(opts, :db, true)),
+         {:ok, custom_ui} <-
+           validate_custom_ui_opt(Keyword.get(opts, :custom_ui, false), platforms),
          {:ok, plugins, db} <- resolve_plugins_and_db(Keyword.get(opts, :plugins), db_opt),
          {:ok, helyx_path, helyx_ref} <-
            validate_helyx_source(Keyword.get(opts, :helyx_path), Keyword.get(opts, :helyx_ref)) do
@@ -80,6 +83,7 @@ defmodule HelyxCLI.Scaffold do
          platforms: platforms,
          plugins: plugins,
          db: db,
+         custom_ui: custom_ui,
          intent: intent,
          helyx_path: helyx_path,
          helyx_ref: helyx_ref,
@@ -135,6 +139,20 @@ defmodule HelyxCLI.Scaffold do
 
   defp validate_db_opt(other),
     do: {:error, "invalid :db option #{inspect(other)}: expected boolean"}
+
+  defp validate_custom_ui_opt(val, platforms) when is_boolean(val) do
+    if val and not has_ui_platform?(platforms) do
+      {:error,
+       "cannot combine `--custom-ui` with `--platforms server` (include `desktop` or `mobile`)"}
+    else
+      {:ok, val}
+    end
+  end
+
+  defp validate_custom_ui_opt(other, _platforms),
+    do: {:error, "invalid :custom_ui option #{inspect(other)}: expected boolean"}
+
+  defp has_ui_platform?(platforms), do: "desktop" in platforms or "mobile" in platforms
 
   defp resolve_plugins_and_db(nil, true) do
     plugins = Catalog.default_plugins()
@@ -285,8 +303,15 @@ defmodule HelyxCLI.Scaffold do
       {"test/#{spec.app}_test.exs", render_product_test(spec)}
     ]
 
+    screens =
+      if has_ui_platform?(spec.platforms) do
+        [{"lib/#{spec.app}/screens/home.ex", render_home_screen(spec)}]
+      else
+        []
+      end
+
     desktop =
-      if "desktop" in spec.platforms do
+      if spec.custom_ui and "desktop" in spec.platforms do
         [
           {"clients/desktop/tsconfig.json", render_desktop_tsconfig(spec)},
           {"clients/desktop/index.tsx", render_desktop_product(spec)}
@@ -296,7 +321,7 @@ defmodule HelyxCLI.Scaffold do
       end
 
     mobile =
-      if "mobile" in spec.platforms do
+      if spec.custom_ui and "mobile" in spec.platforms do
         [
           {"clients/mobile/index.ts", render_mobile_product(spec)},
           {"clients/mobile/App.tsx", render_mobile_entry(spec)}
@@ -305,7 +330,7 @@ defmodule HelyxCLI.Scaffold do
         []
       end
 
-    (base ++ desktop ++ mobile)
+    (base ++ screens ++ desktop ++ mobile)
     |> Enum.map(fn {rel, content} -> {rel, maybe_format_elixir(rel, content)} end)
   end
 
@@ -584,7 +609,7 @@ defmodule HelyxCLI.Scaffold do
 
       @doc "Product-owned WebSocket extensions managed live by `Helyx.ProductSupervisor`."
       @spec wire_extensions() :: [module() | {module(), term()}]
-      def wire_extensions, do: []
+    #{render_wire_extensions_clause(spec)}
 
       @doc "Reads the packaged `priv/helyx_manifest.json` from the OTP application directory."
       @spec manifest() :: {:ok, map()} | {:error, term()}
@@ -628,6 +653,24 @@ defmodule HelyxCLI.Scaffold do
   end
 
   defp render_children_clause(_spec), do: "  def children(_ctx), do: []"
+
+  defp render_wire_extensions_clause(spec) do
+    if has_ui_platform?(spec.platforms) do
+      """
+        def wire_extensions do
+          [
+            {Helyx.UI.Extension,
+             title: #{inspect(spec.display_name)},
+             workspace: :canvas,
+             screens: [#{spec.module}.Screens.Home]}
+          ]
+        end
+      """
+      |> String.trim_trailing()
+    else
+      "  def wire_extensions, do: []"
+    end
+  end
 
   defp render_db_name_helper(%{db: true, module: mod}) do
     """
@@ -1111,6 +1154,71 @@ defmodule HelyxCLI.Scaffold do
     """
   end
 
+  defp render_home_screen(spec) do
+    subtitle =
+      if spec.intent == "",
+        do: "Cross-platform Helyx.UI screen (Desktop & Mobile)",
+        else: spec.intent
+
+    db_status = if spec.db, do: "app.db (ready)", else: "disabled"
+
+    """
+    defmodule #{spec.module}.Screens.Home do
+      @moduledoc \"\"\"
+      Starter declarative cross-platform screen for #{spec.display_name}.
+
+      Rendered natively on both Desktop and Mobile by `Helyx.UI.Extension`.
+      \"\"\"
+
+      @behaviour Helyx.UI.Screen
+
+      alias Helyx.UI
+
+      @subtitle #{inspect(subtitle, printable_limit: :infinity)}
+
+      @impl true
+      def meta do
+        %{
+          id: "home",
+          title: "Home",
+          icon: "list",
+          default: true
+        }
+      end
+
+      @impl true
+      def render(_params, _ctx) do
+        versions = Elixir.#{spec.module}.runtime_versions()
+
+        UI.screen(
+          #{inspect(spec.display_name)},
+          [
+            UI.callout(
+              "Cross-platform declarative UI",
+              "Edit lib/#{spec.app}/screens/home.ex and save — Desktop and paired Mobile devices update automatically.",
+              tone: "info"
+            ),
+            UI.key_value(
+              [
+                %{label: "Product", value: #{inspect(spec.display_name)}},
+                %{label: "App", value: ":#{spec.app}"},
+                %{label: "Database", value: #{inspect(db_status)}},
+                %{label: "Helyx", value: versions.helyx},
+                %{label: "Plugins", value: versions.helyx_plugins}
+              ],
+              title: "Runtime"
+            )
+          ],
+          subtitle: @subtitle,
+          actions: [
+            UI.open_chat("Ask Agent", prompt: "Help me build #{spec.display_name}", icon: "chat")
+          ]
+        )
+      end
+    end
+    """
+  end
+
   defp render_product_test(spec) do
     """
     defmodule #{spec.module}Test do
@@ -1138,13 +1246,14 @@ defmodule HelyxCLI.Scaffold do
       test "boots Core, Hub, WebSocket, and ProductSupervisor confined to data_dir and locks against duplicates",
            %{tmp_dir: dir} do
         data_dir = Path.join(dir, "data")
+        core_name = :"#{spec.app}_test_core_\#{System.unique_integer([:positive])}"
 
         {:ok, sup} =
           #{spec.module}.Application.start_product_tree(
             data_dir: data_dir,
             model: "fake/echo",
             supervisor_name: :"#{spec.app}_test_sup_\#{System.unique_integer([:positive])}",
-            core_name: :"#{spec.app}_test_core_\#{System.unique_integer([:positive])}",
+            core_name: core_name,
             hub_name: :"#{spec.app}_test_hub_\#{System.unique_integer([:positive])}",
             server_name: server_name = :"#{spec.app}_test_srv_\#{System.unique_integer([:positive])}",
             product_supervisor_name:
@@ -1158,7 +1267,7 @@ defmodule HelyxCLI.Scaffold do
         assert #{spec.module}.Server.port(server_name) > 0
         assert File.regular?(Path.join(data_dir, "helyx.db"))
         assert File.regular?(Path.join(data_dir, "server.json"))
-        assert %{mode: :full, running: true} = Helyx.ProductSupervisor.status(psup)
+        assert %{mode: :full, running: true} = Helyx.ProductSupervisor.status(psup)#{render_ui_boot_assertions(spec)}
 
         # A second server on the same data_dir is rejected without disturbing the first.
         assert {:error, :already_running} =
@@ -1230,6 +1339,23 @@ defmodule HelyxCLI.Scaffold do
       end
     end
     """
+  end
+
+  defp render_ui_boot_assertions(%{platforms: platforms}) do
+    if has_ui_platform?(platforms) do
+      """
+
+
+        assert {:ok, %{"screens" => [%{"id" => "home"} | _]}} =
+                 Helyx.ProductControl.invoke(core_name, "ui.screens", %{})
+
+        assert {:ok, %{"screen" => "home", "tree" => %{"type" => "screen"}}} =
+                 Helyx.ProductControl.invoke(core_name, "ui.render", %{"screen" => "home"})
+      """
+      |> String.trim_trailing()
+    else
+      ""
+    end
   end
 
   defp render_desktop_tsconfig(spec) do
@@ -1318,7 +1444,7 @@ defmodule HelyxCLI.Scaffold do
     import { Icon } from "@helyx/desktop-shell/shell/icons";
     import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
 
-    function HomeScreen({ api }: { api: ShellApi }) {
+    function CustomScreen({ api }: { api: ShellApi }) {
       const [count, setCount] = useState(0);
       const connected = api.state.server.kind === "connected";
 
@@ -1338,17 +1464,17 @@ defmodule HelyxCLI.Scaffold do
       );
     }
 
-    const homeScreen: ScreenContribution = {
-      id: "home",
-      title: "Home",
-      component: HomeScreen,
+    const customScreen: ScreenContribution = {
+      id: "custom",
+      title: "Custom",
+      component: CustomScreen,
     };
 
     export const product: Product = {
       id: #{inspect(spec.app)},
       name: #{inspect(spec.display_name)},
       workspace: "canvas",
-      screens: [homeScreen],
+      screens: [customScreen],
     };
     """
   end
@@ -1396,6 +1522,27 @@ defmodule HelyxCLI.Scaffold do
   defp render_readme(spec) do
     intent_line = if spec.intent == "", do: "", else: "\n#{spec.intent}\n"
     default_data_dir = "~/.helyx/products/#{spec.app}"
+    has_ui? = has_ui_platform?(spec.platforms)
+    has_custom_desktop? = spec.custom_ui and "desktop" in spec.platforms
+
+    ui_summary =
+      cond do
+        has_custom_desktop? ->
+          "opens the prebuilt Helyx Desktop app showing `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`) and `clients/desktop/index.tsx`, and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save."
+
+        has_ui? ->
+          "opens the prebuilt Helyx Desktop app rendering `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`), and hot-reloads Elixir (`lib/`) changes on save across Desktop and paired Mobile devices."
+
+        true ->
+          "and hot-reloads Elixir (`lib/`) changes on save."
+      end
+
+    mobile_note =
+      if has_ui? do
+        " Your `Helyx.UI` screens appear immediately on Mobile with zero Expo build."
+      else
+        ""
+      end
 
     """
     # #{spec.display_name}
@@ -1408,7 +1555,7 @@ defmodule HelyxCLI.Scaffold do
     helyx dev
     ```
 
-    `helyx dev` fetches dependencies on first run, boots `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor` (writing `#{default_data_dir}/server.json`), opens the prebuilt Helyx Desktop app showing `clients/desktop/index.tsx`, and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save.
+    `helyx dev` fetches dependencies on first run, boots `Helyx.Core`, `Helyx.Hub`, `Helyx.Transport.WebSocket`, and `Helyx.ProductSupervisor` (writing `#{default_data_dir}/server.json`), #{ui_summary}
 
     To run headless without opening Desktop:
 
@@ -1430,7 +1577,7 @@ defmodule HelyxCLI.Scaffold do
     helyx dev --public
     ```
 
-    Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan the QR code with Helyx Mobile.
+    Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan the QR code with Helyx Mobile.#{mobile_note}
 
     ## Configuration (runtime environment variables)
 
@@ -1458,20 +1605,8 @@ defmodule HelyxCLI.Scaffold do
         helyx_path -> Path.join([helyx_path, "plugins", "bundled", "priv", "guides"]) <> "/"
       end
 
-    client_lines =
-      [
-        if("desktop" in spec.platforms,
-          do:
-            "- `clients/desktop/index.tsx` — Desktop product screens & contributions (type-check with `tsc --noEmit -p clients/desktop/tsconfig.json`)"
-        ),
-        if("mobile" in spec.platforms,
-          do: "- `clients/mobile/index.ts` — Mobile product screens & contributions"
-        )
-      ]
-      |> Enum.reject(&is_nil/1)
-      |> Enum.join("\n")
-
-    client_block = if client_lines == "", do: "", else: "\n" <> client_lines
+    client_block = render_agents_client_block(spec)
+    ui_section = render_agents_ui_section(spec)
 
     """
     # AGENTS.md
@@ -1483,19 +1618,58 @@ defmodule HelyxCLI.Scaffold do
 
     - `priv/helyx_manifest.json` — product metadata and dependency requirements
     - `lib/#{spec.app}.ex` — root product module (`plugins/0`, `children/1`, `wire_extensions/0`)
-    - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}
+    - `lib/#{spec.app}/tools/` — product-owned `Helyx.Tool` modules#{client_block}#{ui_section}
 
     ## Versioned Helyx guides & live control (read before modifying this app)
 
-    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"` | an allowlisted `Helyx.*` API module such as `"Helyx.Transport.WebSocket.Extension"`) and `product` (`action: "status"` / `"reload"`).
+    - **Inside the running app:** call the `product` tool (`action: "guide"`, `topic`: `"extend"` | `"ui_screens"` | `"reload_and_safety"` | an allowlisted `Helyx.*` API module such as `"Helyx.UI"` or `"Helyx.Transport.WebSocket.Extension"`) and `product` (`action: "status"` / `"reload"`).
     - **From an external coding agent (CLI or MCP):** prefer `helyx guide <topic>` or MCP `helyx_run` (`action: "guide"`) to get version-matched guides with live BEAM API signatures, or read `#{guides_path}` (`extend.md`, `ui_screens.md`, `reload_and_safety.md`). Start the dev loop with `helyx dev`, and inspect, hot-reload, or invoke product ops via `helyx status`, `helyx reload`, `helyx ops`, `helyx op <name> [json]` (or `helyx mcp` with `helyx_discover` + `helyx_run`).
 
     ## Guardrails
 
     - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
     - `.tool-versions` pins Elixir `#{Catalog.elixir_version()}` and Erlang `#{Catalog.erlang_version()}`. Run `mix test` (or `mise x -- mix test` if your default shell `mix` is older) to verify changes.
-    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code and Desktop UI (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart, and Mobile (`clients/mobile/`) edits require rebuilding/reloading Expo.
+    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code (including `Helyx.UI` screens) and optional Desktop TSX (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart.
     """
+  end
+
+  defp render_agents_client_block(spec) do
+    lines =
+      [
+        if(has_ui_platform?(spec.platforms),
+          do:
+            "- `lib/#{spec.app}/screens/` — declarative cross-platform `Helyx.UI.Screen` modules (rendered natively on Desktop and Mobile)"
+        ),
+        if(spec.custom_ui and "desktop" in spec.platforms,
+          do:
+            "- `clients/desktop/index.tsx` — optional custom Desktop TSX screens (type-check with `tsc --noEmit -p clients/desktop/tsconfig.json`)"
+        ),
+        if(spec.custom_ui and "mobile" in spec.platforms,
+          do: "- `clients/mobile/index.ts` — optional custom Mobile React Native screens"
+        )
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    case lines do
+      [] -> ""
+      items -> "\n" <> Enum.join(items, "\n")
+    end
+  end
+
+  defp render_agents_ui_section(spec) do
+    if has_ui_platform?(spec.platforms) do
+      """
+
+      ## UI & Cross-Platform Model
+
+      - **Prefer `Helyx.UI` first:** define screens once in `lib/#{spec.app}/screens/` (`@behaviour Helyx.UI.Screen`) and register them in `Helyx.UI.Extension`. Both Helyx Desktop and Helyx Mobile render them natively on hot reload with zero Node/Expo build step.
+      - **Inline chat visuals:** return display-only blocks via `Helyx.UI.to_ui_block/2`, or sandboxed custom HTML widgets via `Helyx.UIBlocks.html/3`.
+      - **Custom client UI (escape hatch):** only add `clients/desktop/index.tsx` or `clients/mobile/` (or scaffold with `--custom-ui`) when you need bespoke native/React components.
+      - **Mobile pairing:** run `helyx dev --public` (or `--public-address <host:port>`) and scan the QR code from Desktop **Settings → Servers & Devices → Create pairing QR**.
+      """
+    else
+      ""
+    end
   end
 
   defp encode_json_pretty(map) when is_map(map) do

@@ -33,6 +33,7 @@ defmodule HelyxCLI.CLI do
     --helyx-ref REF        Pin a git tag or commit SHA on yakshaverdev/helyx (default: branch master)
     --helyx-path DIR       Use a local Helyx checkout instead of GitHub dependencies
     --no-db                Skip default product SQLite DB (`Helyx.DB.Server`, `data_query`, `data_write`)
+    --custom-ui            Also generate custom Desktop TSX and Mobile RN client templates
     --no-interactive       Skip interactive wizard prompts
   """
 
@@ -167,6 +168,7 @@ defmodule HelyxCLI.CLI do
              helyx_path: parsed.helyx_path,
              helyx_ref: parsed.helyx_ref,
              db: not parsed.no_db,
+             custom_ui: parsed.custom_ui,
              model: model
            ) do
       print_success(result, detected, write)
@@ -218,6 +220,7 @@ defmodule HelyxCLI.CLI do
       helyx_path: :string,
       helyx_ref: :string,
       no_db: :boolean,
+      custom_ui: :boolean,
       no_interactive: :boolean
     ]
 
@@ -247,6 +250,7 @@ defmodule HelyxCLI.CLI do
       helyx_path: Keyword.get(flags, :helyx_path),
       helyx_ref: Keyword.get(flags, :helyx_ref),
       no_db: Keyword.get(flags, :no_db, false),
+      custom_ui: Keyword.get(flags, :custom_ui, false),
       no_interactive: Keyword.get(flags, :no_interactive, false)
     }
   end

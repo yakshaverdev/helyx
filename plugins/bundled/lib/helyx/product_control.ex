@@ -31,7 +31,7 @@ defmodule Helyx.ProductControl do
       Helyx.ProductDB
     ],
     "reload_and_safety" => [Helyx.ProductSupervisor],
-    "ui_screens" => []
+    "ui_screens" => [Helyx.UI, Helyx.UI.Screen, Helyx.UI.Extension]
   }
 
   @api_modules %{
@@ -45,7 +45,10 @@ defmodule Helyx.ProductControl do
     "Helyx.DB.Server" => Helyx.DB.Server,
     "Helyx.ProductDB" => Helyx.ProductDB,
     "Helyx.ProductDB.Extension" => Helyx.ProductDB.Extension,
-    "Helyx.ProductSupervisor" => Helyx.ProductSupervisor
+    "Helyx.ProductSupervisor" => Helyx.ProductSupervisor,
+    "Helyx.UI" => Helyx.UI,
+    "Helyx.UI.Screen" => Helyx.UI.Screen,
+    "Helyx.UI.Extension" => Helyx.UI.Extension
   }
 
   @api_module_names @api_modules |> Map.keys() |> Enum.sort()
@@ -99,19 +102,35 @@ defmodule Helyx.ProductControl do
 
     case File.read(path) do
       {:ok, content} ->
-        api_ref = @guide_api_modules |> Map.get(topic, []) |> ApiDoc.render_modules()
+        parts =
+          [
+            String.trim_trailing(content),
+            guide_extra_section(topic),
+            @guide_api_modules |> Map.get(topic, []) |> ApiDoc.render_modules()
+          ]
+          |> Enum.reject(&is_nil/1)
 
-        full =
-          if api_ref,
-            do: String.trim_trailing(content) <> "\n\n" <> api_ref <> "\n",
-            else: content
-
-        {:ok, full}
+        {:ok, Enum.join(parts, "\n\n") <> "\n"}
 
       {:error, reason} ->
         {:error, "could not read guide #{topic}: #{inspect(reason)}"}
     end
   end
+
+  defp guide_extra_section("ui_screens") do
+    catalog = Helyx.UI.catalog()
+
+    """
+    ## Helyx.UI Catalog (v#{catalog["version"]})
+
+    ```json
+    #{JSON.encode!(catalog)}
+    ```
+    """
+    |> String.trim_trailing()
+  end
+
+  defp guide_extra_section(_topic), do: nil
 
   defp read_api_module(name, mod) do
     case ApiDoc.render_module(mod) do

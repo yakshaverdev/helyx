@@ -1011,6 +1011,15 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert safety_doc =~ "### `Helyx.ProductSupervisor`"
 
+      assert {:ok, ui_doc} =
+               ProductTool.run(%{"action" => "guide", "topic" => "ui_screens"}, dir)
+
+      assert ui_doc =~ "## Helyx.UI Catalog (v1)"
+      assert ui_doc =~ "## Live API Reference (from loaded BEAM)"
+      assert ui_doc =~ "### `Helyx.UI`"
+      assert ui_doc =~ "### `Helyx.UI.Screen`"
+      assert ui_doc =~ "### `Helyx.UI.Extension`"
+
       for mod_name <- Helyx.ProductControl.api_modules() do
         assert {:ok, doc} = ProductTool.run(%{"action" => "guide", "topic" => mod_name}, dir)
         assert doc =~ "### `#{mod_name}`"
@@ -1084,10 +1093,14 @@ defmodule Helyx.ProductSupervisorTest do
       audit_hook_mod = Module.concat(ns, "Hooks.AuditTool")
       notes_ext_mod = Module.concat(ns, "Extensions.Notes")
       registry_mod = Module.concat(ns, "RegistryExample")
+      items_screen_mod = Module.concat(ns, "Screens.Items")
+      ui_ext_example_mod = Module.concat(ns, "UIExtensionExample")
       assert follow_ups_mod in compiled_mods
       assert audit_hook_mod in compiled_mods
       assert notes_ext_mod in compiled_mods
       assert registry_mod in compiled_mods
+      assert items_screen_mod in compiled_mods
+      assert ui_ext_example_mod in compiled_mods
 
       for {topic, snippet} <- snippet_blocks do
         {_val, diagnostics} =
@@ -1103,7 +1116,15 @@ defmodule Helyx.ProductSupervisorTest do
       # `plugins/0`, `wire_extensions/0`) so app.db is created inside the test `dir`.
       guide_core = :"guide_core_#{uid}"
       guide_sup = :"guide_sup_#{uid}"
-      start_supervised!({Core, name: guide_core, plugins: [Fake]}, id: :guide_core)
+      guide_db = Module.concat(ns, "DB")
+
+      start_supervised!(
+        {Core,
+         name: guide_core,
+         plugins: [Fake],
+         plugin_config: %{product_db: [db: guide_db, data_dir: dir]}},
+        id: :guide_core
+      )
 
       start_supervised!(
         {ProductSupervisor,
@@ -1113,6 +1134,84 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert %{mode: :full, running: true} = ProductSupervisor.status(guide_sup)
       assert File.regular?(Path.join(dir, "app.db"))
+
+      # Exercise the compiled `ui_screens.md` example against the live ProductDB:
+      # create, idempotent retry, mismatched-input conflict, render, delete, post-delete retry.
+      assert :ok =
+               Helyx.ProductDB.transaction(guide_core, fn conn ->
+                 Enum.reduce_while(ui_ext_example_mod.migrations(), :ok, fn sql, :ok ->
+                   case Helyx.DB.exec(conn, sql) do
+                     :ok -> {:cont, :ok}
+                     err -> {:halt, err}
+                   end
+                 end)
+               end)
+
+      assert {:ok, _meta} = Helyx.UI.Schema.validate_meta(items_screen_mod.meta())
+
+      assert {:invalid, %{"title" => _}} =
+               items_screen_mod.handle_action(
+                 "create",
+                 %{"title" => "\0hidden"},
+                 %{core: guide_core}
+               )
+
+      assert {:ok, %{"toast" => "Added item", "close_sheet" => true}} =
+               items_screen_mod.handle_action(
+                 "create",
+                 %{"title" => "Guide item"},
+                 %{core: guide_core, request_id: "ui_guide_1"}
+               )
+
+      assert {:ok, %{"toast" => "Added item", "close_sheet" => true}} =
+               items_screen_mod.handle_action(
+                 "create",
+                 %{"title" => "Guide item"},
+                 %{core: guide_core, request_id: "ui_guide_1"}
+               )
+
+      assert {:conflict, _} =
+               items_screen_mod.handle_action(
+                 "create",
+                 %{"title" => "Different"},
+                 %{core: guide_core, request_id: "ui_guide_1"}
+               )
+
+      assert {:ok,
+              %{
+                "type" => "screen",
+                "children" => [
+                  %{"type" => "stat", "value" => "1"},
+                  %{
+                    "type" => "list",
+                    "items" => [%{"id" => guide_item_id, "title" => "Guide item"}]
+                  }
+                ]
+              }} =
+               Helyx.UI.Schema.validate_tree(items_screen_mod.render(%{}, %{core: guide_core}))
+
+      assert {:ok, %{"toast" => "Deleted item"}} =
+               items_screen_mod.handle_action(
+                 "delete",
+                 %{"id" => guide_item_id},
+                 %{core: guide_core}
+               )
+
+      assert {:ok, %{"toast" => "Added item", "close_sheet" => true}} =
+               items_screen_mod.handle_action(
+                 "create",
+                 %{"title" => "Guide item"},
+                 %{core: guide_core, request_id: "ui_guide_1"}
+               )
+
+      assert {:ok,
+              %{
+                "children" => [
+                  %{"type" => "stat", "value" => "0"},
+                  %{"type" => "list", "items" => []}
+                ]
+              }} =
+               Helyx.UI.Schema.validate_tree(items_screen_mod.render(%{}, %{core: guide_core}))
 
       assert {:ok, indexed} =
                Helyx.Transport.WebSocket.Extension.index_product(registry_mod.wire_extensions())

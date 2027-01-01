@@ -47,7 +47,7 @@ cd fieldnotes
 helyx dev
 ```
 
-`helyx dev` fetches dependencies if needed, starts the product server, downloads/caches the matching prebuilt bare Helyx Desktop shell (`~/.helyx/desktop/<tag>/`), opens your app's starter screen (`clients/desktop/index.tsx`), and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save. Pass `--no-desktop` for server-only mode.
+`helyx dev` fetches dependencies if needed, starts the product server, downloads/caches the matching prebuilt bare Helyx Desktop shell (`~/.helyx/desktop/<tag>/`), opens your app's cross-platform `Helyx.UI` screen (`lib/fieldnotes/screens/home.ex`), and hot-reloads Elixir (`lib/`) changes on save (pass `--public` to pair Helyx Mobile over QR, `--custom-ui` to `helyx new` to also generate optional `clients/desktop/` TSX and `clients/mobile/` RN templates, or `--no-desktop` for server-only mode).
 
 Generated products include `.tool-versions` (`erlang 28.5.0.6` / `elixir 1.20.5-otp-28`) and pull `:helyx` / `:helyx_plugins` from `yakshaverdev/helyx` on GitHub (`--helyx-ref <ref>` pins a tag or commit SHA, or `--helyx-path <dir>` uses a local checkout).
 

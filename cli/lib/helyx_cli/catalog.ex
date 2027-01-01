@@ -10,6 +10,10 @@ defmodule HelyxCLI.Catalog do
   @erlang_version "28.5.0.6"
   @elixir_version "1.20.5-otp-28"
 
+  @ui_catalog_path Path.expand("../../priv/ui/catalog.json", __DIR__)
+  @external_resource @ui_catalog_path
+  @ui_catalog @ui_catalog_path |> File.read!() |> JSON.decode!()
+
   @supported_platforms ~w(server desktop mobile)
   @platform_aliases %{
     "server" => "server",
@@ -181,6 +185,10 @@ defmodule HelyxCLI.Catalog do
   @doc "Default starter plugin ids used when `--plugins` is omitted."
   @spec default_plugins() :: [String.t()]
   def default_plugins, do: for(p <- @plugins, p.default, do: p.id)
+
+  @doc "Machine-readable `Helyx.UI` catalog (node types, chat blocks, fields, actions, tones, icons, and bounds)."
+  @spec ui_catalog() :: map()
+  def ui_catalog, do: @ui_catalog
 
   @doc "Resolves a list of platform names (accepting OS aliases like `macos`, `ios`, `android`). Always includes `server`."
   @spec parse_platforms([String.t()] | String.t()) :: {:ok, [String.t()]} | {:error, String.t()}
