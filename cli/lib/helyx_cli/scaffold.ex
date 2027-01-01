@@ -649,15 +649,21 @@ defmodule HelyxCLI.Scaffold do
             \"\"\"
             CREATE TABLE IF NOT EXISTS items (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
-              title TEXT NOT NULL CHECK (typeof(title) = 'text' AND length(trim(title)) > 0),
-              notes TEXT NOT NULL DEFAULT '' CHECK (typeof(notes) = 'text'),
+              title TEXT NOT NULL CHECK (
+                typeof(title) = 'text' AND
+                length(trim(title)) > 0 AND
+                length(CAST(title AS BLOB)) <= 256
+              ),
+              notes TEXT NOT NULL DEFAULT '' CHECK (
+                typeof(notes) = 'text' AND
+                length(CAST(notes AS BLOB)) <= 4096
+              ),
               created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
               CHECK (id > 0)
             );
             CREATE TABLE IF NOT EXISTS item_requests (
               request_id TEXT PRIMARY KEY,
-              title TEXT NOT NULL,
-              notes TEXT NOT NULL,
+              payload_hash TEXT NOT NULL,
               created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             \"\"\"
@@ -1328,7 +1334,7 @@ defmodule HelyxCLI.Scaffold do
       defp load_items(core, query, cursor) do
         db = Elixir.#{spec.module}.db_name(core)
 
-        case DB.read(db, fn conn ->
+        case DB.read_transaction(db, fn conn ->
                with {:ok, [count]} <- count_items(conn, query),
                     {:ok, rows} <- query_page(conn, query, cursor) do
                  {:ok, count, rows}
@@ -1360,7 +1366,7 @@ defmodule HelyxCLI.Scaffold do
       defp query_page(conn, "", nil) do
         DB.all(
           conn,
-          "SELECT id, title, notes FROM items WHERE id > 0 ORDER BY id DESC LIMIT ?1",
+          "SELECT id, substr(title, 1, 257), substr(notes, 1, 257) FROM items WHERE id > 0 ORDER BY id DESC LIMIT ?1",
           [@page_size + 1]
         )
       end
@@ -1368,7 +1374,7 @@ defmodule HelyxCLI.Scaffold do
       defp query_page(conn, "", cursor) do
         DB.all(
           conn,
-          "SELECT id, title, notes FROM items WHERE id > 0 AND id < ?1 ORDER BY id DESC LIMIT ?2",
+          "SELECT id, substr(title, 1, 257), substr(notes, 1, 257) FROM items WHERE id > 0 AND id < ?1 ORDER BY id DESC LIMIT ?2",
           [cursor, @page_size + 1]
         )
       end
@@ -1378,7 +1384,7 @@ defmodule HelyxCLI.Scaffold do
 
         DB.all(
           conn,
-          "SELECT id, title, notes FROM items WHERE id > 0 AND (title LIKE ?1 ESCAPE '\\\\' OR notes LIKE ?1 ESCAPE '\\\\') ORDER BY id DESC LIMIT ?2",
+          "SELECT id, substr(title, 1, 257), substr(notes, 1, 257) FROM items WHERE id > 0 AND (title LIKE ?1 ESCAPE '\\\\' OR notes LIKE ?1 ESCAPE '\\\\') ORDER BY id DESC LIMIT ?2",
           [pattern, @page_size + 1]
         )
       end
@@ -1388,7 +1394,7 @@ defmodule HelyxCLI.Scaffold do
 
         DB.all(
           conn,
-          "SELECT id, title, notes FROM items WHERE id > 0 AND id < ?1 AND (title LIKE ?2 ESCAPE '\\\\' OR notes LIKE ?2 ESCAPE '\\\\') ORDER BY id DESC LIMIT ?3",
+          "SELECT id, substr(title, 1, 257), substr(notes, 1, 257) FROM items WHERE id > 0 AND id < ?1 AND (title LIKE ?2 ESCAPE '\\\\' OR notes LIKE ?2 ESCAPE '\\\\') ORDER BY id DESC LIMIT ?3",
           [cursor, pattern, @page_size + 1]
         )
       end
@@ -1408,21 +1414,23 @@ defmodule HelyxCLI.Scaffold do
       end
 
       defp insert_item(conn, title, notes, request_id) do
-        case DB.one(conn, "SELECT title, notes FROM item_requests WHERE request_id = ?1", [
+        payload_hash = request_digest(title, notes)
+
+        case DB.one(conn, "SELECT payload_hash FROM item_requests WHERE request_id = ?1", [
                request_id
              ]) do
-          {:ok, [^title, ^notes]} ->
+          {:ok, [^payload_hash]} ->
             :ok
 
-          {:ok, [_other_title, _other_notes]} ->
+          {:ok, [_other_hash]} ->
             {:error, :request_id_conflict}
 
           {:ok, nil} ->
             with :ok <-
                    DB.run(
                      conn,
-                     "INSERT INTO item_requests (request_id, title, notes) VALUES (?1, ?2, ?3)",
-                     [request_id, title, notes]
+                     "INSERT INTO item_requests (request_id, payload_hash) VALUES (?1, ?2)",
+                     [request_id, payload_hash]
                    ) do
               DB.run(conn, "INSERT INTO items (title, notes) VALUES (?1, ?2)", [title, notes])
             end
@@ -1432,19 +1440,34 @@ defmodule HelyxCLI.Scaffold do
         end
       end
 
+      defp request_digest(title, notes) do
+        :crypto.hash(:sha256, JSON.encode!([title, notes]))
+        |> Base.encode16(case: :lower)
+      end
+
       defp validate_title(nil), do: {:invalid, %{"title" => "Title is required"}}
 
       defp validate_title(raw) when is_binary(raw) do
-        if String.valid?(raw) do
-          trimmed = String.trim(raw)
+        cond do
+          not String.valid?(raw) ->
+            {:invalid, %{"title" => "Title must be valid UTF-8"}}
 
-          cond do
-            trimmed == "" -> {:invalid, %{"title" => "Title is required"}}
-            byte_size(trimmed) > 256 -> {:invalid, %{"title" => "Title must be 256 bytes or fewer"}}
-            true -> {:ok, trimmed}
-          end
-        else
-          {:invalid, %{"title" => "Title must be valid UTF-8"}}
+          String.contains?(raw, <<0>>) ->
+            {:invalid, %{"title" => "Title cannot contain NUL bytes"}}
+
+          true ->
+            trimmed = String.trim(raw)
+
+            cond do
+              trimmed == "" ->
+                {:invalid, %{"title" => "Title is required"}}
+
+              byte_size(trimmed) > 256 ->
+                {:invalid, %{"title" => "Title must be 256 bytes or fewer"}}
+
+              true ->
+                {:ok, trimmed}
+            end
         end
       end
 
@@ -1453,16 +1476,21 @@ defmodule HelyxCLI.Scaffold do
       defp validate_notes(nil), do: {:ok, ""}
 
       defp validate_notes(raw) when is_binary(raw) do
-        if String.valid?(raw) do
-          trimmed = String.trim(raw)
+        cond do
+          not String.valid?(raw) ->
+            {:invalid, %{"notes" => "Notes must be valid UTF-8"}}
 
-          if byte_size(trimmed) > 4_096 do
-            {:invalid, %{"notes" => "Notes must be 4,096 bytes or fewer"}}
-          else
-            {:ok, trimmed}
-          end
-        else
-          {:invalid, %{"notes" => "Notes must be valid UTF-8"}}
+          String.contains?(raw, <<0>>) ->
+            {:invalid, %{"notes" => "Notes cannot contain NUL bytes"}}
+
+          true ->
+            trimmed = String.trim(raw)
+
+            if byte_size(trimmed) > 4_096 do
+              {:invalid, %{"notes" => "Notes must be 4,096 bytes or fewer"}}
+            else
+              {:ok, trimmed}
+            end
         end
       end
 
@@ -1485,12 +1513,18 @@ defmodule HelyxCLI.Scaffold do
       defp truncate_utf8(str, max_bytes) when byte_size(str) <= max_bytes, do: str
 
       defp truncate_utf8(str, max_bytes) do
+        take_utf8_bytes(str, max(max_bytes - 3, 0)) <> "…"
+      end
+
+      defp take_utf8_bytes(str, max_bytes) when byte_size(str) <= max_bytes, do: str
+
+      defp take_utf8_bytes(str, max_bytes) do
         str
         |> String.graphemes()
         |> Enum.reduce_while({[], 0}, fn g, {acc, used} ->
           size = byte_size(g)
 
-          if used + size + 3 <= max_bytes do
+          if used + size <= max_bytes do
             {:cont, {[g | acc], used + size}}
           else
             {:halt, {acc, used}}
@@ -1499,13 +1533,15 @@ defmodule HelyxCLI.Scaffold do
         |> elem(0)
         |> Enum.reverse()
         |> IO.iodata_to_binary()
-        |> Kernel.<>("…")
       end
 
       defp extract_query(params) do
         case Map.get(params, "q") do
-          q when is_binary(q) -> q |> String.replace_invalid() |> String.trim() |> truncate_utf8(128)
-          _ -> ""
+          q when is_binary(q) ->
+            q |> String.replace_invalid() |> String.trim() |> take_utf8_bytes(256)
+
+          _ ->
+            ""
         end
       end
 

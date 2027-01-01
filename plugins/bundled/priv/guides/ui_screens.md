@@ -35,12 +35,6 @@ defmodule MyProduct.Screens.Items do
 
   @impl true
   def render(_params, ctx) do
-    rows =
-      case ProductDB.query(ctx.core, "SELECT id, title FROM items ORDER BY id DESC LIMIT 50") do
-        {:ok, %{rows: r}} -> r
-        {:error, _} -> []
-      end
-
     add_form =
       UI.form(
         "new_item",
@@ -52,26 +46,38 @@ defmodule MyProduct.Screens.Items do
         submit_label: "Save"
       )
 
-    items =
-      Enum.map(rows, fn [id, title] ->
-        id_str = Integer.to_string(id)
+    body =
+      case ProductDB.query(
+             ctx.core,
+             "SELECT id, substr(title, 1, 200) FROM items WHERE id > 0 ORDER BY id DESC LIMIT 50"
+           ) do
+        {:ok, %{rows: rows}} ->
+          items =
+            Enum.map(rows, fn [id, title] ->
+              id_str = Integer.to_string(id)
 
-        UI.list_item(id_str, title,
-          actions: [UI.action("delete", "Delete", params: %{"id" => id_str}, tone: "danger")]
-        )
-      end)
+              UI.list_item(id_str, title,
+                actions: [UI.action("delete", "Delete", params: %{"id" => id_str}, tone: "danger")]
+              )
+            end)
+
+          [
+            UI.stat("Count", length(items)),
+            UI.list(
+              items,
+              searchable: true,
+              empty_title: "No items yet",
+              empty_body: "Create an item or ask the assistant to add one."
+            )
+          ]
+
+        {:error, reason} ->
+          [UI.callout("Database unavailable", "Could not query items (#{inspect(reason)})", tone: "warning")]
+      end
 
     UI.screen(
       "Items",
-      [
-        UI.stat("Count", length(items)),
-        UI.list(
-          items,
-          searchable: true,
-          empty_title: "No items yet",
-          empty_body: "Create an item or ask the assistant to add one."
-        )
-      ],
+      body,
       subtitle: "Cross-platform declarative screen",
       actions: [
         UI.sheet("add_item", "Add Item", add_form, icon: "plus", tone: "info"),
@@ -89,10 +95,15 @@ defmodule MyProduct.Screens.Items do
         if title == "" do
           {:invalid, %{"title" => "Title is required"}}
         else
-          case ProductDB.transaction(ctx.core, fn conn ->
-                 DB.run(conn, "INSERT INTO items (title) VALUES (?1)", [title])
-               end) do
+          request_id =
+            case ctx[:request_id] do
+              id when is_binary(id) and id != "" -> id
+              _ -> nil
+            end
+
+          case ProductDB.transaction(ctx.core, &insert_item(&1, title, request_id)) do
             :ok -> {:ok, %{"toast" => "Added item", "close_sheet" => true}}
+            {:error, :request_id_conflict} -> {:conflict, "request_id already used with different input"}
             {:error, reason} -> {:error, "save failed: #{inspect(reason)}"}
           end
         end
@@ -118,6 +129,35 @@ defmodule MyProduct.Screens.Items do
   end
 
   def handle_action(other, _params, _ctx), do: {:error, "unknown action #{inspect(other)}"}
+
+  defp insert_item(conn, title, nil) do
+    DB.run(conn, "INSERT INTO items (title) VALUES (?1)", [title])
+  end
+
+  defp insert_item(conn, title, request_id) do
+    payload_hash = :crypto.hash(:sha256, title) |> Base.encode16(case: :lower)
+
+    case DB.one(conn, "SELECT payload_hash FROM item_requests WHERE request_id = ?1", [request_id]) do
+      {:ok, [^payload_hash]} ->
+        :ok
+
+      {:ok, [_other]} ->
+        {:error, :request_id_conflict}
+
+      {:ok, nil} ->
+        with :ok <-
+               DB.run(
+                 conn,
+                 "INSERT INTO item_requests (request_id, payload_hash) VALUES (?1, ?2)",
+                 [request_id, payload_hash]
+               ) do
+          DB.run(conn, "INSERT INTO items (title) VALUES (?1)", [title])
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
 end
 ```
 

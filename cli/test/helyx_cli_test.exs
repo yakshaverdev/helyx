@@ -167,9 +167,14 @@ defmodule HelyxCLITest do
       assert home_ex =~ "@behaviour Helyx.UI.Screen"
       assert home_ex =~ "Remember people I meet and when to follow up."
       assert home_ex =~ "ProductDB.transaction"
+      assert home_ex =~ "DB.read_transaction"
       assert home_ex =~ "Elixir.Crm.db_name(core)"
       assert home_ex =~ ~s|params: %{"id" => id_str}|
+      assert home_ex =~ "substr(title, 1, 257)"
+      assert home_ex =~ "payload_hash"
+      assert home_ex =~ "take_utf8_bytes(256)"
       assert crm_ex =~ "CREATE TABLE IF NOT EXISTS item_requests"
+      assert crm_ex =~ "payload_hash TEXT NOT NULL"
       refute File.exists?(Path.join(target, "clients/desktop/index.tsx"))
       refute File.exists?(Path.join(target, "clients/desktop/tsconfig.json"))
       refute File.exists?(Path.join(target, "clients/mobile/App.tsx"))
@@ -2083,9 +2088,16 @@ defmodule HelyxCLITest do
                )
 
       long_ex = File.read!(Path.join(long_dir, "lib/long_intent_app/screens/home.ex"))
-      assert long_ex =~ String.duplicate("a", 5_000)
-      assert long_ex =~ ~S|\#{System.halt(1)}|
-      refute long_ex =~ " <> "
+
+      [subtitle_line] =
+        Enum.filter(
+          String.split(long_ex, "\n"),
+          &String.starts_with?(String.trim(&1), "@subtitle ")
+        )
+
+      assert subtitle_line =~ String.duplicate("a", 5_000)
+      assert subtitle_line =~ ~S|\#{System.halt(1)}|
+      refute subtitle_line =~ " <> "
 
       long_tsx = File.read!(Path.join(long_dir, "clients/desktop/index.tsx"))
       assert long_tsx =~ long_intent
