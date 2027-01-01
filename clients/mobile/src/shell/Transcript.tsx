@@ -2,7 +2,7 @@
 // prose, the tool calls of a stretch folded into one work group, the stream
 // with an ultramarine caret, and one footer line for each finished turn.
 
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Pressable, View } from "react-native";
 import { parseUiChatBlock } from "../../../shared/ui";
 import { isSupportedUiVersion, resolveUiFallbackText } from "../../../shared/uiFallback";
@@ -87,16 +87,24 @@ function WorkGroup({ tools, running, ms }: { tools: ToolRow[]; running: boolean;
   );
 }
 
-function BlockItem({ block }: { block: BlockView }) {
+const BlockItem = memo(function BlockItem({ block }: { block: BlockView }) {
   const { c } = useTheme();
   const products = useProducts();
+  const parsedUi = useMemo(
+    () =>
+      block.type === "ui" && isSupportedUiVersion(block.version)
+        ? parseUiChatBlock(block.version, block.block)
+        : null,
+    [block],
+  );
   if (block.type === "html") return <HtmlBlock title={block.title || block.text} html={block.html} height={block.height} text={block.text} />;
   if (block.type === "ui") {
     if (isSupportedUiVersion(block.version)) {
       const View_ = blockViewOf(products, "ui");
       if (View_) return <View_ block={block} />;
-      const parsed = parseUiChatBlock(block.version, block.block);
-      if (parsed) return <MobileDeclarativeBlockView block={parsed} />;
+      if (parsedUi) {
+        return <MobileDeclarativeBlockView block={parsedUi} fallbackText={resolveUiFallbackText(block.block, block.text)} />;
+      }
     }
     const fallback = resolveUiFallbackText(block.block, block.text);
     return (
@@ -113,7 +121,7 @@ function BlockItem({ block }: { block: BlockView }) {
       <T variant="code">{block.text}</T>
     </View>
   );
-}
+});
 
 function Footer({ turn, ctx, actions }: { turn: TurnSummary; ctx: ShellContext; actions: TranscriptActions }) {
   const products = useProducts();

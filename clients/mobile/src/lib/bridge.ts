@@ -309,6 +309,7 @@ function decodeUiBlockUncached(raw: JsonObject): BlockView {
     const version = raw.version;
     const block = raw.block;
     if (
+      !cut &&
       typeof version === "number" &&
       Number.isInteger(version) &&
       version >= 1 &&

@@ -107,7 +107,7 @@ export type UiBlock =
   | { kind: "diagram"; text: string; source: string }
   | { kind: "media"; text: string; url?: string; path?: string; mime: string; alt?: string; caption?: string; width?: number; height?: number }
   | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean }
-  | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown> };
+  | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown>; cut?: boolean };
 
 export interface Message {
   id: string;

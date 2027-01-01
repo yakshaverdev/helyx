@@ -10,6 +10,7 @@ import {
   UI_FIELD_TYPES,
   UI_ICONS,
   UI_NODE_TYPES,
+  UI_TONES,
   UI_WORKSPACES,
   type UiAction,
   type UiActionOutcome,
@@ -36,6 +37,7 @@ import {
 } from "./types";
 
 const ICON_SET = new Set<string>(UI_ICONS);
+const TONE_SET = new Set<string>(UI_TONES);
 const WORKSPACE_SET = new Set<string>(UI_WORKSPACES);
 const NODE_TYPE_SET = new Set<string>(UI_NODE_TYPES);
 const DISPLAY_BLOCK_TYPE_SET = new Set<string>(UI_DISPLAY_BLOCK_TYPES);
@@ -46,9 +48,30 @@ export const UI_MAX_NODES = 1_000;
 export const UI_MAX_TABLE_COLUMNS = 16;
 export const UI_MAX_TABLE_ROWS = 200;
 export const UI_MAX_CHART_POINTS = 60;
+export const UI_MAX_CHART_MAGNITUDE = 1e15;
 const MAX_TREE_DEPTH = UI_MAX_DEPTH;
 const MAX_TREE_NODES = UI_MAX_NODES;
 const RESERVED_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+function optStr(v: unknown): boolean {
+  return v === undefined || typeof v === "string";
+}
+
+function optBool(v: unknown): boolean {
+  return v === undefined || typeof v === "boolean";
+}
+
+function optTone(v: unknown): boolean {
+  return v === undefined || (typeof v === "string" && TONE_SET.has(v));
+}
+
+function optIcon(v: unknown): boolean {
+  return v === undefined || (typeof v === "string" && ICON_SET.has(v));
+}
+
+function isBoundedNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= UI_MAX_CHART_MAGNITUDE;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -214,7 +237,17 @@ function validField(field: unknown): boolean {
 }
 
 function validListItem(item: unknown, depth: number, state: { count: number }): boolean {
-  if (!isRecord(item) || typeof item.id !== "string" || !item.id || typeof item.title !== "string" || !item.title) {
+  if (
+    !isRecord(item) ||
+    typeof item.id !== "string" ||
+    !item.id ||
+    typeof item.title !== "string" ||
+    !item.title ||
+    !optStr(item.subtitle) ||
+    !optStr(item.meta) ||
+    !optIcon(item.icon) ||
+    (item.badge !== undefined && typeof item.badge !== "string" && typeof item.badge !== "number")
+  ) {
     return false;
   }
   return validOptionalActions(item.actions, depth + 1, state);
@@ -235,6 +268,15 @@ function validTableNode(
   state: { count: number },
   displayOnly: boolean,
 ): boolean {
+  if (
+    !optStr(node.id) ||
+    !optStr(node.title) ||
+    !optStr(node.detail_screen) ||
+    !optStr(node.empty_title) ||
+    !optStr(node.empty_body)
+  ) {
+    return false;
+  }
   if (!Array.isArray(node.columns) || node.columns.length === 0 || node.columns.length > UI_MAX_TABLE_COLUMNS) {
     return false;
   }
@@ -248,7 +290,9 @@ function validTableNode(
       colKeys.has(col.key) ||
       typeof col.label !== "string" ||
       !col.label ||
-      (col.align !== undefined && col.align !== "left" && col.align !== "right")
+      (col.align !== undefined && col.align !== "left" && col.align !== "right") ||
+      !optBool(col.mono) ||
+      !optBool(col.sortable)
     ) {
       return false;
     }
@@ -264,7 +308,8 @@ function validTableNode(
       typeof row.id !== "string" ||
       !row.id ||
       rowIds.has(row.id) ||
-      !isRecord(row.cells)
+      !isRecord(row.cells) ||
+      !optTone(row.tone)
     ) {
       return false;
     }
@@ -279,6 +324,9 @@ function validTableNode(
 }
 
 function validChartNode(node: Record<string, unknown>): boolean {
+  if (!optStr(node.id) || !optStr(node.title) || !optStr(node.subtitle) || !optStr(node.unit)) {
+    return false;
+  }
   if (typeof node.kind !== "string" || !CHART_KIND_SET.has(node.kind)) return false;
   if (!Array.isArray(node.points) || node.points.length === 0 || node.points.length > UI_MAX_CHART_POINTS) {
     return false;
@@ -294,8 +342,8 @@ function validChartNode(node: Record<string, unknown>): boolean {
       isRecord(p) &&
       typeof p.label === "string" &&
       p.label.length > 0 &&
-      typeof p.value === "number" &&
-      Number.isFinite(p.value),
+      isBoundedNumber(p.value) &&
+      optTone(p.tone),
   );
 }
 
@@ -315,29 +363,41 @@ function validNode(
     // rejected in chat display blocks so Transcript degrades cleanly to `block.text`.
     return !displayOnly;
   }
-  if (displayOnly && !DISPLAY_BLOCK_TYPE_SET.has(node.type)) {
-    return false;
+  if (displayOnly) {
+    if (!DISPLAY_BLOCK_TYPE_SET.has(node.type)) return false;
+    if (node.actions !== undefined) return false;
   }
 
   switch (node.type) {
     case "screen":
       if (!allowScreen) return false;
       return (
+        optStr(node.id) &&
         typeof node.title === "string" &&
+        optStr(node.subtitle) &&
         Array.isArray(node.children) &&
         validOptionalActions(node.actions, depth + 1, state) &&
         node.children.every((c) => validNode(c, depth + 1, state, false))
       );
     case "section":
-      if (displayOnly && node.actions !== undefined) return false;
       return (
+        optStr(node.id) &&
         typeof node.title === "string" &&
+        optStr(node.subtitle) &&
         Array.isArray(node.children) &&
         validOptionalActions(node.actions, depth + 1, state) &&
         node.children.every((c) => validNode(c, depth + 1, state, false, displayOnly))
       );
     case "list":
       return (
+        optStr(node.id) &&
+        optBool(node.searchable) &&
+        optStr(node.search_query) &&
+        optStr(node.search_param) &&
+        optStr(node.detail_screen) &&
+        optStr(node.next) &&
+        optStr(node.empty_title) &&
+        optStr(node.empty_body) &&
         Array.isArray(node.items) &&
         node.items.every((it) => validListItem(it, depth + 1, state)) &&
         validOptionalActions(node.actions, depth + 1, state)
@@ -348,43 +408,77 @@ function validNode(
       return (
         typeof node.id === "string" &&
         node.id.length > 0 &&
+        optStr(node.screen) &&
         typeof node.action === "string" &&
         node.action.length > 0 &&
+        optStr(node.title) &&
+        optStr(node.submit_label) &&
+        optStr(node.cancel_label) &&
+        optTone(node.tone) &&
         Array.isArray(node.fields) &&
         node.fields.every(validField) &&
         (node.params === undefined || isRecord(node.params))
       );
     case "stat":
-      return typeof node.label === "string" && typeof node.value === "string";
+      return (
+        optStr(node.id) &&
+        typeof node.label === "string" &&
+        typeof node.value === "string" &&
+        optStr(node.delta) &&
+        optTone(node.tone) &&
+        optIcon(node.icon)
+      );
     case "chart":
       return validChartNode(node);
     case "badge":
-      return typeof node.label === "string" && node.label.length > 0;
+      return (
+        optStr(node.id) &&
+        typeof node.label === "string" &&
+        node.label.length > 0 &&
+        optTone(node.tone) &&
+        optIcon(node.icon)
+      );
     case "progress":
       return (
-        typeof node.value === "number" &&
-        Number.isFinite(node.value) &&
+        optStr(node.id) &&
+        optStr(node.label) &&
+        optStr(node.detail) &&
+        optTone(node.tone) &&
+        isBoundedNumber(node.value) &&
         node.value >= 0 &&
-        (node.max === undefined ||
-          (typeof node.max === "number" && Number.isFinite(node.max) && node.max > 0))
+        (node.max === undefined || (isBoundedNumber(node.max) && node.max > 0))
       );
     case "key_value":
       return (
+        optStr(node.id) &&
+        optStr(node.title) &&
         Array.isArray(node.items) &&
-        node.items.every((it) => isRecord(it) && typeof it.label === "string" && typeof it.value === "string")
+        node.items.every(
+          (it) =>
+            isRecord(it) &&
+            typeof it.label === "string" &&
+            typeof it.value === "string" &&
+            optBool(it.mono),
+        )
       );
     case "markdown":
-      return typeof node.text === "string";
+      return optStr(node.id) && typeof node.text === "string";
     case "callout":
-      if (displayOnly && node.actions !== undefined) return false;
       return (
+        optStr(node.id) &&
         typeof node.title === "string" &&
         typeof node.body === "string" &&
+        optTone(node.tone) &&
         validOptionalActions(node.actions, depth + 1, state)
       );
     case "empty":
-      if (displayOnly && node.actions !== undefined) return false;
-      return typeof node.title === "string" && validOptionalActions(node.actions, depth + 1, state);
+      return (
+        optStr(node.id) &&
+        typeof node.title === "string" &&
+        optStr(node.body) &&
+        optIcon(node.icon) &&
+        validOptionalActions(node.actions, depth + 1, state)
+      );
     default:
       return !displayOnly;
   }
@@ -509,6 +603,15 @@ export function sheetContentPath(sheetKey: string): string {
 }
 
 /**
+ * Unambiguous owner path for actions on a `table` row.
+ * Uses `/` + `row:` (never valid inside an ID) so a table with `id: "orders:row:1"`
+ * can never collide with row `"1"` in table `id: "orders"`.
+ */
+export function tableRowOwnerPath(tablePath: string, rowId: string): string {
+  return `${tablePath}/row:${encodeURIComponent(rowId)}`;
+}
+
+/**
  * Finds a `list` node matching `targetKey` anywhere in the rendered tree,
  * including inside sections and sheet content, using the exact same paths as rendering.
  */
@@ -563,7 +666,7 @@ export function findListByKey(
       const fromOwn = inActions(tbl.actions, path);
       if (fromOwn) return fromOwn;
       for (const row of tbl.rows) {
-        const fromRow = inActions(row.actions, `${path}:row:${row.id}`);
+        const fromRow = inActions(row.actions, tableRowOwnerPath(path, row.id));
         if (fromRow) return fromRow;
       }
       return null;
@@ -624,7 +727,7 @@ export function findSheetByKey(tree: UiScreenNode, targetKey: string): UiSheetAc
       const fromOwn = inActions(tbl.actions, path);
       if (fromOwn) return fromOwn;
       for (const row of tbl.rows) {
-        const fromRow = inActions(row.actions, `${path}:row:${row.id}`);
+        const fromRow = inActions(row.actions, tableRowOwnerPath(path, row.id));
         if (fromRow) return fromRow;
       }
       return null;
@@ -717,7 +820,17 @@ export function formatTableCell(value: UiTableCellValue | undefined): string {
   return value;
 }
 
-/** Stable client-side sort for `table` rows; null/empty cells always sort last. */
+function cellTypeRank(val: UiTableCellValue): number {
+  if (typeof val === "boolean") return 0;
+  if (typeof val === "number") return 1;
+  return 2;
+}
+
+/**
+ * Stable, transitive client-side sort for `table` rows.
+ * Null/empty cells always sort last; mixed cell types order strictly by type rank
+ * (`boolean < number < string`) so comparisons remain transitive.
+ */
 export function sortTableRows(
   rows: readonly UiTableRow[],
   colKey: string,
@@ -732,6 +845,8 @@ export function sortTableRows(
       if (aEmpty && bEmpty) return a.idx - b.idx;
       if (aEmpty) return 1;
       if (bEmpty) return -1;
+      const rankDelta = cellTypeRank(a.val) - cellTypeRank(b.val);
+      if (rankDelta !== 0) return rankDelta * dir;
       let cmp = 0;
       if (typeof a.val === "number" && typeof b.val === "number") {
         cmp = a.val - b.val;
@@ -756,6 +871,7 @@ export function computeProgressPercent(value: number, max = 100): number {
 
 export interface ChartGeometryItem {
   label: string;
+  axisLabel: string;
   value: number;
   tone?: UiTone;
   x: number;
@@ -784,14 +900,50 @@ export interface ChartGeometry {
   polylinePoints: string;
 }
 
-export function formatChartValue(value: number, unit?: string): string {
-  const abs = Math.abs(value);
-  let numStr: string;
-  if (abs >= 1_000_000) numStr = `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  else if (abs >= 10_000) numStr = `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  else if (Number.isInteger(value)) numStr = String(value);
-  else numStr = value.toFixed(1).replace(/\.0$/, "");
-  return unit ? `${numStr}${unit}` : numStr;
+function normalizeZero(n: number): number {
+  return Object.is(n, -0) || Math.abs(n) === 0 ? 0 : n;
+}
+
+function trimFixed(n: number, decimals: number): string {
+  const fixed = normalizeZero(n).toFixed(decimals);
+  if (decimals === 0) return fixed === "-0" ? "0" : fixed;
+  const trimmed = fixed.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+  return trimmed === "-0" ? "0" : trimmed;
+}
+
+/** Formats a chart axis tick with precision chosen from the chart's data span (no unit suffix). */
+export function formatChartAxisValue(value: number, span: number): string {
+  const v = normalizeZero(value);
+  const abs = Math.abs(v);
+  // Only abbreviate large numbers when the span itself is large enough that abbreviation keeps ticks distinct.
+  if (abs >= 999_950 && span >= 100_000) {
+    return `${trimFixed(v / 1_000_000, 1)}M`;
+  }
+  if (abs >= 10_000 && span >= 1_000) {
+    return `${trimFixed(v / 1_000, 1)}k`;
+  }
+  if (span > 0 && span < 10) {
+    const decimals = Math.min(6, Math.max(1, Math.ceil(-Math.log10(span)) + 1));
+    return trimFixed(v, decimals);
+  }
+  if (span > 0 && span < 100) {
+    return trimFixed(v, 1);
+  }
+  return Number.isInteger(v) ? String(v) : trimFixed(v, 1);
+}
+
+/** Formats the exact point value (preserving full precision) for tooltips and screen readers. */
+export function formatChartTooltipValue(value: number, unit?: string): string {
+  const v = normalizeZero(value);
+  const numStr = String(v);
+  if (!unit) return numStr;
+  const sep = /^[a-zA-Z]/.test(unit) && unit.length > 2 ? " " : "";
+  return `${numStr}${sep}${unit}`;
+}
+
+function truncateAxisLabel(label: string, maxChars = 10): string {
+  if (label.length <= maxChars) return label;
+  return `${label.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
 /** Pure SVG layout geometry shared by Desktop `<svg>` and Mobile `react-native-svg`. */
@@ -800,15 +952,8 @@ export function computeChartGeometry(
   points: readonly UiChartPoint[],
   width = 400,
   rawHeight = 200,
-  unit?: string,
 ): ChartGeometry {
   const height = Math.max(120, Math.min(400, Math.round(Number.isFinite(rawHeight) ? rawHeight : 200)));
-  const plotLeft = 48;
-  const plotRight = Math.max(plotLeft + 40, width - 16);
-  const plotTop = 14;
-  const plotBottom = height - 28;
-  const plotWidth = plotRight - plotLeft;
-  const plotHeight = Math.max(20, plotBottom - plotTop);
 
   let minData = Infinity;
   let maxData = -Infinity;
@@ -834,15 +979,36 @@ export function computeChartGeometry(
     if (maxValue === minValue) maxValue = minValue + 1;
   }
 
-  const span = maxValue - minValue;
-  const yOf = (val: number) => plotTop + ((maxValue - val) / span) * plotHeight;
+  // Scale before subtraction so even large mixed-sign finite values never overflow `span` to Infinity.
+  const scale = Math.max(Math.abs(minValue), Math.abs(maxValue), 1);
+  const scaledMin = minValue / scale;
+  const scaledMax = maxValue / scale;
+  const scaledSpan = scaledMax - scaledMin || 1;
+  const rawSpan = maxValue - minValue;
+  const spanForFormat = Number.isFinite(rawSpan) ? rawSpan : scale * scaledSpan;
+  const midValue = (scaledMin + scaledSpan / 2) * scale;
+
+  const minLabel = formatChartAxisValue(minValue, spanForFormat);
+  const maxLabel = formatChartAxisValue(maxValue, spanForFormat);
+  const midLabel = formatChartAxisValue(midValue, spanForFormat);
+
+  const longestTick = Math.max(minLabel.length, maxLabel.length, midLabel.length);
+  const plotLeft = Math.max(44, Math.min(96, longestTick * 6.8 + 14));
+  const plotRight = Math.max(plotLeft + 40, width - 22);
+  const plotTop = 14;
+  const plotBottom = height - 28;
+  const plotWidth = plotRight - plotLeft;
+  const plotHeight = Math.max(20, plotBottom - plotTop);
+
+  const yOf = (val: number) => plotTop + ((scaledMax - val / scale) / scaledSpan) * plotHeight;
   const clampedZero = Math.max(minValue, Math.min(maxValue, 0));
   const baselineY = yOf(clampedZero);
 
   const count = Math.max(1, points.length);
-  const labelStride = count <= 7 ? 1 : Math.ceil(count / 6);
+  const labelStride = count <= 6 ? 1 : Math.ceil(count / 5);
   const slotWidth = plotWidth / count;
   const barWidth = Math.max(4, Math.min(44, slotWidth * 0.62));
+  const maxChars = count <= 4 ? 12 : count <= 7 ? 9 : 8;
 
   const items: ChartGeometryItem[] = points.map((p, i) => {
     const cx =
@@ -850,11 +1016,13 @@ export function computeChartGeometry(
         ? plotLeft + (i / (count - 1)) * plotWidth
         : plotLeft + slotWidth * i + slotWidth / 2;
     const cy = yOf(p.value);
-    const barY = Math.min(cy, baselineY);
-    const barH = Math.max(2, Math.abs(baselineY - cy));
+    const rawBarH = Math.abs(baselineY - cy);
+    const barH = p.value === 0 ? 0 : Math.max(1, rawBarH);
+    const barY = p.value === 0 ? baselineY : Math.min(cy, baselineY);
     const showLabel = i === 0 || i === count - 1 || (i % labelStride === 0 && count - 1 - i >= labelStride / 2);
     return {
       label: p.label,
+      axisLabel: truncateAxisLabel(p.label, maxChars),
       value: p.value,
       tone: p.tone,
       x: cx - barWidth / 2,
@@ -868,7 +1036,6 @@ export function computeChartGeometry(
   });
 
   const polylinePoints = items.map((it) => `${it.cx.toFixed(1)},${it.cy.toFixed(1)}`).join(" ");
-  const midValue = minValue + span / 2;
 
   return {
     width,
@@ -880,9 +1047,9 @@ export function computeChartGeometry(
     baselineY,
     minValue,
     maxValue,
-    minLabel: formatChartValue(minValue, unit),
-    maxLabel: formatChartValue(maxValue, unit),
-    midLabel: formatChartValue(midValue, unit),
+    minLabel,
+    maxLabel,
+    midLabel,
     items,
     polylinePoints,
   };

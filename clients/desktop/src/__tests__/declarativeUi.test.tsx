@@ -360,10 +360,10 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                   type: "chart",
                   kind: "bar",
                   title: "Weekly Volume",
-                  unit: "ms",
+                  unit: "s",
                   points: [
-                    { label: "Mon", value: 12 },
-                    { label: "Tue", value: 28, tone: "success" },
+                    { label: "Mon", value: 0.01 },
+                    { label: "Tue", value: 0.04, tone: "success" },
                   ],
                 },
                 {
@@ -395,6 +395,14 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                     { id: "2", cells: { title: "Alpha", score: 5 }, params: { id: "2" } },
                     { id: "3", cells: { title: "EmptyScore", score: null }, params: { id: "3" } },
                   ],
+                },
+                {
+                  type: "table",
+                  id: "archive_tbl_2",
+                  title: "Pinned Copy",
+                  detail_screen: "note_detail",
+                  columns: [{ key: "title", label: "Title" }],
+                  rows: [{ id: "1", cells: { title: "Duplicate Row ID" }, params: { id: "1" } }],
                 },
               ],
             },
@@ -941,28 +949,33 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("3");
     expect(host.querySelectorAll(".hui-chart svg rect.hui-chart-bar").length).toBe(2);
     expect(host.querySelectorAll(".hui-chart svg polyline.hui-chart-line").length).toBe(1);
+    expect(host.querySelector(".hui-chart-unit")?.textContent).toBe("s");
+    expect(host.querySelector(".hui-chart svg rect.hui-chart-bar title")?.textContent).toBe("Mon: 0.01s");
 
     // Clicking sortable Score header sorts numerically asc (5, 20, null-last), then desc (20, 5, null-last).
-    const scoreSortBtn = Array.from(host.querySelectorAll<HTMLButtonElement>(".hui-table-sort")).find((b) =>
+    const firstTable = host.querySelectorAll(".hui-table")[0];
+    const scoreSortBtn = Array.from(firstTable.querySelectorAll<HTMLButtonElement>(".hui-table-sort")).find((b) =>
       b.textContent?.includes("Score"),
     )!;
     await act(async () => scoreSortBtn.click());
-    const ascTitles = Array.from(host.querySelectorAll(".hui-table tbody tr td:first-child")).map((td) => td.textContent);
+    const ascTitles = Array.from(firstTable.querySelectorAll("tbody tr td:first-child")).map((td) => td.textContent);
     expect(ascTitles).toEqual(["Alpha", "Gamma", "EmptyScore"]);
     await act(async () => scoreSortBtn.click());
-    const descTitles = Array.from(host.querySelectorAll(".hui-table tbody tr td:first-child")).map((td) => td.textContent);
+    const descTitles = Array.from(firstTable.querySelectorAll("tbody tr td:first-child")).map((td) => td.textContent);
     expect(descTitles).toEqual(["Gamma", "Alpha", "EmptyScore"]);
 
-    // Clicking row Ping button fires action without opening detail pane; clicking row itself opens detail pane!
-    const pingBtn = Array.from(host.querySelectorAll<HTMLButtonElement>(".hui-table button")).find((b) =>
+    // Clicking row Ping button fires action without opening detail pane; clicking row 1 in table 1
+    // opens detail pane and ONLY selects row 1 in table 1 (not row 1 in table 2)!
+    const pingBtn = Array.from(firstTable.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
       b.textContent?.includes("Ping"),
     )!;
     await act(async () => pingBtn.click());
     await vi.waitFor(() => expect(actionRequests.at(-1)?.action).toBe("ping_row"));
     expect(host.querySelector(".hui-pane-detail")).toBeNull();
-    const secondRow = host.querySelectorAll<HTMLTableRowElement>(".hui-table tbody tr")[1];
-    await act(async () => secondRow.click());
+    const firstRow = firstTable.querySelectorAll<HTMLTableRowElement>("tbody tr")[0];
+    await act(async () => firstRow.click());
     await vi.waitFor(() => expect(host.querySelector(".hui-pane-detail")).not.toBeNull());
+    expect(host.querySelectorAll(".hui-table-row-selected").length).toBe(1);
 
     // Tunnel-vs-host server mismatch (e.g. tunnel connects to remote Server B before host active_server updates)
     // immediately clears Server A's screens so drafts can never submit to Server B!
@@ -1045,6 +1058,31 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
               block: { type: "badge", label: "Should not render" },
             }}
           />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Malformed detail fallback",
+              version: 1,
+              block: { type: "progress", value: 3, detail: { completed: 3 } },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Proto icon fallback",
+              version: 1,
+              block: { type: "badge", label: "BadIcon", icon: "constructor" },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Cut with block fallback",
+              version: 1,
+              cut: true,
+              block: { type: "badge", label: "Should be cut" },
+            }}
+          />
         </div>,
       );
     });
@@ -1053,11 +1091,16 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     expect(host.querySelector(".hui-chat-block .hui-progress")?.textContent).toContain("84%");
     expect(host.querySelectorAll(".hui-chat-block svg rect.hui-chart-bar").length).toBe(2);
     expect(host.querySelector(".hui-chat-block .hui-table")?.textContent).toContain("Core");
-    // Smuggled form, cut block, and future v99 block MUST degrade to fallback text (zero forms rendered).
+    // Smuggled form, cut block, malformed optional fields, prototype icon, and future v99 block MUST degrade to fallback text without crashing!
     expect(host.querySelector("form")).toBeNull();
     expect(host.textContent).toContain("Smuggled form fallback");
     expect(host.textContent).toContain("Cut block fallback");
     expect(host.textContent).toContain("Future v99 fallback");
+    expect(host.textContent).toContain("Malformed detail fallback");
+    expect(host.textContent).toContain("Proto icon fallback");
+    expect(host.textContent).toContain("Cut with block fallback");
     expect(host.textContent).not.toContain("Should not render");
+    expect(host.textContent).not.toContain("BadIcon");
+    expect(host.textContent).not.toContain("Should be cut");
   });
 });

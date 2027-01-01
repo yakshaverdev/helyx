@@ -3,7 +3,7 @@
 // idempotency to the shared `createDeclarativeScreenController` and
 // `createDeclarativeFormController` in `clients/shared/ui/controller.ts`.
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ScreenParams } from "../../../shared/screenNav";
 import {
   computeChartGeometry,
@@ -12,7 +12,7 @@ import {
   createDeclarativeFormController,
   createDeclarativeScreenController,
   filterListItems,
-  formatChartValue,
+  formatChartTooltipValue,
   formatTableCell,
   listKeyOf,
   nodePathSegment,
@@ -20,6 +20,7 @@ import {
   sheetContentPath,
   sortTableRows,
   stableParamsKey,
+  tableRowOwnerPath,
   type DeclarativeFormController,
   type DeclarativeScreenController,
   type FormRefreshResult,
@@ -55,8 +56,8 @@ interface RenderContext {
   rendering: boolean;
   queryMismatch: boolean;
   onAction: (act: UiAction, ownerPath: string, actionIndex: number) => void;
-  onSelectDetail: (detailScreen: string, item: Pick<UiListItem, "id" | "params">) => void;
-  selectedDetailId: string | null;
+  onSelectDetail: (detailScreen: string, selectionKey: string, item: Pick<UiListItem, "id" | "params">) => void;
+  selectedDetailKey: string | null;
   onSearchServer: (paramName: string, query: string) => void;
   onLoadMore: (targetListKey: string, cursor: string) => void;
   loadingMoreKey: string | null;
@@ -451,7 +452,8 @@ function ListBlock({
         <ul className="hui-list" role="list">
           {visibleItems.map((item) => {
             const clickable = Boolean(node.detail_screen);
-            const selected = clickable && ctx.selectedDetailId === item.id;
+            const itemSelectionKey = `${key}:${item.id}`;
+            const selected = clickable && ctx.selectedDetailKey === itemSelectionKey;
             const icon = desktopUiIcon(item.icon);
             return (
               <li key={item.id} className={`hui-row ${selected ? "selected" : ""}`}>
@@ -460,7 +462,7 @@ function ListBlock({
                     type="button"
                     className="hui-row-main"
                     aria-current={selected ? "true" : undefined}
-                    onClick={() => ctx.onSelectDetail(node.detail_screen!, item)}
+                    onClick={() => ctx.onSelectDetail(node.detail_screen!, itemSelectionKey, item)}
                   >
                     {icon && <Icon name={icon} small />}
                     <span className="hui-row-text">
@@ -602,10 +604,11 @@ function TableBlock({
             <tbody>
               {displayRows.map((row) => {
                 const clickable = Boolean(ctx && detailScreen);
-                const selected = Boolean(clickable && ctx?.selectedDetailId === row.id);
+                const rowSelectionKey = `${nodePath}:${row.id}`;
+                const selected = Boolean(clickable && ctx?.selectedDetailKey === rowSelectionKey);
                 const openDetail = () => {
                   if (ctx && detailScreen) {
-                    ctx.onSelectDetail(detailScreen, { id: row.id, params: row.params });
+                    ctx.onSelectDetail(detailScreen, rowSelectionKey, { id: row.id, params: row.params });
                   }
                 };
                 return (
@@ -650,7 +653,7 @@ function TableBlock({
                               action={a}
                               busy={ctx.busy}
                               compact
-                              onClick={() => ctx.onAction(a, `${nodePath}:row:${row.id}`, i)}
+                              onClick={() => ctx.onAction(a, tableRowOwnerPath(nodePath, row.id), i)}
                             />
                           ))}
                         </div>
@@ -669,22 +672,26 @@ function TableBlock({
 
 function ChartBlock({ node }: { node: UiChartNode }) {
   const geom = useMemo(
-    () => computeChartGeometry(node.kind, node.points, 400, node.height ?? 200, node.unit),
-    [node.kind, node.points, node.height, node.unit],
+    () => computeChartGeometry(node.kind, node.points, 400, node.height ?? 200),
+    [node.kind, node.points, node.height],
   );
   const midY = (geom.plotTop + geom.plotBottom) / 2;
 
   return (
     <div className="hui-chart">
-      {(node.title || node.subtitle) && (
+      {(node.title || node.subtitle || node.unit) && (
         <div className="hui-chart-head">
-          {node.title && <div className="hui-chart-title">{node.title}</div>}
+          <div className="hui-chart-head-row">
+            {node.title && <div className="hui-chart-title">{node.title}</div>}
+            {node.unit && <span className="hui-chart-unit">{node.unit}</span>}
+          </div>
           {node.subtitle && <div className="hui-chart-subtitle">{node.subtitle}</div>}
         </div>
       )}
       <svg
         className="hui-chart-svg"
         viewBox={`0 0 ${geom.width} ${geom.height}`}
+        style={{ height: geom.height, maxWidth: Math.round(geom.width * 1.4) }}
         role="img"
         aria-label={node.title ?? `${node.kind} chart`}
       >
@@ -711,9 +718,9 @@ function ChartBlock({ node }: { node: UiChartNode }) {
               y={it.y}
               width={it.width}
               height={it.height}
-              rx={3}
+              rx={it.height > 0 ? 3 : 0}
             >
-              <title>{`${it.label}: ${formatChartValue(it.value, node.unit)}`}</title>
+              <title>{`${it.label}: ${formatChartTooltipValue(it.value, node.unit)}`}</title>
             </rect>
           ))
         ) : (
@@ -721,7 +728,7 @@ function ChartBlock({ node }: { node: UiChartNode }) {
             {geom.items.length > 1 && <polyline className="hui-chart-line" points={geom.polylinePoints} />}
             {geom.items.map((it, idx) => (
               <circle key={idx} className="hui-chart-dot" cx={it.cx} cy={it.cy} r={3.5}>
-                <title>{`${it.label}: ${formatChartValue(it.value, node.unit)}`}</title>
+                <title>{`${it.label}: ${formatChartTooltipValue(it.value, node.unit)}`}</title>
               </circle>
             ))}
           </>
@@ -735,9 +742,17 @@ function ChartBlock({ node }: { node: UiChartNode }) {
                 className="hui-chart-axis"
                 x={it.cx}
                 y={geom.height - 8}
-                textAnchor="middle"
+                textAnchor={
+                  node.kind === "line" && geom.items.length > 1
+                    ? idx === 0
+                      ? "start"
+                      : idx === geom.items.length - 1
+                        ? "end"
+                        : "middle"
+                    : "middle"
+                }
               >
-                {it.label}
+                {it.axisLabel}
               </text>
             ),
         )}
@@ -772,7 +787,7 @@ function ProgressBlock({ node }: { node: UiProgressNode }) {
         className="hui-progress-track"
         role="progressbar"
         aria-label={node.label ?? "Progress"}
-        aria-valuenow={node.value}
+        aria-valuenow={Math.min(node.value, max)}
         aria-valuemin={0}
         aria-valuemax={max}
       >
@@ -937,14 +952,39 @@ function RenderNode({
   }
 }
 
-/** Display-only renderer for `Helyx.UI` blocks embedded inside chat `UIBlock`s. */
-export function DeclarativeBlockView({ block }: { block: UiDisplayNode }) {
-  return (
-    <div className="hui-chat-block">
-      <RenderNode node={block} nodePath="chat" />
-    </div>
-  );
+class ChatBlockGuard extends Component<{ fallbackText: string; children: ReactNode }, { crashed: boolean }> {
+  state = { crashed: false };
+  static getDerivedStateFromError() {
+    return { crashed: true };
+  }
+  render() {
+    if (this.state.crashed) {
+      return (
+        <div className="prose">
+          <p>{this.props.fallbackText}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
+
+/** Display-only renderer for `Helyx.UI` blocks embedded inside chat `UIBlock`s. */
+export const DeclarativeBlockView = memo(function DeclarativeBlockView({
+  block,
+  fallbackText,
+}: {
+  block: UiDisplayNode;
+  fallbackText?: string;
+}) {
+  return (
+    <ChatBlockGuard fallbackText={fallbackText ?? resolveUiFallbackText(block)}>
+      <div className="hui-chat-block">
+        <RenderNode node={block} nodePath="chat" />
+      </div>
+    </ChatBlockGuard>
+  );
+});
 
 function SheetDialog({
   sheet,
@@ -1043,7 +1083,7 @@ export function DeclarativeScreenView({
   const routeParamsKey = stableParamsKey(routeParams);
   const connected = api.state.server.kind === "connected";
 
-  const [detailTarget, setDetailTarget] = useState<{ screen: string; itemId: string; params: ScreenParams } | null>(
+  const [detailTarget, setDetailTarget] = useState<{ screen: string; selectionKey: string; params: ScreenParams } | null>(
     null,
   );
 
@@ -1129,15 +1169,15 @@ export function DeclarativeScreenView({
     rendering: state.rendering,
     queryMismatch: state.queryMismatch,
     onAction: (act, ownerPath, idx) => ctrl.triggerAction(act, ownerPath, idx),
-    onSelectDetail: (detailScreen, item) => {
+    onSelectDetail: (detailScreen, selectionKey, item) => {
       const params: ScreenParams = item.params ?? { id: item.id };
       if (embedded) {
         api.openScreen(detailScreen, params);
       } else {
-        setDetailTarget({ screen: detailScreen, itemId: item.id, params });
+        setDetailTarget({ screen: detailScreen, selectionKey, params });
       }
     },
-    selectedDetailId: detailTarget?.itemId ?? null,
+    selectedDetailKey: detailTarget?.selectionKey ?? null,
     onSearchServer: (paramName, query) => ctrl.setSearchQuery(paramName, query),
     onLoadMore: (listKey, cursor) => void ctrl.loadMore(listKey, cursor),
     loadingMoreKey: state.loadingMoreKey,

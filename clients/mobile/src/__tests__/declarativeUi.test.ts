@@ -15,6 +15,7 @@ import {
   filterListItems,
   findListByKey,
   findSheetByKey,
+  formatChartTooltipValue,
   formatTableCell,
   initialFormValues,
   isDefiniteServerError,
@@ -28,6 +29,7 @@ import {
   sheetActionKey,
   sheetContentPath,
   sortTableRows,
+  tableRowOwnerPath,
   validateFormLocally,
   type UiFormNode,
   type UiScreenNode,
@@ -346,6 +348,14 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(sortTableRows(rows, "score", "asc").map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
     expect(sortTableRows(rows, "score", "desc").map((r) => r.id)).toEqual(["r1", "r3", "r2"]);
     expect(sortTableRows(rows, "name", "asc").map((r) => r.id)).toEqual(["r2", "r1", "r3"]);
+    // Mixed cell types remain strictly transitive (boolean < number < string).
+    const mixed = [
+      { id: "m1", cells: { v: -10 } },
+      { id: "m2", cells: { v: "-3" } },
+      { id: "m3", cells: { v: -2 } },
+    ];
+    expect(sortTableRows(mixed, "v", "asc").map((r) => r.id)).toEqual(["m1", "m3", "m2"]);
+    expect(sortTableRows(mixed, "v", "desc").map((r) => r.id)).toEqual(["m2", "m3", "m1"]);
     expect(formatTableCell(null)).toBe("—");
     expect(formatTableCell(true)).toBe("Yes");
 
@@ -354,46 +364,79 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(computeProgressPercent(-5, 100)).toBe(0);
     expect(computeProgressPercent(10, 0)).toBe(0);
 
+    // Chart geometry: zero bar has height 0, small spans keep distinct axis ticks, narrow high-magnitude ranges don't collapse,
+    // full tooltips preserve precision, and huge mixed-sign values never overflow to NaN/Infinity.
     const barGeom = computeChartGeometry("bar", [
       { label: "Mon", value: -10 },
       { label: "Tue", value: 0 },
       { label: "Wed", value: 25 },
-    ], 360, 180, "ms");
+    ], 360, 180);
     expect(barGeom.items).toHaveLength(3);
-    expect(barGeom.items.every((it) => Number.isFinite(it.x) && Number.isFinite(it.y) && it.height > 0)).toBe(true);
-    expect(barGeom.minLabel).toBe("-10ms");
-    expect(barGeom.maxLabel).toBe("25ms");
+    expect(barGeom.items[1].height).toBe(0);
+    expect(barGeom.items[0].height).toBeGreaterThan(0);
+    expect(barGeom.minLabel).toBe("-10");
+    expect(barGeom.maxLabel).toBe("25");
 
-    const singleLine = computeChartGeometry("line", [{ label: "Only", value: 0 }], 360, 160);
+    const smallSpan = computeChartGeometry("line", [
+      { label: "T1", value: 0.01 },
+      { label: "T2", value: 0.02 },
+      { label: "T3", value: 0.04 },
+    ], 360, 180);
+    expect(new Set([smallSpan.minLabel, smallSpan.midLabel, smallSpan.maxLabel]).size).toBe(3);
+    expect(formatChartTooltipValue(0.01, "s")).toBe("0.01s");
+    expect(formatChartTooltipValue(5678, "req/min")).toBe("5678 req/min");
+
+    const narrowHigh = computeChartGeometry("line", [
+      { label: "A", value: 12000 },
+      { label: "B", value: 12010 },
+      { label: "C", value: 12040 },
+    ], 360, 180);
+    expect(new Set([narrowHigh.minLabel, narrowHigh.midLabel, narrowHigh.maxLabel]).size).toBe(3);
+
+    const extremeSpan = computeChartGeometry("bar", [
+      { label: "Lo", value: -1e308 },
+      { label: "Hi", value: 1e308 },
+    ], 360, 180);
+    expect(extremeSpan.items.every((it) => Number.isFinite(it.y) && Number.isFinite(it.height))).toBe(true);
+
+    const singleLine = computeChartGeometry("line", [{ label: "Wednesday morning long", value: 0 }], 360, 160);
     expect(singleLine.items).toHaveLength(1);
     expect(Number.isFinite(singleLine.items[0].cy)).toBe(true);
+    expect(singleLine.items[0].axisLabel.length).toBeLessThanOrEqual(12);
 
-    // Table row sheet lookup resolves cleanly by deterministic owner path.
+    // Table row sheet lookup cannot collide with a table whose id contains `:row:`.
     const tableTree: UiScreenNode = {
       type: "screen",
       title: "Metrics",
       children: [
         {
           type: "table",
-          id: "svc",
+          id: "orders",
           columns: [{ key: "name", label: "Name" }],
           rows: [
             {
-              id: "r1",
-              cells: { name: "API" },
-              actions: [{ type: "sheet", id: "inspect", label: "Inspect", content: { type: "markdown", text: "OK" } }],
+              id: "1",
+              cells: { name: "Order 1" },
+              actions: [{ type: "sheet", id: "inspect", label: "Inspect", content: { type: "markdown", text: "Row 1" } }],
             },
           ],
         },
+        {
+          type: "table",
+          id: "orders:row:1",
+          columns: [{ key: "name", label: "Name" }],
+          rows: [],
+          actions: [{ type: "sheet", id: "inspect", label: "Inspect", content: { type: "markdown", text: "Table sheet" } }],
+        },
       ],
     };
-    expect(findSheetByKey(tableTree, sheetActionKey("root/id:svc:row:r1", 0, "inspect"))?.title ?? "found").toBe("found");
-    expect(findSheetByKey(tableTree, sheetActionKey("root/id:svc:row:r1", 0, "inspect"))?.content).toEqual({
-      type: "markdown",
-      text: "OK",
-    });
+    const rowSheetKey = sheetActionKey(tableRowOwnerPath("root/id:orders", "1"), 0, "inspect");
+    const tableSheetKey = sheetActionKey("root/id:orders:row:1", 0, "inspect");
+    expect(rowSheetKey).not.toBe(tableSheetKey);
+    expect(findSheetByKey(tableTree, rowSheetKey)?.content).toEqual({ type: "markdown", text: "Row 1" });
+    expect(findSheetByKey(tableTree, tableSheetKey)?.content).toEqual({ type: "markdown", text: "Table sheet" });
 
-    // Display-only chat UIBlock parser accepts display blocks and rejects interactive/unknown/unsupported payloads.
+    // Display-only chat UIBlock parser rejects malformed optional fields, prototype icons, smuggled actions on any node, and extreme numbers.
     expect(
       parseUiChatBlock(1, {
         type: "section",
@@ -409,6 +452,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(parseUiChatBlock(99, { type: "badge", label: "OK" })).toBeNull();
     expect(parseUiChatBlock(1, { type: "future_widget", title: "X" })).toBeNull();
     expect(parseUiChatBlock(1, { type: "form", id: "f", action: "a", fields: [] })).toBeNull();
+    expect(parseUiChatBlock(1, { type: "progress", value: 3, detail: { completed: 3 } })).toBeNull();
+    expect(parseUiChatBlock(1, { type: "badge", label: "OK", icon: "constructor" })).toBeNull();
+    expect(parseUiChatBlock(1, { type: "badge", label: "OK", actions: [{ type: "copy", label: "C", text: "x" }] })).toBeNull();
+    expect(parseUiChatBlock(1, { type: "chart", kind: "bar", points: [{ label: "A", value: 1e308 }] })).toBeNull();
     expect(
       parseUiChatBlock(1, {
         type: "section",

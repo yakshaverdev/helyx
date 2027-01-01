@@ -39,6 +39,9 @@ defmodule Helyx.UI.Schema do
   @max_message_bytes 2_048
   @min_chart_height 120
   @max_chart_height 400
+  @max_safe_int 9_007_199_254_740_991
+  @max_chart_magnitude 1.0e15
+  @max_cell_float 1.0e100
 
   @doc "Validates and normalizes a screen's `meta/0` map."
   @spec validate_meta(term()) :: {:ok, map()} | {:error, String.t()}
@@ -782,7 +785,9 @@ defmodule Helyx.UI.Schema do
   end
 
   defp valid_cell_value?(v) when is_binary(v), do: String.valid?(v)
-  defp valid_cell_value?(v) when is_number(v) or is_boolean(v) or is_nil(v), do: true
+  defp valid_cell_value?(v) when is_integer(v), do: abs(v) <= @max_safe_int
+  defp valid_cell_value?(v) when is_float(v), do: abs(v) <= @max_cell_float
+  defp valid_cell_value?(v) when is_boolean(v) or is_nil(v), do: true
   defp valid_cell_value?(_other), do: false
 
   # --- Chart & progress helpers ---
@@ -840,15 +845,27 @@ defmodule Helyx.UI.Schema do
     do:
       {:error, "#{path} must be an integer between #{@min_chart_height} and #{@max_chart_height}"}
 
-  defp require_number(v, _path) when is_number(v), do: {:ok, v}
-  defp require_number(_other, path), do: {:error, "#{path} must be a number"}
+  defp require_number(v, _path)
+       when is_number(v) and abs(v) <= @max_chart_magnitude,
+       do: {:ok, v}
 
-  defp require_non_negative_number(v, _path) when is_number(v) and v >= 0, do: {:ok, v}
-  defp require_non_negative_number(_other, path), do: {:error, "#{path} must be a number >= 0"}
+  defp require_number(_other, path), do: {:error, "#{path} must be a bounded finite number"}
+
+  defp require_non_negative_number(v, _path)
+       when is_number(v) and v >= 0 and v <= @max_chart_magnitude,
+       do: {:ok, v}
+
+  defp require_non_negative_number(_other, path),
+    do: {:error, "#{path} must be a bounded number >= 0"}
 
   defp optional_positive_number(nil, _path), do: {:ok, nil}
-  defp optional_positive_number(v, _path) when is_number(v) and v > 0, do: {:ok, v}
-  defp optional_positive_number(_other, path), do: {:error, "#{path} must be a number > 0"}
+
+  defp optional_positive_number(v, _path)
+       when is_number(v) and v > 0 and v <= @max_chart_magnitude,
+       do: {:ok, v}
+
+  defp optional_positive_number(_other, path),
+    do: {:error, "#{path} must be a bounded number > 0"}
 
   # --- List items ---
 

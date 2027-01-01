@@ -561,6 +561,20 @@ describe("createWireMobileBridge", () => {
       text: "Fallback text",
     });
 
+    expect(
+      mapUiBlock({
+        kind: "ui",
+        version: 1,
+        cut: true,
+        text: "Cut fallback",
+        block: { type: "badge", label: "Should not decode" },
+      }),
+    ).toEqual({
+      type: "text",
+      kind: "ui",
+      text: "Cut fallback",
+    });
+
     // Malformed ui block with empty text still produces a visible fallback instead of dropping.
     expect(
       mapUiBlock({

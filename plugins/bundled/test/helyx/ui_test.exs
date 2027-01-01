@@ -343,7 +343,6 @@ defmodule Helyx.UITest do
     form = Enum.at(section["children"], 4)
     assert form["params"] == %{"id" => 7}
 
-    # Table-driven invalid trees.
     # PR 4 blocks (`table`, `chart`, `badge`, `progress`) and all 30 semantic icons validate cleanly.
     valid_v1_blocks =
       UI.screen("Metrics", [
@@ -418,6 +417,16 @@ defmodule Helyx.UITest do
 
     assert_raise ArgumentError, fn -> UI.to_ui_block!(UI.screen("S", []), "fallback") end
 
+    # Chat block between Helyx.UIBlock.max_bytes() (64 KiB) and max_render_bytes (256 KiB)
+    # MUST fail to_ui_block/2 rather than silently returning a block that Core cuts.
+    oversized_chat_block = UI.markdown(String.duplicate("x", Helyx.UIBlock.max_bytes() + 1_000))
+    assert {:error, msg} = UI.to_ui_block(oversized_chat_block, "fallback")
+    assert msg =~ "size limit"
+
+    # Unsafe JS integers and unbounded magnitudes fail both chat blocks and render trees.
+    assert {:error, _} = UI.to_ui_block(UI.progress(Integer.pow(10, 100)), "fallback")
+
+    # Table-driven invalid trees.
     invalid_trees = [
       {"non-screen root", UI.stat("X", 1)},
       {"unknown node type", UI.screen("S", [%{"type" => "script", "src" => "x"}])},
@@ -517,7 +526,14 @@ defmodule Helyx.UITest do
        UI.screen("S", [UI.chart(:line, Enum.map(1..61, &{"P#{&1}", &1}))])},
       {"progress with negative value", UI.screen("S", [UI.progress(-1)])},
       {"progress with zero max", UI.screen("S", [UI.progress(1, max: 0)])},
-      {"badge with empty label", UI.screen("S", [UI.badge("")])}
+      {"badge with empty label", UI.screen("S", [UI.badge("")])},
+      {"table cell with unsafe JS integer",
+       UI.screen("S", [
+         UI.table([UI.column("n", "N")], [UI.table_row("1", %{"n" => 9_007_199_254_740_993})])
+       ])},
+      {"chart point exceeding safe magnitude",
+       UI.screen("S", [UI.chart(:line, [{"A", 1.0e20}])])},
+      {"progress exceeding safe magnitude", UI.screen("S", [UI.progress(Integer.pow(10, 100))])}
     ]
 
     for {label, bad} <- invalid_trees do

@@ -160,23 +160,21 @@ defmodule Helyx.UI do
   Wraps a validated display-only `Helyx.UI` block as a chat `Helyx.UIBlock`
   (`%{"kind" => "ui", "text" => fallback_text, "version" => 1, "block" => clean}`).
 
-  Rejects interactive blocks (`screen`, `form`, `list`), `actions`, and row `detail_screen`/`params`.
+  Rejects interactive blocks (`screen`, `form`, `list`), `actions`, row `detail_screen`/`params`,
+  and any envelope that `Helyx.UIBlock.check/1` would reject or cut.
   """
   @spec to_ui_block(map(), String.t()) :: {:ok, Helyx.UIBlock.t()} | {:error, String.t()}
   def to_ui_block(block, fallback_text) when is_map(block) and is_binary(fallback_text) do
     if String.valid?(fallback_text) do
-      case Helyx.UI.Schema.validate_chat_block(block) do
-        {:ok, clean} ->
-          {:ok,
-           %{
-             "kind" => "ui",
-             "text" => fallback_text,
-             "version" => version(),
-             "block" => clean
-           }}
+      with {:ok, clean} <- Helyx.UI.Schema.validate_chat_block(block) do
+        envelope = %{
+          "kind" => "ui",
+          "text" => fallback_text,
+          "version" => version(),
+          "block" => clean
+        }
 
-        {:error, reason} ->
-          {:error, reason}
+        check_ui_block_envelope(envelope)
       end
     else
       {:error, "fallback_text must be valid UTF-8"}
@@ -185,6 +183,20 @@ defmodule Helyx.UI do
 
   def to_ui_block(_block, _fallback_text),
     do: {:error, "to_ui_block/2 requires a block map and UTF-8 fallback text"}
+
+  defp check_ui_block_envelope(envelope) do
+    case Helyx.UIBlock.check(envelope) do
+      {:ok, %{"cut" => true}} ->
+        {:error,
+         "chat block exceeds Helyx.UIBlock size limit (#{Helyx.UIBlock.max_bytes()} bytes)"}
+
+      {:ok, checked} ->
+        {:ok, checked}
+
+      :error ->
+        {:error, "chat block failed Helyx.UIBlock.check/1 validation"}
+    end
+  end
 
   @doc "Raising variant of `to_ui_block/2`."
   @spec to_ui_block!(map(), String.t()) :: Helyx.UIBlock.t()

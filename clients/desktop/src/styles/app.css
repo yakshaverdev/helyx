@@ -1248,10 +1248,21 @@ button.frow:not(:disabled):hover { color: var(--ink); }
   flex-direction: column;
   gap: 2px;
 }
+.hui-chart-head-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
 .hui-chart-title {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink);
+}
+.hui-chart-unit {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
 }
 .hui-chart-subtitle {
   font-size: 12px;
@@ -1259,7 +1270,6 @@ button.frow:not(:disabled):hover { color: var(--ink); }
 }
 .hui-chart-svg {
   width: 100%;
-  height: auto;
   display: block;
 }
 .hui-chart-grid {
@@ -1365,10 +1375,10 @@ button.frow:not(:disabled):hover { color: var(--ink); }
   cursor: pointer;
 }
 .hui-table-row-clickable:hover td {
-  background: var(--hover);
+  background: var(--hover-f);
 }
 .hui-table-row-selected td {
-  background: var(--selected);
+  background: var(--selected-f);
 }
 .hui-table tr.tone-success td:first-child {
   box-shadow: inset 3px 0 0 var(--add-ink);

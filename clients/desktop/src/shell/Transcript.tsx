@@ -438,9 +438,10 @@ export function UiBlockView({ block, onCite, cited }: { block: UiBlock; onCite?:
       );
     }
     case "ui": {
-      const parsed = parseUiChatBlock(block.version, block.block);
-      if (parsed) return <DeclarativeBlockView block={parsed} />;
-      return <div className="prose"><p>{resolveUiFallbackText(block.block, block.text)}</p></div>;
+      const fallback = resolveUiFallbackText(block.block, block.text);
+      const parsed = block.cut ? null : parseUiChatBlock(block.version, block.block);
+      if (parsed) return <DeclarativeBlockView block={parsed} fallbackText={fallback} />;
+      return <div className="prose"><p>{fallback}</p></div>;
     }
     default:
       return <div className="prose"><p>{(block as { text: string }).text}</p></div>;

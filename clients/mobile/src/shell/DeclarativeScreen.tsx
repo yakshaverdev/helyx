@@ -5,7 +5,7 @@
 
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   Pressable,
@@ -30,6 +30,7 @@ import {
   sheetContentPath,
   sortTableRows,
   stableParamsKey,
+  tableRowOwnerPath,
   type DeclarativeFormController,
   type DeclarativeScreenController,
   type FormRefreshResult,
@@ -660,61 +661,64 @@ function MobileTableBlock({
           {displayRows.map((row, idx) => (
             <View key={row.id}>
               {idx > 0 ? <Rule /> : null}
-              <Pressable
-                disabled={!detailScreen}
-                onPress={() => {
-                  if (handlers && detailScreen) {
-                    handlers.ctx.openScreen(detailScreen, row.params ?? { id: row.id });
-                  }
-                }}
-                style={({ pressed }) => ({
-                  padding: 14,
-                  gap: 6,
-                  backgroundColor: pressed && detailScreen ? c.hover : c.float,
-                })}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-                    {row.tone && row.tone !== "neutral" ? (
-                      <View
-                        style={{
-                          width: 7,
-                          height: 7,
-                          borderRadius: 999,
-                          backgroundColor: toneAccentColor(c, row.tone),
-                        }}
-                      />
-                    ) : null}
-                    <T variant={primaryCol.mono ? "code" : "label"} style={{ flex: 1 }}>
-                      {formatTableCell(readTableCell(row, primaryCol.key))}
-                    </T>
+              <View style={{ backgroundColor: c.float }}>
+                <Pressable
+                  disabled={!detailScreen}
+                  onPress={() => {
+                    if (handlers && detailScreen) {
+                      handlers.ctx.openScreen(detailScreen, row.params ?? { id: row.id });
+                    }
+                  }}
+                  style={({ pressed }) => ({
+                    padding: 14,
+                    paddingBottom: handlers && row.actions && row.actions.length > 0 ? 8 : 14,
+                    gap: 6,
+                    backgroundColor: pressed && detailScreen ? c.hoverF : c.float,
+                  })}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                      {row.tone && row.tone !== "neutral" ? (
+                        <View
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 999,
+                            backgroundColor: toneAccentColor(c, row.tone),
+                          }}
+                        />
+                      ) : null}
+                      <T variant={primaryCol.mono ? "code" : "label"} style={{ flex: 1 }}>
+                        {formatTableCell(readTableCell(row, primaryCol.key))}
+                      </T>
+                    </View>
+                    {detailScreen ? <Icon name="chevronRight" size={14} color={c.ink3} /> : null}
                   </View>
-                  {detailScreen ? <Icon name="chevronRight" size={14} color={c.ink3} /> : null}
-                </View>
-                {secondaryCols.map((col) => (
-                  <View key={col.key} style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
-                    <T variant="meta" tone="ink2">
-                      {col.label}
-                    </T>
-                    <T variant={col.mono ? "code" : "ui"} style={{ flexShrink: 1, textAlign: "right" }}>
-                      {formatTableCell(readTableCell(row, col.key))}
-                    </T>
-                  </View>
-                ))}
+                  {secondaryCols.map((col) => (
+                    <View key={col.key} style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                      <T variant="meta" tone="ink2">
+                        {col.label}
+                      </T>
+                      <T variant={col.mono ? "code" : "ui"} style={{ flexShrink: 1, textAlign: "right" }}>
+                        {formatTableCell(readTableCell(row, col.key))}
+                      </T>
+                    </View>
+                  ))}
+                </Pressable>
                 {handlers && row.actions && row.actions.length > 0 ? (
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingHorizontal: 14, paddingBottom: 12 }}>
                     {row.actions.map((a, i) => (
                       <ActionButton
                         key={i}
                         action={a}
                         busy={handlers.busy}
                         compact
-                        onPress={() => handlers.onAction(a, `${nodePath}:row:${row.id}`, i)}
+                        onPress={() => handlers.onAction(a, tableRowOwnerPath(nodePath, row.id), i)}
                       />
                     ))}
                   </View>
                 ) : null}
-              </Pressable>
+              </View>
             </View>
           ))}
         </View>
@@ -726,8 +730,8 @@ function MobileTableBlock({
 function MobileChartBlock({ node }: { node: UiChartNode }) {
   const { c } = useTheme();
   const geom = useMemo(
-    () => computeChartGeometry(node.kind, node.points, 360, node.height ?? 200, node.unit),
-    [node.kind, node.points, node.height, node.unit],
+    () => computeChartGeometry(node.kind, node.points, 360, node.height ?? 200),
+    [node.kind, node.points, node.height],
   );
   const midY = (geom.plotTop + geom.plotBottom) / 2;
 
@@ -742,9 +746,16 @@ function MobileChartBlock({ node }: { node: UiChartNode }) {
         gap: 8,
       }}
     >
-      {node.title || node.subtitle ? (
+      {node.title || node.subtitle || node.unit ? (
         <View style={{ gap: 2 }}>
-          {node.title ? <T variant="label">{node.title}</T> : null}
+          <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+            {node.title ? <T variant="label">{node.title}</T> : <View />}
+            {node.unit ? (
+              <T variant="meta" tone="ink3">
+                {node.unit}
+              </T>
+            ) : null}
+          </View>
           {node.subtitle ? (
             <T variant="meta" tone="ink3">
               {node.subtitle}
@@ -775,7 +786,7 @@ function MobileChartBlock({ node }: { node: UiChartNode }) {
               y={it.y}
               width={it.width}
               height={it.height}
-              rx={3}
+              rx={it.height > 0 ? 3 : 0}
               fill={toneAccentColor(c, it.tone)}
             />
           ))
@@ -799,8 +810,23 @@ function MobileChartBlock({ node }: { node: UiChartNode }) {
 
         {geom.items.map((it, idx) =>
           it.showLabel ? (
-            <SvgText key={`lbl-${idx}`} x={it.cx} y={geom.height - 8} fontSize={10} fill={c.ink3} textAnchor="middle">
-              {it.label}
+            <SvgText
+              key={`lbl-${idx}`}
+              x={it.cx}
+              y={geom.height - 8}
+              fontSize={10}
+              fill={c.ink3}
+              textAnchor={
+                node.kind === "line" && geom.items.length > 1
+                  ? idx === 0
+                    ? "start"
+                    : idx === geom.items.length - 1
+                      ? "end"
+                      : "middle"
+                  : "middle"
+              }
+            >
+              {it.axisLabel}
             </SvgText>
           ) : null,
         )}
@@ -1112,10 +1138,43 @@ function MobileRenderNode({
   }
 }
 
-/** Display-only renderer for `Helyx.UI` blocks embedded inside Mobile chat `UIBlock`s. */
-export function MobileDeclarativeBlockView({ block }: { block: UiDisplayNode }) {
-  return <MobileRenderNode node={block} nodePath="chat" />;
+class MobileChatBlockGuard extends Component<
+  { fallbackText: string; bg: string; children: ReactNode },
+  { crashed: boolean }
+> {
+  state = { crashed: false };
+  static getDerivedStateFromError() {
+    return { crashed: true };
+  }
+  render() {
+    if (this.state.crashed) {
+      return (
+        <View style={{ backgroundColor: this.props.bg, borderRadius: radius.block, padding: 12 }}>
+          <T variant="body" tone="ink2">
+            {this.props.fallbackText}
+          </T>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
 }
+
+/** Display-only renderer for `Helyx.UI` blocks embedded inside Mobile chat `UIBlock`s. */
+export const MobileDeclarativeBlockView = memo(function MobileDeclarativeBlockView({
+  block,
+  fallbackText,
+}: {
+  block: UiDisplayNode;
+  fallbackText?: string;
+}) {
+  const { c } = useTheme();
+  return (
+    <MobileChatBlockGuard fallbackText={fallbackText ?? resolveUiFallbackText(block)} bg={c.block}>
+      <MobileRenderNode node={block} nodePath="chat" />
+    </MobileChatBlockGuard>
+  );
+});
 
 export function MobileDeclarativeScreenView({
   screenId,
