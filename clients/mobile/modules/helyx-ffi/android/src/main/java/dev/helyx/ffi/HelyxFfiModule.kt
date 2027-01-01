@@ -47,7 +47,7 @@ class HelyxFfiModule : Module() {
     AsyncFunction("connectPair") { connId: Int, link: String, fallbacks: List<Map<String, Any?>> ->
       val name = pairingName(link)
       val routes = Decode.routes(fallbacks)
-      val next = Tunnel.newPair(link, routes, KeystorePairing(context), Forwarder(this@HelyxFfiModule, connId))
+      val next = Tunnel.newPair(link, routes, KeystorePairing(context, KeystorePairing.linkPin(link)), Forwarder(this@HelyxFfiModule, connId))
       replace(connId, next)
       name
     }
@@ -142,7 +142,7 @@ private class Forwarder(private val module: HelyxFfiModule, private val connId: 
   }
 }
 
-private class KeystorePairing(context: Context) : PairingStorage {
+private class KeystorePairing(context: Context, private val slotPin: String? = null) : PairingStorage {
   private val prefs: SharedPreferences = EncryptedSharedPreferences.create(
     context,
     "dev.helyx.mobile.pairing",
@@ -152,20 +152,38 @@ private class KeystorePairing(context: Context) : PairingStorage {
   )
 
   override fun save(state: ByteArray) {
-    val name = try {
-      JSONObject(String(state, Charsets.UTF_8)).getString("name")
+    val key = try {
+      val obj = JSONObject(String(state, Charsets.UTF_8))
+      val pin = obj.optString("pin", "")
+      if (pin.isNotEmpty()) "pin.$pin" else obj.getString("name")
     } catch (e: Exception) {
-      throw NetException.Invalid("the pairing state has no name")
+      throw NetException.Invalid("the pairing state has no identity")
     }
-    val ok = prefs.edit().putString("pairing.$name", Base64.encodeToString(state, Base64.NO_WRAP)).commit()
+    val ok = prefs.edit().putString("pairing.$key", Base64.encodeToString(state, Base64.NO_WRAP)).commit()
     if (!ok) throw NetException.Invalid("the pairing was not saved")
   }
 
-  override fun load(name: String): ByteArray? =
-    prefs.getString("pairing.$name", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
+  override fun load(name: String): ByteArray? {
+    val key = if (!slotPin.isNullOrEmpty()) "pin.$slotPin" else name
+    return prefs.getString("pairing.$key", null)?.let { Base64.decode(it, Base64.NO_WRAP) }
+  }
 
-  fun forget(name: String) {
-    prefs.edit().remove("pairing.$name").apply()
+  fun forget(id: String) {
+    prefs.edit().remove("pairing.$id").apply()
+  }
+
+  companion object {
+    fun linkPin(link: String): String? {
+      val prefix = "helyx-pair:1:"
+      if (!link.startsWith(prefix)) return null
+      return try {
+        val raw = Base64.decode(link.substring(prefix.length), Base64.URL_SAFE or Base64.NO_PADDING)
+        val pin = JSONObject(String(raw, Charsets.UTF_8)).optString("p", "")
+        pin.ifEmpty { null }
+      } catch (_: Exception) {
+        null
+      }
+    }
   }
 }
 

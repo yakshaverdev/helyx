@@ -5,7 +5,7 @@
 
 import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, View } from "react-native";
 import pkg from "../../package.json";
 import { serverShortcutUrl } from "../lib/deepLinks";
@@ -13,7 +13,7 @@ import { providerStates } from "../lib/models";
 import type { UpdateCheck } from "../lib/ota";
 import { useOta } from "../lib/otaRuntime";
 import { formatRoute, routeKind } from "../lib/pairing";
-import { useAppState, useStore, type Appearance } from "../lib/store";
+import { serverDisplayName, serverKeyOf, useAppState, useStore, type Appearance } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
@@ -72,6 +72,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
   const ota = useOta();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
+  const openAddAfterDismiss = useRef(false);
   const ctx = createShellContext(store, state, null, {
     openScreen: (id, params) => {
       onClose();
@@ -99,6 +100,12 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
     <Sheet
       visible={visible}
       onClose={onClose}
+      onDismiss={() => {
+        if (openAddAfterDismiss.current) {
+          openAddAfterDismiss.current = false;
+          store.setAddServerOpen(true);
+        }
+      }}
       ground="stage"
       title={
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }} accessibilityRole="header">
@@ -159,7 +166,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
       <Group title="Server and pairing">
         <SettingRow
           first
-          title={server?.name ?? "No server"}
+          title={server ? serverDisplayName(server) : "No server"}
           sentence={server?.kind === "paired" ? `Paired ${new Date(server.pairedAt * 1000).toLocaleDateString()}` : server ? "Local server" : undefined}
         />
         {server?.routes.map((r, i) => (
@@ -194,7 +201,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
         ) : null}
         <Rule />
         <View style={{ flexDirection: "row", gap: 8, padding: 10 }}>
-          {state.servers.length >= 2 ? (
+          {!ota?.boot.safeMode && state.servers.length >= 2 ? (
             <Button
               label="All apps"
               kind="quiet"
@@ -210,8 +217,8 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
             kind="quiet"
             style={{ flex: 1 }}
             onPress={() => {
+              openAddAfterDismiss.current = true;
               onClose();
-              store.setAddServerOpen(true);
             }}
           />
           {server ? (
@@ -220,7 +227,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
               kind="quiet"
               style={{ flex: 1 }}
               onPress={() => {
-                Alert.alert("Forget server?", `Remove "${server.name}" from this device?`, [
+                Alert.alert("Forget server?", `Remove "${serverDisplayName(server)}" from this device?`, [
                   { text: "Cancel", style: "cancel" },
                   {
                     text: "Forget",
@@ -275,7 +282,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
       </Group>
 
       <MobilePluginSettings
-        key={server ? `${server.kind}:${server.name}` : "none"}
+        key={server ? serverKeyOf(server) : "none"}
         store={store}
         initialPlugins={declaredPlugins}
       />

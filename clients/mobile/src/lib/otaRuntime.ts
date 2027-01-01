@@ -8,7 +8,7 @@ import { createContext, useContext } from "react";
 import { hasOtaCodeSigning, verifyEd25519 } from "../../modules/helyx-ffi/src";
 import { matchesAsset, manifestUrlOf, OtaController, type BootState, type UpdatesRuntime } from "./ota";
 import { secureStorage } from "./secureStorage";
-import type { Store } from "./store";
+import { serverKeyOf, type Store } from "./store";
 
 async function requestRollback(): Promise<boolean> {
   if (!Updates.isEnabled) return false;
@@ -74,7 +74,7 @@ export function createOta(store: Store): OtaController {
     updates: runtime,
     serverKey: () => {
       const s = server();
-      return s ? `${s.kind}:${s.name}` : null;
+      return s ? serverKeyOf(s) : null;
     },
     manifestUrl: () => {
       const s = server();

@@ -3,11 +3,13 @@
 // `helyx://server/<name>` Shortcut links, forget a server, or pair another app.
 
 import * as Clipboard from "expo-clipboard";
+import { useRef } from "react";
 import { Alert, Modal, Pressable, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { serverShortcutUrl } from "../lib/deepLinks";
+import { useOta } from "../lib/otaRuntime";
 import { formatRoute, routeKind } from "../lib/pairing";
-import { serverKeyOf, useAppState, useStore, type ServerConfig } from "../lib/store";
+import { serverDisplayName, serverKeyOf, useAppState, useStore, type ServerConfig } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius, TOUCH } from "../theme/tokens";
 import { Icon } from "./Icon";
@@ -30,8 +32,10 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
   const { c } = useTheme();
   const store = useStore();
   const state = useAppState();
+  const ota = useOta();
+  const openAddAfterDismiss = useRef(false);
   const connected = state.phase === "ready" && state.snapshot.connected;
-  const connecting = state.phase === "connecting" || (state.phase === "ready" && !state.snapshot.connected && !state.connectError);
+  const connecting = state.phase === "connecting" || (state.phase === "ready" && !state.snapshot.connected && !state.connectError && !state.snapshot.terminalError);
 
   const select = (key: string) => {
     onClose();
@@ -45,7 +49,8 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
 
   const confirmForget = (server: ServerConfig) => {
     const key = serverKeyOf(server);
-    Alert.alert("Forget server?", `Remove "${server.name}" from this device? You can pair it again later.`, [
+    const label = serverDisplayName(server);
+    Alert.alert("Forget server?", `Remove "${label}" from this device? You can pair it again later.`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Forget",
@@ -59,11 +64,23 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
   };
 
   return (
-    <Sheet visible={visible} onClose={onClose} ground="stage" title="Switch app">
+    <Sheet
+      visible={visible}
+      onClose={onClose}
+      onDismiss={() => {
+        if (openAddAfterDismiss.current) {
+          openAddAfterDismiss.current = false;
+          store.setAddServerOpen(true);
+        }
+      }}
+      ground="stage"
+      title="Switch app"
+    >
       <SectionLabel>Paired servers</SectionLabel>
       <View style={{ marginHorizontal: 16, borderRadius: radius.card, backgroundColor: c.block, overflow: "hidden" }}>
         {state.servers.map((s, i) => {
           const key = serverKeyOf(s);
+          const display = serverDisplayName(s);
           const isActive = state.server !== null && serverKeyOf(state.server) === key;
           const status = serverStatusTone(s, state.server, connected, connecting);
           const dotColor = status === "connected" ? c.addInk : status === "connecting" ? c.you : c.ink3;
@@ -80,7 +97,7 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
               <View style={{ flexDirection: "row", alignItems: "center", minHeight: TOUCH + 12, paddingLeft: 14, paddingRight: 6, gap: 10 }}>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`Switch to ${s.name}`}
+                  accessibilityLabel={`Switch to ${display}`}
                   accessibilityState={{ selected: isActive }}
                   onPress={() => select(key)}
                   style={{ flex: 1, flexDirection: "row", alignItems: "center", paddingVertical: 10, gap: 10 }}
@@ -88,7 +105,7 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
                   <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />
                   <View style={{ flex: 1 }}>
                     <T variant="ui" numberOfLines={1} style={{ fontWeight: isActive ? "600" : "400" }}>
-                      {s.name}
+                      {display}
                     </T>
                     <T variant="meta" tone="ink3" numberOfLines={1}>
                       {routeLabel}
@@ -98,13 +115,13 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
                 </Pressable>
                 <IconButton
                   name="link"
-                  label={`Copy Shortcut link for ${s.name}`}
+                  label={`Copy Shortcut link for ${display}`}
                   color={c.ink3}
                   onPress={() => copyShortcut(s)}
                 />
                 <IconButton
                   name="close"
-                  label={`Forget ${s.name}`}
+                  label={`Forget ${display}`}
                   color={c.ink3}
                   onPress={() => confirmForget(s)}
                 />
@@ -120,11 +137,11 @@ export function ServerSwitcherSheet({ visible, onClose }: { visible: boolean; on
           icon="plus"
           kind="ink"
           onPress={() => {
+            openAddAfterDismiss.current = true;
             onClose();
-            store.setAddServerOpen(true);
           }}
         />
-        {state.servers.length >= 2 ? (
+        {!ota?.boot.safeMode && state.servers.length >= 2 ? (
           <Button
             label="Open Home launcher"
             icon="server"

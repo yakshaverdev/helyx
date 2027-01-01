@@ -23,6 +23,14 @@ src/
 
 The shell knows regions, not products. `src/shell/contributions.ts` defines the regions: grouping, row facet, inspector pill and sheet, turn footer facts, context strip, New thread fields, block views, and a Settings group. Products (such as `apps/coding_agent/clients/mobile/index.ts`) fill them. With an empty registry (safe mode), the thread list shows `Working` and `Idle`, and a thread shows no pill, strip, or footer facts. `src/__tests__/shellBoundary.test.ts` fails when a shell file holds `git`, `worktree`, `branch`, `diff`, `checkout`, `commit`, `push`, or `permission`, also inside an identifier.
 
+## Multi-server switching & Shortcuts
+
+The mobile companion stores each paired server by its TLS certificate pin (`pairing.pin.<pin>` in iOS Keychain / Android EncryptedSharedPreferences, with backward compatibility for legacy name-keyed pairings), so multiple servers can pair cleanly even when each uses the default peer device name (`iphone`).
+
+- **1 paired server:** launches straight into that app.
+- **2+ paired servers:** cold launch opens the Home launcher grid (while keeping the last active server connected), and the header exposes the App Switcher sheet.
+- **Deep links & iOS Shortcuts:** `helyx://server/<name>` (and optional `helyx://server/<name>?screen=<screenId>`) jumps directly into a paired app and screen, bypassing the Home launcher. Copy any app's Shortcut link from Settings or the App Switcher.
+
 ## Develop
 
 Use Node 22 or later.

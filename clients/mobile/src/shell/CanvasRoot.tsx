@@ -10,7 +10,7 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { screenRouteKey } from "../../../shared/screenNav";
 import { useOta } from "../lib/otaRuntime";
-import { useAppState, useStore } from "../lib/store";
+import { serverDisplayName, useAppState, useStore } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { TOUCH } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
@@ -112,17 +112,27 @@ export function CanvasRoot() {
     }
   };
 
+  const openThread = (id: string) => {
+    if (!chatEnabled) return;
+    dispatch({ type: "open_chat", enabled: true });
+    dispatch({ type: "select_thread", id });
+    void store.openThread(id);
+  };
+
   const openScreenRef = useRef(openScreen);
   openScreenRef.current = openScreen;
   const goBackRef = useRef(goBack);
   goBackRef.current = goBack;
   const openChatRef = useRef(openChat);
   openChatRef.current = openChat;
+  const openThreadRef = useRef(openThread);
+  openThreadRef.current = openThread;
 
   useEffect(() => {
     store.setShellNav({
       openScreen: (id, params) => openScreenRef.current(id, params),
       openChat: (opts) => openChatRef.current(opts),
+      openThread: (id) => openThreadRef.current(id),
       goBack: () => goBackRef.current(),
       canGoBack: () => canGoBackCanvas(navRef.current),
       currentRoute: () => currentCanvasRoute(navRef.current),
@@ -175,7 +185,7 @@ export function CanvasRoot() {
           ) : state.servers.length >= 2 ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`Switch app (${state.server?.name ?? title})`}
+              accessibilityLabel={`Switch app (${state.server ? serverDisplayName(state.server) : title})`}
               onPress={() => setSwitcherOpen(true)}
               style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: TOUCH, flexShrink: 1 }}
             >

@@ -1,7 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, createFakeMobileBridge } from "./fakeTransport";
 import type { KeyValue } from "../lib/secureStorage";
-import { MAX_SAVED_SERVERS, Store, UNDO_MS, serverKeyOf, type ServerConfig } from "../lib/store";
+import {
+  MAX_SAVED_SERVERS,
+  Store,
+  UNDO_MS,
+  pairingStorageIdOf,
+  serverDisplayName,
+  serverKeyOf,
+  type ServerConfig,
+} from "../lib/store";
+
+const b64url = (s: string) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const makeLink = (fields: { a: string; t: string; p: string; n: string; r?: string[] }) =>
+  `helyx-pair:1:${b64url(JSON.stringify({ k: "client", ...fields }))}`;
 
 const NOW_MS = 1_800_000_000_000;
 const SAVED_SERVER = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20", port: 7878 }], pairedAt: 1 });
@@ -617,7 +629,7 @@ describe("replies and lifecycle", () => {
     expect(store.getState().serverGen).toBe(genBefore);
     expect(connectPaired).not.toHaveBeenCalled();
 
-    // 3. Switching to beta bumps serverGen, clears alpha drafts, and persists activeKey.
+    // 3. Switching to beta bumps serverGen, isolates alpha drafts (restored when switching back), and persists activeKey.
     store.setDraft("s-alpha", "alpha secret draft");
     const switched = store.selectServer(serverKeyOf(serverB));
     await settle();
@@ -627,12 +639,28 @@ describe("replies and lifecycle", () => {
     expect(store.getState().drafts).toEqual({});
     expect(JSON.parse(storage.data.get("helyx.servers")!).activeKey).toBe(serverKeyOf(serverB));
 
-    // 4. Stale concurrent switch is ignored when a newer switch supersedes it.
+    // Switching back to alpha restores its saved draft, and tapping a dead/disconnected active server retries connect.
+    const backToA = store.selectServer(serverKeyOf(serverA));
+    await settle();
+    expect(await backToA).toBe(true);
+    expect(store.getState().drafts).toEqual({ "s-alpha": "alpha secret draft" });
+    const switchBackToB = store.selectServer(serverKeyOf(serverB));
+    await settle();
+    expect(await switchBackToB).toBe(true);
+
+    // 4. Stale concurrent switch paused inside connectPaired (not before disconnect) is superseded cleanly.
     let resolveAlpha!: () => void;
+    let alphaEnteredConnect!: () => void;
+    const alphaInConnect = new Promise<void>((r) => { alphaEnteredConnect = r; });
     connectPaired.mockImplementationOnce(
-      () => new Promise<void>((r) => { resolveAlpha = r; }),
+      () =>
+        new Promise<void>((r) => {
+          alphaEnteredConnect();
+          resolveAlpha = r;
+        }),
     );
     const slowA = store.selectServer(serverKeyOf(serverA));
+    await alphaInConnect;
     const fastB = store.selectServer(serverKeyOf(serverB));
     await settle();
     resolveAlpha();
@@ -651,17 +679,22 @@ describe("replies and lifecycle", () => {
     expect(await storage.get("helyx.ota.signingKey.paired_3a_alpha")).toBe("pub-a");
     expect(await storage.get("helyx.ota.signingKey.paired_3a_beta")).toBe("pub-b");
 
-    // 6. A failed pair while already paired restores the active server instead of stranding at unpaired.
+    // 6. A failed pair while already paired restores the active server instead of stranding at unpaired,
+    //    and closing AddServerModal clears pairError without erasing unrelated connectError.
     vi.spyOn(bridge, "connectPair").mockRejectedValueOnce(new Error("token expired"));
     expect(await store.pair(MOCK_LINK)).toBe(false);
     await settle();
     expect(store.getState().phase).toBe("ready");
     expect(store.getState().server?.name).toBe("studio");
+    expect(store.getState().pairError).toMatch(/token expired/);
+    expect(store.getState().connectError).toMatch(/token expired/);
+    store.setAddServerOpen(false);
+    expect(store.getState().pairError).toBeNull();
     expect(store.getState().connectError).toMatch(/token expired/);
     store.clearConnectError();
     expect(store.getState().connectError).toBeNull();
 
-    // 7. Forgetting an inactive server preserves the active connection and serverGen.
+    // 7. Forgetting an inactive server preserves the active connection, serverGen, and clears its draft + OTA pin.
     const forgetPairing = vi.spyOn(bridge, "forgetPairing");
     const disconnect = vi.spyOn(bridge, "disconnect");
     const genActive = store.getState().serverGen;
@@ -704,5 +737,195 @@ describe("replies and lifecycle", () => {
     expect(await full.store.pair(MOCK_LINK)).toBe(false);
     expect(full.store.getState().connectError).toMatch(/Maximum of 32/);
     expect(full.store.getState().server?.name).toBe("srv-0");
+  });
+
+  it("handles pin-keyed multi-server pairing, handshake failures, races, snapshot isolation, OTA scoping, and cold-start query", async () => {
+    const pinA = "A".repeat(43);
+    const pinB = "B".repeat(43);
+    const linkA = makeLink({ a: "10.0.0.1:7878", t: "tok-a", p: pinA, n: "iphone" });
+    const linkB = makeLink({ a: "10.0.0.2:7878", t: "tok-b", p: pinB, n: "iphone" });
+
+    // 1. Two distinct servers both using default device name "iphone" pair side-by-side under pin-keyed slots.
+    const base = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    let emit!: (s: ReturnType<Store["getState"]>["snapshot"]) => void;
+    const origListen = base.addSnapshotListener.bind(base);
+    const customBridge = Object.create(base) as typeof base;
+    customBridge.addSnapshotListener = (listener) => {
+      emit = listener;
+      return origListen(listener);
+    };
+    const storage = memory({ "helyx.ota.installed": "1.2.0" });
+    const store = new Store({ bridge: customBridge, storage });
+    await store.boot();
+
+    const pA = store.pair(linkA, [], "Fieldnotes");
+    await settle();
+    expect(await pA).toBe(true);
+    const pB = store.pair(linkB);
+    await settle();
+    expect(await pB).toBe(true);
+
+    expect(store.getState().servers).toHaveLength(2);
+    const [srvA, srvB] = store.getState().servers;
+    expect(serverKeyOf(srvA)).toBe(`paired:pin:${pinA}`);
+    expect(serverKeyOf(srvB)).toBe(`paired:pin:${pinB}`);
+    expect(srvA.kind === "paired" && pairingStorageIdOf(srvA)).toBe(`pin.${pinA}`);
+    expect(srvB.kind === "paired" && pairingStorageIdOf(srvB)).toBe(`pin.${pinB}`);
+    expect(serverDisplayName(srvA)).toBe("Fieldnotes");
+    expect(serverDisplayName(srvB)).toBe("iphone");
+
+    // Auto-labeling from ui.screens title sets unset label without overwriting user-provided label.
+    await store.setServerLabel(serverKeyOf(srvA), "Overwritten", { onlyIfUnset: true });
+    await store.setServerLabel(serverKeyOf(srvB), "Finance", { onlyIfUnset: true });
+    expect(serverDisplayName(store.getState().servers[0])).toBe("Fieldnotes");
+    expect(serverDisplayName(store.getState().servers[1])).toBe("Finance");
+
+    // 2. waitForFollow cancels immediately (null) when switching servers mid-start.
+    const waiting = store.waitForFollow(null, 10_000);
+    const connectPaired = vi.spyOn(customBridge, "connectPaired");
+    const swToA = store.selectServer(serverKeyOf(srvA));
+    await settle();
+    expect(await swToA).toBe(true);
+    expect(await waiting).toBeNull();
+    expect(connectPaired).toHaveBeenCalledWith(`pin.${pinA}`, []);
+
+    // 3. Tapping an active server whose connection dropped (connected: false) retries connectPaired.
+    connectPaired.mockClear();
+    emit({ ...store.getState().snapshot, connected: false, line: "reconnecting" });
+    const retryA = store.selectServer(serverKeyOf(srvA));
+    await settle();
+    expect(await retryA).toBe(true);
+    expect(connectPaired).toHaveBeenCalledTimes(1);
+
+    // 4. Terminal handshake failure after connectPair starts returns false, restores active server, and never persists a phantom server.
+    const pinBad = "C".repeat(43);
+    const badLink = makeLink({ a: "10.0.0.3:7878", t: "bad-tok", p: pinBad, n: "iphone" });
+    vi.spyOn(customBridge, "connectPair").mockImplementationOnce(async () => {
+      setTimeout(() => {
+        emit({ ...store.getState().snapshot, connected: false, line: "error", terminalError: "bad token" });
+      }, 10);
+      return "iphone";
+    });
+    const failedPair = store.pair(badLink);
+    await settle();
+    expect(await failedPair).toBe(false);
+    expect(store.getState().servers).toHaveLength(2);
+    expect(store.getState().server ? serverKeyOf(store.getState().server!) : null).toBe(serverKeyOf(srvA));
+    expect(store.getState().pairError).toBe("bad token");
+    store.clearConnectError();
+
+    // 5. Delayed pairingName cannot override a newer selectServer, and old snapshots during delayed switch persistence are ignored.
+    let resolveName!: (name: string) => void;
+    vi.spyOn(customBridge, "pairingName").mockImplementationOnce(() => new Promise((r) => { resolveName = r; }));
+    const slowPair = store.pair(badLink);
+    const swToB = store.selectServer(serverKeyOf(srvB));
+    await settle();
+    resolveName("iphone");
+    expect(await slowPair).toBe(false);
+    expect(await swToB).toBe(true);
+    expect(store.getState().server ? serverKeyOf(store.getState().server!) : null).toBe(serverKeyOf(srvB));
+
+    // Old server snapshot/searchHits emitted while switch is awaiting persistence must not leak into target.
+    let releasePersist!: () => void;
+    let markEnteredPersist!: () => void;
+    const enteredPersist = new Promise<void>((r) => { markEnteredPersist = r; });
+    const origSet = storage.set.bind(storage);
+    storage.set = async (k, v) => {
+      if (k === "helyx.servers") {
+        markEnteredPersist();
+        await new Promise<void>((r) => { releasePersist = r; });
+      }
+      return origSet(k, v);
+    };
+    const swLeak = store.selectServer(serverKeyOf(srvA));
+    await enteredPersist;
+    emit({
+      ...store.getState().snapshot,
+      replies: [{ type: "sessionsSearch", hits: [{ id: "leaked", cwd: "/", model: "m", mtime: 1, snippet: "from B" }] }],
+    });
+    expect(store.getState().searchHits).toBeNull();
+    storage.set = origSet;
+    releasePersist();
+    await settle();
+    expect(await swLeak).toBe(true);
+
+    // 6. Storage write failure during selectServer recovers to previous server instead of stranding at connecting.
+    storage.set = async (k, v) => {
+      if (k === "helyx.servers") throw new Error("disk full");
+      return origSet(k, v);
+    };
+    const failedSwitch = store.selectServer(serverKeyOf(srvB));
+    await settle();
+    expect(await failedSwitch).toBe(false);
+    expect(store.getState().phase).toBe("ready");
+    expect(store.getState().server ? serverKeyOf(store.getState().server!) : null).toBe(serverKeyOf(srvA));
+    expect(store.getState().connectError).toMatch(/Could not save/);
+    storage.set = origSet;
+    store.clearConnectError();
+
+    // 7. Overlapping forgetServer(active) + selectServer(srvB) completes removal and does not resurrect srvA.
+    let resolveUnreg!: (n: number) => void;
+    let markEnteredUnreg!: () => void;
+    const enteredUnreg = new Promise<void>((r) => { markEnteredUnreg = r; });
+    await storage.set("helyx.push.device", "dev-1");
+    vi.spyOn(customBridge, "pushUnregister").mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          markEnteredUnreg();
+          resolveUnreg = r;
+        }),
+    );
+    const forgetPairingSpy = vi.spyOn(customBridge, "forgetPairing");
+    const forgettingA = store.forgetServer(serverKeyOf(srvA));
+    await enteredUnreg;
+    const racingB = store.selectServer(serverKeyOf(srvB));
+    await settle();
+    resolveUnreg(999);
+    await forgettingA;
+    expect(await racingB).toBe(true);
+    expect(forgetPairingSpy).toHaveBeenCalledWith(`pin.${pinA}`);
+    expect(store.getState().servers.map(serverKeyOf)).toEqual([serverKeyOf(srvB)]);
+    expect(store.getState().server ? serverKeyOf(store.getState().server!) : null).toBe(serverKeyOf(srvB));
+
+    // 8. Two local servers on the same host & different ports get isolated OTA pins and preserve installed OTA version.
+    const l1 = store.connectLocal("127.0.0.1", 7878, "tok1", [], "Local One");
+    await settle();
+    expect(await l1).toBe(true);
+    const l2 = store.connectLocal("127.0.0.1", 7879, "tok2", [], "Local Two");
+    await settle();
+    expect(await l2).toBe(true);
+    await storage.set("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7878", "pin-7878");
+    await storage.set("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879", "pin-7879");
+    const forgotL2 = store.forgetServer("local:127.0.0.1:7879");
+    await settle();
+    await forgotL2;
+    expect(await storage.get("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7878")).toBe("pin-7878");
+    expect(await storage.get("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBe("");
+    expect(await storage.get("helyx.ota.installed")).toBe("1.2.0");
+
+    // 9. Cold-start boot({ initialServerQuery }) connects directly to the queried server,
+    //    and an OTA rollback writing a new server to legacy `helyx.server` is merged on upgrade.
+    const rollbackLegacy = JSON.stringify({
+      kind: "paired",
+      name: "iphone",
+      routes: [{ host: "10.0.0.99", port: 7878 }],
+      pairedAt: 99,
+    });
+    const coldBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    const coldConnect = vi.spyOn(coldBridge, "connectPaired");
+    const coldStore = new Store({
+      bridge: coldBridge,
+      storage: memory({
+        "helyx.servers": storage.data.get("helyx.servers")!,
+        "helyx.server": rollbackLegacy,
+      }),
+    });
+    await coldStore.boot({ initialServerQuery: "Finance" });
+    await settle();
+    expect(coldStore.getState().launcherOpen).toBe(false);
+    expect(coldStore.getState().server ? serverDisplayName(coldStore.getState().server!) : null).toBe("Finance");
+    expect(coldStore.getState().servers.some((s) => s.routes[0]?.host === "10.0.0.99")).toBe(true);
+    expect(coldConnect).toHaveBeenCalledTimes(1);
+    expect(coldConnect).toHaveBeenCalledWith(`pin.${pinB}`, []);
   });
 });

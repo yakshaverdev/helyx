@@ -75,9 +75,12 @@ describe("the token request", () => {
 });
 
 describe("the tap of an alert", () => {
-  it("extracts thread URLs and decodes session IDs from alert payloads", () => {
+  it("extracts thread URLs (with optional server scope) and decodes session IDs from alert payloads", () => {
     expect(threadUrlOf(tap({ url: "helyx://thread/s%201", session_id: "s 1", kind: "ask" }))).toBe("helyx://thread/s%201");
     expect(threadUrlOf(tap({ session_id: "s 1" }))).toBe("helyx://thread/s%201");
+    expect(threadUrlOf(tap({ session_id: "s 1", server: "Fieldnotes" }))).toBe("helyx://thread/s%201?server=Fieldnotes");
+    expect(threadUrlOf(tap({ url: "helyx://thread/s-1", server: "My App" }))).toBe("helyx://thread/s-1?server=My%20App");
+    expect(threadUrlOf(tap({ url: "helyx://thread/s-1?server=Pinned", server: "Ignored" }))).toBe("helyx://thread/s-1?server=Pinned");
     expect(threadUrlOf(tap({ url: "https://evil.example/thread/x" }))).toBeNull();
     expect(threadUrlOf(tap({}))).toBeNull();
     expect(threadUrlOf(tap(null))).toBeNull();
@@ -85,13 +88,21 @@ describe("the tap of an alert", () => {
     expect(threadUrlOf({})).toBeNull();
 
     expect(threadIdOf("helyx://thread/s%201")).toBe("s 1");
+    expect(threadIdOf("helyx://thread/s-1?server=Fieldnotes")).toBe("s-1");
     expect(threadIdOf("helyx://thread/abc/extra")).toBeNull();
     expect(threadIdOf("helyx://pair?link=x")).toBeNull();
     expect(threadIdOf("helyx://thread/%E0%A4%A")).toBeNull();
   });
 
-  it("opens launching and tapped alerts until stopped, and no-ops without a native module", async () => {
-    const mod = notifications({ getLastNotificationResponseAsync: async () => tap({ url: "helyx://thread/first" }) });
+  it("opens launching and tapped alerts once, clears last response so resubscribes never replay, and no-ops without a native module", async () => {
+    const launchResponse = {
+      notification: { request: { identifier: "notif-1", content: { data: { url: "helyx://thread/first" } } } },
+    };
+    const clearLast = vi.fn(async () => {});
+    const mod = notifications({
+      getLastNotificationResponseAsync: async () => launchResponse,
+      clearLastNotificationResponseAsync: clearLast,
+    });
     const open = vi.fn();
     const stop = onThreadTap(open, mod);
     await Promise.resolve();
@@ -99,8 +110,22 @@ describe("the tap of an alert", () => {
     mod.listeners[0](tap({ url: "helyx://thread/second" }));
     mod.listeners[0](tap({ other: true }));
     expect(open.mock.calls).toEqual([["helyx://thread/first"], ["helyx://thread/second"]]);
+    expect(clearLast).toHaveBeenCalledTimes(2);
     stop();
     expect(mod.listeners).toHaveLength(0);
+
+    // Re-subscribing after reconnect must never replay the already-consumed launching response (even as a fresh clone).
+    const openAgain = vi.fn();
+    const stop2 = onThreadTap(openAgain, {
+      ...mod,
+      getLastNotificationResponseAsync: async () => ({
+        notification: { request: { identifier: "notif-1", content: { data: { url: "helyx://thread/first" } } } },
+      }),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(openAgain).not.toHaveBeenCalled();
+    stop2();
 
     const noop = vi.fn();
     onThreadTap(noop, null)();

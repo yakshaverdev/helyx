@@ -1,9 +1,9 @@
 // Deep-link parsing and server resolution for Helyx Mobile:
 // - `helyx://pair?link=...` -> pairing confirmation
-// - `helyx://thread/<id>` -> open thread
+// - `helyx://thread/<id>[?server=...]` -> open thread
 // - `helyx://server/<name>[?screen=<screenId>]` -> switch directly to a paired app (iOS Shortcuts)
 
-import { serverKeyOf, type ServerConfig } from "./store";
+import { serverDisplayName, serverKeyOf, type ServerConfig } from "./store";
 
 const MAX_URL_BYTES = 4_096;
 const MAX_NAME_BYTES = 256;
@@ -12,7 +12,7 @@ const SCREEN_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export type DeepLink =
   | { kind: "pair"; url: string }
-  | { kind: "thread"; id: string }
+  | { kind: "thread"; id: string; server?: string }
   | { kind: "server"; name: string; screen?: string };
 
 /** Parses a `helyx://` deep link into a typed action, or `null` if unsupported/malformed. */
@@ -22,12 +22,15 @@ export function parseDeepLink(url: string): DeepLink | null {
     return { kind: "pair", url };
   }
 
-  const threadMatch = /^helyx:\/\/thread\/([^/?#]+)/.exec(url);
+  const threadMatch = /^helyx:\/\/thread\/([^/?#]+)(?:\?([^#]*))?(?:#.*)?$/.exec(url);
   if (threadMatch) {
     try {
       const id = decodeURIComponent(threadMatch[1]).trim();
       if (!id || CONTROL_CHAR_RE.test(id)) return null;
-      return { kind: "thread", id };
+      const server = parseQueryParam(threadMatch[2] ?? "", "server");
+      return server && server.length <= MAX_NAME_BYTES && !CONTROL_CHAR_RE.test(server)
+        ? { kind: "thread", id, server }
+        : { kind: "thread", id };
     } catch {
       return null;
     }
@@ -38,8 +41,8 @@ export function parseDeepLink(url: string): DeepLink | null {
     try {
       const name = decodeURIComponent(serverMatch[1]).trim();
       if (!name || name.length > MAX_NAME_BYTES || CONTROL_CHAR_RE.test(name)) return null;
-      const query = serverMatch[2] ?? "";
-      const screen = parseScreenParam(query);
+      const rawScreen = parseQueryParam(serverMatch[2] ?? "", "screen");
+      const screen = rawScreen && SCREEN_ID_RE.test(rawScreen) ? rawScreen : undefined;
       return screen ? { kind: "server", name, screen } : { kind: "server", name };
     } catch {
       return null;
@@ -49,16 +52,15 @@ export function parseDeepLink(url: string): DeepLink | null {
   return null;
 }
 
-function parseScreenParam(query: string): string | undefined {
+function parseQueryParam(query: string, targetKey: string): string | undefined {
   if (!query) return undefined;
   for (const part of query.split("&")) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
-    const key = part.slice(0, eq);
-    if (key !== "screen") continue;
+    if (part.slice(0, eq) !== targetKey) continue;
     try {
       const value = decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " ")).trim();
-      if (SCREEN_ID_RE.test(value)) return value;
+      if (value) return value;
     } catch {
       return undefined;
     }
@@ -68,9 +70,10 @@ function parseScreenParam(query: string): string | undefined {
 
 /**
  * Resolves a `helyx://server/<name>` target against saved servers:
- * 1. Exact `name` match
- * 2. Case-insensitive `name` match
- * 3. Exact `serverKeyOf(server)` match (disambiguates identically named entries)
+ * 1. Exact display name match (`label ?? name`)
+ * 2. Case-insensitive display name match
+ * 3. Exact peer `name` or `pin` match
+ * 4. Exact `serverKeyOf(server)` match (disambiguates identically named entries)
  */
 export function findServerByDeepLink(
   servers: readonly ServerConfig[],
@@ -78,11 +81,15 @@ export function findServerByDeepLink(
 ): ServerConfig | null {
   const needle = query.trim();
   if (!needle) return null;
-  const exact = servers.find((s) => s.name === needle);
-  if (exact) return exact;
+  const exactLabel = servers.find((s) => serverDisplayName(s) === needle);
+  if (exactLabel) return exactLabel;
   const lower = needle.toLowerCase();
-  const ci = servers.find((s) => s.name.toLowerCase() === lower);
-  if (ci) return ci;
+  const ciLabel = servers.find((s) => serverDisplayName(s).toLowerCase() === lower);
+  if (ciLabel) return ciLabel;
+  const byPeerOrPin = servers.find(
+    (s) => s.name === needle || (s.kind === "paired" && s.pin === needle),
+  );
+  if (byPeerOrPin) return byPeerOrPin;
   return servers.find((s) => serverKeyOf(s) === needle) ?? null;
 }
 
@@ -91,10 +98,11 @@ export function serverShortcutUrl(
   server: ServerConfig,
   allServers?: readonly ServerConfig[],
 ): string {
-  const lower = server.name.toLowerCase();
+  const display = serverDisplayName(server);
+  const lower = display.toLowerCase();
   const ambiguous =
     Array.isArray(allServers) &&
-    allServers.filter((s) => s.name.toLowerCase() === lower).length > 1;
-  const target = ambiguous ? serverKeyOf(server) : server.name;
+    allServers.filter((s) => serverDisplayName(s).toLowerCase() === lower).length > 1;
+  const target = ambiguous ? serverKeyOf(server) : display;
   return `helyx://server/${encodeURIComponent(target)}`;
 }

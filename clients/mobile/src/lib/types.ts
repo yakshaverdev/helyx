@@ -7,6 +7,8 @@ export interface Snapshot {
   line: string;
   /** True when the underlying tunnel is connected and welcomed. */
   connected: boolean;
+  /** Non-null when the tunnel reached a terminal error/refusal/close state. */
+  terminalError?: string | null;
   /** Strictly monotonic connection epoch from the native tunnel (0 before connect). */
   epoch: number;
   /** Wire extensions advertised in `welcome.extensions` on the active connection. */

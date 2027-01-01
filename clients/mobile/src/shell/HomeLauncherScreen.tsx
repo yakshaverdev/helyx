@@ -9,7 +9,7 @@ import { Alert, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { serverShortcutUrl } from "../lib/deepLinks";
 import { formatRoute, routeKind } from "../lib/pairing";
-import { serverKeyOf, useAppState, useStore, type ServerConfig } from "../lib/store";
+import { serverDisplayName, serverKeyOf, useAppState, useStore, type ServerConfig } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius, TOUCH } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
@@ -27,7 +27,7 @@ export function HomeLauncherScreen() {
   const [menuServer, setMenuServer] = useState<ServerConfig | null>(null);
 
   const connected = state.phase === "ready" && state.snapshot.connected;
-  const connecting = state.phase === "connecting" || (state.phase === "ready" && !state.snapshot.connected && !state.connectError);
+  const connecting = state.phase === "connecting" || (state.phase === "ready" && !state.snapshot.connected && !state.connectError && !state.snapshot.terminalError);
 
   const openServer = (server: ServerConfig) => {
     void store.selectServer(serverKeyOf(server));
@@ -40,7 +40,8 @@ export function HomeLauncherScreen() {
 
   const confirmForget = (server: ServerConfig) => {
     const key = serverKeyOf(server);
-    Alert.alert("Forget server?", `Remove "${server.name}" from this device? You can pair it again later.`, [
+    const label = serverDisplayName(server);
+    Alert.alert("Forget server?", `Remove "${label}" from this device? You can pair it again later.`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Forget",
@@ -94,6 +95,7 @@ export function HomeLauncherScreen() {
         <View style={{ flexDirection: "row", flexWrap: "wrap", paddingHorizontal: 16, gap: 12 }}>
           {state.servers.map((server) => {
             const key = serverKeyOf(server);
+            const display = serverDisplayName(server);
             const isActive = state.server !== null && serverKeyOf(state.server) === key;
             const status = serverStatusTone(server, state.server, connected, connecting);
             const dotColor = status === "connected" ? c.addInk : status === "connecting" ? c.you : c.ink3;
@@ -102,7 +104,7 @@ export function HomeLauncherScreen() {
                 ? "Connected"
                 : status === "connecting"
                   ? "Connecting…"
-                  : isActive && state.connectError
+                  : isActive && (state.connectError || state.snapshot.terminalError)
                     ? "Offline"
                     : "Standby";
             const primaryRoute = server.routes[0];
@@ -116,7 +118,7 @@ export function HomeLauncherScreen() {
               <Pressable
                 key={key}
                 accessibilityRole="button"
-                accessibilityLabel={`Open ${server.name}, ${statusText}`}
+                accessibilityLabel={`Open ${display}, ${statusText}`}
                 onPress={() => openServer(server)}
                 onLongPress={() => setMenuServer(server)}
                 style={({ pressed }) => ({
@@ -149,7 +151,7 @@ export function HomeLauncherScreen() {
                     <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor }} />
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`Options for ${server.name}`}
+                      accessibilityLabel={`Options for ${display}`}
                       onPress={() => setMenuServer(server)}
                       hitSlop={8}
                       style={{ width: TOUCH - 16, height: TOUCH - 16, alignItems: "center", justifyContent: "center" }}
@@ -161,7 +163,7 @@ export function HomeLauncherScreen() {
 
                 <View style={{ gap: 2 }}>
                   <T variant="title" numberOfLines={2}>
-                    {server.name}
+                    {display}
                   </T>
                   <T variant="meta" tone="ink3" numberOfLines={1}>
                     {routeText}
@@ -205,7 +207,7 @@ export function HomeLauncherScreen() {
       <Menu
         visible={menuServer !== null}
         onClose={() => setMenuServer(null)}
-        title={menuServer?.name}
+        title={menuServer ? serverDisplayName(menuServer) : undefined}
         items={menuServer ? menuItems(menuServer) : []}
       />
       <SettingsSheet visible={settingsOpen} onClose={() => setSettingsOpen(false)} />

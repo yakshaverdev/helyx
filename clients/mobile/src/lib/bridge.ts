@@ -626,9 +626,15 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
     pendingOutcomes = [];
     pendingReplies = [];
 
+    const terminalError =
+      snap.status.kind === "error" || snap.status.kind === "refused" || snap.status.kind === "closed"
+        ? statusLine(snap.status)
+        : null;
+
     return {
       line: statusLine(snap.status),
       connected: snap.status.kind === "connected",
+      terminalError,
       epoch: snap.epoch,
       extensions: snap.status.kind === "connected" ? snap.status.extensions : [],
       followLine,

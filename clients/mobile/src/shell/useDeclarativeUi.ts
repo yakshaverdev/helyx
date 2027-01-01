@@ -11,7 +11,7 @@ import {
   mergeMobileProducts,
   startMobileDeclarativeDiscovery,
 } from "../lib/declarativeUi";
-import type { AppState, Store } from "../lib/store";
+import { serverKeyOf, type AppState, type Store } from "../lib/store";
 import type { Product, ShellContext } from "./contributions";
 import { MobileDeclarativeScreenView } from "./DeclarativeScreen";
 
@@ -61,6 +61,10 @@ export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean
         }
         metaByIdRef.current = map;
         setEntry({ serverGen: gen, reply: next });
+        const currentServer = store.getState().server;
+        if (next?.title && currentServer && store.getState().serverGen === gen) {
+          void store.setServerLabel(serverKeyOf(currentServer), next.title, { onlyIfUnset: true });
+        }
       },
       replyRef.current,
     );

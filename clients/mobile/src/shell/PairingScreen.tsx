@@ -28,6 +28,7 @@ export function PairingScreen({
   const insets = useSafeAreaInsets();
   const [scanning, setScanning] = useState(false);
   const [link, setLink] = useState("");
+  const [label, setLabel] = useState("");
   const [extra, setExtra] = useState("");
   const [local, setLocal] = useState(false);
   const [address, setAddress] = useState("");
@@ -38,16 +39,17 @@ export function PairingScreen({
   const extraRoute = splitAddress(extra.trim());
   const routes: Route[] = parsed?.ok ? [{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...(extraRoute ? [extraRoute] : [])] : [];
   const connecting = state.phase === "connecting";
+  const shownError = onCancel ? state.pairError : (state.pairError ?? state.connectError);
 
   const pair = (text: string) => {
     setLink(text);
-    void store.pair(text, extraRoute ? [extraRoute] : []).then((ok) => {
+    void store.pair(text, extraRoute ? [extraRoute] : [], label.trim() || undefined).then((ok) => {
       if (ok) onPaired?.();
     });
   };
 
   const connectLocalServer = () => {
-    void store.connectLocal(address, Number(port) || 0, token).then((ok) => {
+    void store.connectLocal(address, Number(port) || 0, token, [], label.trim() || undefined).then((ok) => {
       if (ok) onPaired?.();
     });
   };
@@ -144,6 +146,14 @@ export function PairingScreen({
                 ))}
               </View>
               <Field
+                value={label}
+                onChangeText={setLabel}
+                placeholder="App name (optional, e.g. Fieldnotes)"
+                autoCapitalize="words"
+                style={{ marginTop: 8 }}
+                accessibilityLabel="App name"
+              />
+              <Field
                 mono
                 value={extra}
                 onChangeText={setExtra}
@@ -157,9 +167,9 @@ export function PairingScreen({
             </View>
           ) : null}
 
-          {state.connectError ? (
+          {shownError ? (
             <T variant="ui" tone="delInk" style={{ marginTop: 12 }}>
-              {state.connectError}
+              {shownError}
             </T>
           ) : null}
 
@@ -183,6 +193,7 @@ export function PairingScreen({
       </KeyboardAvoidingView>
       <ScanView
         visible={scanning}
+        inline={Boolean(onCancel)}
         onClose={() => setScanning(false)}
         onScan={(data) => {
           setScanning(false);

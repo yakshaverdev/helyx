@@ -10,6 +10,8 @@ export interface PairLink {
   /** The raw link text, ready for `connectPair`. */
   link: string;
   name: string;
+  /** The server's unique SPKI SHA-256 certificate pin. */
+  pin: string;
   host: string;
   port: number;
   /** More routes to the same server, when the link carries them. */
@@ -69,7 +71,7 @@ export function parsePairLink(text: string): ParseResult {
       routes.push(parsed);
     }
   }
-  return { ok: true, value: { link: read.link, name: read.name, host: address.host, port: address.port, routes } };
+  return { ok: true, value: { link: read.link, name: read.name, pin: read.pin, host: address.host, port: address.port, routes } };
 }
 
 export type RouteKind = "LAN" | "Tailscale" | "Local" | "Internet";
