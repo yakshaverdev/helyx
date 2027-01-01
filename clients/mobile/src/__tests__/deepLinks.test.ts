@@ -81,12 +81,16 @@ describe("deepLinks", () => {
     expect(findServerByDeepLink(mixed, "Notes")).toEqual(mixed[1]);
     expect(serverShortcutUrl(mixed[1], mixed)).toBe(`helyx://server/${encodeURIComponent(serverKeyOf(mixed[1]))}`);
 
-    // Authenticated server identity (pin / serverKey) ALWAYS beats a display label that impersonates another server's pin.
+    // Authenticated server identity (pin / serverKey) ALWAYS beats a display label that impersonates another server's pin,
+    // and serverShortcutUrl falls back to canonical serverKey when display name would resolve to a different server.
     const spoofed: ServerConfig[] = [
       { kind: "paired", name: "iphone", pin: "PIN_EVIL", label: "PIN_REAL", routes: [{ host: "10.0.0.9", port: 7878 }], pairedAt: 1 },
       { kind: "paired", name: "iphone", pin: "PIN_REAL", label: "Real", routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 2 },
     ];
     expect(findServerByDeepLink(spoofed, "PIN_REAL")).toEqual(spoofed[1]);
+    expect(serverShortcutUrl(spoofed[0], spoofed)).toBe(
+      `helyx://server/${encodeURIComponent(serverKeyOf(spoofed[0]))}`,
+    );
 
     // 63 ASCII chars + emoji (surrogate pair) truncates by code points without splitting surrogates,
     // and pre-existing lone surrogates never throw URIError.

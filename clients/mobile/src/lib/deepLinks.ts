@@ -4,7 +4,7 @@
 // - `helyx://server/<name>[?screen=<screenId>]` -> switch directly to a paired app (iOS Shortcuts)
 
 import { parsePairLink } from "./pairing";
-import { findServerByQuery, serverDisplayName, serverKeyOf, type ServerConfig, type Store } from "./store";
+import { findServerByQuery, sanitizeLabel, serverDisplayName, serverKeyOf, type ServerConfig, type Store } from "./store";
 
 const MAX_URL_BYTES = 4_096;
 const MAX_NAME_BYTES = 256;
@@ -80,17 +80,24 @@ export function serverShortcutUrl(
   allServers?: readonly ServerConfig[],
 ): string {
   const display = serverDisplayName(server);
+  const key = serverKeyOf(server);
   const lower = display.toLowerCase();
-  const hasExplicitLabel = Boolean(server.label?.trim());
+  const hasExplicitLabel = Boolean(sanitizeLabel(server.label));
   const ambiguous =
     Array.isArray(allServers) &&
     allServers.filter((s) => serverDisplayName(s).toLowerCase() === lower).length > 1;
-  // Prefer stable serverKey when the server has no explicit app label (peer device names like "iphone"
-  // can change once auto-labeled or collide with another server) or when display names collide.
-  const target = !hasExplicitLabel && server.kind === "paired" && server.pin
-    ? serverKeyOf(server)
-    : ambiguous
-      ? serverKeyOf(server)
+  const resolvesToSelf =
+    !Array.isArray(allServers) ||
+    (() => {
+      const hit = findServerByQuery(allServers, display);
+      return hit !== null && serverKeyOf(hit) === key;
+    })();
+  // Use canonical serverKey whenever the server has no explicit app label (peer names like "iphone"
+  // can change on auto-label), display names collide, or the display name resolves to another server
+  // (e.g. a label equal to another server's certificate pin).
+  const target =
+    (!hasExplicitLabel && server.kind === "paired" && server.pin) || ambiguous || !resolvesToSelf
+      ? key
       : display;
   return `helyx://server/${encodeURIComponent(target)}`;
 }

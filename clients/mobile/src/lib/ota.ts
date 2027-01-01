@@ -260,6 +260,8 @@ export interface OtaDeps {
   updates: UpdatesRuntime;
   /** Stable identifier of the active server, used to scope the pinned signing key. */
   serverKey?: () => string | null;
+  /** Pending legacy OTA signing-key scope for this exact server if boot migration failed transiently. */
+  legacyServerKey?: () => string | null;
   /** The manifest endpoint of the paired server, or null before a pairing. */
   manifestUrl: () => string | null;
   fetchJson: (url: string) => Promise<unknown>;
@@ -455,10 +457,15 @@ export class OtaController {
         const keyName = pinnedKeyFor(start.scope);
         let pinned = await this.deps.storage.get(keyName);
         if (!pinned && start.scope) {
-          const legacyLocal = /^local:(.+):\d+$/.exec(start.scope);
-          if (legacyLocal) {
-            const legacyKey = pinnedKeyFor(`local:${legacyLocal[1]}`);
-            const legacyPin = await this.deps.storage.get(legacyKey);
+          const legacyScope = this.deps.legacyServerKey?.() ?? null;
+          if (legacyScope && legacyScope !== start.scope) {
+            const legacyKey = pinnedKeyFor(legacyScope);
+            let legacyPin: string | null = null;
+            try {
+              legacyPin = await this.deps.storage.get(legacyKey);
+            } catch {
+              return { state: "error", reason: "Could not migrate legacy OTA signing key." };
+            }
             if (legacyPin) {
               try {
                 await this.deps.storage.set(keyName, legacyPin);

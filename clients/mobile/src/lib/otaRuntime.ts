@@ -76,6 +76,7 @@ export function createOta(store: Store): OtaController {
       const s = server();
       return s ? serverKeyOf(s) : null;
     },
+    legacyServerKey: () => server()?.legacyOtaScope ?? null,
     manifestUrl: () => {
       const s = server();
       const route = s?.routes[0];

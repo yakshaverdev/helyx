@@ -46,6 +46,8 @@ export type ServerConfig =
       pin?: string;
       /** Explicit native Keychain/Keystore slot id (`"<name>"` for migrated legacy entries; defaults to `"pin.<pin>"`). */
       storageId?: string;
+      /** Pending legacy OTA signing-key scope retained only if boot OTA migration failed transiently. */
+      legacyOtaScope?: string;
       /** Human-facing app/server label (user-provided or discovered from `ui.screens` title). */
       label?: string;
       routes: Route[];
@@ -55,6 +57,7 @@ export type ServerConfig =
   | {
       kind: "local";
       name: string;
+      legacyOtaScope?: string;
       label?: string;
       routes: Route[];
       token: string;
@@ -368,6 +371,44 @@ export class Store {
   // Only slow network waits (`waitForHandshake`, best-effort `unregisterPush`) are
   // preempted via `cancelGen` when a newer user action enters the queue.
 
+  /**
+   * Post-condition enforced whenever the latest preempting lifecycle operation finishes:
+   * guarantees the app never stays stuck with `server: null` or `phase: "connecting"`
+   * after an early return (e.g. double forget, select of a forgotten server, or cap error).
+   */
+  private async ensureSettled(myGen: number): Promise<void> {
+    if (myGen !== this.cancelGen) return;
+    const servers = this.state.servers;
+    if (servers.length === 0) {
+      if (this.state.phase !== "unpaired" || this.state.server !== null || !this.acceptSnapshots) {
+        this.acceptSnapshots = true;
+        this.reset("connection");
+        this.set({
+          phase: "unpaired",
+          server: null,
+          launcherOpen: false,
+          addServerOpen: false,
+          serverGen: this.state.serverGen + 1,
+          ...clearedServerSessionState(),
+        });
+      }
+      return;
+    }
+    const activeValid =
+      this.state.server !== null && servers.some((s) => serverKeyOf(s) === serverKeyOf(this.state.server!));
+    if (!activeValid || this.state.phase === "connecting" || !this.acceptSnapshots) {
+      const target = activeValid ? this.state.server! : servers[0];
+      await this.connectTarget(target, {
+        servers,
+        launcherOpen: servers.length >= 2 && !activeValid,
+        bumpServerGen: !activeValid,
+        initialError: this.state.connectError,
+        preservePairError: this.state.pairError,
+        myGen,
+      });
+    }
+  }
+
   private enqueueLifecycle<T>(
     run: (myGen: number) => Promise<T>,
     opts?: { preempt?: boolean },
@@ -380,7 +421,9 @@ export class Store {
     this.lifecycleDepth += 1;
     const execute = async (): Promise<T> => {
       try {
-        return await run(myGen);
+        const result = await run(myGen);
+        if (opts?.preempt) await this.ensureSettled(myGen);
+        return result;
       } finally {
         this.lifecycleDepth -= 1;
       }
@@ -445,7 +488,7 @@ export class Store {
       // (so every paired server shares one uniform identity for push scoping, switching, and re-pairing)
       // and sanitize any persisted labels.
       let migratedEntries = loaded.migratedLegacy;
-      const otaMigrations: Array<{ oldScope: string; newScope: string }> = [];
+      const otaMigrations: Array<{ index: number; oldScope: string; newScope: string; explicit: boolean }> = [];
       const servers: ServerConfig[] = [];
       let activeKey = loaded.activeKey;
 
@@ -458,6 +501,7 @@ export class Store {
       }
 
       for (const entry of loaded.servers) {
+        const idx = servers.length;
         const oldKey = serverKeyOf(entry);
         const cleanLabel = sanitizeLabel(entry.label);
         let next: ServerConfig = cleanLabel !== entry.label
@@ -472,21 +516,46 @@ export class Store {
             migratedEntries = true;
             const newKey = serverKeyOf(next);
             if (activeKey === oldKey) activeKey = newKey;
-            otaMigrations.push({ oldScope: oldKey, newScope: newKey });
+            otaMigrations.push({ index: idx, oldScope: oldKey, newScope: newKey, explicit: true });
           }
+        } else if (next.legacyOtaScope && next.legacyOtaScope !== serverKeyOf(next)) {
+          otaMigrations.push({ index: idx, oldScope: next.legacyOtaScope, newScope: serverKeyOf(next), explicit: true });
         } else if (next.kind === "local") {
           const oldScope = `local:${next.name}`;
           if (localHostCounts.get(oldScope) === 1 || loaded.migratedLegacy) {
-            otaMigrations.push({ oldScope, newScope: serverKeyOf(next) });
+            otaMigrations.push({ index: idx, oldScope, newScope: serverKeyOf(next), explicit: false });
           }
         }
         servers.push(next);
       }
       if (myGen !== this.cancelGen) return;
 
-      const hasPairedMigration = otaMigrations.some((m) => m.oldScope.startsWith("paired:"));
-      await migrateLegacyOtaScopes(this.deps.storage, otaMigrations, { force: hasPairedMigration });
+      const hasExplicitMigration = otaMigrations.some((m) => m.explicit);
+      const otaOk = await migrateLegacyOtaScopes(
+        this.deps.storage,
+        otaMigrations.map(({ oldScope, newScope }) => ({ oldScope, newScope })),
+        { force: hasExplicitMigration },
+      );
       if (myGen !== this.cancelGen) return;
+
+      if (otaOk) {
+        for (let i = 0; i < servers.length; i += 1) {
+          if (servers[i].legacyOtaScope) {
+            const { legacyOtaScope: _drop, ...clean } = servers[i];
+            servers[i] = clean as ServerConfig;
+            migratedEntries = true;
+          }
+        }
+      } else {
+        // Retain the exact legacy OTA scope on only the affected servers so the next boot
+        // retries migration and OtaController fails closed without transferring pins to new servers.
+        for (const m of otaMigrations) {
+          if (m.oldScope !== m.newScope && servers[m.index].legacyOtaScope !== m.oldScope) {
+            servers[m.index] = { ...servers[m.index], legacyOtaScope: m.oldScope };
+            migratedEntries = true;
+          }
+        }
+      }
 
       const queryMatch = opts?.initialServerQuery
         ? findServerByQuery(servers, opts.initialServerQuery)
@@ -649,6 +718,9 @@ export class Store {
     clearLegacyGlobal: boolean,
   ): Promise<void> {
     await this.deps.storage.set(pinnedKeyFor(serverKeyOf(target)), "").catch(() => {});
+    if (target.legacyOtaScope) {
+      await this.deps.storage.set(pinnedKeyFor(target.legacyOtaScope), "").catch(() => {});
+    }
     const legacyScope = `${target.kind}:${target.name}`;
     const stillShared = remaining.some((s) => `${s.kind}:${s.name}` === legacyScope);
     if (!stillShared) {
@@ -751,10 +823,20 @@ export class Store {
       if (myGen !== this.cancelGen) return false;
       const target = this.state.servers.find((s) => serverKeyOf(s) === key);
       if (!target) return false;
+      // Re-check readiness inside the queue so a non-connection write (e.g. setServerLabel)
+      // never triggers an unnecessary disconnect/reconnect when tapping the already-connected server.
+      if (
+        this.state.server !== null &&
+        serverKeyOf(this.state.server) === key &&
+        this.state.phase === "ready" &&
+        this.state.snapshot.connected &&
+        this.state.connectError === null
+      ) {
+        if (this.state.launcherOpen) this.set({ launcherOpen: false });
+        return true;
+      }
       const prev = this.state.server;
       const switchingAway = prev !== null && serverKeyOf(prev) !== key;
-      // Save drafts even on a same-server retry so unsent composer text survives reconnect.
-      if (prev) this.saveActiveDrafts();
       if (switchingAway) {
         await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
         if (myGen !== this.cancelGen) return false;
@@ -767,6 +849,8 @@ export class Store {
         this.acceptSnapshots = true;
         return false;
       }
+      // Capture latest drafts right before resetting so text typed during push unregister is never lost.
+      if (prev) this.saveActiveDrafts();
       this.reset("connection");
       this.set({
         phase: "connecting",
@@ -868,7 +952,6 @@ export class Store {
 
       const prev = this.state.server;
       if (prev) {
-        this.saveActiveDrafts();
         await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
         if (myGen !== this.cancelGen) return false;
       }
@@ -878,6 +961,7 @@ export class Store {
         this.acceptSnapshots = true;
         return false;
       }
+      if (prev) this.saveActiveDrafts();
 
       this.reset("connection");
       this.set({
@@ -1009,7 +1093,6 @@ export class Store {
       }
       const prev = this.state.server;
       if (prev) {
-        this.saveActiveDrafts();
         await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
         if (myGen !== this.cancelGen) return false;
       }
@@ -1019,6 +1102,7 @@ export class Store {
         this.acceptSnapshots = true;
         return false;
       }
+      if (prev) this.saveActiveDrafts();
 
       this.reset("connection");
       this.set({
@@ -1164,6 +1248,7 @@ export class Store {
         const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), 3_000, myGen);
         if (!outcome.ok) unregisterFailed = true;
       }
+      this.saveActiveDrafts();
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
 
@@ -1184,7 +1269,16 @@ export class Store {
         return;
       }
 
+      // Publish the durable removal immediately and clear stale session state from the removed server
+      // so a queued switch/forget can never observe or resurrect the forgotten server or its records.
       this.draftsByServer.delete(key);
+      this.reset("connection");
+      this.set({
+        servers: remaining,
+        server: null,
+        launcherOpen: remaining.length >= 2 ? this.state.launcherOpen : false,
+        ...clearedServerSessionState(),
+      });
       if (target.kind === "paired") {
         await this.deps.bridge.forgetPairing(pairingStorageIdOf(target)).catch(() => {});
       }
@@ -1194,19 +1288,13 @@ export class Store {
       }
 
       if (myGen !== this.cancelGen) {
-        // A newer switch/pair is queued next in `lifecycleQueue`; update list and hand off cleanly.
+        // A newer switch/pair/forget is queued next in `lifecycleQueue`; its `ensureSettled` will settle state.
         this.acceptSnapshots = true;
-        this.set({
-          servers: remaining,
-          server: null,
-          launcherOpen: remaining.length >= 2 ? this.state.launcherOpen : false,
-        });
         return;
       }
 
       if (remaining.length === 0) {
         this.acceptSnapshots = true;
-        this.reset("connection");
         this.set({
           phase: "unpaired",
           server: null,
@@ -1218,7 +1306,6 @@ export class Store {
             ? "Signed out locally, but could not unregister push notifications on the server."
             : null,
           pairError: null,
-          ...clearedServerSessionState(),
         });
         return;
       }
@@ -1500,30 +1587,6 @@ export class Store {
         }
         const hit = matchIn(this.state.snapshot);
         if (hit.done) finish(hit.session);
-      });
-      const timer = this.deps.setTimer(() => finish(null), timeoutMs);
-    });
-  }
-
-  /** Resolves with the session that the server follows next, after a start; null on timeout or server switch. */
-  waitForFollow(previous: string | null, timeoutMs = 10_000): Promise<string | null> {
-    const startGen = this.state.serverGen;
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (id: string | null) => {
-        if (done) return;
-        done = true;
-        stop();
-        this.deps.clearTimer(timer);
-        resolve(id);
-      };
-      const stop = this.subscribe(() => {
-        if (this.state.serverGen !== startGen) {
-          finish(null);
-          return;
-        }
-        const followed = this.state.snapshot.followed;
-        if (followed && followed !== previous) finish(followed);
       });
       const timer = this.deps.setTimer(() => finish(null), timeoutMs);
     });
@@ -1951,6 +2014,7 @@ function isValidServerConfig(value: unknown): value is ServerConfig {
   const v = value as Partial<ServerConfig>;
   if ((v.kind !== "paired" && v.kind !== "local") || typeof v.name !== "string" || !v.name.trim()) return false;
   if (v.label !== undefined && typeof v.label !== "string") return false;
+  if (v.legacyOtaScope !== undefined && typeof v.legacyOtaScope !== "string") return false;
   if (v.kind === "paired") {
     const p = v as { pin?: unknown; storageId?: unknown };
     if (p.pin !== undefined && typeof p.pin !== "string") return false;
