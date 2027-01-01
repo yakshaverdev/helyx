@@ -1,0 +1,277 @@
+defmodule Helyx.UI do
+  @moduledoc """
+  Declarative cross-platform UI builders and catalog for `Helyx.UI.Extension`.
+
+  One Elixir screen definition renders natively on both Desktop and Mobile
+  using pre-compiled shell components and `DESIGN.md` tokens.
+  """
+
+  @catalog_path Path.expand("../../priv/ui/catalog.json", __DIR__)
+  @external_resource @catalog_path
+  @catalog @catalog_path |> File.read!() |> Helyx.JSON.decode() |> elem(1)
+
+  @doc "Returns the machine-readable UI catalog loaded from `priv/ui/catalog.json`."
+  @spec catalog() :: map()
+  def catalog, do: @catalog
+
+  @doc "Returns the current declarative UI schema version."
+  @spec version() :: pos_integer()
+  def version, do: @catalog["version"]
+
+  @doc "Returns a bound limit from `priv/ui/catalog.json`."
+  @spec bound(String.t()) :: pos_integer()
+  def bound(key), do: Map.fetch!(@catalog["bounds"], key)
+
+  @doc "Builds a root `screen` node."
+  @spec screen(String.t(), [map()], keyword() | map()) :: map()
+  def screen(title, children, opts \\ []) when is_binary(title) and is_list(children) do
+    opts = to_opts(opts)
+
+    %{"type" => "screen", "title" => title, "children" => children}
+    |> put_opt("id", opts, :id)
+    |> put_opt("subtitle", opts, :subtitle)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds a `section` container node."
+  @spec section(String.t(), [map()], keyword() | map()) :: map()
+  def section(title, children, opts \\ []) when is_binary(title) and is_list(children) do
+    opts = to_opts(opts)
+
+    %{"type" => "section", "title" => title, "children" => children}
+    |> put_opt("id", opts, :id)
+    |> put_opt("subtitle", opts, :subtitle)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds a `list` node with optional search, cursor pagination, and lazy `detail_screen`."
+  @spec list([map()], keyword() | map()) :: map()
+  def list(items, opts \\ []) when is_list(items) do
+    opts = to_opts(opts)
+
+    %{"type" => "list", "items" => items}
+    |> put_opt("id", opts, :id)
+    |> put_opt("searchable", opts, :searchable)
+    |> put_opt("search_query", opts, :search_query)
+    |> put_opt("search_param", opts, :search_param)
+    |> put_opt("detail_screen", opts, :detail_screen)
+    |> put_opt("next", opts, :next)
+    |> put_opt("empty_title", opts, :empty_title)
+    |> put_opt("empty_body", opts, :empty_body)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds a list row item map with a required stable `id`."
+  @spec list_item(String.t(), String.t(), keyword() | map()) :: map()
+  def list_item(id, title, opts \\ []) when is_binary(id) and is_binary(title) do
+    opts = to_opts(opts)
+
+    %{"id" => id, "title" => title}
+    |> put_opt("subtitle", opts, :subtitle)
+    |> put_opt("meta", opts, :meta)
+    |> put_opt("icon", opts, :icon)
+    |> put_opt("badge", opts, :badge)
+    |> put_opt("params", opts, :params)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds a `form` node with a required stable `id` and target `action` name."
+  @spec form(String.t(), String.t(), [map()], keyword() | map()) :: map()
+  def form(id, action_name, fields, opts \\ [])
+      when is_binary(id) and is_binary(action_name) and is_list(fields) do
+    opts = to_opts(opts)
+
+    %{"type" => "form", "id" => id, "action" => action_name, "fields" => fields}
+    |> put_opt("screen", opts, :screen)
+    |> put_opt("title", opts, :title)
+    |> put_opt("submit_label", opts, :submit_label)
+    |> put_opt("cancel_label", opts, :cancel_label)
+    |> put_opt("values", opts, :values)
+    |> put_opt("tone", opts, :tone)
+  end
+
+  @doc "Builds a form field specification."
+  @spec field(String.t(), String.t(), String.t(), keyword() | map()) :: map()
+  def field(name, type, label, opts \\ [])
+      when is_binary(name) and is_binary(type) and is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"name" => name, "type" => type, "label" => label}
+    |> put_opt("placeholder", opts, :placeholder)
+    |> put_opt("required", opts, :required)
+    |> put_opt("value", opts, :value)
+    |> put_opt("options", opts, :options)
+    |> put_opt("min", opts, :min)
+    |> put_opt("max", opts, :max)
+    |> put_opt("step", opts, :step)
+    |> put_opt("help", opts, :help)
+  end
+
+  @doc "Builds a `stat` KPI metric card."
+  @spec stat(String.t(), String.t() | number(), keyword() | map()) :: map()
+  def stat(label, value, opts \\ []) when is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"type" => "stat", "label" => label, "value" => to_string(value)}
+    |> put_opt("id", opts, :id)
+    |> put_opt("delta", opts, :delta)
+    |> put_opt("tone", opts, :tone)
+    |> put_opt("icon", opts, :icon)
+  end
+
+  @doc "Builds a `key_value` metadata block."
+  @spec key_value([map()], keyword() | map()) :: map()
+  def key_value(items, opts \\ []) when is_list(items) do
+    opts = to_opts(opts)
+
+    %{"type" => "key_value", "items" => Enum.map(items, &normalize_kv_item/1)}
+    |> put_opt("id", opts, :id)
+    |> put_opt("title", opts, :title)
+  end
+
+  @doc "Builds a `markdown` content block."
+  @spec markdown(String.t(), keyword() | map()) :: map()
+  def markdown(text, opts \\ []) when is_binary(text) do
+    opts = to_opts(opts)
+
+    %{"type" => "markdown", "text" => text}
+    |> put_opt("id", opts, :id)
+  end
+
+  @doc "Builds a `callout` banner block."
+  @spec callout(String.t(), String.t(), keyword() | map()) :: map()
+  def callout(title, body, opts \\ []) when is_binary(title) and is_binary(body) do
+    opts = to_opts(opts)
+
+    %{"type" => "callout", "title" => title, "body" => body}
+    |> put_opt("id", opts, :id)
+    |> put_opt("tone", opts, :tone)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds an `empty` placeholder state block."
+  @spec empty(String.t(), keyword() | map()) :: map()
+  def empty(title, opts \\ []) when is_binary(title) do
+    opts = to_opts(opts)
+
+    %{"type" => "empty", "title" => title}
+    |> put_opt("id", opts, :id)
+    |> put_opt("body", opts, :body)
+    |> put_opt("icon", opts, :icon)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds an `action` descriptor that dispatches `ui.action`."
+  @spec action(String.t(), String.t(), keyword() | map()) :: map()
+  def action(name, label, opts \\ []) when is_binary(name) and is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"type" => "action", "action" => name, "label" => label}
+    |> put_opt("screen", opts, :screen)
+    |> put_opt("params", opts, :params)
+    |> put_opt("tone", opts, :tone)
+    |> put_opt("icon", opts, :icon)
+    |> put_opt("confirm", opts, :confirm)
+    |> put_opt("disabled", opts, :disabled)
+  end
+
+  @doc "Builds a `navigate` action that opens another screen with optional params."
+  @spec navigate(String.t(), String.t(), keyword() | map()) :: map()
+  def navigate(screen_id, label, opts \\ []) when is_binary(screen_id) and is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"type" => "navigate", "screen" => screen_id, "label" => label}
+    |> put_opt("params", opts, :params)
+    |> put_opt("icon", opts, :icon)
+    |> put_opt("tone", opts, :tone)
+  end
+
+  @doc "Builds a `sheet` action that opens a local modal/drawer containing `content`."
+  @spec sheet(String.t(), String.t(), map(), keyword() | map()) :: map()
+  def sheet(id, label, content, opts \\ [])
+      when is_binary(id) and is_binary(label) and is_map(content) do
+    opts = to_opts(opts)
+
+    %{"type" => "sheet", "id" => id, "label" => label, "content" => content}
+    |> put_opt("title", opts, :title)
+    |> put_opt("icon", opts, :icon)
+    |> put_opt("tone", opts, :tone)
+  end
+
+  @doc "Builds an `open_chat` action."
+  @spec open_chat(String.t(), keyword() | map()) :: map()
+  def open_chat(label, opts \\ []) when is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"type" => "open_chat", "label" => label}
+    |> put_opt("prompt", opts, :prompt)
+    |> put_opt("new_thread", opts, :new_thread)
+    |> put_opt("icon", opts, :icon)
+  end
+
+  @doc "Builds a `copy` action that copies `text` to the clipboard."
+  @spec copy(String.t(), String.t(), keyword() | map()) :: map()
+  def copy(label, text, opts \\ []) when is_binary(label) and is_binary(text) do
+    opts = to_opts(opts)
+
+    %{"type" => "copy", "label" => label, "text" => text}
+    |> put_opt("toast", opts, :toast)
+    |> put_opt("icon", opts, :icon)
+  end
+
+  @doc "Builds an `open_url` action (validated to `https:`, `http:`, or `mailto:`)."
+  @spec open_url(String.t(), String.t(), keyword() | map()) :: map()
+  def open_url(label, url, opts \\ []) when is_binary(label) and is_binary(url) do
+    opts = to_opts(opts)
+
+    %{"type" => "open_url", "label" => label, "url" => url}
+    |> put_opt("icon", opts, :icon)
+  end
+
+  defp to_opts(opts) when is_list(opts), do: Map.new(opts)
+  defp to_opts(opts) when is_map(opts), do: opts
+
+  defp put_opt(map, json_key, opts, atom_key) do
+    case Map.fetch(opts, atom_key) do
+      {:ok, nil} ->
+        map
+
+      {:ok, value} ->
+        Map.put(map, json_key, stringify_value(value))
+
+      :error ->
+        case Map.fetch(opts, json_key) do
+          {:ok, nil} -> map
+          {:ok, value} -> Map.put(map, json_key, stringify_value(value))
+          :error -> map
+        end
+    end
+  end
+
+  defp stringify_value(v) when is_atom(v) and v not in [true, false, nil], do: Atom.to_string(v)
+
+  defp stringify_value(v) when is_map(v) do
+    Map.new(v, fn
+      {k, val} when is_atom(k) -> {Atom.to_string(k), stringify_value(val)}
+      {k, val} -> {k, stringify_value(val)}
+    end)
+  end
+
+  defp stringify_value(v) when is_list(v), do: Enum.map(v, &stringify_value/1)
+  defp stringify_value(v), do: v
+
+  defp normalize_kv_item({label, value}) when is_binary(label) do
+    %{"label" => label, "value" => to_string(value)}
+  end
+
+  defp normalize_kv_item(%{} = item) do
+    label = Map.get(item, "label") || Map.get(item, :label)
+    value = Map.get(item, "value") || Map.get(item, :value)
+    mono = Map.get(item, "mono", Map.get(item, :mono))
+
+    base = %{"label" => label, "value" => if(is_nil(value), do: "", else: to_string(value))}
+    if is_boolean(mono), do: Map.put(base, "mono", mono), else: base
+  end
+
+  defp normalize_kv_item(other), do: other
+end

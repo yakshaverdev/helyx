@@ -1,0 +1,563 @@
+defmodule Helyx.UITest do
+  use ExUnit.Case, async: true
+
+  alias Helyx.{Changes, Core, ProductDB, ProductSupervisor, UI}
+  alias Helyx.DB.Server, as: DBServer
+  alias Helyx.Test.WireClient, as: Client
+  alias Helyx.Transport.WebSocket
+  alias Helyx.UI.{Extension, Schema}
+
+  @moduletag :tmp_dir
+
+  defmodule BrokenMetaScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta, do: raise("boom in meta/0")
+
+    @impl true
+    def render(_params, _ctx), do: UI.screen("Broken", [])
+  end
+
+  defmodule NotesListScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta do
+      %{
+        id: "notes",
+        title: "Notes",
+        icon: "file",
+        topics: ["app.notes"],
+        default: true
+      }
+    end
+
+    @impl true
+    def render(params, ctx) do
+      query = Map.get(params, "q", "") |> to_string() |> String.trim()
+      limit = clamp_limit(Map.get(params, "limit", 20))
+      offset = parse_offset(Map.get(params, "cursor"))
+
+      {sql, sql_params} =
+        if query == "" do
+          {"SELECT id, title, body FROM notes ORDER BY id DESC LIMIT ? OFFSET ?",
+           [limit + 1, offset]}
+        else
+          like = "%#{query}%"
+
+          {"SELECT id, title, body FROM notes WHERE title LIKE ? OR body LIKE ? ORDER BY id DESC LIMIT ? OFFSET ?",
+           [like, like, limit + 1, offset]}
+        end
+
+      {:ok, %{rows: rows}} = ProductDB.query(ctx, sql, sql_params)
+      has_more? = length(rows) > limit
+      page_rows = Enum.take(rows, limit)
+      next_cursor = if has_more?, do: Integer.to_string(offset + limit), else: nil
+
+      {:ok, %{rows: [[total]]}} = ProductDB.query(ctx, "SELECT COUNT(*) FROM notes", [])
+
+      items =
+        Enum.map(page_rows, fn [id, title, body] ->
+          UI.list_item(Integer.to_string(id), title,
+            subtitle: String.slice(body, 0, 80),
+            icon: "file",
+            params: %{"id" => Integer.to_string(id)}
+          )
+        end)
+
+      create_form =
+        UI.form(
+          "new_note",
+          "create",
+          [
+            UI.field("title", "text", "Title", required: true, placeholder: "Note title"),
+            UI.field("body", "textarea", "Body", placeholder: "Write something...")
+          ],
+          submit_label: "Create note"
+        )
+
+      UI.screen(
+        "Notes",
+        [
+          UI.stat("Total notes", total, icon: "file"),
+          UI.list(items,
+            id: "notes_list",
+            searchable: true,
+            search_query: query,
+            search_param: "q",
+            detail_screen: "note_detail",
+            next: next_cursor,
+            empty_title: "No notes yet",
+            empty_body: "Create your first note to get started."
+          )
+        ],
+        subtitle: "Cross-platform declarative notes",
+        actions: [
+          UI.sheet("create_sheet", "New note", create_form, title: "New note", icon: "plus")
+        ]
+      )
+    end
+
+    @impl true
+    def handle_action("create", params, ctx) do
+      title = params |> Map.get("title", "") |> to_string() |> String.trim()
+      body = params |> Map.get("body", "") |> to_string()
+      req_id = Map.get(ctx, :request_id)
+
+      cond do
+        title == "" ->
+          {:invalid, "Please fix the highlighted fields.", %{"title" => "Title is required."}}
+
+        String.downcase(title) == "conflict" ->
+          {:conflict, "A note with that title was modified concurrently."}
+
+        true ->
+          insert_or_dedupe_note(ctx, title, body, req_id)
+      end
+    end
+
+    def handle_action(other, _params, _ctx), do: {:error, "unknown action #{other}"}
+
+    defp insert_or_dedupe_note(ctx, title, body, req_id) do
+      case find_note_by_request_id(ctx, req_id) do
+        nil ->
+          {:ok, _} =
+            ProductDB.write(
+              ctx,
+              "INSERT INTO notes (title, body, request_id) VALUES (?, ?, ?)",
+              [title, body, req_id]
+            )
+
+          Changes.touch(ctx.core, "app.notes")
+          {:ok, %{toast: "Created note", close_sheet: true}}
+
+        existing ->
+          {:ok,
+           %{
+             toast: "Note saved",
+             close_sheet: true,
+             data: %{"id" => Integer.to_string(existing), "deduped" => true}
+           }}
+      end
+    end
+
+    defp find_note_by_request_id(ctx, req_id) when is_binary(req_id) do
+      case ProductDB.query(ctx, "SELECT id FROM notes WHERE request_id = ?", [req_id]) do
+        {:ok, %{rows: [[id]]}} -> id
+        _ -> nil
+      end
+    end
+
+    defp find_note_by_request_id(_ctx, _req_id), do: nil
+
+    defp clamp_limit(n) when is_integer(n) and n > 0 and n <= 50, do: n
+    defp clamp_limit(_), do: 20
+
+    defp parse_offset(str) when is_binary(str) do
+      case Integer.parse(str) do
+        {n, ""} when n >= 0 -> n
+        _ -> 0
+      end
+    end
+
+    defp parse_offset(_), do: 0
+  end
+
+  defmodule NoteDetailScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta do
+      %{
+        id: "note_detail",
+        title: "Note",
+        hidden: true,
+        topics: ["app.notes"]
+      }
+    end
+
+    @impl true
+    def render(params, ctx) do
+      with id_str when is_binary(id_str) <- Map.get(params, "id"),
+           {id, ""} <- Integer.parse(id_str),
+           {:ok, %{rows: [[row_id, title, body]]}} <-
+             ProductDB.query(ctx, "SELECT id, title, body FROM notes WHERE id = ?", [id]) do
+        UI.screen(
+          title,
+          [
+            UI.key_value([{"ID", Integer.to_string(row_id)}], title: "Metadata"),
+            UI.markdown(body)
+          ],
+          actions: [
+            UI.action("delete", "Delete",
+              params: %{"id" => Integer.to_string(row_id)},
+              tone: "danger",
+              confirm: %{
+                "title" => "Delete note?",
+                "body" => "This permanently removes the note.",
+                "confirm_label" => "Delete",
+                "tone" => "danger"
+              }
+            )
+          ]
+        )
+      else
+        _ ->
+          UI.screen("Note not found", [
+            UI.empty("This note no longer exists",
+              actions: [UI.navigate("notes", "Back to Notes")]
+            )
+          ])
+      end
+    end
+
+    @impl true
+    def handle_action("delete", %{"id" => id_str}, ctx) do
+      case Integer.parse(to_string(id_str)) do
+        {id, ""} ->
+          {:ok, %{rows_affected: n}} =
+            ProductDB.write(ctx, "DELETE FROM notes WHERE id = ?", [id])
+
+          if n > 0 do
+            Changes.touch(ctx.core, "app.notes")
+            {:ok, %{toast: "Deleted note", navigate: %{"screen" => "notes"}}}
+          else
+            {:conflict, "Note was already deleted."}
+          end
+
+        _ ->
+          {:invalid, %{"id" => "Invalid note id."}}
+      end
+    end
+  end
+
+  defmodule NotesProduct do
+    def bare_plugins, do: [Helyx.Provider.Fake]
+    def plugins, do: []
+
+    def children(%{data_dir: data_dir, core: core}) do
+      [
+        {DBServer,
+         data_dir: data_dir,
+         name: Module.concat(core, DB),
+         migrations: [
+           """
+           CREATE TABLE notes (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             title TEXT NOT NULL,
+             body TEXT NOT NULL DEFAULT '',
+             request_id TEXT UNIQUE
+           );
+           """
+         ]}
+      ]
+    end
+
+    def wire_extensions do
+      [
+        {Extension,
+         title: "Notes",
+         workspace: :canvas,
+         chat: true,
+         screens: [NotesListScreen, NoteDetailScreen, BrokenMetaScreen]}
+      ]
+    end
+  end
+
+  defp unique_name(prefix), do: :"#{prefix}_#{System.unique_integer([:positive])}"
+
+  defp ws_call(sock, id, op, params \\ %{}) do
+    Client.send_frame(sock, %{"type" => "req", "id" => id, "op" => op, "params" => params})
+    {:frame, %{"type" => "res", "id" => ^id} = frame} = Client.recv(sock)
+    frame
+  end
+
+  test "validates full v1 catalog trees and rejects unsafe, malformed, and oversized payloads" do
+    catalog = UI.catalog()
+    assert catalog["version"] == 1
+    assert "list" in catalog["node_types"]
+    assert "form" in catalog["node_types"]
+    assert "action" in catalog["action_types"]
+    refute "invoke" in catalog["action_types"]
+
+    full_tree =
+      UI.screen(
+        "Dashboard",
+        [
+          UI.section("Overview", [
+            UI.stat("Count", 42, delta: "+3", tone: "success", icon: "check"),
+            UI.key_value(
+              [{"Mode", "Live"}, %{"label" => "DB", "value" => "app.db", "mono" => true}],
+              title: "Info"
+            ),
+            UI.markdown("# Hello\n\nBody text"),
+            UI.callout("Heads up", "All systems nominal",
+              tone: "info",
+              actions: [
+                UI.copy("Copy ID", "abc-123", toast: "Copied ID", icon: "file"),
+                UI.open_url("Docs", "https://example.com/docs", icon: "eye"),
+                UI.open_url("Email", "mailto:hi@example.com"),
+                UI.open_chat("Ask AI", prompt: "Summarize", new_thread: true, icon: "chat")
+              ]
+            ),
+            UI.form("f1", "save", [
+              UI.field("a", "text", "A", required: true),
+              UI.field("b", "textarea", "B"),
+              UI.field("c", "number", "C", min: 0, max: 100, step: 1, value: 5),
+              UI.field("d", "select", "D", options: [%{"value" => "x", "label" => "X"}]),
+              UI.field("e", "toggle", "E", value: true),
+              UI.field("f", "segmented", "F", options: [%{"value" => "1", "label" => "One"}]),
+              UI.field("g", "date", "G", value: "2026-01-01")
+            ]),
+            UI.empty("Empty", body: "None yet", icon: "search")
+          ])
+        ],
+        actions: [UI.navigate("other", "Other", params: %{"tab" => "all"})]
+      )
+
+    assert {:ok, _clean} = Schema.validate_tree(full_tree)
+
+    # Table-driven invalid trees.
+    invalid_trees = [
+      {"non-screen root", UI.stat("X", 1)},
+      {"unknown node type", UI.screen("S", [%{"type" => "script", "src" => "x"}])},
+      {"unknown key", Map.put(UI.screen("S", []), "extra", 1)},
+      {"unknown icon", UI.screen("S", [UI.stat("X", 1, icon: "skull")])},
+      {"unknown tone", UI.screen("S", [UI.callout("T", "B", tone: "neon")])},
+      {"nested screen", UI.screen("S", [UI.screen("Inner", [])])},
+      {"javascript url",
+       UI.screen("S", [], actions: [UI.open_url("Bad", "javascript:alert(1)")])},
+      {"data url", UI.screen("S", [], actions: [UI.open_url("Bad", "data:text/html,hi")])},
+      {"file url", UI.screen("S", [], actions: [UI.open_url("Bad", "file:///etc/passwd")])},
+      {"url with control char",
+       UI.screen("S", [], actions: [UI.open_url("Bad", "https://a.com/\n")])},
+      {"reserved form id", UI.screen("S", [UI.form("__proto__", "save", [])])},
+      {"duplicate list item ids",
+       UI.screen("S", [UI.list([UI.list_item("1", "A"), UI.list_item("1", "B")])])},
+      {"duplicate field names",
+       UI.screen("S", [
+         UI.form("f", "save", [UI.field("a", "text", "A"), UI.field("a", "text", "A2")])
+       ])},
+      {"select without options",
+       UI.screen("S", [UI.form("f", "save", [UI.field("a", "select", "A")])])},
+      {"unsupported action type",
+       UI.screen("S", [],
+         actions: [%{"type" => "invoke", "op" => "product.enter_safe_mode", "label" => "Boom"}]
+       )}
+    ]
+
+    for {label, bad} <- invalid_trees do
+      assert {:error, :invalid_ui, _} = Schema.validate_tree(bad), "expected #{label} to fail"
+    end
+
+    # Depth limit exceeded.
+    deep = Enum.reduce(1..20, UI.markdown("leaf"), fn i, acc -> UI.section("S#{i}", [acc]) end)
+    assert {:error, :invalid_ui, msg} = Schema.validate_tree(UI.screen("Deep", [deep]))
+    assert msg =~ "maximum tree depth"
+
+    # Byte payload limit exceeded.
+    huge = UI.screen("Huge", [UI.markdown(String.duplicate("a", 270_000))])
+    assert {:error, :payload_too_large, _} = Schema.validate_tree(huge)
+
+    # Param & request_id casters reject unsafe/oversized inputs.
+    assert {:ok, %{"a" => 1}} = Schema.cast_params(%{"a" => 1})
+    assert :error = Schema.cast_params(%{"__proto__" => 1})
+    assert :error = Schema.cast_params(%{"big" => String.duplicate("x", 40_000)})
+    assert {:ok, "req_1"} = Schema.cast_request_id("req_1")
+    assert :error = Schema.cast_request_id("")
+    assert :error = Schema.cast_request_id("bad\nid")
+    assert :error = Schema.cast_request_id(String.duplicate("a", 200))
+
+    # Action outcome normalization.
+    assert {:ok, %{"status" => "ok"}} = Schema.validate_action_outcome(:ok)
+
+    assert {:ok, %{"status" => "invalid", "errors" => %{"title" => "req"}}} =
+             Schema.validate_action_outcome({:invalid, %{title: "req"}})
+
+    assert {:ok, %{"status" => "conflict", "message" => "stale"}} =
+             Schema.validate_action_outcome({:conflict, "stale"})
+
+    assert {:error, "action_failed", "nope"} = Schema.validate_action_outcome({:error, "nope"})
+    assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome(:weird)
+  end
+
+  test "end-to-end Notes vertical slice over WebSocket isolates broken screens and supports CRUD, pagination, search, and idempotency",
+       %{tmp_dir: dir} do
+    core_name = unique_name(:ui_core)
+    sup_name = unique_name(:ui_sup)
+    data_dir = Path.join(dir, "data")
+    File.mkdir_p!(data_dir)
+
+    # ops/1 is pure and never evaluates BrokenMetaScreen.meta/0.
+    assert %{"ui.screens" => _, "ui.render" => _, "ui.action" => _} =
+             Extension.ops(screens: [BrokenMetaScreen])
+
+    start_supervised!(
+      {Core,
+       name: core_name,
+       sessions_dir: data_dir,
+       plugins: NotesProduct.bare_plugins(),
+       plugin_config: %{
+         product_db: [db: Module.concat(core_name, DB), data_dir: data_dir]
+       },
+       model: "fake/echo"}
+    )
+
+    start_supervised!(
+      {ProductSupervisor,
+       name: sup_name,
+       core: core_name,
+       product_module: NotesProduct,
+       app: :helyx_plugins,
+       data_dir: data_dir,
+       state_file: Path.join(data_dir, "safe_mode.json")}
+    )
+
+    assert ProductSupervisor.status(sup_name).mode == :full
+
+    ws = start_supervised!({WebSocket, core: core_name, port: 0})
+    sock = Client.open(WebSocket.port(ws))
+
+    # ui.screens returns valid screens and isolates BrokenMetaScreen into errors.
+    %{"ok" => true, "result" => screens_res} = ws_call(sock, "s1", "ui.screens")
+    assert screens_res["version"] == 1
+    assert screens_res["title"] == "Notes"
+    assert screens_res["workspace"] == "canvas"
+    assert Enum.map(screens_res["screens"], & &1["id"]) == ["notes", "note_detail"]
+    assert Enum.find(screens_res["screens"], &(&1["id"] == "note_detail"))["hidden"] == true
+    assert [%{"module" => mod_str, "error" => err_str}] = screens_res["errors"]
+    assert mod_str =~ "BrokenMetaScreen"
+    assert err_str =~ "boom in meta/0"
+
+    # Initial render shows 0 notes.
+    %{"ok" => true, "result" => r1} = ws_call(sock, "r1", "ui.render", %{"screen" => "notes"})
+    assert r1["topics"] == ["app.notes"]
+    assert r1["tree"]["type"] == "screen"
+    assert Enum.at(r1["tree"]["children"], 0)["value"] == "0"
+
+    # Invalid create returns typed status: "invalid" in an ok frame (preserving field errors).
+    %{"ok" => true, "result" => inv} =
+      ws_call(sock, "a1", "ui.action", %{
+        "screen" => "notes",
+        "action" => "create",
+        "params" => %{"title" => "   ", "body" => "x"}
+      })
+
+    assert inv["status"] == "invalid"
+    assert inv["errors"]["title"] == "Title is required."
+
+    # Conflict returns typed status: "conflict".
+    %{"ok" => true, "result" => conf} =
+      ws_call(sock, "a2", "ui.action", %{
+        "screen" => "notes",
+        "action" => "create",
+        "params" => %{"title" => "conflict", "body" => "x"}
+      })
+
+    assert conf["status"] == "conflict"
+    assert conf["message"] =~ "concurrently"
+
+    # Valid create with request_id inserts once, touches app.notes, and dedupes on replay.
+    rev_before = Changes.snapshot(core_name).revs["app.notes"] || 0
+
+    %{"ok" => true, "result" => c1} =
+      ws_call(sock, "a3", "ui.action", %{
+        "screen" => "notes",
+        "action" => "create",
+        "params" => %{"title" => "First note", "body" => "Alpha body"},
+        "request_id" => "req-note-1"
+      })
+
+    assert c1["status"] == "ok"
+    assert c1["close_sheet"] == true
+    assert (Changes.snapshot(core_name).revs["app.notes"] || 0) > rev_before
+
+    %{"ok" => true, "result" => c1_replay} =
+      ws_call(sock, "a3b", "ui.action", %{
+        "screen" => "notes",
+        "action" => "create",
+        "params" => %{"title" => "First note", "body" => "Alpha body"},
+        "request_id" => "req-note-1"
+      })
+
+    assert c1_replay["status"] == "ok"
+    assert c1_replay["data"]["deduped"] == true
+
+    # Add two more notes to verify pagination + search.
+    for {title, body, rid} <- [
+          {"Second note", "Beta details", "req-note-2"},
+          {"Third note", "Gamma summary", "req-note-3"}
+        ] do
+      %{"ok" => true, "result" => %{"status" => "ok"}} =
+        ws_call(sock, rid, "ui.action", %{
+          "screen" => "notes",
+          "action" => "create",
+          "params" => %{"title" => title, "body" => body},
+          "request_id" => rid
+        })
+    end
+
+    # Page 1 (limit 2) returns 2 items + cursor; Page 2 returns remaining item.
+    %{"ok" => true, "result" => p1} =
+      ws_call(sock, "p1", "ui.render", %{"screen" => "notes", "params" => %{"limit" => 2}})
+
+    list1 = Enum.at(p1["tree"]["children"], 1)
+    assert length(list1["items"]) == 2
+    assert is_binary(list1["next"])
+
+    %{"ok" => true, "result" => p2} =
+      ws_call(sock, "p2", "ui.render", %{
+        "screen" => "notes",
+        "params" => %{"limit" => 2, "cursor" => list1["next"]}
+      })
+
+    list2 = Enum.at(p2["tree"]["children"], 1)
+    assert length(list2["items"]) == 1
+    assert list2["next"] == nil
+
+    # Server search filters accurately.
+    %{"ok" => true, "result" => searched} =
+      ws_call(sock, "q1", "ui.render", %{"screen" => "notes", "params" => %{"q" => "Beta"}})
+
+    search_list = Enum.at(searched["tree"]["children"], 1)
+    assert [note] = search_list["items"]
+    assert note["title"] == "Second note"
+
+    # Detail screen renders markdown + metadata + delete action; delete removes row & replays as conflict.
+    %{"ok" => true, "result" => detail} =
+      ws_call(sock, "d1", "ui.render", %{"screen" => "note_detail", "params" => note["params"]})
+
+    assert detail["tree"]["title"] == "Second note"
+
+    assert Enum.any?(
+             detail["tree"]["children"],
+             &(&1["type"] == "markdown" and &1["text"] == "Beta details")
+           )
+
+    %{"ok" => true, "result" => del1} =
+      ws_call(sock, "del1", "ui.action", %{
+        "screen" => "note_detail",
+        "action" => "delete",
+        "params" => note["params"]
+      })
+
+    assert del1["status"] == "ok"
+    assert del1["navigate"] == %{"screen" => "notes"}
+
+    %{"ok" => true, "result" => del2} =
+      ws_call(sock, "del2", "ui.action", %{
+        "screen" => "note_detail",
+        "action" => "delete",
+        "params" => note["params"]
+      })
+
+    assert del2["status"] == "conflict"
+
+    # Unknown screen returns not_found.
+    %{"ok" => false, "error" => %{"code" => "not_found"}} =
+      ws_call(sock, "nf1", "ui.render", %{"screen" => "missing"})
+
+    :gen_tcp.close(sock)
+  end
+end

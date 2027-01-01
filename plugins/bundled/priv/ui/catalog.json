@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "bounds": {
+    "max_depth": 16,
+    "max_nodes": 1000,
+    "max_render_bytes": 262144,
+    "max_params_bytes": 32768,
+    "max_params_keys": 64,
+    "max_params_depth": 6,
+    "max_screens": 32,
+    "max_topics": 16,
+    "max_list_items": 200,
+    "max_form_fields": 40,
+    "max_actions": 12,
+    "max_request_id_bytes": 128
+  },
+  "workspaces": [
+    "canvas",
+    "threads"
+  ],
+  "node_types": [
+    "screen",
+    "section",
+    "list",
+    "form",
+    "stat",
+    "key_value",
+    "markdown",
+    "callout",
+    "empty"
+  ],
+  "field_types": [
+    "text",
+    "textarea",
+    "number",
+    "select",
+    "toggle",
+    "segmented",
+    "date"
+  ],
+  "action_types": [
+    "action",
+    "navigate",
+    "sheet",
+    "open_chat",
+    "copy",
+    "open_url"
+  ],
+  "tones": [
+    "neutral",
+    "info",
+    "success",
+    "warning",
+    "danger"
+  ],
+  "icons": [
+    "file",
+    "search",
+    "plus",
+    "check",
+    "pin",
+    "clock",
+    "eye",
+    "shield",
+    "gear",
+    "chat"
+  ]
+}

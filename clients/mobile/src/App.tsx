@@ -27,6 +27,7 @@ import { PairingScreen } from "./shell/PairingScreen";
 import { ThreadScreen } from "./shell/ThreadScreen";
 import { ThreadsScreen } from "./shell/ThreadsScreen";
 import { Button, T } from "./shell/ui";
+import { mergeMobileProducts, useDeclarativeUi } from "./shell/useDeclarativeUi";
 import { ThemeProvider, useTheme } from "./theme/ThemeProvider";
 
 const Stack = createNativeStackNavigator<RootStack>();
@@ -166,7 +167,12 @@ function Root({ ready }: { ready: boolean }) {
   const connected = ready && state.phase === "ready" && state.snapshot.line === "connected";
   const reported = useRef(false);
   const reporting = useRef(false);
-  const products = useProducts();
+  const staticProducts = useProducts();
+  const declarativeProduct = useDeclarativeUi(store, state, !ota?.boot.safeMode);
+  const products = useMemo(
+    () => (ota?.boot.safeMode ? staticProducts : mergeMobileProducts(staticProducts, declarativeProduct)),
+    [ota?.boot.safeMode, staticProducts, declarativeProduct],
+  );
 
   useEffect(() => followTurnEnds(store, products), [store, products]);
 
@@ -300,22 +306,24 @@ function Root({ ready }: { ready: boolean }) {
   }
 
   return (
-    <View style={{ flex: 1, backgroundColor: c.shell }}>
-      <StatusBar style={dark ? "light" : "dark"} />
-      <SafeModeBanner />
-      {state.phase === "unpaired" ? (
-        <PairingScreen />
-      ) : !isThreads ? (
-        <CanvasRoot key={state.serverGen} />
-      ) : (
-        <NavigationContainer ref={navigation} theme={navTheme}>
-          <Stack.Navigator screenOptions={{ headerShown: false, contentStyle: { backgroundColor: c.shell } }}>
-            <Stack.Screen name="Threads" component={ThreadsScreen} />
-            <Stack.Screen name="Thread" component={ThreadScreen} />
-          </Stack.Navigator>
-        </NavigationContainer>
-      )}
-    </View>
+    <ProductsProvider value={products}>
+      <View style={{ flex: 1, backgroundColor: c.shell }}>
+        <StatusBar style={dark ? "light" : "dark"} />
+        <SafeModeBanner />
+        {state.phase === "unpaired" ? (
+          <PairingScreen />
+        ) : !isThreads ? (
+          <CanvasRoot key={state.serverGen} />
+        ) : (
+          <NavigationContainer ref={navigation} theme={navTheme}>
+            <Stack.Navigator screenOptions={{ headerShown: false, contentStyle: { backgroundColor: c.shell } }}>
+              <Stack.Screen name="Threads" component={ThreadsScreen} />
+              <Stack.Screen name="Thread" component={ThreadScreen} />
+            </Stack.Navigator>
+          </NavigationContainer>
+        )}
+      </View>
+    </ProductsProvider>
   );
 }
 
