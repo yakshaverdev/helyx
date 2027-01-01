@@ -128,11 +128,9 @@ impl Tunnel {
         listener: Arc<dyn TunnelListener>,
     ) -> Result<Arc<Tunnel>, NetError> {
         let state = parse_state(state).map_err(|reason| NetError::Invalid { reason })?;
-        let mut server = Server::paired(state);
-        let extra = filter_routes(fallbacks);
-        if !extra.is_empty() {
-            server = server.with_fallbacks(extra);
-        }
+        // Saved legacy fallbacks are validated, deduplicated, and capped inside `with_fallbacks`.
+        let server =
+            Server::paired(state).with_fallbacks(fallbacks.into_iter().map(|r| (r.host, r.port)));
         Ok(start_tunnel(server, None, listener))
     }
 
@@ -277,29 +275,6 @@ fn parse_link(text: &str) -> Result<Link, NetError> {
 fn parse_state(bytes: Vec<u8>) -> Result<State, String> {
     let text = String::from_utf8(bytes).map_err(|_| "the state is not valid".to_owned())?;
     State::from_bytes(&text).ok_or_else(|| "the state is not valid".to_owned())
-}
-
-fn filter_routes(fallbacks: Vec<Route>) -> Vec<helyx_client_net::Route> {
-    let mut cleaned = Vec::new();
-    for route in fallbacks {
-        let host = route.host.trim();
-        let formatted = if host.contains(':') {
-            format!("[{host}]:{}", route.port)
-        } else {
-            format!("{host}:{}", route.port)
-        };
-        if let Ok((canon_host, canon_port)) = helyx_client_core::link::parse_address(&formatted)
-            && !cleaned
-                .iter()
-                .any(|(h, p)| h == &canon_host && *p == canon_port)
-        {
-            cleaned.push((canon_host, canon_port));
-            if cleaned.len() >= helyx_client_core::link::MAX_ROUTES {
-                break;
-            }
-        }
-    }
-    cleaned
 }
 
 fn routes(fallbacks: Vec<Route>) -> Result<Vec<helyx_client_net::Route>, NetError> {

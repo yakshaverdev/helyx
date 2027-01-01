@@ -52,13 +52,19 @@ defmodule Helyx.Transport.WebSocket.TLS do
     dir = Path.join(data_folder, @dir)
     files = %{keyfile: Path.join(dir, @key_file), certfile: Path.join(dir, @cert_file)}
 
-    with :ok <- mkdir(dir) do
+    with :ok <- ensure_dir(data_folder) do
       case present(files) do
         :missing -> create(files)
         :present -> load(files)
         {:error, _} = error -> error
       end
     end
+  end
+
+  @doc false
+  @spec ensure_dir(Path.t()) :: :ok | {:error, {:tls_folder, term()}}
+  def ensure_dir(data_folder) when is_binary(data_folder) do
+    mkdir(Path.join(data_folder, @dir))
   end
 
   @doc """

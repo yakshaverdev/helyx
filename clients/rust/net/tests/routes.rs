@@ -177,5 +177,6 @@ fn a_pairing_over_a_fallback_saves_the_address_of_the_server() {
     });
     let state = store.0.lock().unwrap().clone().expect("the saved state");
     assert_eq!((state.host.as_str(), state.port), ("127.0.0.1", dead));
+    assert_eq!(state.routes, vec![("localhost".to_owned(), port)]);
     assert_eq!(state.pin, pin);
 }

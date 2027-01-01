@@ -22,79 +22,18 @@ const fail = (reason: string): ParseResult => ({ ok: false, reason });
 
 const MAX_ROUTES = 8;
 
-function parseIpv6(host: string): number[] | null {
-  if (!host || !host.includes(":")) return null;
-  const halves = host.split("::");
-  if (halves.length > 2) return null;
-  const parseSide = (part: string, allowV4Tail: boolean): number[] | null => {
-    if (!part) return [];
-    const tokens = part.split(":");
-    const out: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      if (allowV4Tail && i === tokens.length - 1 && tok.includes(".")) {
-        const v4 = ipv4(tok);
-        if (!v4) return null;
-        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
-      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
-        out.push(parseInt(tok, 16));
-      } else {
-        return null;
-      }
-    }
-    return out;
-  };
-  const left = parseSide(halves[0], halves.length === 1);
-  const right = halves.length === 2 ? parseSide(halves[1], true) : [];
-  if (!left || !right) return null;
-  if (halves.length === 1) return left.length === 8 ? left : null;
-  const fill = 8 - (left.length + right.length);
-  if (fill < 1) return null;
-  return [...left, ...new Array<number>(fill).fill(0), ...right];
-}
-
-function validHost(rawHost: string, bracketed: boolean): string | null {
-  const host = rawHost.trim().toLowerCase();
-  if (!host || host.length > 253 || /\s/.test(host)) return null;
-  if (bracketed) {
-    const groups = parseIpv6(host);
-    if (!groups) return null;
-    if (groups.every((g) => g === 0) || (groups[0] & 0xff00) === 0xff00) return null;
-    const isMapped =
-      groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff;
-    if (isMapped) {
-      const hi = groups[6] >> 8;
-      if ((groups[6] === 0 && groups[7] === 0) || (hi >= 224 && hi <= 239)) return null;
-    }
-    return host;
-  }
-  if (host.includes(":") || host.includes("[") || host.includes("]")) return null;
-  if (!/^[a-z0-9.-]+$/.test(host)) return null;
-  const v4 = ipv4(host);
-  if (v4) {
-    if (v4.every((n) => n === 0) || (v4[0] >= 224 && v4[0] <= 239)) return null;
-    return host;
-  }
-  const labels = host.split(".");
-  if (labels.some((l) => !l || l.startsWith("-") || l.endsWith("-"))) return null;
-  const lastDigits = /^\d+$/.test(labels[labels.length - 1]);
-  const allNumOrHex = labels.every((l) => /^(?:\d+|0x[0-9a-f]+)$/.test(l));
-  if (lastDigits || allNumOrHex) return null;
-  return host;
-}
-
-/** `host:port` or `[v6]:port`, split at the last colon. */
+/** `host:port` or `[v6]:port`, split at the last colon for UI preview; Rust enforces strict validation. */
 export function splitAddress(address: string): Route | null {
   const trimmed = address.trim();
   const at = trimmed.lastIndexOf(":");
   if (at <= 0) return null;
   const rawHost = trimmed.slice(0, at);
   const bracketed = rawHost.startsWith("[") && rawHost.endsWith("]");
-  const host = validHost(bracketed ? rawHost.slice(1, -1) : rawHost, bracketed);
+  const host = (bracketed ? rawHost.slice(1, -1) : rawHost).trim().toLowerCase();
   const portText = trimmed.slice(at + 1);
-  if (!/^\d+$/.test(portText)) return null;
+  if (!host || (!bracketed && host.includes(":")) || /\s/.test(host) || !/^\d+$/.test(portText)) return null;
   const port = Number(portText);
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host, port };
 }
 

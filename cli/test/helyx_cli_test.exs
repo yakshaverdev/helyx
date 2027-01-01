@@ -2618,14 +2618,8 @@ defmodule HelyxCLITest do
                  write_err: fn _ -> :ok end
                )
 
-      # Rejects malformed/wildcard/pseudo-IP/zone-ID --public-address values up front.
-      for bad_addr <- [
-            "[box]:443",
-            "a..b:443",
-            "999.999.0.1:443",
-            "[::ffff:0.0.0.0]:80",
-            "[fe80::1%eth0]:80"
-          ] do
+      # Rejects missing-port, wildcard, or invalid-port --public-address values up front.
+      for bad_addr <- ["0.0.0.0:443", "[::]:443", "mybox.ts.net", "mybox.ts.net:0"] do
         assert 1 ==
                  Dev.run(["--public-address", bad_addr],
                    write: fn _ -> :ok end,

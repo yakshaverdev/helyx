@@ -5,8 +5,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   `HELYX_PUBLIC_ADDRESS`, and `HELYX_PUBLIC_PORT`).
 
   When enabled without an explicit port, allocates a high TCP port once and
-  persists it in `<data_dir>/tls/public_port` (`0o600`) so restarts reuse the
-  same port and existing mobile/desktop pairings remain valid. Auto-detects
+  persists it atomically via hard link in `<data_dir>/tls/public_port` (`0o600`)
+  so restarts reuse the same port and existing mobile/desktop pairings remain
+  valid (requires hard-link support on `<data_dir>/tls/`; on filesystems without
+  hard links, pass `--public-port` or set `HELYX_PUBLIC_PORT`). Auto-detects
   non-virtual LAN IPv4 and Tailscale (`100.64.0.0/10`) routes so generated QR
   links carry primary and fallback routes automatically.
   """
@@ -124,10 +126,9 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   """
   @spec ensure_port(Path.t(), keyword()) :: {:ok, :inet.port_number()} | {:error, term()}
   def ensure_port(data_dir, opts \\ []) when is_binary(data_dir) do
-    dir = Path.join(data_dir, @tls_dir)
-    path = Path.join(dir, @port_file)
+    path = Path.join([data_dir, @tls_dir, @port_file])
 
-    with :ok <- ensure_tls_dir(dir) do
+    with :ok <- TLS.ensure_dir(data_dir) do
       case File.lstat(path) do
         {:ok, %File.Stat{type: :regular}} ->
           read_persisted_port(path)
@@ -188,6 +189,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     "invalid HELYX_PUBLIC_LISTEN #{inspect(value)}; expected auto, ip, or ip:port"
   end
 
+  def format_error({:public_port_file, path, {:hard_link, reason}}) do
+    "could not persist public port at #{path} (hard link failed: #{inspect(reason)}); pass --public-port or set HELYX_PUBLIC_PORT explicitly"
+  end
+
   def format_error({:public_port_file, path, reason}) do
     "public port file #{path} is unreadable or invalid (#{inspect(reason)})"
   end
@@ -216,7 +221,7 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     with {:ok, bind_ip, listen_port, listen_host} <- parse_listen(listen),
          {:ok, explicit_addr} <- parse_optional_address(address_raw),
          {:ok, explicit_port} <- parse_optional_port(port_raw),
-         :ok <- ensure_tls_dir(Path.join(data_dir, @tls_dir)),
+         :ok <- TLS.ensure_dir(data_dir),
          {:ok, port} <- resolve_port(data_dir, explicit_port, listen_port, explicit_addr, opts),
          {:ok, address, routes} <-
            resolve_advertised(explicit_addr, listen_host, bind_ip, port, opts),
@@ -449,35 +454,6 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   # -- Port persistence --
 
-  defp ensure_tls_dir(dir) do
-    case File.lstat(dir) do
-      {:ok, %File.Stat{type: :directory}} ->
-        chmod_tls_dir(dir)
-
-      {:ok, %File.Stat{type: :symlink}} ->
-        {:error, {:tls_folder, :symlink}}
-
-      {:ok, %File.Stat{type: type}} ->
-        {:error, {:tls_folder, {:not_directory, type}}}
-
-      {:error, :enoent} ->
-        case File.mkdir_p(dir) do
-          :ok -> chmod_tls_dir(dir)
-          {:error, reason} -> {:error, {:tls_folder, reason}}
-        end
-
-      {:error, reason} ->
-        {:error, {:tls_folder, reason}}
-    end
-  end
-
-  defp chmod_tls_dir(dir) do
-    case File.chmod(dir, 0o700) do
-      :ok -> :ok
-      {:error, reason} -> {:error, {:tls_folder, reason}}
-    end
-  end
-
   defp read_persisted_port(path) do
     with {:ok, %File.Stat{type: :regular, size: size, mode: mode}}
          when size <= @max_port_file_bytes <-
@@ -559,11 +535,14 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   defp publish_port_file(path, port) do
     nonce = Base.url_encode64(:crypto.strong_rand_bytes(6), padding: false)
     tmp = "#{path}.tmp.#{System.unique_integer([:positive])}.#{nonce}"
-    content = "#{port}\n"
 
     try do
-      with :ok <- write_private_tmp(tmp, content) do
-        link_or_fallback(tmp, path, content, port)
+      with :ok <- write_private_tmp(tmp, "#{port}\n") do
+        case :file.make_link(tmp, path) do
+          :ok -> {:ok, port}
+          {:error, :eexist} -> read_persisted_port(path)
+          {:error, reason} -> {:error, {:public_port_file, path, {:hard_link, reason}}}
+        end
       end
     after
       _ = File.rm(tmp)
@@ -583,44 +562,6 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
       {:error, reason} ->
         {:error, {:public_port_file, tmp, reason}}
-    end
-  end
-
-  defp link_or_fallback(tmp, path, content, port) do
-    case :file.make_link(tmp, path) do
-      :ok ->
-        {:ok, port}
-
-      {:error, :eexist} ->
-        read_persisted_port(path)
-
-      {:error, reason} when reason in [:enotsup, :exdev, :eperm] ->
-        write_exclusive_direct(path, content, port)
-
-      {:error, reason} ->
-        {:error, {:public_port_file, path, reason}}
-    end
-  end
-
-  defp write_exclusive_direct(path, content, port) do
-    case :file.open(path, [:write, :exclusive, :binary, :raw]) do
-      {:ok, fd} ->
-        try do
-          with :ok <- File.chmod(path, 0o600),
-               :ok <- :file.write(fd, content) do
-            {:ok, port}
-          else
-            {:error, reason} -> {:error, {:public_port_file, path, reason}}
-          end
-        after
-          :file.close(fd)
-        end
-
-      {:error, :eexist} ->
-        read_persisted_port(path)
-
-      {:error, reason} ->
-        {:error, {:public_port_file, path, reason}}
     end
   end
 
