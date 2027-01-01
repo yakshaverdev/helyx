@@ -79,7 +79,6 @@ export interface MobileTunnelTransport {
   disconnect(connId: number | null): Promise<void>;
   forgetPairing(name: string): Promise<void>;
   pairingName(link: string): Promise<string>;
-  pairingPin?(name: string): Promise<string | null>;
   send(connId: number, epoch: number, frames: string[]): Promise<void> | void;
   breakConnection(connId: number, epoch: number, reason: string): Promise<void> | void;
   becameActive(connId: number): Promise<void>;
@@ -101,7 +100,6 @@ export interface Bridge {
   /** Drops the saved state of a pairing from the keychain/keystore. */
   forgetPairing(name: string): Promise<void>;
   pairingName(link: string): Promise<string>;
-  pairingPin?(name: string): Promise<string | null>;
   follow(session: string): Promise<void>;
   liveSessions(): Promise<void>;
   savedSessions(after: string | null): Promise<void>;
@@ -925,7 +923,6 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
 
     forgetPairing: (name) => transport.forgetPairing(name),
     pairingName: (link) => transport.pairingName(link),
-    pairingPin: (name) => (transport.pairingPin ? transport.pairingPin(name) : Promise.resolve(null)),
 
     follow: async (session) => {
       requireOpen();

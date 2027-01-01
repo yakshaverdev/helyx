@@ -13,7 +13,6 @@ const ATTEMPTED = "helyx.ota.attemptedVersion";
 const INSTALLED = "helyx.ota.installedVersion";
 const PENDING_FAILURE = "helyx.ota.pendingFailure";
 const SERVER_GEN = "helyx.ota.serverGen";
-const LOCAL_MIGRATED = "helyx.ota.localMigrated";
 export const PINNED_KEY = "helyx.ota.signingKey";
 
 interface ScopedVersion {
@@ -39,7 +38,7 @@ function parseScoped(raw: string | null): ScopedVersion | null {
       return { v: (parsed as { v: string }).v, s: typeof s === "string" && s.length > 0 ? s : null };
     }
   } catch {
-    // Ignore malformed or legacy unattributed values so they never leak across servers.
+    // Ignore malformed values so they never leak across servers.
   }
   return null;
 }
@@ -51,64 +50,6 @@ export async function clearOtaServerState(storage: KeyValue): Promise<void> {
   await storage.set(ATTEMPTED, "").catch(() => {});
   await storage.set(INSTALLED, "").catch(() => {});
   await storage.set(PENDING_FAILURE, "").catch(() => {});
-}
-
-/**
- * One-shot, durable migration of legacy OTA signing pins (`local:<host>` ->
- * `local:<host>:<port>`, or `paired:<name>` -> `paired:pin:<pin>`) and scoped
- * version records. Deletes each legacy key after durable copy so no future
- * server can inherit an old pin. Returns `false` if any storage write fails.
- */
-export async function migrateLegacyOtaScopes(
-  storage: KeyValue,
-  migrations: ReadonlyArray<{ oldScope: string; newScope: string }>,
-  opts?: { force?: boolean },
-): Promise<boolean> {
-  if (!opts?.force) {
-    try {
-      if ((await storage.get(LOCAL_MIGRATED)) === "1") return true;
-    } catch {
-      return false;
-    }
-  }
-  const active = migrations.filter((m) => m.oldScope && m.newScope && m.oldScope !== m.newScope);
-  if (active.length === 0) {
-    try {
-      await storage.set(LOCAL_MIGRATED, "1");
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  try {
-    // Share the 3 version-record reads once across all entries.
-    const fields = [ATTEMPTED, INSTALLED, PENDING_FAILURE] as const;
-    const records = new Map<string, ScopedVersion | null>();
-    for (const field of fields) {
-      records.set(field, parseScoped(await storage.get(field)));
-    }
-    for (const { oldScope, newScope } of active) {
-      const oldKey = pinnedKeyFor(oldScope);
-      const newKey = pinnedKeyFor(newScope);
-      const [oldPin, newPin] = await Promise.all([storage.get(oldKey), storage.get(newKey)]);
-      if (oldPin) {
-        if (!newPin) await storage.set(newKey, oldPin);
-        await storage.set(oldKey, "");
-      }
-      for (const field of fields) {
-        const parsed = records.get(field);
-        if (parsed && parsed.s === oldScope) {
-          const updated: ScopedVersion = { v: parsed.v, s: newScope };
-          await storage.set(field, encodeScoped(updated.v, updated.s));
-          records.set(field, updated);
-        }
-      }
-    }
-    await storage.set(LOCAL_MIGRATED, "1");
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Encodes an optional server scope into a SecureStore-safe key matching `/^[\w.-]+$/`. */
@@ -260,8 +201,6 @@ export interface OtaDeps {
   updates: UpdatesRuntime;
   /** Stable identifier of the active server, used to scope the pinned signing key. */
   serverKey?: () => string | null;
-  /** Pending legacy OTA signing-key scope for this exact server if boot migration failed transiently. */
-  legacyServerKey?: () => string | null;
   /** The manifest endpoint of the paired server, or null before a pairing. */
   manifestUrl: () => string | null;
   fetchJson: (url: string) => Promise<unknown>;
@@ -372,7 +311,6 @@ export class OtaController {
   async clearPinnedKey(scope?: string | null): Promise<void> {
     const key = scope ? pinnedKeyFor(scope) : this.pinStorageKey();
     await this.deps.storage.set(key, "");
-    if (key !== PINNED_KEY) await this.deps.storage.set(PINNED_KEY, "");
   }
 
   /** Clears the count once the app has stayed up for 30 seconds. */
@@ -421,22 +359,18 @@ export class OtaController {
     await this.deps.storage.set(LAUNCHES, "0");
   }
 
-  private async serverIdentity(): Promise<{ scope: string | null; legacyScope: string | null; gen: string; stable: boolean }> {
+  private async serverIdentity(): Promise<{ scope: string | null; gen: string; stable: boolean }> {
     const scopeBefore = this.deps.serverKey?.() ?? null;
-    const legacyBefore = this.deps.legacyServerKey?.() ?? null;
     const gen = (await this.deps.storage.get(SERVER_GEN)) ?? "0";
     const scopeAfter = this.deps.serverKey?.() ?? null;
-    const legacyAfter = this.deps.legacyServerKey?.() ?? null;
-    const stable = scopeBefore === scopeAfter && legacyBefore === legacyAfter;
     return {
       scope: scopeAfter,
-      legacyScope: legacyAfter,
       gen,
-      stable,
+      stable: scopeBefore === scopeAfter,
     };
   }
 
-  private async sameServer(expected: { scope: string | null; legacyScope: string | null; gen: string; stable: boolean }): Promise<boolean> {
+  private async sameServer(expected: { scope: string | null; gen: string; stable: boolean }): Promise<boolean> {
     if (!expected.stable) return false;
     const now = await this.serverIdentity();
     return now.stable && now.scope === expected.scope && now.gen === expected.gen;
@@ -464,38 +398,14 @@ export class OtaController {
       }
       if (manifest.publicKey) {
         const keyName = pinnedKeyFor(start.scope);
-        let pinned = await this.deps.storage.get(keyName);
+        const pinned = await this.deps.storage.get(keyName);
         if (!(await this.sameServer(start))) {
           return { state: "error", reason: "The paired server changed during update check." };
-        }
-        if (!pinned && start.scope && start.legacyScope && start.legacyScope !== start.scope) {
-          const legacyKey = pinnedKeyFor(start.legacyScope);
-          let legacyPin: string | null = null;
-          try {
-            legacyPin = await this.deps.storage.get(legacyKey);
-          } catch {
-            return { state: "error", reason: "Could not migrate legacy OTA signing key." };
-          }
-          if (!(await this.sameServer(start))) {
-            return { state: "error", reason: "The paired server changed during update check." };
-          }
-          if (legacyPin) {
-            try {
-              await this.deps.storage.set(keyName, legacyPin);
-              await this.deps.storage.set(legacyKey, "");
-              pinned = legacyPin;
-            } catch {
-              return { state: "error", reason: "Could not migrate legacy OTA signing key." };
-            }
-          }
         }
         if (pinned && pinned !== manifest.publicKey) {
           return { state: "error", reason: "The server's signing key does not match the pinned key." };
         }
         if (!pinned) {
-          if (!(await this.sameServer(start))) {
-            return { state: "error", reason: "The paired server changed during update check." };
-          }
           await this.deps.storage.set(keyName, manifest.publicKey);
         }
       }

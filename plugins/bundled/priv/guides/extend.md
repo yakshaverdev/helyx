@@ -69,36 +69,32 @@ end
 
 ## 3. Persist and query product data (`Helyx.DB.Server`, `Helyx.ProductDB`, or external DBs)
 
-Helyx keeps Core/Hub state in `<data_dir>/helyx.db`. Store product data separately so app migrations never interfere with Core or `:safe` mode:
+Helyx keeps Core/Hub state in `<data_dir>/helyx.db`. Store product data separately in `<data_dir>/app.db`:
 
-- **Default (zero-setup SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, migrations: [...]}` in `children/1` (writes `<data_dir>/app.db`). Ordered SQL strings in `:migrations` are tracked by `PRAGMA user_version` (natively protected from agent writes), run atomically, and snapshot existing databases before applying pending steps. (`:migrations` and `:init` are mutually exclusive; use `:init` with `Helyx.DB.ensure_schema/5` only if you manage `_helyx_meta` directly. When rebuilding a parent table referenced by foreign keys — including `ON DELETE CASCADE` — back up all affected descendant tables, delete rows from the deepest descendant level up, rebuild the parent, and restore rows from the parent down; `PRAGMA defer_foreign_keys = ON` does not stop `ON DELETE CASCADE` and `PRAGMA foreign_keys = OFF` has no effect inside the migration transaction. To move an existing `_helyx_meta` database onto `:migrations`, drop `_helyx_meta` once inside a maintenance step and set `PRAGMA user_version` to match the baseline migration count.)
-- **Trusted Elixir reads/writes:** use `Helyx.DB.all/3` / `one/3` for concurrent WAL reads and `Helyx.ProductDB.transaction(core, fn conn -> ... end)` (or `Helyx.DB.transaction/3`) for writes — `Helyx.ProductDB.transaction/2` automatically calls `Helyx.Changes.touch(core, "app.data")` on commit.
-- **Live agent data manipulation:** bare tools `Helyx.Tool.DataQuery` (`data_query`, `{}` returns `sqlite_schema`) and `Helyx.Tool.DataWrite` (`data_write`, pre-write snapshot + `"app.data"` refresh) are separate tools so `Helyx.Hook.Approval` can allow reads while gating writes. In `:safe` mode, `data_query` stays active for read-only inspection of `app.db`, while `data_write` returns `:db_not_running` until the product's `Helyx.DB.Server` restarts (so only one writer ever owns `app.db`). Configure `plugin_config: %{product_db: [db: MyProduct.DB, data_dir: data_dir, ddl: :views_and_indexes]}` (`:ddl` accepts `:views_and_indexes` default, `:none`, or `:all`; pass `resolver: fn ctx -> {:ok, db_or_adapter} end` for per-session/multi-tenant routing).
-- **Schema discipline:** put tables and columns referenced by Elixir code in `:migrations`; use `data_write` for DML backfills, views, and indexes (mixing the same column change in both paths causes a duplicate-column error on the next migration).
-- **Opt-in read-only `"data.query"` wire op:** add `Helyx.ProductDB.Extension` to `wire_extensions/0` if Desktop/Mobile screens or `helyx mcp` should run read-only SQL queries (e.g. reading agent-created SQL views and refreshing on `"app.data"`).
-- **External DBs (Postgres/Ecto, ClickHouse, Mongo, Redis, etc.):** scaffold with `helyx new <app> --no-db`, add the Hex client to `mix.exs`, supervise its Repo/pool in `children/1`, and optionally plug a custom `{module, target}` adapter into `plugin_config[:product_db]`.
+- **Default (SQLite WAL):** start `{Helyx.DB.Server, data_dir: data_dir, name: MyProduct.DB, migrations: [...]}` in `children/1`. Ordered SQL strings in `:migrations` are tracked by `PRAGMA user_version`, run atomically, and snapshot existing databases before applying pending steps.
+- **Elixir reads/writes:** use `Helyx.DB.all/3` / `one/3` for concurrent WAL reads and `Helyx.ProductDB.transaction(core, fn conn -> ... end)` for writes (automatically touches `"app.data"` on commit).
+- **Agent data tools:** `Helyx.Tool.DataQuery` (`data_query`, `{}` lists `sqlite_schema`) and `Helyx.Tool.DataWrite` (`data_write`, pre-write snapshot + `"app.data"` touch) are separate tools so `Helyx.Hook.Approval` can allow reads while gating writes. In `:safe` mode, `data_query` stays readable and `data_write` returns `:db_not_running`. Configure `plugin_config: %{product_db: [db: MyProduct.DB, data_dir: data_dir, ddl: :views_and_indexes]}` (`:ddl` is `:views_and_indexes` default, `:none`, or `:all`; pass `resolver: fn ctx -> {:ok, db_or_adapter} end` for per-session routing).
+- **Schema discipline:** put tables and columns referenced by Elixir code in `:migrations`; use `data_write` for DML, views, and indexes.
+- **Read-only wire queries:** add `Helyx.ProductDB.Extension` to `wire_extensions/0` to expose `"data.query"` to Desktop, Mobile, and `helyx mcp`.
+- **External DBs:** scaffold with `helyx new <app> --no-db`, add the Hex client to `mix.exs`, supervise its Repo/pool in `children/1`, and optionally plug `{module, target}` into `plugin_config[:product_db]`.
 
 ## 4. Add a `Helyx.Transport.WebSocket.Extension` (live wire ops)
 
-Expose custom WebSocket operations to Desktop/Mobile screens and MCP (`helyx_discover` / `helyx_run`) without restarting the server. Never use reserved prefixes (`product.`, `changes.`, `mobile.`, `pair.`, `hub.`, `push.`, `records.`). Call `Helyx.Changes.touch(core, "app.<topic>")` after mutations so subscribed screens refresh immediately. Map internal failures to `{:error, code_atom, message}`.
+Expose custom WebSocket ops to Desktop, Mobile, and MCP (`helyx_discover` / `helyx_run`) without restarting. Never use reserved prefixes (`product.`, `changes.`, `mobile.`, `pair.`, `hub.`, `push.`, `records.`). Call `Helyx.Changes.touch(core, "app.<topic>")` after mutations and map internal failures to `{:error, code_atom, message}`.
 
 ```elixir
 defmodule MyProduct.NotesStore do
   alias Helyx.DB
 
-  @schema """
-  CREATE TABLE app_notes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    text TEXT NOT NULL
-  );
-  """
-
-  def init_schema(conn) do
-    case DB.ensure_schema(conn, "app.notes", ["app_notes"], 1, @schema) do
-      :ok -> :ok
-      # For future schema upgrades, match `{:error, {:version, old_v}}` and migrate in `DB.transaction(conn, ...)`.
-      {:error, _} = err -> err
-    end
+  def migrations do
+    [
+      """
+      CREATE TABLE app_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL
+      );
+      """
+    ]
   end
 
   def list(db \\ MyProduct.DB, limit \\ 100) do
@@ -172,7 +168,7 @@ defmodule MyProduct.RegistryExample do
   def children(%{data_dir: data_dir}) do
     [
       {Helyx.DB.Server,
-       data_dir: data_dir, name: MyProduct.DB, init: &MyProduct.NotesStore.init_schema/1}
+       data_dir: data_dir, name: MyProduct.DB, migrations: MyProduct.NotesStore.migrations()}
     ]
   end
 

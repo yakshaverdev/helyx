@@ -67,7 +67,9 @@ const expoManifest = (hash = HASH_B64URL, url = "https://example.com/bundle.js")
 
 function fakeStore(manifestReply: unknown): Store {
   return {
-    getState: () => ({ server: { kind: "paired", name: "studio", routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 1 } }),
+    getState: () => ({
+      server: { kind: "paired", name: "studio", pin: "PIN_STUDIO", routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 1 },
+    }),
     mobileRequest: vi.fn(async () => manifestReply),
   } as unknown as Store;
 }
@@ -138,9 +140,11 @@ describe("otaRuntime native code signing gate", () => {
     state.isEmbeddedLaunch = true;
     for (const rollbackOk of [true, false]) {
       vi.clearAllMocks();
-      let serverName = "server-a";
+      let serverPin = "PIN_A";
       const store = {
-        getState: () => ({ server: { kind: "paired", name: serverName, routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 1 } }),
+        getState: () => ({
+          server: { kind: "paired", name: "studio", pin: serverPin, routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 1 },
+        }),
         mobileRequest: vi.fn(async () => SIGNED_MANIFEST),
       } as unknown as Store;
 
@@ -153,7 +157,7 @@ describe("otaRuntime native code signing gate", () => {
       const ota = createOta(store);
       const applying = ota.applyUpdate();
       await vi.waitFor(() => expect(resolveFetch).toBeDefined());
-      serverName = "server-b";
+      serverPin = "PIN_B";
       resolveFetch({ isNew: true, manifest: expoManifest() });
 
       if (rollbackOk) {

@@ -17,7 +17,19 @@ const makeLink = (fields: { a: string; t: string; p: string; n: string; r?: stri
   `helyx-pair:1:${b64url(JSON.stringify({ k: "client", ...fields }))}`;
 
 const NOW_MS = 1_800_000_000_000;
-const SAVED_SERVER = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20", port: 7878 }], pairedAt: 1 });
+const STUDIO_PIN = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const STUDIO_SERVER: ServerConfig = {
+  kind: "paired",
+  name: "studio",
+  pin: STUDIO_PIN,
+  routes: [{ host: "192.168.1.20", port: 7878 }],
+  pairedAt: 1,
+};
+const SAVED_SERVERS = JSON.stringify({
+  version: 1,
+  activeKey: serverKeyOf(STUDIO_SERVER),
+  servers: [STUDIO_SERVER],
+});
 
 function memory(seed: { [k: string]: string } = {}): KeyValue & { data: Map<string, string> } {
   const data = new Map(Object.entries(seed));
@@ -69,7 +81,7 @@ describe("connect", () => {
     expect(connectPair).toHaveBeenCalledWith(MOCK_LINK, []);
     const state = store.getState();
     expect(state.phase).toBe("ready");
-    expect(state.server).toMatchObject({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20" }, { host: "100.101.7.3" }], routesPersisted: true });
+    expect(state.server).toMatchObject({ kind: "paired", name: "studio", pin: STUDIO_PIN, routes: [{ host: "192.168.1.20" }, { host: "100.101.7.3" }] });
     expect(JSON.parse(storage.data.get("helyx.servers")!).servers[0].name).toBe("studio");
     expect(store.threads().length).toBeGreaterThan(3);
 
@@ -85,35 +97,19 @@ describe("connect", () => {
   });
 
   it("reconnects to a saved server at boot and notifies the bridge on foreground", async () => {
-    // Legacy saved server without routesPersisted still forwards its saved fallbacks.
-    const legacySaved = JSON.stringify({
-      kind: "paired",
-      name: "studio",
-      routes: [{ host: "192.168.1.20", port: 7878 }, { host: "100.101.7.3", port: 7878 }],
-      pairedAt: 1,
+    const saved = JSON.stringify({
+      version: 1,
+      activeKey: serverKeyOf(STUDIO_SERVER),
+      servers: [{ ...STUDIO_SERVER, routes: [{ host: "192.168.1.20", port: 7878 }, { host: "backup.local", port: 443 }] }],
     });
-    const { store, bridge } = await setup({ "helyx.server": legacySaved });
-    const legacyConnectPaired = vi.spyOn(bridge, "connectPaired");
+    const { store, bridge } = await setup({ "helyx.servers": saved });
+    const connectPaired = vi.spyOn(bridge, "connectPaired");
     const becameActive = vi.spyOn(bridge, "becameActive");
     await store.boot();
     await settle();
-    expect(legacyConnectPaired).toHaveBeenCalledWith("studio", [{ host: "100.101.7.3", port: 7878 }]);
+    expect(connectPaired).toHaveBeenCalledWith(`pin.${STUDIO_PIN}`, []);
     expect(store.getState().phase).toBe("ready");
     expect(store.getState().snapshot.recordsFeed).toBe(true);
-
-    // New saved server with routesPersisted: true relies on native Rust State without re-passing UI routes.
-    const modernSaved = JSON.stringify({
-      kind: "paired",
-      name: "studio",
-      routes: [{ host: "192.168.1.20", port: 7878 }, { host: "backup.local", port: 443 }],
-      pairedAt: 2,
-      routesPersisted: true,
-    });
-    const modern = await setup({ "helyx.server": modernSaved });
-    const connectPaired = vi.spyOn(modern.bridge, "connectPaired");
-    await modern.store.boot();
-    await settle();
-    expect(connectPaired).toHaveBeenCalledWith("studio", []);
 
     store.appStateChanged("background");
     store.appStateChanged("active");
@@ -257,11 +253,11 @@ describe("replies and lifecycle", () => {
     expect(fail.store.getState().connectError).toContain("could not unregister push notifications");
 
     // Missing pairing credentials at boot leaves no open client; forget() must still recover cleanly.
-    const broken = await setup({ "helyx.server": SAVED_SERVER, "helyx.push.device": "ios-dev-2" });
+    const broken = await setup({ "helyx.servers": SAVED_SERVERS, "helyx.push.device": "ios-dev-2" });
     await broken.bridge.disconnect();
     await broken.store.forget();
     expect(broken.store.getState().phase).toBe("unpaired");
-    expect(broken.storage.data.get("helyx.server")).toBe("");
+    expect(JSON.parse(broken.storage.data.get("helyx.servers")!).servers).toEqual([]);
   });
 
   it("restores draft and clears optimistic triage when sending while disconnected, busy, or failing Undo", async () => {
@@ -339,7 +335,7 @@ describe("replies and lifecycle", () => {
     };
     let nextSend = 100;
     customBridge.invokeOp = vi.fn(async () => ++nextSend);
-    const customStore = new Store({ bridge: customBridge, storage: memory({ "helyx.server": SAVED_SERVER }) });
+    const customStore = new Store({ bridge: customBridge, storage: memory({ "helyx.servers": SAVED_SERVERS }) });
     await customStore.boot();
     await settle();
 
@@ -388,10 +384,10 @@ describe("replies and lifecycle", () => {
     };
     let nextSend = 300;
     customBridge.invokeOp = vi.fn(async () => ++nextSend);
+    const studioOtaKey = `helyx.ota.signingKey.paired_3a_pin_3a_${STUDIO_PIN}`;
     const storage = memory({
-      "helyx.server": SAVED_SERVER,
-      "helyx.ota.signingKey.paired_3a_studio": "pub",
-      "helyx.ota.signingKey": "pub",
+      "helyx.servers": SAVED_SERVERS,
+      [studioOtaKey]: "pub",
     });
     const store = new Store({ bridge: customBridge, storage });
     await store.boot();
@@ -442,20 +438,16 @@ describe("replies and lifecycle", () => {
     });
     expect(store.getState().toast).toBeNull();
 
-    // Pairing a replacement server clears any old pinned OTA key even with the same client name.
-    await storage.set("helyx.ota.signingKey.paired_3a_studio", "old-pub");
-    await storage.set("helyx.ota.signingKey", "old-pub");
+    // Re-pairing clears the server's old pinned OTA key.
+    await storage.set(studioOtaKey, "old-pub");
     const paired = store.pair(MOCK_LINK);
     await settle();
     await paired;
-    expect(await storage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
-    expect(await storage.get("helyx.ota.signingKey")).toBe("");
+    expect(await storage.get(studioOtaKey)).toBe("");
 
-    await storage.set("helyx.ota.signingKey.paired_3a_studio", "pub");
-    await storage.set("helyx.ota.signingKey", "pub");
+    await storage.set(studioOtaKey, "pub");
     await store.forget();
-    expect(await storage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
-    expect(await storage.get("helyx.ota.signingKey")).toBe("");
+    expect(await storage.get(studioOtaKey)).toBe("");
   });
 
   it("shares a single changes.wait loop across subscribers and stays active after connectLocal", async () => {
@@ -586,31 +578,35 @@ describe("replies and lifecycle", () => {
   });
 
   it("supports multiple saved servers, Home launcher, switching, concurrency, failure recovery, and selective forget", async () => {
+    const pinAlpha = "1".repeat(43);
+    const pinBeta = "2".repeat(43);
     const serverA: ServerConfig = {
       kind: "paired",
       name: "alpha",
+      pin: pinAlpha,
       routes: [{ host: "192.168.1.10", port: 7878 }],
       pairedAt: 10,
-      routesPersisted: true,
     };
     const serverB: ServerConfig = {
       kind: "paired",
       name: "beta",
+      pin: pinBeta,
       routes: [{ host: "100.64.0.20", port: 7878 }],
       pairedAt: 20,
-      routesPersisted: true,
     };
     const seeded = JSON.stringify({
       version: 1,
       activeKey: serverKeyOf(serverA),
       servers: [serverA, serverB],
     });
+    const otaKeyA = `helyx.ota.signingKey.paired_3a_pin_3a_${pinAlpha}`;
+    const otaKeyB = `helyx.ota.signingKey.paired_3a_pin_3a_${pinBeta}`;
 
     // 1. Cold boot with 2+ servers opens Home launcher while connecting the active server; skipLauncher suppresses it.
     const { store, bridge, storage } = await setup({
       "helyx.servers": seeded,
-      "helyx.ota.signingKey.paired_3a_alpha": "pub-a",
-      "helyx.ota.signingKey.paired_3a_beta": "pub-b",
+      [otaKeyA]: "pub-a",
+      [otaKeyB]: "pub-b",
     });
     await settle();
     expect(store.getState().servers).toHaveLength(2);
@@ -677,8 +673,8 @@ describe("replies and lifecycle", () => {
     expect(store.getState().servers.map((s) => s.name)).toEqual(["alpha", "beta", "studio"]);
     expect(store.getState().server?.name).toBe("studio");
     expect(store.getState().addServerOpen).toBe(false);
-    expect(await storage.get("helyx.ota.signingKey.paired_3a_alpha")).toBe("pub-a");
-    expect(await storage.get("helyx.ota.signingKey.paired_3a_beta")).toBe("pub-b");
+    expect(await storage.get(otaKeyA)).toBe("pub-a");
+    expect(await storage.get(otaKeyB)).toBe("pub-b");
 
     // 6. A failed pair while already paired restores the active server instead of stranding at unpaired,
     //    and closing AddServerModal clears pairError without erasing unrelated connectError.
@@ -700,12 +696,12 @@ describe("replies and lifecycle", () => {
     const disconnect = vi.spyOn(bridge, "disconnect");
     const genActive = store.getState().serverGen;
     await store.forgetServer(serverKeyOf(serverA));
-    expect(forgetPairing).toHaveBeenCalledWith("alpha");
+    expect(forgetPairing).toHaveBeenCalledWith(`pin.${pinAlpha}`);
     expect(disconnect).not.toHaveBeenCalled();
     expect(store.getState().serverGen).toBe(genActive);
     expect(store.getState().servers.map((s) => s.name)).toEqual(["beta", "studio"]);
-    expect(await storage.get("helyx.ota.signingKey.paired_3a_alpha")).toBe("");
-    expect(await storage.get("helyx.ota.signingKey.paired_3a_beta")).toBe("pub-b");
+    expect(await storage.get(otaKeyA)).toBe("");
+    expect(await storage.get(otaKeyB)).toBe("pub-b");
 
     // 8. Forgetting the active server switches cleanly to the remaining server (1 left -> launcher stays closed).
     const forgotActive = store.forget();
@@ -725,15 +721,14 @@ describe("replies and lifecycle", () => {
       activeKey: null,
       servers: [],
     });
-    expect(storage.data.get("helyx.server")).toBe("");
 
     // 10. Capacity cap rejects adding beyond MAX_SAVED_SERVERS without dropping the active server.
     const fullList: ServerConfig[] = Array.from({ length: MAX_SAVED_SERVERS }, (_, i) => ({
       kind: "paired",
       name: `srv-${i}`,
+      pin: String(i).padStart(43, "9"),
       routes: [{ host: `10.0.0.${i + 1}`, port: 7878 }],
       pairedAt: i + 1,
-      routesPersisted: true,
     }));
     const full = await setup({
       "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(fullList[0]), servers: fullList }),
@@ -761,7 +756,6 @@ describe("replies and lifecycle", () => {
   function makeTestOta(opts: {
     storage: ReturnType<typeof memory>;
     serverKey: () => string;
-    legacyServerKey?: () => string | null;
     manifestUrl: string;
     publicKey: string;
   }) {
@@ -777,7 +771,6 @@ describe("replies and lifecycle", () => {
         prepareRollback: async () => true,
       },
       serverKey: opts.serverKey,
-      legacyServerKey: opts.legacyServerKey ?? (() => null),
       manifestUrl: () => opts.manifestUrl,
       fetchJson: async () => ({
         version: "0.4.1",
@@ -884,35 +877,11 @@ describe("replies and lifecycle", () => {
     expect(store.getState().pairError).toBe("bad token");
     store.clearConnectError();
 
-    // Re-pairing the first server keeps its position in place AND removes any duplicate entry for the same pin
-    // (e.g. a pinless legacy entry whose native pin resolves on boot to the same pin as an existing entry).
-    const legacyPinlessA: ServerConfig = {
-      kind: "paired",
-      name: "iphone-old",
-      routes: [{ host: "10.0.0.1", port: 7878 }],
-      pairedAt: 1,
-    };
-    const dupBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
-    vi.spyOn(dupBridge, "pairingPin").mockImplementation(async (id) => (id === "iphone-old" ? pinA : null));
-    const dupStorage = memory({
-      "helyx.servers": JSON.stringify({
-        version: 1,
-        activeKey: serverKeyOf(legacyPinlessA),
-        servers: [legacyPinlessA, srvB, { ...srvA, name: "iphone-dup" }],
-      }),
-    });
-    const dupStore = new Store({ bridge: dupBridge, storage: dupStorage });
-    await dupStore.boot({ skipLauncher: true });
-    await settle();
-    expect(dupStore.getState().servers).toHaveLength(3);
-    const rePairA = dupStore.pair(linkA);
+    // Re-pairing the first server replaces it in place without reordering the server list.
+    const rePairA = store.pair(linkA);
     await settle();
     expect(await rePairA).toBe(true);
-    expect(dupStore.getState().servers.map(serverKeyOf)).toEqual([serverKeyOf(srvA), serverKeyOf(srvB)]);
-    expect(JSON.parse(dupStorage.data.get("helyx.servers")!).servers.map(serverKeyOf)).toEqual([
-      serverKeyOf(srvA),
-      serverKeyOf(srvB),
-    ]);
+    expect(store.getState().servers.map(serverKeyOf)).toEqual([serverKeyOf(srvA), serverKeyOf(srvB)]);
 
     // Cold-start boot({ initialServerQuery }) connects directly to the queried server with launcher closed.
     const coldBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
@@ -932,8 +901,8 @@ describe("replies and lifecycle", () => {
   it("serializes concurrent switches, pairs, forgets, storage failures, and tunnelDirty recovery without losing drafts", async () => {
     const pinA = "A".repeat(43);
     const pinB = "B".repeat(43);
-    const srvA: ServerConfig = { kind: "paired", name: "iphone", label: "Fieldnotes", pin: pinA, routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 1, routesPersisted: true };
-    const srvB: ServerConfig = { kind: "paired", name: "iphone", label: "Finance", pin: pinB, routes: [{ host: "10.0.0.2", port: 7878 }], pairedAt: 2, routesPersisted: true };
+    const srvA: ServerConfig = { kind: "paired", name: "iphone", label: "Fieldnotes", pin: pinA, routes: [{ host: "10.0.0.1", port: 7878 }], pairedAt: 1 };
+    const srvB: ServerConfig = { kind: "paired", name: "iphone", label: "Finance", pin: pinB, routes: [{ host: "10.0.0.2", port: 7878 }], pairedAt: 2 };
     const badLink = makeLink({ a: "10.0.0.3:7878", t: "bad-tok", p: "C".repeat(43), n: "iphone" });
 
     const installedRec = JSON.stringify({ v: "1.2.0", s: serverKeyOf(srvB) });
@@ -994,20 +963,6 @@ describe("replies and lifecycle", () => {
     expect(store.getState().connectError).toMatch(/Could not save/);
     storage.set = origSet;
     store.clearConnectError();
-
-    // Mirror write failure after authoritative `helyx.servers` succeeds keeps switch durable.
-    storage.set = async (k, v) => {
-      if (k === "helyx.server") throw new Error("mirror failed");
-      return origSet(k, v);
-    };
-    const swMirrorFail = store.selectServer(serverKeyOf(srvB));
-    await settle();
-    expect(await swMirrorFail).toBe(true);
-    expect(JSON.parse(storage.data.get("helyx.servers")!).activeKey).toBe(serverKeyOf(srvB));
-    storage.set = origSet;
-    const backToA = store.selectServer(serverKeyOf(srvA));
-    await settle();
-    expect(await backToA).toBe(true);
 
     // Concurrent pair(Studio) persist + selectServer(srvB): BOTH memory and disk retain Studio with Beta active.
     const pinStudio = "D".repeat(43);
@@ -1077,9 +1032,9 @@ describe("replies and lifecycle", () => {
     expect(await storage.get("helyx.ota.pendingFailure")).toBe(failureRec);
 
     // Overlapping active forget(A) + inactive forget(B) leaves only C in memory & disk; re-pairing active C preserves drafts.
-    const srvC1: ServerConfig = { kind: "paired", name: "a", pin: "1".repeat(43), routes: [{ host: "10.0.1.1", port: 7878 }], pairedAt: 1, routesPersisted: true };
-    const srvC2: ServerConfig = { kind: "paired", name: "b", pin: "2".repeat(43), routes: [{ host: "10.0.1.2", port: 7878 }], pairedAt: 2, routesPersisted: true };
-    const srvC3: ServerConfig = { kind: "paired", name: "c", pin: "3".repeat(43), routes: [{ host: "10.0.1.3", port: 7878 }], pairedAt: 3, routesPersisted: true };
+    const srvC1: ServerConfig = { kind: "paired", name: "a", pin: "1".repeat(43), routes: [{ host: "10.0.1.1", port: 7878 }], pairedAt: 1 };
+    const srvC2: ServerConfig = { kind: "paired", name: "b", pin: "2".repeat(43), routes: [{ host: "10.0.1.2", port: 7878 }], pairedAt: 2 };
+    const srvC3: ServerConfig = { kind: "paired", name: "c", pin: "3".repeat(43), routes: [{ host: "10.0.1.3", port: 7878 }], pairedAt: 3 };
     const overlapCtx = await setup({
       "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(srvC1), servers: [srvC1, srvC2, srvC3] }),
     });
@@ -1201,7 +1156,6 @@ describe("replies and lifecycle", () => {
       pin: String(i).padStart(43, "0"),
       routes: [{ host: `10.0.2.${i + 1}`, port: 7878 }],
       pairedAt: i + 1,
-      routesPersisted: true,
     }));
     const capCtx = await setup({
       "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(capServers[0]), servers: capServers }),
@@ -1229,7 +1183,7 @@ describe("replies and lifecycle", () => {
     await expect(capCtx.bridge.follow("s-hero")).resolves.toBeUndefined();
   });
 
-  it("isolates OTA signing keys across servers, migrates legacy keys fail-closed, and aborts on mid-check switches", async () => {
+  it("isolates OTA signing keys across servers, aborts on mid-check switches, and matches waitForStarted by request ID", async () => {
     // Two local servers on the same host & different ports get isolated OTA pins and preserve OTA history keys.
     const portCtx = await setup();
     const installedRec = JSON.stringify({ v: "1.2.0", s: "local:127.0.0.1:7878" });
@@ -1253,176 +1207,12 @@ describe("replies and lifecycle", () => {
     expect(await portCtx.storage.get("helyx.ota.installedVersion")).toBe(installedRec);
     expect(await portCtx.storage.get("helyx.ota.pendingFailure")).toBe(failureRec);
 
-    // Failed local boot migration fails closed while write fails; a newly added port :7879 NEVER steals :7878's
-    // legacy pin; once storage recovers, :7878 migrates, deletes the old key, and rejects a mismatched signing key.
-    const failMigStorage = memory({
-      "helyx.server": JSON.stringify({
-        kind: "local",
-        name: "127.0.0.1",
-        routes: [{ host: "127.0.0.1", port: 7878 }],
-        token: "tok",
-      }),
-      "helyx.ota.signingKey.local_3a_127.0.0.1": "pinned-legacy-pub",
-    });
-    const origFailMigSet = failMigStorage.set.bind(failMigStorage);
-    failMigStorage.set = async (k, v) => {
-      if (k === "helyx.ota.signingKey.local_3a_127.0.0.1_3a_7878") throw new Error("transient write failure");
-      return origFailMigSet(k, v);
-    };
-    const failMigStore = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: failMigStorage,
-    });
-    await failMigStore.boot();
-    await settle();
-    const failClosedOta = makeTestOta({
-      storage: failMigStorage,
-      serverKey: () => serverKeyOf(failMigStore.getState().server!),
-      legacyServerKey: () => failMigStore.getState().server?.legacyOtaScope ?? null,
-      manifestUrl: "https://127.0.0.1:7878/ota/manifest",
-      publicKey: "attacker-pub",
-    });
-    expect(await failClosedOta.checkForUpdate()).toEqual({
-      state: "error",
-      reason: "Could not migrate legacy OTA signing key.",
-    });
-    const addPeer7879 = failMigStore.connectLocal("127.0.0.1", 7879, "tok-7879");
-    await settle();
-    expect(await addPeer7879).toBe(true);
-    expect(failMigStore.getState().server?.legacyOtaScope).toBeUndefined();
-    const ota7879 = makeTestOta({
-      storage: failMigStorage,
-      serverKey: () => serverKeyOf(failMigStore.getState().server!),
-      legacyServerKey: () => failMigStore.getState().server?.legacyOtaScope ?? null,
-      manifestUrl: "https://127.0.0.1:7879/ota/manifest",
-      publicKey: "port-7879-pub",
-    });
-    expect((await ota7879.checkForUpdate()).state).toBe("available");
-    expect(await failMigStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1")).toBe("pinned-legacy-pub");
-    const back7878 = failMigStore.selectServer("local:127.0.0.1:7878");
-    await settle();
-    expect(await back7878).toBe(true);
-    failMigStorage.set = origFailMigSet;
-    expect(await failClosedOta.checkForUpdate()).toEqual({
-      state: "error",
-      reason: "The server's signing key does not match the pinned key.",
-    });
-    expect(await failMigStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1")).toBe("");
-
-    // Failed paired OTA migration retains legacyOtaScope across restart, completes on recovery, and rejects attacker key.
-    const pairedMigStorage = memory({
-      "helyx.server": SAVED_SERVER,
-      "helyx.ota.signingKey.paired_3a_studio": "pinned-paired-pub",
-    });
-    const origPairedSet = pairedMigStorage.set.bind(pairedMigStorage);
-    pairedMigStorage.set = async (k, v) => {
-      if (k.includes("paired_3a_pin_3a_")) throw new Error("transient write failure");
-      return origPairedSet(k, v);
-    };
-    const pmStore1 = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: pairedMigStorage,
-    });
-    await pmStore1.boot();
-    await settle();
-    expect(pmStore1.getState().server?.legacyOtaScope).toBe("paired:studio");
-    pairedMigStorage.set = origPairedSet;
-    const pmStore2 = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: pairedMigStorage,
-    });
-    await pmStore2.boot();
-    await settle();
-    expect(pmStore2.getState().server?.legacyOtaScope).toBeUndefined();
-    expect(await pairedMigStorage.get("helyx.ota.signingKey.paired_3a_studio")).toBe("");
-    const pmOta = makeTestOta({
-      storage: pairedMigStorage,
-      serverKey: () => serverKeyOf(pmStore2.getState().server!),
-      legacyServerKey: () => pmStore2.getState().server?.legacyOtaScope ?? null,
-      manifestUrl: "https://192.168.1.20:7878/ota/manifest",
-      publicKey: "attacker-pub",
-    });
-    expect(await pmOta.checkForUpdate()).toEqual({
-      state: "error",
-      reason: "The server's signing key does not match the pinned key.",
-    });
-
-    // Normal single-use local migration deletes old key so adding :7879, forgetting :7878, and restarting
-    // never transfers :7878's pin to :7879.
-    const legacyLocalStorage = memory({
-      "helyx.server": JSON.stringify({
-        kind: "local",
-        name: "127.0.0.1",
-        routes: [{ host: "127.0.0.1", port: 7878 }],
-        token: "tok",
-      }),
-      "helyx.ota.signingKey.local_3a_127.0.0.1": "pinned-legacy-pub",
-      "helyx.ota.installedVersion": JSON.stringify({ v: "0.3.1", s: "local:127.0.0.1" }),
-    });
-    const localStore = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: legacyLocalStorage,
-    });
-    await localStore.boot();
-    await settle();
-    expect(await legacyLocalStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7878")).toBe("pinned-legacy-pub");
-    expect(await legacyLocalStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1")).toBe("");
-    expect(await legacyLocalStorage.get("helyx.ota.installedVersion")).toBe(
-      JSON.stringify({ v: "0.3.1", s: "local:127.0.0.1:7878" }),
-    );
-    const add7879 = localStore.connectLocal("127.0.0.1", 7879, "tok2");
-    await settle();
-    expect(await add7879).toBe(true);
-    await localStore.forgetServer("local:127.0.0.1:7878");
-    const restartedLocal = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: legacyLocalStorage,
-    });
-    await restartedLocal.boot();
-    await settle();
-    expect(await legacyLocalStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBe("");
-
-    // Mid-read server switch during checkForUpdate never copies another server's legacy pin.
-    const isoStorage = memory({ "helyx.ota.signingKey.local_3a_127.0.0.1": "pin-of-7878" });
-    let currentOtaScope = "local:127.0.0.1:7879";
-    let currentLegacyScope: string | null = null;
-    let releaseRead!: () => void;
-    let readStarted!: () => void;
-    const waitRead = new Promise<void>((r) => { readStarted = r; });
-    const origIsoGet = isoStorage.get.bind(isoStorage);
-    isoStorage.get = async (k) => {
-      if (k === "helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879") {
-        readStarted();
-        await new Promise<void>((r) => { releaseRead = r; });
-      }
-      return origIsoGet(k);
-    };
-    const isoOta = makeTestOta({
-      storage: isoStorage,
-      serverKey: () => currentOtaScope,
-      legacyServerKey: () => currentLegacyScope,
-      manifestUrl: "https://127.0.0.1:7879/ota/manifest",
-      publicKey: "pub-7879",
-    });
-    const checkingIso = isoOta.checkForUpdate();
-    await waitRead;
-    currentOtaScope = "local:127.0.0.1:7878";
-    currentLegacyScope = "local:127.0.0.1";
-    releaseRead();
-    expect(await checkingIso).toEqual({
-      state: "error",
-      reason: "The paired server changed during update check.",
-    });
-    expect(await origIsoGet("helyx.ota.signingKey.local_3a_127.0.0.1")).toBe("pin-of-7878");
-    expect(await origIsoGet("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBeNull();
-
-    // Switching servers during the pre-enrollment SERVER_GEN check (anchored after the signing-key read)
+    // Switching servers during the pre-enrollment SERVER_GEN check (right after the signing-key read)
     // aborts without enrolling the old server's pin.
     const genRaceStorage = memory();
     const origGenGet = genRaceStorage.get.bind(genRaceStorage);
     const targetPinKey = "helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879";
     let sawPinnedKeyRead = false;
-    let postKeyGenReads = 0;
     let genRaceScope = "local:127.0.0.1:7879";
     let releasePreEnrollGen!: () => void;
     let preEnrollGenStarted!: () => void;
@@ -1431,14 +1221,10 @@ describe("replies and lifecycle", () => {
       if (k === targetPinKey) {
         sawPinnedKeyRead = true;
       } else if (sawPinnedKeyRead && k === "helyx.ota.serverGen") {
-        postKeyGenReads += 1;
-        // 1: post-read identity check, 2: pre-enrollment check immediately before writing the new pin.
-        if (postKeyGenReads === 2) {
-          await new Promise<void>((r) => {
-            releasePreEnrollGen = r;
-            preEnrollGenStarted();
-          });
-        }
+        await new Promise<void>((r) => {
+          releasePreEnrollGen = r;
+          preEnrollGenStarted();
+        });
       }
       return origGenGet(k);
     };
@@ -1456,115 +1242,13 @@ describe("replies and lifecycle", () => {
       state: "error",
       reason: "The paired server changed during update check.",
     });
-    expect(postKeyGenReads).toBe(2);
     expect(await origGenGet(targetPinKey)).toBeNull();
 
-    // Even if legacy key deletion failed when :7878 was forgotten, next boot never gives it to :7879.
-    const orphanStorage = memory({
-      "helyx.servers": JSON.stringify({
-        version: 1,
-        activeKey: "local:127.0.0.1:7879",
-        servers: [
-          { kind: "local", name: "127.0.0.1", routes: [{ host: "127.0.0.1", port: 7879 }], token: "tok2" },
-        ],
-      }),
-      "helyx.ota.signingKey.local_3a_127.0.0.1": "orphan-7878-pin",
-    });
-    const orphanStore = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: orphanStorage,
-    });
-    await orphanStore.boot();
-    await settle();
-    expect(await orphanStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBeNull();
-    expect(orphanStore.getState().server?.legacyOtaScope).toBeUndefined();
-  });
-
-  it("protects legacy pairings, prevents mirror resurrection, and matches waitForStarted by request ID", async () => {
-    // Stale legacy `helyx.server` mirror never resurrects a forgotten server when authoritative `helyx.servers` exists.
-    const pinB = "B".repeat(43);
-    const srvB: ServerConfig = { kind: "paired", name: "iphone", label: "Finance", pin: pinB, routes: [{ host: "10.0.0.2", port: 7878 }], pairedAt: 2, routesPersisted: true };
-    const staleLegacy = JSON.stringify({
-      kind: "paired",
-      name: "iphone",
-      routes: [{ host: "10.0.0.99", port: 7878 }],
-      pairedAt: 99,
-    });
-    const staleCtx = await setup({
-      "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(srvB), servers: [srvB] }),
-      "helyx.server": staleLegacy,
-    });
-    await settle();
-    expect(staleCtx.store.getState().servers.some((s) => s.routes[0]?.host === "10.0.0.99")).toBe(false);
-
-    // Failing `helyx.server` mirror cleanup when forgetting the last local server never resurrects it on restart.
-    const lastLocalStorage = memory({
-      "helyx.servers": JSON.stringify({
-        version: 1,
-        activeKey: "local:127.0.0.1:7879",
-        servers: [{ kind: "local", name: "127.0.0.1", routes: [{ host: "127.0.0.1", port: 7879 }], token: "secret-tok" }],
-      }),
-      "helyx.server": JSON.stringify({
-        kind: "local",
-        name: "127.0.0.1",
-        routes: [{ host: "127.0.0.1", port: 7879 }],
-        token: "secret-tok",
-      }),
-    });
-    const lastLocalStore = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: lastLocalStorage,
-    });
-    await lastLocalStore.boot();
-    await settle();
-    const origLastSet = lastLocalStorage.set.bind(lastLocalStorage);
-    lastLocalStorage.set = async (k, v) => {
-      if (k === "helyx.server") throw new Error("mirror delete failed");
-      return origLastSet(k, v);
-    };
-    const forgotLastLocal = lastLocalStore.forget();
-    await settle();
-    await forgotLastLocal;
-    lastLocalStorage.set = origLastSet;
-    const afterRestart = new Store({
-      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
-      storage: lastLocalStorage,
-    });
-    await afterRestart.boot();
-    expect(afterRestart.getState().phase).toBe("unpaired");
-    expect(afterRestart.getState().servers).toEqual([]);
-
-    // Different-pin server on same LAN IP & peer name does NOT delete or overwrite a legacy entry.
-    const legCtx = await setup({ "helyx.server": SAVED_SERVER });
-    await settle();
-    const legForget = vi.spyOn(legCtx.bridge, "forgetPairing");
-    const diffPinSameLan = makeLink({ a: "192.168.1.20:7878", t: "t2", p: "E".repeat(43), n: "studio" });
-    const pairedDiff = legCtx.store.pair(diffPinSameLan);
-    await settle();
-    expect(await pairedDiff).toBe(true);
-    expect(legCtx.store.getState().servers).toHaveLength(2);
-    expect(legForget).not.toHaveBeenCalled();
-
-    // Storage write failure during matching-pin legacy upgrade preserves the legacy native slot and active server.
-    const legFailCtx = await setup({ "helyx.server": SAVED_SERVER });
-    await settle();
-    const legFailForget = vi.spyOn(legFailCtx.bridge, "forgetPairing");
-    const legOrigSet = legFailCtx.storage.set.bind(legFailCtx.storage);
-    legFailCtx.storage.set = async (k, v) => {
-      if (k === "helyx.servers") throw new Error("disk full");
-      return legOrigSet(k, v);
-    };
-    const failedUpgrade = legFailCtx.store.pair(MOCK_LINK);
-    await settle();
-    expect(await failedUpgrade).toBe(false);
-    expect(legFailForget).not.toHaveBeenCalled();
-    expect(legFailCtx.store.getState().server?.name).toBe("studio");
-
     // waitForStarted ignores a warm deep link opening another thread mid-start and returns the new thread ID.
-    const startSend = await legCtx.store.startThread({ cwd: "/repo", model: null, prompt: "New", effort: null });
+    const startSend = await portCtx.store.startThread({ cwd: "/repo", model: null, prompt: "New", effort: null });
     expect(startSend).not.toBeNull();
-    const startedPromise = legCtx.store.waitForStarted(startSend!);
-    void legCtx.store.openThread("s-hero");
+    const startedPromise = portCtx.store.waitForStarted(startSend!);
+    void portCtx.store.openThread("s-hero");
     await settle();
     const startedId = await startedPromise;
     expect(startedId).toMatch(/^s-new-/);

@@ -343,8 +343,31 @@ git_file      = {path: string, status: "added" | "modified" | "deleted" | "untra
 checkpoint    = {turn_id: string, ref: string, sha: string, created_at: int}
 
 # push capability (advertised as "push" when :push is configured)
+# push alerts include data.server (SPKI pin) and deep-link ?server=<pin> when :server_id is set
 params.push.register        = {device_id: string, token: string,
                                platform?: "ios" | "android" | "web"}
 params.push.unregister      = {device_id: string}
 result.push.register, result.push.unregister = {}
+
+# changes extension (`Helyx.Changes.Extension`, advertised as "changes")
+params.changes.wait         = {after?: {boot: string, revs: {string: int}},
+                               wait_ms?: int}
+result.changes.wait         = {boot: string, revs: {string: int}, changed: bool}
+
+# declarative UI extension (`Helyx.UI.Extension`, advertised as "ui")
+params.ui.screens           = {}
+result.ui.screens           = {version: 1, title: string, workspace: "canvas" | "threads",
+                               chat: bool, screens: [object], errors: [object]}
+params.ui.render            = {screen: string, params?: object}
+result.ui.render            = {version: 1, screen: string, topics: [string], tree: object}
+params.ui.action            = {screen: string, action: string, params?: object,
+                               request_id?: string}
+result.ui.action            = {version: 1, status: "ok", toast?: string, close_sheet?: bool,
+                               refresh?: bool, navigate?: {screen: string, params?: object}}
+                            | {version: 1, status: "invalid", message?: string, errors?: {string: string}}
+                            | {version: 1, status: "conflict", message: string}
+
+# product_db extension (`Helyx.ProductDB.Extension`, advertised as "product_db")
+params.data.query           = {sql?: string, params?: [json], max_rows?: int}
+result.data.query           = {columns: [string], rows: [[json]], truncated: bool}
 ```
