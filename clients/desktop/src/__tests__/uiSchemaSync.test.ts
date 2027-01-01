@@ -10,6 +10,8 @@ import {
   UI_CATALOG_VERSION,
   UI_FIELD_TYPES,
   UI_ICONS,
+  UI_MAX_DEPTH,
+  UI_MAX_NODES,
   UI_NODE_TYPES,
   UI_TONES,
   UI_WORKSPACES,
@@ -23,6 +25,7 @@ describe("Helyx.UI catalog.json drift check (Shared + Desktop)", () => {
   it("matches shared TypeScript schema unions and Desktop icon map exactly", () => {
     const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8")) as {
       version: number;
+      bounds: { max_depth: number; max_nodes: number };
       workspaces: string[];
       node_types: string[];
       field_types: string[];
@@ -33,6 +36,8 @@ describe("Helyx.UI catalog.json drift check (Shared + Desktop)", () => {
 
     expect(catalog.version).toBe(UI_CATALOG_VERSION);
     expect(catalog.version).toBe(UI_SCHEMA_VERSION);
+    expect(UI_MAX_DEPTH).toBe(catalog.bounds.max_depth);
+    expect(UI_MAX_NODES).toBe(catalog.bounds.max_nodes);
     expect([...UI_WORKSPACES]).toEqual(catalog.workspaces);
     expect([...UI_NODE_TYPES]).toEqual(catalog.node_types);
     expect([...UI_FIELD_TYPES]).toEqual(catalog.field_types);

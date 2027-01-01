@@ -362,6 +362,7 @@ defmodule Helyx.UI.Schema do
          {:ok, params} <- optional_json_map(node["params"], "#{path}.params"),
          {:ok, tone} <- optional_tone(node["tone"], "#{path}.tone"),
          {:ok, fields} <- validate_fields(node["fields"], "#{path}.fields"),
+         :ok <- check_form_submission_keys(params, fields, path),
          {:ok, values} <- optional_form_values(node["values"], fields, "#{path}.values") do
       clean =
         %{"type" => "form", "id" => id, "action" => action_name, "fields" => fields}
@@ -653,7 +654,22 @@ defmodule Helyx.UI.Schema do
   defp optional_field_value(_other, type, _options, path),
     do: {:error, "#{path} has invalid value for field type #{type}"}
 
+  defp check_form_submission_keys(nil, _fields, _path), do: :ok
+
+  defp check_form_submission_keys(params, fields, path) do
+    param_keys = MapSet.new(Map.keys(params))
+    field_keys = MapSet.new(fields, & &1["name"])
+
+    if MapSet.size(MapSet.union(param_keys, field_keys)) <= @max_params_keys do
+      :ok
+    else
+      {:error,
+       "#{path} combined params and fields exceed maximum of #{@max_params_keys} submission keys"}
+    end
+  end
+
   defp optional_form_values(nil, _fields, _path), do: {:ok, nil}
+  defp optional_form_values(%_{}, _fields, path), do: {:error, "#{path} must be a plain map"}
 
   defp optional_form_values(values, fields, path) when is_map(values) do
     field_map = Map.new(fields, &{&1["name"], &1})
@@ -1041,18 +1057,25 @@ defmodule Helyx.UI.Schema do
   end
 
   defp optional_navigate(nil, _path), do: {:ok, nil}
+  defp optional_navigate(%_{}, path), do: {:error, "#{path} must be a plain map"}
 
   defp optional_navigate(nav, path) when is_map(nav) do
     norm = stringify_top_keys(nav)
+    raw_params = normalize_nav_params(norm["params"])
 
     with :ok <- check_allowed_keys(norm, ~w(screen params), path),
          {:ok, screen_id} <- validate_id(norm["screen"], "#{path}.screen"),
-         {:ok, params} <- optional_screen_params(norm["params"], "#{path}.params") do
+         {:ok, params} <- optional_screen_params(raw_params, "#{path}.params") do
       {:ok, %{"screen" => screen_id} |> maybe_put("params", params)}
     end
   end
 
   defp optional_navigate(_other, path), do: {:error, "#{path} must be a map"}
+
+  defp normalize_nav_params(nil), do: nil
+  defp normalize_nav_params(%_{} = struct), do: struct
+  defp normalize_nav_params(map) when is_map(map), do: stringify_top_keys(map)
+  defp normalize_nav_params(other), do: other
 
   defp optional_json_map(nil, _path), do: {:ok, nil}
 

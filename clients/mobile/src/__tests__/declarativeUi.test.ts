@@ -9,14 +9,19 @@ import {
   buildFormSubmitParams,
   filterListItems,
   findListByKey,
-  findSheetById,
+  findSheetByKey,
   initialFormValues,
+  isDefiniteServerError,
   isSafeExternalUrl,
+  listKeyOf,
   mergeFormDraft,
   parseUiActionOutcome,
   parseUiRenderReply,
   parseUiScreensReply,
+  sheetActionKey,
+  sheetContentPath,
   validateFormLocally,
+  type PaginationMap,
   type UiFormNode,
   type UiScreenNode,
   type UiScreensReply,
@@ -56,7 +61,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       emit({ ...store.getState().snapshot, connected: true, epoch: 1, extensions: ["changes"] });
     };
 
-    let uiPhase: "unknown" | "transient" | "ready" = "unknown";
+    let uiPhase: "unknown" | "transient" | "unavailable" | "ready" = "unknown";
     let waitResolver: ((reply: Record<string, unknown>) => void) | null = null;
     bridge.invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
       if (op === "changes.wait") {
@@ -70,6 +75,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         if (uiPhase === "transient") {
           uiPhase = "ready";
           throw new Error("temporary failure");
+        }
+        if (uiPhase === "unavailable") {
+          uiPhase = "ready";
+          throw new InvokeError("unavailable", "reloading product");
         }
         return {
           version: 1,
@@ -113,11 +122,15 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const discovered = replies[1]!;
     expect(discovered.screens.map((s) => s.id)).toEqual(["notes", "archive", "note_detail"]);
 
-    // Subsequent identical reload emits NO duplicate reply (preventing screen remounts).
+    // Reload with temporary `unavailable` during product reload retries WITHOUT publishing null!
     await vi.waitFor(() => expect(waitResolver).not.toBeNull());
-    waitResolver!({ boot: "m1", revs: { "helyx.product": 3 }, changed: true });
-    await new Promise((r) => setTimeout(r, 30));
+    uiPhase = "unavailable";
+    const wakeReload = waitResolver!;
+    waitResolver = null;
+    wakeReload({ boot: "m1", revs: { "helyx.product": 3 }, changed: true });
+    await new Promise((r) => setTimeout(r, 1_700));
     expect(replies).toHaveLength(2);
+    expect(replies[1]).not.toBeNull();
     stop();
 
     // Component cache preserves screen component identity across product rebuilds.
@@ -197,7 +210,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       status: "Choose a valid option for Status.",
     });
     expect(validateFormLocally(formV1, merged)).toEqual({});
-    // form.params (id, rev) are merged underneath declared fields.
+    // form.params (id, rev) are merged underneath declared fields, and pinned baseParams wins when dirty!
     expect(buildFormSubmitParams(formV1, { title: "Hi", priority: "3", status: "published", pinned: true })).toEqual({
       id: "note-7",
       rev: 4,
@@ -206,19 +219,65 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       status: "published",
       pinned: true,
     });
+    expect(
+      buildFormSubmitParams(
+        { ...formV1, params: { id: "note-7", rev: 5 } },
+        { title: "Dirty edit", priority: 2, status: "draft", pinned: false },
+        { id: "note-7", rev: 4 },
+      ),
+    ).toMatchObject({ id: "note-7", rev: 4, title: "Dirty edit" });
 
-    // Live sheet & per-list lookups find the exact target in nested trees.
+    // Definite server errors rotate request_id; uncertain transport errors retain it.
+    expect(isDefiniteServerError(new InvokeError("action_failed", "boom"))).toBe(true);
+    expect(isDefiniteServerError(new InvokeError("timeout", "timed out"))).toBe(false);
+    expect(isDefiniteServerError(new InvokeError("unavailable", "reloading"))).toBe(false);
+
+    // Live sheet & per-list lookups distinguish duplicate sheet IDs across rows,
+    // resolve sheets on paginated page-2 rows, AND locate lists inside open sheets!
+    const sheetFormA: UiFormNode = { ...formV2, params: { id: "1" } };
+    const sheetFormB: UiFormNode = { ...formV2, params: { id: "2" } };
+    const sheetFormPage2: UiFormNode = { ...formV2, params: { id: "3" } };
+    const nestedListKey = listKeyOf(
+      { type: "list", id: "sheet_items", items: [] },
+      sheetContentPath(sheetActionKey("root", 0, "nested_sheet")),
+    );
     const tree: UiScreenNode = {
       type: "screen",
       title: "Notes",
-      actions: [{ type: "sheet", id: "edit_sheet", label: "Edit", content: formV2 }],
+      actions: [
+        {
+          type: "sheet",
+          id: "nested_sheet",
+          label: "Items",
+          content: { type: "list", id: "sheet_items", items: [{ id: "s1", title: "Sheet 1" }], next: "sc1" },
+        },
+      ],
       children: [
-        { type: "list", id: "primary", items: [{ id: "1", title: "A" }], next: "c1" },
+        {
+          type: "list",
+          id: "primary",
+          items: [
+            { id: "1", title: "A", actions: [{ type: "sheet", id: "edit", label: "Edit", content: sheetFormA }] },
+            { id: "2", title: "B", actions: [{ type: "sheet", id: "edit", label: "Edit", content: sheetFormB }] },
+          ],
+          next: "c1",
+        },
         { type: "list", id: "secondary", items: [{ id: "2", title: "B" }] },
       ],
     };
-    expect(findSheetById(tree, "edit_sheet")?.content).toEqual(formV2);
-    expect(findListByKey(tree, "id:secondary")?.items.map((i) => i.id)).toEqual(["2"]);
+    const primaryKey = listKeyOf(tree.children[0] as Extract<UiScreenNode["children"][number], { type: "list" }>, "root/0");
+    const pagination: PaginationMap = {
+      [primaryKey]: {
+        items: [
+          { id: "3", title: "C (page 2)", actions: [{ type: "sheet", id: "edit", label: "Edit", content: sheetFormPage2 }] },
+        ],
+        next: null,
+      },
+    };
+    expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:2`, 0, "edit"), pagination)?.content).toEqual(sheetFormB);
+    expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:3`, 0, "edit"), pagination)?.content).toEqual(sheetFormPage2);
+    expect(findListByKey(tree, "root/1#secondary")?.items.map((i) => i.id)).toEqual(["2"]);
+    expect(findListByKey(tree, nestedListKey)?.items.map((i) => i.id)).toEqual(["s1"]);
 
     // Local list filter matches title, subtitle, and badge case-insensitively.
     const items = [
@@ -238,8 +297,9 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(isSafeExternalUrl("https://example.com/\n")).toBe(false);
     expect(isSafeExternalUrl("https:// foo")).toBe(false);
 
-    // Boundary parsers reject malformed known nodes and unsupported versions, while accepting unknown future nodes.
+    // Boundary parsers reject malformed known nodes, non-screen roots, and unsupported versions, while accepting unknown future nodes.
     expect(parseUiScreensReply({ version: 99, screens: [] })).toBeNull();
+    expect(parseUiRenderReply({ version: 1, screen: "notes", topics: [], tree: { type: "list", items: [] } })).toBeNull();
     expect(parseUiRenderReply({ version: 1, screen: "notes", topics: [], tree: { type: "screen", title: "N", children: [null] } })).toBeNull();
     expect(parseUiRenderReply({ version: 1, screen: "notes", topics: [], tree: { type: "screen", title: "N", children: [{ type: "list" }] } })).toBeNull();
     expect(

@@ -368,6 +368,19 @@ defmodule Helyx.UITest do
        ])},
       {"invalid toggle field value",
        UI.screen("S", [UI.form("f", "save", [UI.field("e", "toggle", "E", value: "yes")])])},
+      {"struct in form values",
+       UI.screen("S", [
+         Map.put(UI.form("f", "save", [UI.field("a", "text", "A")]), "values", Date.utc_today())
+       ])},
+      {"form params plus fields exceed max_params_keys",
+       UI.screen("S", [
+         UI.form(
+           "f",
+           "save",
+           [UI.field("extra_field", "text", "Extra")],
+           params: Map.new(1..64, fn i -> {"p#{i}", i} end)
+         )
+       ])},
       {"duplicate list item ids",
        UI.screen("S", [UI.list([UI.list_item("1", "A"), UI.list_item("1", "B")])])},
       {"duplicate field names",
@@ -440,6 +453,15 @@ defmodule Helyx.UITest do
     assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome({:conflict, <<255>>})
     assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome({:error, <<255>>})
 
+    assert {:ok,
+            %{"status" => "ok", "navigate" => %{"screen" => "notes", "params" => %{"id" => 1}}}} =
+             Schema.validate_action_outcome(
+               {:ok, %{navigate: %{screen: "notes", params: %{id: 1}}}}
+             )
+
+    assert {:error, "invalid_outcome", _} =
+             Schema.validate_action_outcome({:ok, %{navigate: Date.utc_today()}})
+
     assert {:error, "invalid_outcome", _} =
              Schema.validate_action_outcome({:ok, Date.utc_today()})
   end
@@ -480,6 +502,20 @@ defmodule Helyx.UITest do
     # find_screen/2 short-circuits on match without evaluating BrokenMetaScreen later in list.
     assert {:ok, %{"tree" => %{"title" => "Home"}}} =
              Extension.run("ui.render", %{"screen" => "home"}, %{}, opts)
+
+    # Configuration errors (invalid workspace or >32 screens) are surfaced in `errors`.
+    {:ok, cfg_res} =
+      Extension.run(
+        "ui.screens",
+        %{},
+        %{},
+        workspace: :invalid_ws,
+        screens: List.duplicate(NonDefaultScreen, 34)
+      )
+
+    assert cfg_res["workspace"] == "canvas"
+    assert Enum.any?(cfg_res["errors"], &(&1["error"] =~ "workspace"))
+    assert Enum.any?(cfg_res["errors"], &(&1["error"] =~ "exceeds maximum"))
   end
 
   test "end-to-end Notes vertical slice over WebSocket isolates broken screens and supports CRUD, pagination, search, and idempotency",

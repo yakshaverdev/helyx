@@ -73,11 +73,13 @@ export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean
     const map: Record<string, UiScreenMeta> = {};
     for (const s of activeReply.screens) map[s.id] = s;
     metaByIdRef.current = map;
+    const lookupTopics = (id: string): readonly string[] => metaByIdRef.current[id]?.topics ?? [];
     return buildDeclarativeMobileProduct(activeReply, componentCacheRef.current, (screenId) => {
       return function MobileDeclarativeScreen({ ctx }: { ctx: ShellContext }) {
         return createElement(MobileDeclarativeScreenView, {
           screenId,
-          initialTopics: metaByIdRef.current[screenId]?.topics ?? [],
+          initialTopics: lookupTopics(screenId),
+          getScreenTopics: lookupTopics,
           ctx,
         });
       };

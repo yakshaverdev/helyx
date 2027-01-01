@@ -20,21 +20,24 @@ import {
   buildFormSubmitParams,
   filterListItems,
   findListByKey,
-  findSheetById,
+  findSheetByKey,
   initialFormValues,
+  isDefiniteServerError,
   isSafeExternalUrl,
   listKeyOf,
   makeRequestId,
   mergeFormDraft,
   parseUiActionOutcome,
   parseUiRenderReply,
+  sheetActionKey,
+  sheetContentPath,
   validateFormLocally,
+  type ListPaginationState,
   type UiAction,
   type UiActionCall,
   type UiField,
   type UiFieldValue,
   type UiFormNode,
-  type UiListItem,
   type UiListNode,
   type UiNode,
   type UiRenderReply,
@@ -51,11 +54,6 @@ import { Button, Rule, Segmented, Sheet, T } from "./ui";
 
 const RENDER_TIMEOUT_MS = 15_000;
 const ACTION_TIMEOUT_MS = 15_000;
-
-interface ListPaginationState {
-  items: UiListItem[];
-  next: string | null;
-}
 
 function mergeParams(base?: ScreenParams, extra?: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -84,7 +82,8 @@ interface MobileActionHandlers {
   ctx: ShellContext;
   busy: boolean;
   rendering: boolean;
-  onAction: (act: UiAction) => void;
+  queryMismatch: boolean;
+  onAction: (act: UiAction, ownerPath: string, actionIndex: number) => void;
   onSearchServer: (paramName: string, query: string) => void;
   onLoadMore: (targetListKey: string, cursor: string) => void;
   loadingMoreKey: string | null;
@@ -145,6 +144,9 @@ function MobileDeclarativeForm({
 }) {
   const { c } = useTheme();
   const [draft, setDraft] = useState<Record<string, UiFieldValue>>(() => initialFormValues(form));
+  const latestFormRef = useRef<UiFormNode>(form);
+  latestFormRef.current = form;
+  const baseParamsRef = useRef<Record<string, unknown> | undefined>(form.params);
   const dirtyRef = useRef<Set<string>>(new Set());
   const prevFormIdRef = useRef<string>(form.id);
   const submittingRef = useRef(false);
@@ -157,11 +159,15 @@ function MobileDeclarativeForm({
     if (prevFormIdRef.current !== form.id) {
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
+      baseParamsRef.current = form.params;
       pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
       setBanner(null);
       return;
+    }
+    if (dirtyRef.current.size === 0) {
+      baseParamsRef.current = form.params;
     }
     setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
   }, [form]);
@@ -186,7 +192,7 @@ function MobileDeclarativeForm({
       setBanner(null);
       return;
     }
-    const submitParams = buildFormSubmitParams(form, draft);
+    const submitParams = buildFormSubmitParams(form, draft, baseParamsRef.current);
     const submitKey = `${form.screen ?? defaultScreenId}:${form.action}:${JSON.stringify(submitParams)}`;
     const reqId =
       pendingReqRef.current && pendingReqRef.current.key === submitKey
@@ -216,8 +222,10 @@ function MobileDeclarativeForm({
       }
       pendingReqRef.current = null;
       if (outcome.status === "ok") {
+        const latest = latestFormRef.current;
         dirtyRef.current = new Set();
-        setDraft(initialFormValues(form));
+        baseParamsRef.current = latest.params;
+        setDraft(initialFormValues(latest));
         onSuccess({
           sheetInstance,
           closeSheet: outcome.close_sheet ?? inSheet,
@@ -237,6 +245,7 @@ function MobileDeclarativeForm({
         setBanner(outcome.message);
       }
     } catch (err) {
+      if (isDefiniteServerError(err)) pendingReqRef.current = null;
       setBanner(err instanceof Error ? err.message : String(err));
     } finally {
       submittingRef.current = false;
@@ -529,7 +538,7 @@ function MobileListBlock({
           {node.actions && node.actions.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 4 }}>
               {node.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={handlers.busy} onPress={() => handlers.onAction(a)} />
+                <ActionButton key={i} action={a} busy={handlers.busy} onPress={() => handlers.onAction(a, nodePath, i)} />
               ))}
             </View>
           ) : null}
@@ -597,7 +606,13 @@ function MobileListBlock({
                   {item.actions && item.actions.length > 0 ? (
                     <View style={{ flexDirection: "row", gap: 6, paddingRight: 10 }}>
                       {item.actions.map((a, i) => (
-                        <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a)} />
+                        <ActionButton
+                          key={i}
+                          action={a}
+                          busy={handlers.busy}
+                          compact
+                          onPress={() => handlers.onAction(a, `${key}:item:${item.id}`, i)}
+                        />
                       ))}
                     </View>
                   ) : null}
@@ -612,7 +627,7 @@ function MobileListBlock({
         <Button
           label={isLoadingThisList ? "Loading…" : "Load more"}
           kind="quiet"
-          disabled={isLoadingThisList || handlers.rendering || handlers.loadingMoreKey !== null}
+          disabled={isLoadingThisList || handlers.rendering || handlers.queryMismatch || handlers.loadingMoreKey !== null}
           onPress={() => handlers.onLoadMore(key, nextCursor)}
         />
       ) : null}
@@ -647,7 +662,7 @@ function MobileRenderNode({
             {sec.actions && sec.actions.length > 0 ? (
               <View style={{ flexDirection: "row", gap: 6 }}>
                 {sec.actions.map((a, i) => (
-                  <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a)} />
+                  <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a, nodePath, i)} />
                 ))}
               </View>
             ) : null}
@@ -774,7 +789,7 @@ function MobileRenderNode({
           {callout.actions && callout.actions.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 4 }}>
               {callout.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a)} />
+                <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a, nodePath, i)} />
               ))}
             </View>
           ) : null}
@@ -807,7 +822,7 @@ function MobileRenderNode({
           {empty.actions && empty.actions.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 4 }}>
               {empty.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={handlers.busy} onPress={() => handlers.onAction(a)} />
+                <ActionButton key={i} action={a} busy={handlers.busy} onPress={() => handlers.onAction(a, nodePath, i)} />
               ))}
             </View>
           ) : null}
@@ -829,10 +844,12 @@ function MobileRenderNode({
 export function MobileDeclarativeScreenView({
   screenId,
   initialTopics,
+  getScreenTopics,
   ctx,
 }: {
   screenId: string;
   initialTopics: readonly string[];
+  getScreenTopics?: (id: string) => readonly string[];
   ctx: ShellContext;
 }) {
   const { c } = useTheme();
@@ -847,7 +864,12 @@ export function MobileDeclarativeScreenView({
   const [queryOverride, setQueryOverride] = useState<Record<string, string>>({});
   const [paginationByList, setPaginationByList] = useState<Record<string, ListPaginationState>>({});
   const [loadingMoreKey, setLoadingMoreKey] = useState<string | null>(null);
-  const [activeSheetRefState, setActiveSheetRefState] = useState<{ id: string; instance: number } | null>(null);
+  const [queryMismatch, setQueryMismatch] = useState(false);
+  const [activeSheetRefState, setActiveSheetRefState] = useState<{
+    key: string;
+    instance: number;
+    snapshot: UiSheetAction;
+  } | null>(null);
   const [sheetNotice, setSheetNotice] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
@@ -863,6 +885,8 @@ export function MobileDeclarativeScreenView({
   routeParamsRef.current = routeParams;
   const queryOverrideRef = useRef(queryOverride);
   queryOverrideRef.current = queryOverride;
+  const paginationByListRef = useRef(paginationByList);
+  paginationByListRef.current = paginationByList;
   const activeSheetStateRef = useRef(activeSheetRefState);
   activeSheetStateRef.current = activeSheetRefState;
   const sheetInstanceCounterRef = useRef(0);
@@ -870,12 +894,19 @@ export function MobileDeclarativeScreenView({
   const pendingActionReqRef = useRef<{ key: string; id: string } | null>(null);
 
   const queryVersionRef = useRef(0);
+  const renderGenRef = useRef(0);
+  const renderedParamsRef = useRef<Record<string, unknown>>({});
+  const renderedQueryKeyRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const dirtyRef = useRef(false);
 
   const queryKey = stableParamsKey(queryOverride);
-  const topics = reply?.topics ?? initialTopics;
-  const topicsKey = topics.join("\u0000");
+  const baseTopics = reply?.topics ?? (getScreenTopics ? getScreenTopics(screenId) : initialTopics);
+  const subscribedTopics = useMemo(
+    () => Array.from(new Set(["helyx.product", ...baseTopics])),
+    [baseTopics],
+  );
+  const topicsKey = subscribedTopics.join("\u0000");
 
   const drainRender = useCallback(async () => {
     if (!mountedRef.current) return;
@@ -890,6 +921,7 @@ export function MobileDeclarativeScreenView({
         dirtyRef.current = false;
         const myQueryVersion = queryVersionRef.current;
         const params = mergeParams(routeParamsRef.current, queryOverrideRef.current);
+        const appliedQueryKey = stableParamsKey(queryOverrideRef.current);
         try {
           const raw = await ctx.store.bridge.invoke(
             "ui.render",
@@ -908,6 +940,10 @@ export function MobileDeclarativeScreenView({
             setRefreshing(false);
             continue;
           }
+          renderGenRef.current += 1;
+          renderedParamsRef.current = params;
+          renderedQueryKeyRef.current = appliedQueryKey;
+          setQueryMismatch(false);
           setReply(parsed);
           setPaginationByList({});
           setError(null);
@@ -932,15 +968,16 @@ export function MobileDeclarativeScreenView({
 
   useEffect(() => {
     queryVersionRef.current += 1;
+    renderGenRef.current += 1;
     setPaginationByList({});
+    setQueryMismatch(renderedQueryKeyRef.current !== null && renderedQueryKeyRef.current !== queryKey);
     setLoading((prev) => (reply === null ? true : prev));
     void drainRender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screenId, routeParamsKey, queryKey, drainRender]);
 
   useEffect(() => {
-    if (topics.length === 0) return;
-    return ctx.store.subscribeChanges(topics, () => {
+    return ctx.store.subscribeChanges(subscribedTopics, () => {
       void drainRender();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -948,16 +985,10 @@ export function MobileDeclarativeScreenView({
 
   const liveSheet: UiSheetAction | null = useMemo(() => {
     if (!activeSheetRefState || !reply) return null;
-    return findSheetById(reply.tree, activeSheetRefState.id);
-  }, [activeSheetRefState, reply]);
+    return findSheetByKey(reply.tree, activeSheetRefState.key, paginationByList);
+  }, [activeSheetRefState, reply, paginationByList]);
 
-  useEffect(() => {
-    if (activeSheetRefState && reply && !liveSheet) {
-      setActiveSheetRefState(null);
-      setSheetNotice(null);
-      ctx.toast("This sheet is no longer available.");
-    }
-  }, [activeSheetRefState, reply, liveSheet, ctx]);
+  const resolvedSheet: UiSheetAction | null = liveSheet ?? activeSheetRefState?.snapshot ?? null;
 
   const surfaceFeedback = useCallback(
     (msg: string) => {
@@ -970,6 +1001,7 @@ export function MobileDeclarativeScreenView({
   const executeActionCall = useCallback(
     async (act: UiActionCall) => {
       if (actionBusyRef.current) return;
+      const startSheetInstance = activeSheetStateRef.current?.instance;
       const targetScreen = act.screen ?? screenId;
       const actionKey = `${targetScreen}:${act.action}:${JSON.stringify(act.params ?? {})}`;
       const reqId =
@@ -999,12 +1031,17 @@ export function MobileDeclarativeScreenView({
         }
         pendingActionReqRef.current = null;
         if (outcome.status === "ok") {
-          if (outcome.close_sheet) {
-            setActiveSheetRefState(null);
-            setSheetNotice(null);
+          const ownsSheet =
+            startSheetInstance === undefined ||
+            activeSheetStateRef.current?.instance === startSheetInstance;
+          if (ownsSheet) {
+            if (outcome.close_sheet) {
+              setActiveSheetRefState(null);
+              setSheetNotice(null);
+            }
+            if (outcome.toast) ctx.toast(outcome.toast);
+            if (outcome.navigate) ctx.openScreen(outcome.navigate.screen, outcome.navigate.params);
           }
-          if (outcome.toast) ctx.toast(outcome.toast);
-          if (outcome.navigate) ctx.openScreen(outcome.navigate.screen, outcome.navigate.params);
           if (outcome.refresh !== false) void drainRender();
         } else if (outcome.status === "conflict") {
           surfaceFeedback(outcome.message);
@@ -1013,6 +1050,7 @@ export function MobileDeclarativeScreenView({
           surfaceFeedback(outcome.message ?? first ?? "Invalid action input.");
         }
       } catch (err) {
+        if (isDefiniteServerError(err)) pendingActionReqRef.current = null;
         surfaceFeedback(err instanceof Error ? err.message : String(err));
       } finally {
         actionBusyRef.current = false;
@@ -1023,7 +1061,7 @@ export function MobileDeclarativeScreenView({
   );
 
   const handleAction = useCallback(
-    (act: UiAction) => {
+    (act: UiAction, ownerPath: string, actionIndex: number) => {
       switch (act.type) {
         case "action":
           if (act.confirm) {
@@ -1045,7 +1083,11 @@ export function MobileDeclarativeScreenView({
         case "sheet": {
           const instance = ++sheetInstanceCounterRef.current;
           setSheetNotice(null);
-          setActiveSheetRefState({ id: act.id, instance });
+          setActiveSheetRefState({
+            key: sheetActionKey(ownerPath, actionIndex, act.id),
+            instance,
+            snapshot: act,
+          });
           return;
         }
         case "open_chat":
@@ -1071,20 +1113,27 @@ export function MobileDeclarativeScreenView({
 
   const handleLoadMore = useCallback(
     async (targetListKey: string, cursor: string) => {
-      if (loadingMoreKey !== null || inFlightRef.current) return;
+      if (loadingMoreKey !== null || inFlightRef.current || queryMismatch) return;
+      const myRenderGen = renderGenRef.current;
       const myQueryVersion = queryVersionRef.current;
       setLoadingMoreKey(targetListKey);
       try {
-        const params = mergeParams(routeParamsRef.current, { ...queryOverrideRef.current, cursor });
+        const params = { ...renderedParamsRef.current, cursor };
         const raw = await ctx.store.bridge.invoke(
           "ui.render",
           { screen: screenId, params },
           { timeoutMs: RENDER_TIMEOUT_MS },
         );
-        if (!mountedRef.current || myQueryVersion !== queryVersionRef.current) return;
+        if (
+          !mountedRef.current ||
+          myRenderGen !== renderGenRef.current ||
+          myQueryVersion !== queryVersionRef.current
+        ) {
+          return;
+        }
         const parsed = parseUiRenderReply(raw);
         if (!parsed) return;
-        const nextList = findListByKey(parsed.tree, targetListKey);
+        const nextList = findListByKey(parsed.tree, targetListKey, paginationByListRef.current);
         if (nextList) {
           setPaginationByList((prev) => {
             const existing = prev[targetListKey]?.items ?? [];
@@ -1104,7 +1153,7 @@ export function MobileDeclarativeScreenView({
         if (mountedRef.current) setLoadingMoreKey(null);
       }
     },
-    [loadingMoreKey, ctx, screenId],
+    [loadingMoreKey, queryMismatch, ctx, screenId],
   );
 
   if (loading && !reply) {
@@ -1141,6 +1190,7 @@ export function MobileDeclarativeScreenView({
     ctx,
     busy: actionBusy,
     rendering,
+    queryMismatch,
     onAction: handleAction,
     onSearchServer: (paramName, query) => {
       setQueryOverride((prev) => ({ ...prev, [paramName]: query }));
@@ -1149,15 +1199,16 @@ export function MobileDeclarativeScreenView({
     loadingMoreKey,
     paginationByList,
     onFormSuccess: ({ sheetInstance, closeSheet, refresh, toast, navigate }) => {
-      if (
-        closeSheet &&
-        (sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance)
-      ) {
-        setActiveSheetRefState(null);
-        setSheetNotice(null);
+      const ownsSheet =
+        sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance;
+      if (ownsSheet) {
+        if (closeSheet) {
+          setActiveSheetRefState(null);
+          setSheetNotice(null);
+        }
+        if (toast) ctx.toast(toast);
+        if (navigate) ctx.openScreen(navigate.screen, navigate.params);
       }
-      if (toast) ctx.toast(toast);
-      if (navigate) ctx.openScreen(navigate.screen, navigate.params);
       if (refresh) void drainRender();
     },
   };
@@ -1185,7 +1236,7 @@ export function MobileDeclarativeScreenView({
           {tree.actions && tree.actions.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
               {tree.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={actionBusy} onPress={() => handleAction(a)} />
+                <ActionButton key={i} action={a} busy={actionBusy} onPress={() => handleAction(a, "root", i)} />
               ))}
             </View>
           ) : null}
@@ -1208,14 +1259,14 @@ export function MobileDeclarativeScreenView({
       </ScrollView>
 
       <Sheet
-        visible={activeSheetRefState !== null && liveSheet !== null}
+        visible={activeSheetRefState !== null && resolvedSheet !== null}
         onClose={() => {
           setActiveSheetRefState(null);
           setSheetNotice(null);
         }}
-        title={liveSheet?.title ?? liveSheet?.label}
+        title={resolvedSheet?.title ?? resolvedSheet?.label}
       >
-        {activeSheetRefState && liveSheet ? (
+        {activeSheetRefState && resolvedSheet ? (
           <View key={activeSheetRefState.instance} style={{ padding: 16, gap: 12 }}>
             {sheetNotice ? (
               <View style={{ padding: 10, borderRadius: radius.block, backgroundColor: c.youSoft, borderWidth: 1, borderColor: c.you }}>
@@ -1225,8 +1276,8 @@ export function MobileDeclarativeScreenView({
               </View>
             ) : null}
             <MobileRenderNode
-              node={liveSheet.content}
-              nodePath={`sheet:${liveSheet.id}`}
+              node={resolvedSheet.content}
+              nodePath={sheetContentPath(activeSheetRefState.key)}
               handlers={{
                 ...handlers,
                 sheetInstance: activeSheetRefState.instance,

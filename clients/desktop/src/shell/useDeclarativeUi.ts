@@ -70,6 +70,13 @@ export function mergeDesktopProducts(customProducts: Product[], declarative: Pro
   return [...customProducts, { ...declarative, screens: extraScreens }];
 }
 
+function activeServerKeyOf(state: DesktopState): string {
+  if (state.active_server.kind === "paired") {
+    return `paired:${state.active_server.name}:${state.active_server.address}:${state.active_server.pin ?? ""}`;
+  }
+  return `local:${state.data_dir ?? ""}`;
+}
+
 export function useDeclarativeUi(
   bridge: Bridge,
   enabled: boolean,
@@ -78,6 +85,7 @@ export function useDeclarativeUi(
   const [entry, setEntry] = useState<{ serverKey: string; reply: UiScreensReply | null } | null>(
     null,
   );
+  const [activeServerKey, setActiveServerKey] = useState<string | null>(null);
   const [conn, setConn] = useState<{ serverKey: string; epochKey: string } | null>(null);
   const lastServerKeyRef = useRef<string | null>(null);
   const replyRef = useRef<UiScreensReply | null>(null);
@@ -87,6 +95,7 @@ export function useDeclarativeUi(
   useEffect(() => {
     if (!enabled) {
       setConn(null);
+      setActiveServerKey(null);
       setEntry(null);
       replyRef.current = null;
       lastServerKeyRef.current = null;
@@ -98,7 +107,17 @@ export function useDeclarativeUi(
     let live = true;
     const take = (state: DesktopState) => {
       if (!live) return;
-      const serverKey = `${state.active_server.kind}:${state.data_dir ?? ""}:${state.server.kind === "connected" ? (state.server.remote ?? "") : ""}:${state.server.kind === "connected" ? (state.server.pin ?? "") : ""}`;
+      const serverKey = activeServerKeyOf(state);
+      const serverChanged =
+        lastServerKeyRef.current !== null && lastServerKeyRef.current !== serverKey;
+      lastServerKeyRef.current = serverKey;
+      setActiveServerKey(serverKey);
+      if (serverChanged) {
+        replyRef.current = null;
+        componentCacheRef.current.clear();
+        metaByIdRef.current = {};
+        setEntry(null);
+      }
       if (state.server.kind !== "connected") {
         setConn(null);
         return;
@@ -127,19 +146,10 @@ export function useDeclarativeUi(
     if (!enabled || !conn) return;
 
     const serverKey = conn.serverKey;
-    const serverChanged = lastServerKeyRef.current !== null && lastServerKeyRef.current !== serverKey;
-    lastServerKeyRef.current = serverKey;
-    if (serverChanged) {
-      replyRef.current = null;
-      componentCacheRef.current.clear();
-      metaByIdRef.current = {};
-      setEntry(null);
-    }
-
     return startDeclarativeUiDiscovery({
       invoke: (op, params, opts) => bridge.invoke(op, params, opts),
       changes,
-      initialReply: serverChanged ? null : replyRef.current,
+      initialReply: replyRef.current,
       onReply: (next) => {
         replyRef.current = next;
         const map: Record<string, UiScreenMeta> = {};
@@ -153,7 +163,9 @@ export function useDeclarativeUi(
   }, [bridge, enabled, conn, changes]);
 
   const activeReply =
-    enabled && entry && (!conn || entry.serverKey === conn.serverKey) ? entry.reply : null;
+    enabled && entry && activeServerKey !== null && entry.serverKey === activeServerKey
+      ? entry.reply
+      : null;
 
   return useMemo(() => {
     if (!activeReply) return null;

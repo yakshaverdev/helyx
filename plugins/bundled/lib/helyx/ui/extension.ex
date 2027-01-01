@@ -59,7 +59,7 @@ defmodule Helyx.UI.Extension do
   @impl true
   def run("ui.screens", _params, _env, opts) do
     config = normalize_opts(opts)
-    {screens, errors} = collect_screens(config.screens)
+    {screens, screen_errors} = collect_screens(config.screens)
 
     reply = %{
       "version" => UI.version(),
@@ -67,7 +67,7 @@ defmodule Helyx.UI.Extension do
       "workspace" => config.workspace,
       "chat" => config.chat,
       "screens" => Enum.map(screens, & &1.meta),
-      "errors" => errors
+      "errors" => config.errors ++ screen_errors
     }
 
     {:ok, reply}
@@ -136,15 +136,20 @@ defmodule Helyx.UI.Extension do
   defp normalize_opts(opts) when is_list(opts), do: opts |> Map.new() |> normalize_opts()
 
   defp normalize_opts(opts) when is_map(opts) do
+    {workspace, ws_errors} = opt_workspace(opts)
+    {screens, screen_errors} = opt_screens(opts)
+
     %{
       title: opt_title(opts),
-      workspace: opt_workspace(opts),
+      workspace: workspace,
       chat: opt_chat(opts),
-      screens: opt_screens(opts)
+      screens: screens,
+      errors: ws_errors ++ screen_errors
     }
   end
 
-  defp normalize_opts(_other), do: %{title: "Helyx", workspace: "canvas", chat: true, screens: []}
+  defp normalize_opts(_other),
+    do: %{title: "Helyx", workspace: "canvas", chat: true, screens: [], errors: []}
 
   defp opt_title(opts) do
     case Map.get(opts, :title, Map.get(opts, "title")) do
@@ -157,8 +162,8 @@ defmodule Helyx.UI.Extension do
     raw = Map.get(opts, :workspace, Map.get(opts, "workspace", :canvas))
 
     case Schema.validate_workspace(raw) do
-      {:ok, ws} -> ws
-      {:error, _} -> "canvas"
+      {:ok, ws} -> {ws, []}
+      {:error, msg} -> {"canvas", [%{"module" => inspect(__MODULE__), "error" => msg}]}
     end
   end
 
@@ -171,8 +176,22 @@ defmodule Helyx.UI.Extension do
 
   defp opt_screens(opts) do
     case Map.get(opts, :screens, Map.get(opts, "screens", [])) do
-      list when is_list(list) -> Enum.take(list, @max_screens)
-      _ -> []
+      list when is_list(list) and length(list) > @max_screens ->
+        dropped = length(list) - @max_screens
+
+        {Enum.take(list, @max_screens),
+         [
+           %{
+             "module" => inspect(__MODULE__),
+             "error" => "screens list exceeds maximum of #{@max_screens} (#{dropped} omitted)"
+           }
+         ]}
+
+      list when is_list(list) ->
+        {list, []}
+
+      _ ->
+        {[], []}
     end
   end
 

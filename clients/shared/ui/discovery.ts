@@ -85,10 +85,12 @@ export function startDeclarativeUiDiscovery(opts: DiscoveryRunnerOptions): () =>
       return "done";
     } catch (err) {
       if (cancelled) return "done";
-      if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "unavailable")) {
+      if (err instanceof InvokeError && err.code === "unknown_op") {
         publish(null);
         return "done";
       }
+      // Transient errors (including `"unavailable"` during product reload) retry with backoff
+      // while preserving any already-mounted screens.
       return "retry";
     }
   };

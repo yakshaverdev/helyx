@@ -1,6 +1,7 @@
 // Shared runtime boundary parsers, tree lookup helpers, form draft preservation,
 // local list filter, and URL validation helpers for Desktop and Mobile `Helyx.UI` renderers.
 
+import { InvokeError } from "../invoke";
 import type { ScreenParams } from "../screenNav";
 import { isSupportedUiVersion } from "../uiFallback";
 import {
@@ -29,8 +30,10 @@ const ICON_SET = new Set<string>(UI_ICONS);
 const WORKSPACE_SET = new Set<string>(UI_WORKSPACES);
 const NODE_TYPE_SET = new Set<string>(UI_NODE_TYPES);
 const FIELD_TYPE_SET = new Set<string>(UI_FIELD_TYPES);
-const MAX_TREE_DEPTH = 16;
-const MAX_TREE_NODES = 1_000;
+export const UI_MAX_DEPTH = 16;
+export const UI_MAX_NODES = 1_000;
+const MAX_TREE_DEPTH = UI_MAX_DEPTH;
+const MAX_TREE_NODES = UI_MAX_NODES;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -274,6 +277,7 @@ function validNode(
 export function parseUiRenderReply(raw: unknown): UiRenderReply | null {
   if (!isRecord(raw) || !isSupportedUiVersion(raw.version)) return null;
   if (typeof raw.screen !== "string" || !raw.screen) return null;
+  if (!isRecord(raw.tree) || raw.tree.type !== "screen") return null;
   if (!validNode(raw.tree, 0, { count: 0 }, true)) return null;
   const topics = Array.isArray(raw.topics)
     ? raw.topics.filter((t): t is string => typeof t === "string" && t.length > 0)
@@ -330,72 +334,140 @@ export function parseUiActionOutcome(raw: unknown): UiActionOutcome | null {
 
 // --- Tree lookup helpers (lists & live sheets) ---
 
-/** Deterministic list key using explicit `list.id` or its structural path within the tree. */
-export function listKeyOf(node: UiListNode, path: string): string {
-  return node.id ? `id:${node.id}` : `path:${path}`;
+export interface ListPaginationState {
+  items: UiListItem[];
+  next: string | null;
 }
 
-/** Finds a `list` node matching `targetKey` using the same structural path indexing as rendering. */
-export function findListByKey(tree: UiScreenNode, targetKey: string): UiListNode | null {
-  function walk(nodes: readonly UiNode[], prefix: string): UiListNode | null {
-    for (let i = 0; i < nodes.length; i++) {
-      const child = nodes[i];
-      const path = `${prefix}/${i}`;
-      if (child.type === "list") {
-        const list = child as UiListNode;
-        if (listKeyOf(list, path) === targetKey) return list;
-      } else if (child.type === "section") {
-        const found = walk((child as Extract<UiNode, { type: "section" }>).children, path);
+export type PaginationMap = Record<string, ListPaginationState>;
+
+/** Deterministic list key combining structural path and optional `list.id` so duplicate IDs never collide. */
+export function listKeyOf(node: UiListNode, path: string): string {
+  return node.id ? `${path}#${node.id}` : path;
+}
+
+/** Deterministic key for a `sheet` action so duplicate sheet IDs across rows resolve unambiguously. */
+export function sheetActionKey(ownerPath: string, actionIndex: number, sheetId: string): string {
+  return `${ownerPath}:act:${actionIndex}:sheet:${sheetId}`;
+}
+
+/** Structural path prefix for nodes rendered inside an open sheet. */
+export function sheetContentPath(sheetKey: string): string {
+  return `${sheetKey}/content`;
+}
+
+/**
+ * Finds a `list` node matching `targetKey` anywhere in the rendered tree,
+ * including inside sections and sheet content, using the exact same paths as rendering.
+ */
+export function findListByKey(
+  tree: UiScreenNode,
+  targetKey: string,
+  paginationByList?: PaginationMap,
+): UiListNode | null {
+  function inActions(actions: readonly UiAction[] | undefined, ownerPath: string): UiListNode | null {
+    if (!actions) return null;
+    for (let i = 0; i < actions.length; i++) {
+      const act = actions[i];
+      if (act.type === "sheet") {
+        const key = sheetActionKey(ownerPath, i, act.id);
+        const found = inNode(act.content, sheetContentPath(key));
         if (found) return found;
       }
     }
     return null;
   }
-  return walk(tree.children, "root");
+
+  function inNode(node: UiNode, path: string): UiListNode | null {
+    if (node.type === "list") {
+      const list = node as UiListNode;
+      const lKey = listKeyOf(list, path);
+      if (lKey === targetKey) return list;
+      const fromOwn = inActions(list.actions, path);
+      if (fromOwn) return fromOwn;
+      const allItems = paginationByList?.[lKey]?.items
+        ? [...list.items, ...paginationByList[lKey].items]
+        : list.items;
+      for (const item of allItems) {
+        const fromItem = inActions(item.actions, `${lKey}:item:${item.id}`);
+        if (fromItem) return fromItem;
+      }
+      return null;
+    }
+    if (node.type === "screen" || node.type === "section") {
+      const container = node as Extract<UiNode, { type: "screen" | "section" }>;
+      const fromOwn = inActions(container.actions, path);
+      if (fromOwn) return fromOwn;
+      for (let i = 0; i < container.children.length; i++) {
+        const found = inNode(container.children[i], `${path}/${i}`);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (node.type === "callout" || node.type === "empty") {
+      return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions, path);
+    }
+    return null;
+  }
+
+  return inNode(tree, "root");
 }
 
-/** Finds a `sheet` action by `id` anywhere in the current rendered tree so open sheets stay live. */
-export function findSheetById(tree: UiScreenNode, sheetId: string): UiSheetAction | null {
-  function inActions(actions?: readonly UiAction[]): UiSheetAction | null {
+/**
+ * Finds a `sheet` action by its deterministic `sheetKey` across the rendered tree
+ * AND any paginated list items so duplicate sheet IDs and page-2 rows resolve accurately.
+ */
+export function findSheetByKey(
+  tree: UiScreenNode,
+  targetKey: string,
+  paginationByList?: PaginationMap,
+): UiSheetAction | null {
+  function inActions(actions: readonly UiAction[] | undefined, ownerPath: string): UiSheetAction | null {
     if (!actions) return null;
-    for (const act of actions) {
+    for (let i = 0; i < actions.length; i++) {
+      const act = actions[i];
       if (act.type === "sheet") {
-        if (act.id === sheetId) return act;
-        const nested = inNode(act.content);
+        const key = sheetActionKey(ownerPath, i, act.id);
+        if (key === targetKey) return act;
+        const nested = inNode(act.content, sheetContentPath(key));
         if (nested) return nested;
       }
     }
     return null;
   }
 
-  function inNode(node: UiNode): UiSheetAction | null {
+  function inNode(node: UiNode, path: string): UiSheetAction | null {
     if (node.type === "screen" || node.type === "section") {
       const container = node as Extract<UiNode, { type: "screen" | "section" }>;
-      const fromOwn = inActions(container.actions);
+      const fromOwn = inActions(container.actions, path);
       if (fromOwn) return fromOwn;
-      for (const child of container.children) {
-        const found = inNode(child);
+      for (let i = 0; i < container.children.length; i++) {
+        const found = inNode(container.children[i], `${path}/${i}`);
         if (found) return found;
       }
       return null;
     }
     if (node.type === "list") {
       const list = node as UiListNode;
-      const fromOwn = inActions(list.actions);
+      const lKey = listKeyOf(list, path);
+      const fromOwn = inActions(list.actions, path);
       if (fromOwn) return fromOwn;
-      for (const item of list.items) {
-        const fromItem = inActions(item.actions);
+      const allItems = paginationByList?.[lKey]?.items
+        ? [...list.items, ...paginationByList[lKey].items]
+        : list.items;
+      for (const item of allItems) {
+        const fromItem = inActions(item.actions, `${lKey}:item:${item.id}`);
         if (fromItem) return fromItem;
       }
       return null;
     }
     if (node.type === "callout" || node.type === "empty") {
-      return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions);
+      return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions, path);
     }
     return null;
   }
 
-  return inNode(tree);
+  return inNode(tree, "root");
 }
 
 /** Validates external URLs to `https:`, `http:`, or `mailto:` with no control characters or whitespace. */
@@ -514,16 +586,20 @@ export function validateFormLocally(
 }
 
 /**
- * Coerces form draft values into typed wire params and merges hidden `form.params`
+ * Coerces form draft values into typed wire params and merges hidden `params`
  * (e.g., record `id`, `rev`) underneath declared field values.
+ * Callers pass `baseParams` when the draft is dirty so background refreshes cannot
+ * silently overwrite optimistic concurrency tokens.
  */
 export function buildFormSubmitParams(
   form: UiFormNode,
   values: Record<string, UiFieldValue>,
+  baseParams?: Record<string, unknown>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (form.params) {
-    for (const [k, v] of Object.entries(form.params)) {
+  const hiddenParams = baseParams !== undefined ? baseParams : form.params;
+  if (hiddenParams) {
+    for (const [k, v] of Object.entries(hiddenParams)) {
       if (k === "__proto__" || k === "prototype" || k === "constructor") continue;
       Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
     }
@@ -546,6 +622,23 @@ export function buildFormSubmitParams(
     Object.defineProperty(out, field.name, { value: val, enumerable: true, writable: true, configurable: true });
   }
   return out;
+}
+
+const UNCERTAIN_INVOKE_CODES = new Set([
+  "timeout",
+  "disconnected",
+  "not_connected",
+  "unavailable",
+  "cancelled",
+]);
+
+/**
+ * Returns true when an error from `ui.action` is a definite server response
+ * (so a retry should rotate `request_id`), false for uncertain transport/timeout failures
+ * (so a retry should reuse `request_id` for idempotency).
+ */
+export function isDefiniteServerError(err: unknown): boolean {
+  return err instanceof InvokeError && err.code !== null && !UNCERTAIN_INVOKE_CODES.has(err.code);
 }
 
 let reqSeq = 0;

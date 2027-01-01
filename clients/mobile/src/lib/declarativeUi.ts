@@ -77,13 +77,13 @@ export function startMobileDeclarativeDiscovery(
   });
 }
 
-/** Fetches `ui.screens` once and degrades `unknown_op`/`unavailable` to `null`. */
+/** Fetches `ui.screens` once and degrades `unknown_op` to `null` (treats `unavailable` as transient). */
 export async function fetchDeclarativeScreens(store: Store): Promise<UiScreensReply | null | "transient_error"> {
   try {
     const raw = await store.bridge.invoke("ui.screens", {}, { timeoutMs: SCREENS_TIMEOUT_MS });
     return parseUiScreensReply(raw);
   } catch (err) {
-    if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "unavailable")) {
+    if (err instanceof InvokeError && err.code === "unknown_op") {
       return null;
     }
     return "transient_error";

@@ -793,25 +793,35 @@ export function Frame({
           />
         )}
         <main className="stage">
-          {!connected ? (
-            gate
-          ) : !isThreads ? (
-            ScreenComp && activeScreen ? (
-              <Guard key={`${bundleKey ?? "static"}:${screenRouteKey(screenNav)}`} name={activeScreen.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+          {!connected && gate}
+          {!isThreads && ScreenComp && activeScreen ? (
+            <div
+              style={connected ? { display: "contents" } : { display: "none" }}
+              hidden={!connected}
+              aria-hidden={!connected || undefined}
+            >
+              <Guard
+                key={`${bundleKey ?? "static"}:${screenRouteKey(screenNav)}`}
+                name={activeScreen.title}
+                onSafeMode={onEnterSafeMode}
+                onFix={openRecovery}
+              >
                 <ScreenComp api={api} />
               </Guard>
-            ) : (
+            </div>
+          ) : connected ? (
+            !isThreads ? (
               <BlankCanvas name={appName} onSettings={() => setSettings("appearance")} />
+            ) : View ? (
+              <Guard key={`${bundleKey ?? "static"}:${openView!.id}`} name={openView!.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
+                <View api={api} />
+              </Guard>
+            ) : selected ? (
+              threadStage
+            ) : (
+              hero
             )
-          ) : View ? (
-            <Guard key={`${bundleKey ?? "static"}:${openView!.id}`} name={openView!.title} onSafeMode={onEnterSafeMode} onFix={openRecovery}>
-              <View api={api} />
-            </Guard>
-          ) : selected ? (
-            threadStage
-          ) : (
-            hero
-          )}
+          ) : null}
         </main>
         {showCanvasChat && (
           <aside className="threaddock" aria-label="Chat">

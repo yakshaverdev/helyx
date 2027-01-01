@@ -9,15 +9,19 @@ import {
   buildFormSubmitParams,
   filterListItems,
   findListByKey,
-  findSheetById,
+  findSheetByKey,
   initialFormValues,
+  isDefiniteServerError,
   isSafeExternalUrl,
   listKeyOf,
   makeRequestId,
   mergeFormDraft,
   parseUiActionOutcome,
   parseUiRenderReply,
+  sheetActionKey,
+  sheetContentPath,
   validateFormLocally,
+  type ListPaginationState,
   type UiAction,
   type UiActionCall,
   type UiConfirm,
@@ -39,11 +43,6 @@ import { copyText, useDismiss } from "./ui";
 
 const RENDER_TIMEOUT_MS = 15_000;
 const ACTION_TIMEOUT_MS = 15_000;
-
-interface ListPaginationState {
-  items: UiListItem[];
-  next: string | null;
-}
 
 function mergeParams(base?: ScreenParams, extra?: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -72,7 +71,8 @@ interface ActionHandlers {
   api: ShellApi;
   busy: boolean;
   rendering: boolean;
-  onAction: (act: UiAction) => void;
+  queryMismatch: boolean;
+  onAction: (act: UiAction, ownerPath: string, actionIndex: number) => void;
   onSelectDetail: (detailScreen: string, item: UiListItem) => void;
   selectedDetailId: string | null;
   onSearchServer: (paramName: string, query: string) => void;
@@ -137,6 +137,10 @@ function DeclarativeForm({
   sheetInstance?: number;
 }) {
   const [draft, setDraft] = useState<Record<string, UiFieldValue>>(() => initialFormValues(form));
+  const latestFormRef = useRef<UiFormNode>(form);
+  latestFormRef.current = form;
+  // Pin hidden params (such as optimistic concurrency tokens) while the draft is dirty.
+  const baseParamsRef = useRef<Record<string, unknown> | undefined>(form.params);
   const dirtyRef = useRef<Set<string>>(new Set());
   const prevFormIdRef = useRef<string>(form.id);
   const submittingRef = useRef(false);
@@ -145,16 +149,20 @@ function DeclarativeForm({
   const [banner, setBanner] = useState<{ kind: "invalid" | "conflict" | "error"; message: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Preserve dirty field edits when background `ui.render` updates this form; reset on new form.id.
+  // Preserve dirty field edits and concurrency params when background `ui.render` updates this form.
   useEffect(() => {
     if (prevFormIdRef.current !== form.id) {
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
+      baseParamsRef.current = form.params;
       pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
       setBanner(null);
       return;
+    }
+    if (dirtyRef.current.size === 0) {
+      baseParamsRef.current = form.params;
     }
     setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
   }, [form]);
@@ -181,7 +189,7 @@ function DeclarativeForm({
       setBanner(null);
       return;
     }
-    const submitParams = buildFormSubmitParams(form, draft);
+    const submitParams = buildFormSubmitParams(form, draft, baseParamsRef.current);
     const submitKey = `${form.screen ?? defaultScreenId}:${form.action}:${JSON.stringify(submitParams)}`;
     const reqId =
       pendingReqRef.current && pendingReqRef.current.key === submitKey
@@ -212,8 +220,10 @@ function DeclarativeForm({
       // Definite server outcome received -> rotate request_id for any future submission.
       pendingReqRef.current = null;
       if (outcome.status === "ok") {
+        const latest = latestFormRef.current;
         dirtyRef.current = new Set();
-        setDraft(initialFormValues(form));
+        baseParamsRef.current = latest.params;
+        setDraft(initialFormValues(latest));
         onSuccess({
           sheetInstance,
           closeSheet: outcome.close_sheet ?? inSheet,
@@ -233,7 +243,8 @@ function DeclarativeForm({
         setBanner({ kind: "conflict", message: outcome.message });
       }
     } catch (err) {
-      // Transport / timeout error is uncertain -> retain `pendingReqRef` so retry reuses `request_id`.
+      // Definite server error rotates request_id; uncertain transport error retains it for idempotent retry.
+      if (isDefiniteServerError(err)) pendingReqRef.current = null;
       setBanner({ kind: "error", message: err instanceof Error ? err.message : String(err) });
     } finally {
       submittingRef.current = false;
@@ -497,7 +508,7 @@ function ListBlock({
           {node.actions && node.actions.length > 0 && (
             <div className="hui-actions">
               {node.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a)} />
+                <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a, nodePath, i)} />
               ))}
             </div>
           )}
@@ -539,7 +550,13 @@ function ListBlock({
                 {item.actions && item.actions.length > 0 && (
                   <div className="hui-row-actions">
                     {item.actions.map((a, idx) => (
-                      <ActionButton key={idx} action={a} busy={ctx.busy} compact onClick={() => ctx.onAction(a)} />
+                      <ActionButton
+                        key={idx}
+                        action={a}
+                        busy={ctx.busy}
+                        compact
+                        onClick={() => ctx.onAction(a, `${key}:item:${item.id}`, idx)}
+                      />
                     ))}
                   </div>
                 )}
@@ -554,7 +571,7 @@ function ListBlock({
           <button
             type="button"
             className="hui-btn"
-            disabled={isLoadingThisList || ctx.rendering || ctx.loadingMoreKey !== null}
+            disabled={isLoadingThisList || ctx.rendering || ctx.queryMismatch || ctx.loadingMoreKey !== null}
             onClick={() => ctx.onLoadMore(key, nextCursor)}
           >
             {isLoadingThisList ? "Loading…" : "Load more"}
@@ -587,7 +604,7 @@ function RenderNode({
             {sec.actions && sec.actions.length > 0 && (
               <div className="hui-actions">
                 {sec.actions.map((a, i) => (
-                  <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a)} />
+                  <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a, nodePath, i)} />
                 ))}
               </div>
             )}
@@ -672,7 +689,7 @@ function RenderNode({
           {callout.actions && callout.actions.length > 0 && (
             <div className="hui-actions">
               {callout.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={ctx.busy} compact onClick={() => ctx.onAction(a)} />
+                <ActionButton key={i} action={a} busy={ctx.busy} compact onClick={() => ctx.onAction(a, nodePath, i)} />
               ))}
             </div>
           )}
@@ -691,7 +708,7 @@ function RenderNode({
           {empty.actions && empty.actions.length > 0 && (
             <div className="hui-actions">
               {empty.actions.map((a, i) => (
-                <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a)} />
+                <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a, nodePath, i)} />
               ))}
             </div>
           )}
@@ -706,12 +723,14 @@ function RenderNode({
 
 function SheetDialog({
   sheet,
+  sheetKey,
   sheetInstance,
   dismissEnabled,
   ctx,
   onClose,
 }: {
   sheet: UiSheetAction;
+  sheetKey: string;
   sheetInstance: number;
   dismissEnabled: boolean;
   ctx: ActionHandlers;
@@ -730,7 +749,7 @@ function SheetDialog({
         <div className="hui-modal-body">
           <RenderNode
             node={sheet.content}
-            nodePath={`sheet:${sheet.id}`}
+            nodePath={sheetContentPath(sheetKey)}
             ctx={{ ...ctx, onCloseSheet: onClose, sheetInstance }}
           />
         </div>
@@ -803,7 +822,12 @@ export function DeclarativeScreenView({
   const [queryOverride, setQueryOverride] = useState<Record<string, string>>({});
   const [paginationByList, setPaginationByList] = useState<Record<string, ListPaginationState>>({});
   const [loadingMoreKey, setLoadingMoreKey] = useState<string | null>(null);
-  const [activeSheetRefState, setActiveSheetRefState] = useState<{ id: string; instance: number } | null>(null);
+  const [queryMismatch, setQueryMismatch] = useState(false);
+  const [activeSheetRefState, setActiveSheetRefState] = useState<{
+    key: string;
+    instance: number;
+    snapshot: UiSheetAction;
+  } | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<UiActionCall | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [detailTarget, setDetailTarget] = useState<{ screen: string; itemId: string; params: ScreenParams } | null>(
@@ -823,6 +847,8 @@ export function DeclarativeScreenView({
   routeParamsRef.current = routeParams;
   const queryOverrideRef = useRef(queryOverride);
   queryOverrideRef.current = queryOverride;
+  const paginationByListRef = useRef(paginationByList);
+  paginationByListRef.current = paginationByList;
   const activeSheetStateRef = useRef(activeSheetRefState);
   activeSheetStateRef.current = activeSheetRefState;
   const sheetInstanceCounterRef = useRef(0);
@@ -830,12 +856,19 @@ export function DeclarativeScreenView({
   const pendingActionReqRef = useRef<{ key: string; id: string } | null>(null);
 
   const queryVersionRef = useRef(0);
+  const renderGenRef = useRef(0);
+  const renderedParamsRef = useRef<Record<string, unknown>>({});
+  const renderedQueryKeyRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const dirtyRef = useRef(false);
 
   const queryKey = stableParamsKey(queryOverride);
-  const topics = reply?.topics ?? initialTopics;
-  const topicsKey = topics.join("\u0000");
+  const baseTopics = reply?.topics ?? (getScreenTopics ? getScreenTopics(screenId) : initialTopics);
+  const subscribedTopics = useMemo(
+    () => Array.from(new Set(["helyx.product", ...baseTopics])),
+    [baseTopics],
+  );
+  const topicsKey = subscribedTopics.join("\u0000");
 
   const drainRender = useCallback(async () => {
     if (!mountedRef.current) return;
@@ -850,6 +883,7 @@ export function DeclarativeScreenView({
         dirtyRef.current = false;
         const myQueryVersion = queryVersionRef.current;
         const params = mergeParams(routeParamsRef.current, queryOverrideRef.current);
+        const appliedQueryKey = stableParamsKey(queryOverrideRef.current);
         try {
           const raw = await api.bridge.invoke(
             "ui.render",
@@ -867,6 +901,10 @@ export function DeclarativeScreenView({
             setLoading(false);
             continue;
           }
+          renderGenRef.current += 1;
+          renderedParamsRef.current = params;
+          renderedQueryKeyRef.current = appliedQueryKey;
+          setQueryMismatch(false);
           setReply(parsed);
           setPaginationByList({});
           setError(null);
@@ -889,36 +927,34 @@ export function DeclarativeScreenView({
 
   useEffect(() => {
     queryVersionRef.current += 1;
+    renderGenRef.current += 1;
     setPaginationByList({});
+    setQueryMismatch(renderedQueryKeyRef.current !== null && renderedQueryKeyRef.current !== queryKey);
     setLoading((prev) => (reply === null ? true : prev));
     void drainRender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screenId, routeParamsKey, queryKey, drainRender]);
 
   useEffect(() => {
-    if (topics.length === 0) return;
-    return api.subscribeChanges(topics, () => {
+    return api.subscribeChanges(subscribedTopics, () => {
       void drainRender();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api.subscribeChanges, topicsKey, drainRender]);
 
-  // Resolve the active sheet live from the current tree so server refreshes flow into untouched fields.
+  // Resolve the active sheet live by exact origin key across the tree and paginated pages,
+  // falling back to its captured snapshot so a background refresh never discards an open draft.
   const liveSheet = useMemo(() => {
     if (!activeSheetRefState || !reply) return null;
-    return findSheetById(reply.tree, activeSheetRefState.id);
-  }, [activeSheetRefState, reply]);
+    return findSheetByKey(reply.tree, activeSheetRefState.key, paginationByList);
+  }, [activeSheetRefState, reply, paginationByList]);
 
-  useEffect(() => {
-    if (activeSheetRefState && reply && !liveSheet) {
-      setActiveSheetRefState(null);
-      api.toast("This dialog is no longer available.");
-    }
-  }, [activeSheetRefState, reply, liveSheet, api]);
+  const resolvedSheet = liveSheet ?? activeSheetRefState?.snapshot ?? null;
 
   const executeActionCall = useCallback(
     async (act: UiActionCall) => {
       if (actionBusyRef.current) return;
+      const startSheetInstance = activeSheetStateRef.current?.instance;
       const targetScreen = act.screen ?? screenId;
       const actionKey = `${targetScreen}:${act.action}:${JSON.stringify(act.params ?? {})}`;
       const reqId =
@@ -947,9 +983,14 @@ export function DeclarativeScreenView({
         }
         pendingActionReqRef.current = null;
         if (outcome.status === "ok") {
-          if (outcome.toast) api.toast(outcome.toast);
-          if (outcome.close_sheet) setActiveSheetRefState(null);
-          if (outcome.navigate) api.openScreen(outcome.navigate.screen, outcome.navigate.params);
+          const ownsSheet =
+            startSheetInstance === undefined ||
+            activeSheetStateRef.current?.instance === startSheetInstance;
+          if (ownsSheet) {
+            if (outcome.toast) api.toast(outcome.toast);
+            if (outcome.close_sheet) setActiveSheetRefState(null);
+            if (outcome.navigate) api.openScreen(outcome.navigate.screen, outcome.navigate.params);
+          }
           if (outcome.refresh !== false) void drainRender();
         } else if (outcome.status === "conflict") {
           api.toast(outcome.message);
@@ -958,6 +999,7 @@ export function DeclarativeScreenView({
           api.toast(outcome.message ?? first ?? "Invalid action input.");
         }
       } catch (err) {
+        if (isDefiniteServerError(err)) pendingActionReqRef.current = null;
         api.toast(err instanceof Error ? err.message : String(err));
       } finally {
         actionBusyRef.current = false;
@@ -968,7 +1010,7 @@ export function DeclarativeScreenView({
   );
 
   const handleAction = useCallback(
-    (act: UiAction) => {
+    (act: UiAction, ownerPath: string, actionIndex: number) => {
       switch (act.type) {
         case "action":
           if (act.confirm) {
@@ -982,7 +1024,11 @@ export function DeclarativeScreenView({
           return;
         case "sheet": {
           const instance = ++sheetInstanceCounterRef.current;
-          setActiveSheetRefState({ id: act.id, instance });
+          setActiveSheetRefState({
+            key: sheetActionKey(ownerPath, actionIndex, act.id),
+            instance,
+            snapshot: act,
+          });
           return;
         }
         case "open_chat":
@@ -1014,20 +1060,27 @@ export function DeclarativeScreenView({
 
   const handleLoadMore = useCallback(
     async (targetListKey: string, cursor: string) => {
-      if (loadingMoreKey !== null || inFlightRef.current) return;
+      if (loadingMoreKey !== null || inFlightRef.current || queryMismatch) return;
+      const myRenderGen = renderGenRef.current;
       const myQueryVersion = queryVersionRef.current;
       setLoadingMoreKey(targetListKey);
       try {
-        const params = mergeParams(routeParamsRef.current, { ...queryOverrideRef.current, cursor });
+        const params = { ...renderedParamsRef.current, cursor };
         const raw = await api.bridge.invoke(
           "ui.render",
           { screen: screenId, params },
           { timeoutMs: RENDER_TIMEOUT_MS },
         );
-        if (!mountedRef.current || myQueryVersion !== queryVersionRef.current) return;
+        if (
+          !mountedRef.current ||
+          myRenderGen !== renderGenRef.current ||
+          myQueryVersion !== queryVersionRef.current
+        ) {
+          return;
+        }
         const parsed = parseUiRenderReply(raw);
         if (!parsed) return;
-        const nextList = findListByKey(parsed.tree, targetListKey);
+        const nextList = findListByKey(parsed.tree, targetListKey, paginationByListRef.current);
         if (nextList) {
           setPaginationByList((prev) => {
             const existing = prev[targetListKey]?.items ?? [];
@@ -1047,7 +1100,7 @@ export function DeclarativeScreenView({
         if (mountedRef.current) setLoadingMoreKey(null);
       }
     },
-    [loadingMoreKey, api, screenId],
+    [loadingMoreKey, queryMismatch, api, screenId],
   );
 
   if (loading && !reply) {
@@ -1078,6 +1131,7 @@ export function DeclarativeScreenView({
     api,
     busy: actionBusy,
     rendering,
+    queryMismatch,
     onAction: handleAction,
     onSelectDetail: (detailScreen, item) => {
       const params: ScreenParams = item.params ?? { id: item.id };
@@ -1095,14 +1149,13 @@ export function DeclarativeScreenView({
     loadingMoreKey,
     paginationByList,
     onFormSuccess: ({ sheetInstance, closeSheet, refresh, toast, navigate }) => {
-      if (
-        closeSheet &&
-        (sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance)
-      ) {
-        setActiveSheetRefState(null);
+      const ownsSheet =
+        sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance;
+      if (ownsSheet) {
+        if (closeSheet) setActiveSheetRefState(null);
+        if (toast) api.toast(toast);
+        if (navigate) api.openScreen(navigate.screen, navigate.params);
       }
-      if (toast) api.toast(toast);
-      if (navigate) api.openScreen(navigate.screen, navigate.params);
       if (refresh) void drainRender();
     },
   };
@@ -1116,7 +1169,7 @@ export function DeclarativeScreenView({
         </div>
         <div className="hui-actions">
           {tree.actions?.map((a, i) => (
-            <ActionButton key={i} action={a} busy={actionBusy} onClick={() => handleAction(a)} />
+            <ActionButton key={i} action={a} busy={actionBusy} onClick={() => handleAction(a, "root", i)} />
           ))}
           {embedded && onCloseEmbedded && (
             <button type="button" className="ib sm" aria-label="Close detail" onClick={onCloseEmbedded}>
@@ -1160,10 +1213,11 @@ export function DeclarativeScreenView({
           />
         </div>
       )}
-      {activeSheetRefState && liveSheet && (
+      {activeSheetRefState && resolvedSheet && (
         <SheetDialog
           key={activeSheetRefState.instance}
-          sheet={liveSheet}
+          sheet={resolvedSheet}
+          sheetKey={activeSheetRefState.key}
           sheetInstance={activeSheetRefState.instance}
           dismissEnabled={pendingConfirm === null}
           ctx={ctx}

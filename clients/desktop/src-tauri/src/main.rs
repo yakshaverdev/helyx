@@ -238,13 +238,14 @@ fn open_external_url(url: String) -> Result<(), String> {
     {
         return Err("invalid URL".to_string());
     }
-    let valid = if let Some(rest) = url
+    let lower = url.to_ascii_lowercase();
+    let valid = if let Some(rest) = lower
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("http://"))
     {
         let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
         !host.is_empty()
-    } else if let Some(addr) = url.strip_prefix("mailto:") {
+    } else if let Some(addr) = lower.strip_prefix("mailto:") {
         addr.split_once('@')
             .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
     } else {
@@ -275,10 +276,13 @@ fn open_url_os(url: &str) -> Result<(), String> {
         command.arg(url);
         command
     };
-    command
+    let mut child = command
         .spawn()
-        .map_err(|error| format!("could not open URL: {error}"))
-        .map(drop)
+        .map_err(|error| format!("could not open URL: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
