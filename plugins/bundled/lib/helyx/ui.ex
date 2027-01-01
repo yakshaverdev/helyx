@@ -86,6 +86,7 @@ defmodule Helyx.UI do
     |> put_opt("title", opts, :title)
     |> put_opt("submit_label", opts, :submit_label)
     |> put_opt("cancel_label", opts, :cancel_label)
+    |> put_opt("params", opts, :params)
     |> put_opt("values", opts, :values)
     |> put_opt("tone", opts, :tone)
   end
@@ -265,13 +266,20 @@ defmodule Helyx.UI do
   end
 
   defp normalize_kv_item(%{} = item) do
-    label = Map.get(item, "label") || Map.get(item, :label)
-    value = Map.get(item, "value") || Map.get(item, :value)
-    mono = Map.get(item, "mono", Map.get(item, :mono))
+    label = fetch_either(item, "label", :label, nil)
+    value = fetch_either(item, "value", :value, nil)
+    mono = fetch_either(item, "mono", :mono, nil)
 
     base = %{"label" => label, "value" => if(is_nil(value), do: "", else: to_string(value))}
     if is_boolean(mono), do: Map.put(base, "mono", mono), else: base
   end
 
   defp normalize_kv_item(other), do: other
+
+  defp fetch_either(map, str_key, atom_key, default) do
+    case Map.fetch(map, str_key) do
+      {:ok, v} -> v
+      :error -> Map.get(map, atom_key, default)
+    end
+  end
 end

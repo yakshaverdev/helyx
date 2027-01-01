@@ -4,7 +4,7 @@ defmodule Helyx.UI.Schema do
   screen metadata, wire params, and typed `ui.action` outcomes.
   """
 
-  alias Helyx.UI
+  alias Helyx.{Changes, UI}
 
   @catalog UI.catalog()
   @bounds @catalog["bounds"]
@@ -29,16 +29,20 @@ defmodule Helyx.UI.Schema do
   @max_form_fields @bounds["max_form_fields"]
   @max_actions @bounds["max_actions"]
   @max_request_id_bytes @bounds["max_request_id_bytes"]
+  @max_title_bytes 256
+  @max_message_bytes 2_048
 
   @doc "Validates and normalizes a screen's `meta/0` map."
   @spec validate_meta(term()) :: {:ok, map()} | {:error, String.t()}
+  def validate_meta(%_{}), do: {:error, "meta must be a plain map"}
+
   def validate_meta(meta) when is_map(meta) do
     norm = stringify_top_keys(meta)
     allowed = ~w(id title icon badge hidden topics default)
 
     with :ok <- check_allowed_keys(norm, allowed, "meta"),
          {:ok, id} <- validate_id(norm["id"], "meta.id"),
-         {:ok, title} <- require_non_empty_string(norm["title"], "meta.title"),
+         {:ok, title} <- require_bounded_string(norm["title"], @max_title_bytes, "meta.title"),
          {:ok, icon} <- optional_icon(norm["icon"], "meta.icon"),
          {:ok, badge} <- optional_badge(norm["badge"], "meta.badge"),
          {:ok, hidden} <- optional_bool(norm["hidden"], false, "meta.hidden"),
@@ -95,6 +99,15 @@ defmodule Helyx.UI.Schema do
     {:error, :invalid_ui, "root node must be a map with \"type\" => \"screen\""}
   end
 
+  @doc "Casts a wire identifier (`screen` or `action`) using the schema identifier rules."
+  @spec cast_id(term()) :: {:ok, String.t()} | :error
+  def cast_id(id) do
+    case validate_id(id, "id") do
+      {:ok, valid} -> {:ok, valid}
+      {:error, _} -> :error
+    end
+  end
+
   @doc "Casts wire params map with strict key, depth, JSON-value, and byte limits."
   @spec cast_params(term()) :: {:ok, map()} | :error
   def cast_params(params) when is_map(params) do
@@ -124,12 +137,16 @@ defmodule Helyx.UI.Schema do
   @spec validate_action_outcome(term()) :: {:ok, map()} | {:error, String.t(), String.t()}
   def validate_action_outcome(:ok), do: {:ok, %{"status" => "ok"}}
 
+  def validate_action_outcome({:ok, %_{}}),
+    do: {:error, "invalid_outcome", "outcome must be a plain map"}
+
   def validate_action_outcome({:ok, map}) when is_map(map) do
     norm = stringify_top_keys(map)
     allowed = ~w(toast navigate close_sheet refresh data)
 
     with :ok <- check_allowed_keys(norm, allowed, "action outcome"),
-         {:ok, toast} <- optional_string(norm["toast"], "outcome.toast"),
+         {:ok, toast} <-
+           optional_bounded_string(norm["toast"], @max_message_bytes, "outcome.toast"),
          {:ok, navigate} <- optional_navigate(norm["navigate"], "outcome.navigate"),
          {:ok, close_sheet} <- optional_bool_nil(norm["close_sheet"], "outcome.close_sheet"),
          {:ok, refresh} <- optional_bool_nil(norm["refresh"], "outcome.refresh"),
@@ -148,12 +165,18 @@ defmodule Helyx.UI.Schema do
     end
   end
 
+  def validate_action_outcome({:invalid, %_{}}),
+    do: {:error, "invalid_outcome", "invalid errors must be a plain map"}
+
   def validate_action_outcome({:invalid, errors}) when is_map(errors) do
     validate_action_outcome({:invalid, nil, errors})
   end
 
+  def validate_action_outcome({:invalid, _message, %_{}}),
+    do: {:error, "invalid_outcome", "invalid errors must be a plain map"}
+
   def validate_action_outcome({:invalid, message, errors}) when is_map(errors) do
-    with {:ok, msg} <- optional_string(message, "outcome.message"),
+    with {:ok, msg} <- optional_bounded_string(message, @max_message_bytes, "outcome.message"),
          {:ok, field_errors} <- validate_field_errors(errors) do
       reply =
         %{"status" => "invalid", "errors" => field_errors}
@@ -166,23 +189,22 @@ defmodule Helyx.UI.Schema do
   end
 
   def validate_action_outcome({:conflict, message}) when is_binary(message) do
-    if String.trim(message) != "" do
-      {:ok, %{"status" => "conflict", "message" => message}}
-    else
-      {:error, "invalid_outcome", "conflict message must not be empty"}
+    case require_bounded_string(message, @max_message_bytes, "conflict.message") do
+      {:ok, msg} -> {:ok, %{"status" => "conflict", "message" => msg}}
+      {:error, err} -> {:error, "invalid_outcome", err}
     end
   end
+
+  def validate_action_outcome({:conflict, %_{}}),
+    do: {:error, "invalid_outcome", "conflict outcome must be a plain map"}
 
   def validate_action_outcome({:conflict, map}) when is_map(map) do
     norm = stringify_top_keys(map)
 
     with :ok <- check_allowed_keys(norm, ~w(message errors), "conflict outcome"),
-         {:ok, msg} <- require_non_empty_string(norm["message"], "conflict.message"),
-         {:ok, errors} <-
-           if(is_nil(norm["errors"]),
-             do: {:ok, nil},
-             else: validate_field_errors(norm["errors"])
-           ) do
+         {:ok, msg} <-
+           require_bounded_string(norm["message"], @max_message_bytes, "conflict.message"),
+         {:ok, errors} <- optional_field_errors(norm["errors"]) do
       reply =
         %{"status" => "conflict", "message" => msg}
         |> maybe_put("errors", errors)
@@ -194,7 +216,10 @@ defmodule Helyx.UI.Schema do
   end
 
   def validate_action_outcome({:error, message}) when is_binary(message) do
-    {:error, "action_failed", message}
+    case require_bounded_string(message, @max_message_bytes, "error.message") do
+      {:ok, msg} -> {:error, "action_failed", msg}
+      {:error, err} -> {:error, "invalid_outcome", err}
+    end
   end
 
   def validate_action_outcome(_other) do
@@ -204,7 +229,8 @@ defmodule Helyx.UI.Schema do
   @doc "Returns true iff `url` is a safe external URL (`https:`, `http:`, or `mailto:`)."
   @spec safe_external_url?(term()) :: boolean()
   def safe_external_url?(url) when is_binary(url) do
-    String.valid?(url) and
+    byte_size(url) <= @max_message_bytes and
+      String.valid?(url) and
       not String.match?(url, ~r/[\x00-\x1f\x7f]/) and
       valid_external_uri?(String.trim(url))
   end
@@ -214,15 +240,19 @@ defmodule Helyx.UI.Schema do
   defp valid_external_uri?(""), do: false
 
   defp valid_external_uri?(trimmed) do
-    case URI.parse(trimmed) do
-      %URI{scheme: scheme, host: host} when scheme in ["http", "https"] ->
-        is_binary(host) and byte_size(host) > 0
+    if String.match?(trimmed, ~r/\s/) do
+      false
+    else
+      case URI.new(trimmed) do
+        {:ok, %URI{scheme: scheme, host: host}} when scheme in ["http", "https"] ->
+          is_binary(host) and byte_size(host) > 0
 
-      %URI{scheme: "mailto", path: path} ->
-        is_binary(path) and String.contains?(path, "@") and byte_size(String.trim(path)) >= 3
+        {:ok, %URI{scheme: "mailto", path: path}} ->
+          is_binary(path) and String.contains?(path, "@") and byte_size(path) >= 3
 
-      _ ->
-        false
+        _ ->
+          false
+      end
     end
   end
 
@@ -320,7 +350,7 @@ defmodule Helyx.UI.Schema do
   end
 
   defp validate_typed_node("form", node, _depth, count, path) do
-    allowed = ~w(type id screen action title submit_label cancel_label fields values tone)
+    allowed = ~w(type id screen action title submit_label cancel_label params fields values tone)
 
     with :ok <- check_allowed_keys(node, allowed, path),
          {:ok, id} <- validate_id(node["id"], "#{path}.id"),
@@ -329,15 +359,17 @@ defmodule Helyx.UI.Schema do
          {:ok, title} <- optional_string(node["title"], "#{path}.title"),
          {:ok, submit_label} <- optional_string(node["submit_label"], "#{path}.submit_label"),
          {:ok, cancel_label} <- optional_string(node["cancel_label"], "#{path}.cancel_label"),
+         {:ok, params} <- optional_json_map(node["params"], "#{path}.params"),
          {:ok, tone} <- optional_tone(node["tone"], "#{path}.tone"),
          {:ok, fields} <- validate_fields(node["fields"], "#{path}.fields"),
-         {:ok, values} <- optional_form_values(node["values"], "#{path}.values") do
+         {:ok, values} <- optional_form_values(node["values"], fields, "#{path}.values") do
       clean =
         %{"type" => "form", "id" => id, "action" => action_name, "fields" => fields}
         |> maybe_put("screen", screen_id)
         |> maybe_put("title", title)
         |> maybe_put("submit_label", submit_label)
         |> maybe_put("cancel_label", cancel_label)
+        |> maybe_put("params", params)
         |> maybe_put("values", values)
         |> maybe_put("tone", tone)
 
@@ -541,8 +573,8 @@ defmodule Helyx.UI.Schema do
          {:ok, label} <- require_non_empty_string(field["label"], "#{path}.label"),
          {:ok, placeholder} <- optional_string(field["placeholder"], "#{path}.placeholder"),
          {:ok, required} <- optional_bool_nil(field["required"], "#{path}.required"),
-         {:ok, value} <- optional_field_value(field["value"], type, "#{path}.value"),
          {:ok, options} <- validate_field_options(field["options"], type, "#{path}.options"),
+         {:ok, value} <- optional_field_value(field["value"], type, options, "#{path}.value"),
          {:ok, min} <- optional_number(field["min"], "#{path}.min"),
          {:ok, max} <- optional_number(field["max"], "#{path}.max"),
          {:ok, step} <- optional_number(field["step"], "#{path}.step"),
@@ -602,27 +634,51 @@ defmodule Helyx.UI.Schema do
   defp validate_field_options(_other, _type, path),
     do: {:error, "#{path} must be a non-empty list of %{value, label}"}
 
-  defp optional_field_value(nil, _type, _path), do: {:ok, nil}
-  defp optional_field_value(v, "toggle", _path) when is_boolean(v), do: {:ok, v}
-  defp optional_field_value(v, "number", _path) when is_number(v), do: {:ok, v}
-  defp optional_field_value(v, type, _path) when type != "toggle" and is_binary(v), do: {:ok, v}
+  defp optional_field_value(nil, _type, _options, _path), do: {:ok, nil}
+  defp optional_field_value(v, "toggle", _options, _path) when is_boolean(v), do: {:ok, v}
+  defp optional_field_value(v, "number", _options, _path) when is_number(v), do: {:ok, v}
 
-  defp optional_field_value(_other, type, path),
+  defp optional_field_value(v, type, options, path)
+       when type in ["select", "segmented"] and is_binary(v) do
+    if Enum.any?(options || [], &(&1["value"] == v)),
+      do: {:ok, v},
+      else: {:error, "#{path} must match one of the declared options"}
+  end
+
+  defp optional_field_value(v, type, _options, path)
+       when type in ["text", "textarea", "date"] and is_binary(v) do
+    if String.valid?(v), do: {:ok, v}, else: {:error, "#{path} must be valid UTF-8"}
+  end
+
+  defp optional_field_value(_other, type, _options, path),
     do: {:error, "#{path} has invalid value for field type #{type}"}
 
-  defp optional_form_values(nil, _path), do: {:ok, nil}
+  defp optional_form_values(nil, _fields, _path), do: {:ok, nil}
 
-  defp optional_form_values(values, path) when is_map(values) do
-    if Enum.all?(values, fn {k, v} ->
-         is_binary(k) and (is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v))
-       end) do
-      {:ok, values}
-    else
-      {:error, "#{path} must map string keys to primitive values"}
+  defp optional_form_values(values, fields, path) when is_map(values) do
+    field_map = Map.new(fields, &{&1["name"], &1})
+    Enum.reduce_while(values, {:ok, %{}}, &step_form_value(&1, &2, field_map, path))
+  end
+
+  defp optional_form_values(_other, _fields, path), do: {:error, "#{path} must be a map"}
+
+  defp step_form_value({k, v}, {:ok, acc}, field_map, path) when is_binary(k) do
+    case Map.fetch(field_map, k) do
+      {:ok, field} ->
+        case optional_field_value(v, field["type"], field["options"], "#{path}.#{k}") do
+          {:ok, clean_v} -> {:cont, {:ok, Map.put(acc, k, clean_v)}}
+          {:error, _} = err -> {:halt, err}
+        end
+
+      :error ->
+        {:halt,
+         {:error,
+          "#{path} contains unknown field #{inspect(k)} (use form \"params\" for hidden metadata)"}}
     end
   end
 
-  defp optional_form_values(_other, path), do: {:error, "#{path} must be a map"}
+  defp step_form_value({k, _v}, _state, _field_map, path),
+    do: {:halt, {:error, "#{path} key #{inspect(k)} must be a string"}}
 
   # --- Actions ---
 
@@ -919,6 +975,33 @@ defmodule Helyx.UI.Schema do
   defp optional_badge(v, path) when is_binary(v), do: require_string(v, path)
   defp optional_badge(_other, path), do: {:error, "#{path} must be a string or integer"}
 
+  defp require_bounded_string(v, max_bytes, path) when is_binary(v) do
+    cond do
+      not String.valid?(v) or String.trim(v) == "" ->
+        {:error, "#{path} must be a non-empty UTF-8 string"}
+
+      byte_size(v) > max_bytes ->
+        {:error, "#{path} exceeds maximum of #{max_bytes} bytes"}
+
+      true ->
+        {:ok, v}
+    end
+  end
+
+  defp require_bounded_string(_other, _max_bytes, path),
+    do: {:error, "#{path} must be a non-empty string"}
+
+  defp optional_bounded_string(nil, _max_bytes, _path), do: {:ok, nil}
+
+  defp optional_bounded_string(v, max_bytes, path) when is_binary(v) do
+    if String.valid?(v) and byte_size(v) <= max_bytes,
+      do: {:ok, v},
+      else: {:error, "#{path} must be valid UTF-8 within #{max_bytes} bytes"}
+  end
+
+  defp optional_bounded_string(_other, _max_bytes, path),
+    do: {:error, "#{path} must be a string"}
+
   defp optional_topics(nil, _path), do: {:ok, []}
 
   defp optional_topics(topics, path) when is_list(topics) do
@@ -926,35 +1009,36 @@ defmodule Helyx.UI.Schema do
       length(topics) > @max_topics ->
         {:error, "#{path} exceeds maximum of #{@max_topics} topics"}
 
-      Enum.all?(topics, &(is_binary(&1) and String.valid?(&1) and String.trim(&1) != "")) ->
+      Enum.all?(topics, &Changes.valid_topic?/1) ->
         {:ok, Enum.uniq(topics)}
 
       true ->
-        {:error, "#{path} must be a list of non-empty strings"}
+        {:error, "#{path} must be a list of valid Helyx.Changes topics"}
     end
   end
 
   defp optional_topics(_other, path), do: {:error, "#{path} must be a list of strings"}
 
   defp optional_screen_params(nil, _path), do: {:ok, nil}
+  defp optional_screen_params(%_{}, path), do: {:error, "#{path} must be a plain map"}
 
   defp optional_screen_params(params, path) when is_map(params) do
-    cond do
-      map_size(params) > @max_params_keys ->
-        {:error, "#{path} exceeds maximum of #{@max_params_keys} keys"}
-
-      Enum.all?(params, fn {k, v} ->
-        is_binary(k) and not MapSet.member?(@reserved_ids, k) and
-            (is_binary(v) or is_number(v) or is_boolean(v) or is_nil(v))
-      end) ->
-        {:ok, params}
-
-      true ->
-        {:error, "#{path} must map safe string keys to primitive values"}
+    with true <- map_size(params) <= @max_params_keys,
+         true <- Enum.all?(params, &valid_screen_param?/1),
+         {:ok, size} <- safe_json_size(params),
+         true <- size <= @max_params_bytes do
+      {:ok, params}
+    else
+      _ -> {:error, "#{path} must be a bounded map of primitive screen params"}
     end
   end
 
   defp optional_screen_params(_other, path), do: {:error, "#{path} must be a map"}
+
+  defp valid_screen_param?({k, v}) do
+    is_binary(k) and String.valid?(k) and not MapSet.member?(@reserved_ids, k) and
+      ((is_binary(v) and String.valid?(v)) or is_number(v) or is_boolean(v) or is_nil(v))
+  end
 
   defp optional_navigate(nil, _path), do: {:ok, nil}
 
@@ -981,16 +1065,28 @@ defmodule Helyx.UI.Schema do
 
   defp optional_json_map(_other, path), do: {:error, "#{path} must be a map"}
 
+  defp optional_field_errors(nil), do: {:ok, nil}
+  defp optional_field_errors(errors), do: validate_field_errors(errors)
+
+  defp validate_field_errors(%_{}),
+    do: {:error, "invalid errors must be a plain map of field names to strings"}
+
   defp validate_field_errors(errors) when is_map(errors) do
     norm = stringify_top_keys(errors)
 
     if map_size(norm) <= @max_form_fields and
-         Enum.all?(norm, fn {k, v} -> is_binary(k) and is_binary(v) and String.valid?(v) end) do
+         Enum.all?(norm, fn {k, v} ->
+           is_binary(k) and String.valid?(k) and is_binary(v) and String.valid?(v) and
+             byte_size(v) <= @max_message_bytes
+         end) do
       {:ok, norm}
     else
-      {:error, "invalid errors must map field names to UTF-8 strings"}
+      {:error, "invalid errors must map field names to bounded UTF-8 strings"}
     end
   end
+
+  defp validate_field_errors(_other),
+    do: {:error, "invalid errors must be a map of field names to strings"}
 
   defp validate_external_url(url, path) do
     if safe_external_url?(url),
@@ -1000,12 +1096,15 @@ defmodule Helyx.UI.Schema do
 
   defp check_json_map(_map, depth, _count) when depth > @max_params_depth, do: :error
 
+  defp check_json_map(%_{}, _depth, _count), do: :error
+
   defp check_json_map(map, depth, count) when is_map(map) do
     Enum.reduce_while(map, {:ok, count}, &step_json_entry(&1, &2, depth))
   end
 
   defp step_json_entry({k, v}, {:ok, acc}, depth) when is_binary(k) and acc < @max_params_keys do
-    with false <- MapSet.member?(@reserved_ids, k),
+    with true <- String.valid?(k),
+         false <- MapSet.member?(@reserved_ids, k),
          {:ok, next} <- check_json_value(v, depth + 1, acc + 1) do
       {:cont, {:ok, next}}
     else

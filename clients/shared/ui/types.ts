@@ -230,6 +230,7 @@ export interface UiFormNode {
   title?: string;
   submit_label?: string;
   cancel_label?: string;
+  params?: Record<string, unknown>;
   fields: UiField[];
   values?: Record<string, UiFieldValue>;
   tone?: UiTone;

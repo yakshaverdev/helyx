@@ -1,11 +1,15 @@
-// Mobile declarative `Helyx.UI` discovery, composition, shared form/list/action
-// helpers, and native per-tab `detail_screen` navigation tests.
+// Mobile declarative `Helyx.UI` catalog sync, discovery controller, composition,
+// shared form/list/tree/action helpers, and native per-tab `detail_screen` navigation tests.
 
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { InvokeError } from "../../../shared/invoke";
 import {
   buildFormSubmitParams,
   filterListItems,
+  findListByKey,
+  findSheetById,
   initialFormValues,
   isSafeExternalUrl,
   mergeFormDraft,
@@ -14,56 +18,113 @@ import {
   parseUiScreensReply,
   validateFormLocally,
   type UiFormNode,
+  type UiScreenNode,
+  type UiScreensReply,
 } from "../../../shared/ui";
-import { createFakeMobileBridge } from "./fakeTransport";
-import { Store } from "../lib/store";
-import { canGoBackCanvas, canvasNavReducer, currentCanvasRoute, initialCanvasNav } from "../shell/canvasNav";
-import type { Product } from "../shell/contributions";
 import {
   buildDeclarativeMobileProduct,
   fetchDeclarativeScreens,
   mergeMobileProducts,
+  startMobileDeclarativeDiscovery,
 } from "../lib/declarativeUi";
+import { Store } from "../lib/store";
+import { canGoBackCanvas, canvasNavReducer, currentCanvasRoute, initialCanvasNav } from "../shell/canvasNav";
+import type { Product } from "../shell/contributions";
+import { MOBILE_UI_ICONS } from "../shell/declarativeIcons";
+import { createFakeMobileBridge } from "./fakeTransport";
+
+const CATALOG_PATH = path.resolve(__dirname, "../../../../plugins/bundled/priv/ui/catalog.json");
 
 describe("Mobile declarative Helyx.UI vertical slice", () => {
-  it("discovers screens cleanly across unknown_op, transient errors, and product composition", async () => {
-    const bridge = createFakeMobileBridge();
+  it("keeps Mobile icon map in exact sync with plugins/bundled/priv/ui/catalog.json", () => {
+    const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8")) as { icons: string[] };
+    expect(Object.keys(MOBILE_UI_ICONS).sort()).toEqual([...catalog.icons].sort());
+  });
+
+  it("discovers screens across unknown_op -> reload, retries transient failures, promotes default screen, and preserves component identity", async () => {
+    const base = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    let emit!: (s: ReturnType<Store["getState"]>["snapshot"]) => void;
+    const origListen = base.addSnapshotListener.bind(base);
+    const bridge = Object.create(base) as typeof base;
+    bridge.addSnapshotListener = (l) => {
+      emit = l;
+      return origListen(l);
+    };
+    const origConnect = base.connectLocal.bind(base);
+    bridge.connectLocal = async (a, p, t, f) => {
+      await origConnect(a, p, t, f);
+      emit({ ...store.getState().snapshot, connected: true, epoch: 1, extensions: ["changes"] });
+    };
+
+    let uiPhase: "unknown" | "transient" | "ready" = "unknown";
+    let waitResolver: ((reply: Record<string, unknown>) => void) | null = null;
+    bridge.invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
+      if (op === "changes.wait") {
+        if (!params || !("after" in params)) return { boot: "m1", revs: { "helyx.product": 1 } };
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          waitResolver = resolve;
+        });
+      }
+      if (op === "ui.screens") {
+        if (uiPhase === "unknown") throw new InvokeError("unknown_op", "unknown op");
+        if (uiPhase === "transient") {
+          uiPhase = "ready";
+          throw new Error("temporary failure");
+        }
+        return {
+          version: 1,
+          title: "Notes",
+          workspace: "canvas",
+          chat: true,
+          screens: [
+            { id: "archive", title: "Archive", icon: "clock", hidden: false, topics: [] },
+            { id: "notes", title: "Notes", icon: "file", hidden: false, topics: ["app.notes"], default: true },
+            { id: "note_detail", title: "Note", hidden: true, topics: ["app.notes"] },
+          ],
+          errors: [],
+        };
+      }
+      return {};
+    }) as typeof bridge.invoke;
+
     const store = new Store({
       bridge,
       storage: { get: async () => null, set: async () => {} },
     });
+    await store.connectLocal("127.0.0.1", 4000, "tok");
 
-    // unknown_op degrades to null (no screens right now).
-    vi.spyOn(bridge, "invoke").mockRejectedValueOnce(new InvokeError("unknown_op", "unknown op"));
+    // Direct helper check for unknown_op.
     expect(await fetchDeclarativeScreens(store)).toBeNull();
 
-    // Transient network error returns "transient_error" so last known screens are preserved.
-    vi.spyOn(bridge, "invoke").mockRejectedValueOnce(new Error("timeout"));
-    expect(await fetchDeclarativeScreens(store)).toBe("transient_error");
+    const replies: Array<UiScreensReply | null> = [];
+    const stop = startMobileDeclarativeDiscovery(store, (r) => replies.push(r));
 
-    // Valid ui.screens reply projects into a Mobile Product with hidden detail screen preserved.
-    vi.spyOn(bridge, "invoke").mockResolvedValueOnce({
-      version: 1,
-      title: "Notes",
-      workspace: "canvas",
-      chat: true,
-      screens: [
-        { id: "notes", title: "Notes", icon: "file", hidden: false, topics: ["app.notes"], default: true },
-        { id: "note_detail", title: "Note", hidden: true, topics: ["app.notes"] },
-      ],
-      errors: [],
-    });
-    const parsed = await fetchDeclarativeScreens(store);
-    expect(parsed && parsed !== "transient_error").toBe(true);
-    const product = buildDeclarativeMobileProduct(
-      parsed as Exclude<typeof parsed, null | "transient_error">,
-      () => () => null,
-    )!;
-    expect(product.word).toBe("Notes");
-    expect(product.screens?.map((s) => [s.id, s.hidden])).toEqual([
-      ["notes", false],
-      ["note_detail", true],
-    ]);
+    // Initial discovery sees unknown_op -> publishes null, keeps listening on helyx.product.
+    await vi.waitFor(() => expect(replies).toEqual([null]));
+    await vi.waitFor(() => expect(waitResolver).not.toBeNull());
+
+    // Reload transitions through transient failure -> automatic retry succeeds and promotes default: true!
+    uiPhase = "transient";
+    const wake = waitResolver!;
+    waitResolver = null;
+    wake({ boot: "m1", revs: { "helyx.product": 2 }, changed: true });
+
+    await vi.waitFor(() => expect(replies.length).toBe(2), { timeout: 4_000 });
+    const discovered = replies[1]!;
+    expect(discovered.screens.map((s) => s.id)).toEqual(["notes", "archive", "note_detail"]);
+
+    // Subsequent identical reload emits NO duplicate reply (preventing screen remounts).
+    await vi.waitFor(() => expect(waitResolver).not.toBeNull());
+    waitResolver!({ boot: "m1", revs: { "helyx.product": 3 }, changed: true });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(replies).toHaveLength(2);
+    stop();
+
+    // Component cache preserves screen component identity across product rebuilds.
+    const cache = new Map();
+    const p1 = buildDeclarativeMobileProduct(discovered, cache, () => () => null)!;
+    const p2 = buildDeclarativeMobileProduct(discovered, cache, () => () => null)!;
+    expect(p1.screens![0].component).toBe(p2.screens![0].component);
 
     // Custom bundled screens take precedence over declarative screens with the same ID.
     const custom: Product = {
@@ -71,13 +132,13 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       word: "Custom",
       screens: [{ id: "notes", title: "Custom Notes", component: () => null }],
     };
-    const merged = mergeMobileProducts([custom], product);
+    const merged = mergeMobileProducts([custom], p1);
     expect(merged).toHaveLength(2);
-    expect(merged[1].screens?.map((s) => s.id)).toEqual(["note_detail"]);
+    expect(merged[1].screens?.map((s) => s.id)).toEqual(["archive", "note_detail"]);
 
     // Mobile list -> detail_screen opens on the active tab's native back stack and pops cleanly.
-    const tabIds = ["notes"];
-    const allIds = ["notes", "note_detail"];
+    const tabIds = ["notes", "archive"];
+    const allIds = ["notes", "archive", "note_detail"];
     let nav = initialCanvasNav("notes");
     nav = canvasNavReducer(nav, {
       type: "open_screen",
@@ -93,11 +154,12 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(canGoBackCanvas(nav)).toBe(false);
   });
 
-  it("preserves dirty form drafts across background refreshes, validates inputs, filters lists, and guards external URLs", () => {
+  it("validates nested render trees, looks up live sheets & lists, merges form.params + dirty drafts, and guards URLs", () => {
     const formV1: UiFormNode = {
       type: "form",
       id: "edit_note",
       action: "update",
+      params: { id: "note-7", rev: 4 },
       fields: [
         { name: "title", type: "text", label: "Title", required: true, value: "Old title" },
         { name: "priority", type: "number", label: "Priority", min: 1, max: 5, value: 2 },
@@ -135,12 +197,28 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       status: "Choose a valid option for Status.",
     });
     expect(validateFormLocally(formV1, merged)).toEqual({});
+    // form.params (id, rev) are merged underneath declared fields.
     expect(buildFormSubmitParams(formV1, { title: "Hi", priority: "3", status: "published", pinned: true })).toEqual({
+      id: "note-7",
+      rev: 4,
       title: "Hi",
       priority: 3,
       status: "published",
       pinned: true,
     });
+
+    // Live sheet & per-list lookups find the exact target in nested trees.
+    const tree: UiScreenNode = {
+      type: "screen",
+      title: "Notes",
+      actions: [{ type: "sheet", id: "edit_sheet", label: "Edit", content: formV2 }],
+      children: [
+        { type: "list", id: "primary", items: [{ id: "1", title: "A" }], next: "c1" },
+        { type: "list", id: "secondary", items: [{ id: "2", title: "B" }] },
+      ],
+    };
+    expect(findSheetById(tree, "edit_sheet")?.content).toEqual(formV2);
+    expect(findListByKey(tree, "id:secondary")?.items.map((i) => i.id)).toEqual(["2"]);
 
     // Local list filter matches title, subtitle, and badge case-insensitively.
     const items = [
@@ -158,10 +236,20 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(isSafeExternalUrl("data:text/html,hi")).toBe(false);
     expect(isSafeExternalUrl("file:///etc/passwd")).toBe(false);
     expect(isSafeExternalUrl("https://example.com/\n")).toBe(false);
+    expect(isSafeExternalUrl("https:// foo")).toBe(false);
 
-    // Boundary parsers reject unsupported schema versions and parse typed outcomes cleanly.
+    // Boundary parsers reject malformed known nodes and unsupported versions, while accepting unknown future nodes.
     expect(parseUiScreensReply({ version: 99, screens: [] })).toBeNull();
-    expect(parseUiRenderReply({ version: 99, screen: "notes", topics: [], tree: { type: "screen", title: "N", children: [] } })).toBeNull();
+    expect(parseUiRenderReply({ version: 1, screen: "notes", topics: [], tree: { type: "screen", title: "N", children: [null] } })).toBeNull();
+    expect(parseUiRenderReply({ version: 1, screen: "notes", topics: [], tree: { type: "screen", title: "N", children: [{ type: "list" }] } })).toBeNull();
+    expect(
+      parseUiRenderReply({
+        version: 1,
+        screen: "notes",
+        topics: [],
+        tree: { type: "screen", title: "N", children: [{ type: "future_block", title: "OK" }] },
+      }),
+    ).not.toBeNull();
     expect(parseUiActionOutcome({ version: 1, status: "invalid", errors: { title: "Required" } })).toEqual({
       version: 1,
       status: "invalid",

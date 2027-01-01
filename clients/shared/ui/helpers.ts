@@ -1,26 +1,36 @@
-// Shared runtime boundary parsers, form draft preservation, local list filter,
-// and URL validation helpers for Desktop and Mobile `Helyx.UI` renderers.
+// Shared runtime boundary parsers, tree lookup helpers, form draft preservation,
+// local list filter, and URL validation helpers for Desktop and Mobile `Helyx.UI` renderers.
 
 import type { ScreenParams } from "../screenNav";
 import { isSupportedUiVersion } from "../uiFallback";
 import {
+  UI_FIELD_TYPES,
   UI_ICONS,
+  UI_NODE_TYPES,
   UI_WORKSPACES,
+  type UiAction,
   type UiActionOutcome,
   type UiFieldValue,
   type UiFormNode,
   type UiIconName,
   type UiListItem,
+  type UiListNode,
+  type UiNode,
   type UiRenderReply,
   type UiScreenError,
   type UiScreenMeta,
   type UiScreenNode,
   type UiScreensReply,
+  type UiSheetAction,
   type UiWorkspace,
 } from "./types";
 
 const ICON_SET = new Set<string>(UI_ICONS);
 const WORKSPACE_SET = new Set<string>(UI_WORKSPACES);
+const NODE_TYPE_SET = new Set<string>(UI_NODE_TYPES);
+const FIELD_TYPE_SET = new Set<string>(UI_FIELD_TYPES);
+const MAX_TREE_DEPTH = 16;
+const MAX_TREE_NODES = 1_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -39,19 +49,25 @@ function asScreenParams(value: unknown): ScreenParams | undefined {
   const out: ScreenParams = {};
   let count = 0;
   for (const [k, v] of Object.entries(value)) {
+    if (k === "__proto__" || k === "prototype" || k === "constructor") continue;
     if (
-      k === "__proto__" ||
-      k === "prototype" ||
-      k === "constructor"
+      v === null ||
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
     ) {
-      continue;
-    }
-    if (v === null || typeof v === "string" || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
       Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
       count++;
     }
   }
   return count > 0 ? out : undefined;
+}
+
+/** Promotes the first visible `default: true` screen to index 0 (preserving relative order). */
+export function promoteDefaultScreens(screens: UiScreenMeta[]): UiScreenMeta[] {
+  const idx = screens.findIndex((s) => !s.hidden && s.default === true);
+  if (idx <= 0) return screens;
+  return [screens[idx], ...screens.slice(0, idx), ...screens.slice(idx + 1)];
 }
 
 export function parseUiScreensReply(raw: unknown): UiScreensReply | null {
@@ -90,17 +106,175 @@ export function parseUiScreensReply(raw: unknown): UiScreensReply | null {
     title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "Helyx",
     workspace: asWorkspace(raw.workspace),
     chat: typeof raw.chat === "boolean" ? raw.chat : true,
-    screens,
+    screens: promoteDefaultScreens(screens),
     errors,
   };
+}
+
+export function uiScreensRepliesEqual(a: UiScreensReply | null, b: UiScreensReply | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.version !== b.version || a.title !== b.title || a.workspace !== b.workspace || a.chat !== b.chat) {
+    return false;
+  }
+  if (a.screens.length !== b.screens.length || a.errors.length !== b.errors.length) return false;
+  for (let i = 0; i < a.screens.length; i++) {
+    const sa = a.screens[i];
+    const sb = b.screens[i];
+    if (
+      sa.id !== sb.id ||
+      sa.title !== sb.title ||
+      sa.icon !== sb.icon ||
+      sa.badge !== sb.badge ||
+      sa.hidden !== sb.hidden ||
+      sa.default !== sb.default ||
+      sa.topics.length !== sb.topics.length ||
+      sa.topics.some((t, j) => t !== sb.topics[j])
+    ) {
+      return false;
+    }
+  }
+  for (let i = 0; i < a.errors.length; i++) {
+    if (a.errors[i].module !== b.errors[i].module || a.errors[i].error !== b.errors[i].error) return false;
+  }
+  return true;
+}
+
+// --- Recursive render-tree validation (preserves unknown future node types) ---
+
+function validAction(act: unknown, depth: number, state: { count: number }): boolean {
+  if (!isRecord(act) || typeof act.type !== "string" || typeof act.label !== "string" || !act.label) {
+    return false;
+  }
+  switch (act.type) {
+    case "action":
+      return typeof act.action === "string" && act.action.length > 0;
+    case "navigate":
+      return typeof act.screen === "string" && act.screen.length > 0;
+    case "sheet":
+      return (
+        typeof act.id === "string" &&
+        act.id.length > 0 &&
+        validNode(act.content, depth + 1, state, false)
+      );
+    case "open_chat":
+      return true;
+    case "copy":
+      return typeof act.text === "string";
+    case "open_url":
+      return typeof act.url === "string";
+    default:
+      return false;
+  }
+}
+
+function validOptionalActions(actions: unknown, depth: number, state: { count: number }): boolean {
+  if (actions === undefined) return true;
+  if (!Array.isArray(actions)) return false;
+  return actions.every((a) => validAction(a, depth, state));
+}
+
+function validField(field: unknown): boolean {
+  if (
+    !isRecord(field) ||
+    typeof field.name !== "string" ||
+    !field.name ||
+    typeof field.type !== "string" ||
+    !FIELD_TYPE_SET.has(field.type) ||
+    typeof field.label !== "string" ||
+    !field.label
+  ) {
+    return false;
+  }
+  if (field.type === "select" || field.type === "segmented") {
+    if (!Array.isArray(field.options) || field.options.length === 0) return false;
+    return field.options.every(
+      (o) => isRecord(o) && typeof o.value === "string" && o.value.length > 0 && typeof o.label === "string",
+    );
+  }
+  return true;
+}
+
+function validListItem(item: unknown, depth: number, state: { count: number }): boolean {
+  if (!isRecord(item) || typeof item.id !== "string" || !item.id || typeof item.title !== "string" || !item.title) {
+    return false;
+  }
+  return validOptionalActions(item.actions, depth + 1, state);
+}
+
+function validNode(
+  node: unknown,
+  depth: number,
+  state: { count: number },
+  allowScreen: boolean,
+): boolean {
+  if (depth > MAX_TREE_DEPTH || state.count >= MAX_TREE_NODES) return false;
+  if (!isRecord(node) || typeof node.type !== "string" || !node.type) return false;
+  state.count += 1;
+
+  if (!NODE_TYPE_SET.has(node.type)) {
+    // Unknown node type from a newer server -> allowed so UI renders forward-compatible fallback.
+    return true;
+  }
+
+  switch (node.type) {
+    case "screen":
+      if (!allowScreen) return false;
+      return (
+        typeof node.title === "string" &&
+        Array.isArray(node.children) &&
+        validOptionalActions(node.actions, depth + 1, state) &&
+        node.children.every((c) => validNode(c, depth + 1, state, false))
+      );
+    case "section":
+      return (
+        typeof node.title === "string" &&
+        Array.isArray(node.children) &&
+        validOptionalActions(node.actions, depth + 1, state) &&
+        node.children.every((c) => validNode(c, depth + 1, state, false))
+      );
+    case "list":
+      return (
+        Array.isArray(node.items) &&
+        node.items.every((it) => validListItem(it, depth + 1, state)) &&
+        validOptionalActions(node.actions, depth + 1, state)
+      );
+    case "form":
+      return (
+        typeof node.id === "string" &&
+        node.id.length > 0 &&
+        typeof node.action === "string" &&
+        node.action.length > 0 &&
+        Array.isArray(node.fields) &&
+        node.fields.every(validField) &&
+        (node.params === undefined || isRecord(node.params))
+      );
+    case "stat":
+      return typeof node.label === "string" && typeof node.value === "string";
+    case "key_value":
+      return (
+        Array.isArray(node.items) &&
+        node.items.every((it) => isRecord(it) && typeof it.label === "string" && typeof it.value === "string")
+      );
+    case "markdown":
+      return typeof node.text === "string";
+    case "callout":
+      return (
+        typeof node.title === "string" &&
+        typeof node.body === "string" &&
+        validOptionalActions(node.actions, depth + 1, state)
+      );
+    case "empty":
+      return typeof node.title === "string" && validOptionalActions(node.actions, depth + 1, state);
+    default:
+      return true;
+  }
 }
 
 export function parseUiRenderReply(raw: unknown): UiRenderReply | null {
   if (!isRecord(raw) || !isSupportedUiVersion(raw.version)) return null;
   if (typeof raw.screen !== "string" || !raw.screen) return null;
-  if (!isRecord(raw.tree) || raw.tree.type !== "screen" || typeof raw.tree.title !== "string" || !Array.isArray(raw.tree.children)) {
-    return null;
-  }
+  if (!validNode(raw.tree, 0, { count: 0 }, true)) return null;
   const topics = Array.isArray(raw.topics)
     ? raw.topics.filter((t): t is string => typeof t === "string" && t.length > 0)
     : [];
@@ -154,11 +328,81 @@ export function parseUiActionOutcome(raw: unknown): UiActionOutcome | null {
   return null;
 }
 
-/** Validates external URLs to `https:`, `http:`, or `mailto:` with no control characters. */
+// --- Tree lookup helpers (lists & live sheets) ---
+
+/** Deterministic list key using explicit `list.id` or its structural path within the tree. */
+export function listKeyOf(node: UiListNode, path: string): string {
+  return node.id ? `id:${node.id}` : `path:${path}`;
+}
+
+/** Finds a `list` node matching `targetKey` using the same structural path indexing as rendering. */
+export function findListByKey(tree: UiScreenNode, targetKey: string): UiListNode | null {
+  function walk(nodes: readonly UiNode[], prefix: string): UiListNode | null {
+    for (let i = 0; i < nodes.length; i++) {
+      const child = nodes[i];
+      const path = `${prefix}/${i}`;
+      if (child.type === "list") {
+        const list = child as UiListNode;
+        if (listKeyOf(list, path) === targetKey) return list;
+      } else if (child.type === "section") {
+        const found = walk((child as Extract<UiNode, { type: "section" }>).children, path);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return walk(tree.children, "root");
+}
+
+/** Finds a `sheet` action by `id` anywhere in the current rendered tree so open sheets stay live. */
+export function findSheetById(tree: UiScreenNode, sheetId: string): UiSheetAction | null {
+  function inActions(actions?: readonly UiAction[]): UiSheetAction | null {
+    if (!actions) return null;
+    for (const act of actions) {
+      if (act.type === "sheet") {
+        if (act.id === sheetId) return act;
+        const nested = inNode(act.content);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  }
+
+  function inNode(node: UiNode): UiSheetAction | null {
+    if (node.type === "screen" || node.type === "section") {
+      const container = node as Extract<UiNode, { type: "screen" | "section" }>;
+      const fromOwn = inActions(container.actions);
+      if (fromOwn) return fromOwn;
+      for (const child of container.children) {
+        const found = inNode(child);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (node.type === "list") {
+      const list = node as UiListNode;
+      const fromOwn = inActions(list.actions);
+      if (fromOwn) return fromOwn;
+      for (const item of list.items) {
+        const fromItem = inActions(item.actions);
+        if (fromItem) return fromItem;
+      }
+      return null;
+    }
+    if (node.type === "callout" || node.type === "empty") {
+      return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions);
+    }
+    return null;
+  }
+
+  return inNode(tree);
+}
+
+/** Validates external URLs to `https:`, `http:`, or `mailto:` with no control characters or whitespace. */
 export function isSafeExternalUrl(url: string): boolean {
   if (/[\u0000-\u001f\u007f]/.test(url)) return false;
   const trimmed = url.trim();
-  if (!trimmed) return false;
+  if (!trimmed || trimmed.length > 2_048 || /\s/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
@@ -193,12 +437,11 @@ export function initialFormValues(form: UiFormNode): Record<string, UiFieldValue
       form.values && Object.prototype.hasOwnProperty.call(form.values, field.name)
         ? form.values[field.name]
         : undefined;
-    if (fromForm !== undefined) {
-      out[field.name] = fromForm;
-    } else if (field.value !== undefined) {
-      out[field.name] = field.value;
-    } else if (field.type === "toggle") {
-      out[field.name] = false;
+    const raw = fromForm !== undefined ? fromForm : field.value;
+    if (field.type === "toggle") {
+      out[field.name] = typeof raw === "boolean" ? raw : false;
+    } else if (raw !== undefined) {
+      out[field.name] = raw;
     } else if (field.type === "select" || field.type === "segmented") {
       out[field.name] = field.options?.[0]?.value ?? "";
     } else {
@@ -270,26 +513,37 @@ export function validateFormLocally(
   return errors;
 }
 
-/** Coerces form draft values into typed wire params before sending `ui.action`. */
+/**
+ * Coerces form draft values into typed wire params and merges hidden `form.params`
+ * (e.g., record `id`, `rev`) underneath declared field values.
+ */
 export function buildFormSubmitParams(
   form: UiFormNode,
   values: Record<string, UiFieldValue>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
+  if (form.params) {
+    for (const [k, v] of Object.entries(form.params)) {
+      if (k === "__proto__" || k === "prototype" || k === "constructor") continue;
+      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+  }
   for (const field of form.fields) {
     const raw = values[field.name];
+    let val: unknown;
     if (field.type === "number") {
       if (raw === "" || raw === null || raw === undefined) {
-        out[field.name] = null;
+        val = null;
       } else {
         const num = typeof raw === "number" ? raw : Number(raw);
-        out[field.name] = Number.isFinite(num) ? num : raw;
+        val = Number.isFinite(num) ? num : raw;
       }
     } else if (field.type === "toggle") {
-      out[field.name] = Boolean(raw);
+      val = Boolean(raw);
     } else {
-      out[field.name] = raw ?? "";
+      val = raw ?? "";
     }
+    Object.defineProperty(out, field.name, { value: val, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }

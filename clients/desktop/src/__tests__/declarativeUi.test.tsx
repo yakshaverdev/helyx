@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 // End-to-end Desktop declarative `Helyx.UI` vertical slice tests:
-// - Auto-discovery via `ui.screens` surviving `unknown_op` -> `"helyx.product"` hot reload.
-// - Notes list with search, pagination ("Load more"), Desktop 2-pane `detail_screen` split,
-//   and all core v1 blocks + unknown-node fallback.
-// - Sheet form with local validation, server `"invalid"` field errors, dirty-draft preservation
-//   across background `changes.wait` refreshes, idempotent `request_id`, confirm dialog, and safe URL guard.
+// - Auto-discovery via `ui.screens` surviving `unknown_op` -> `"helyx.product"` hot reload,
+//   default-screen promotion, and stable component identity on unchanged reloads.
+// - Live open sheet updates (untouched server field updates while dirty user field stays intact),
+//   form.params forwarding, idempotent request_id reuse across transient errors, synchronous
+//   double-submit guard, and sheet-instance ownership on close.
+// - Multi-list isolated pagination, server search preserving typing + latching clear,
+//   Desktop 2-pane `detail_screen` split surviving refreshes, confirm inside sheet, and native `openExternalUrl`.
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -38,17 +40,25 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     host.remove();
   });
 
-  it("discovers screens across unknown_op -> reload, renders 2-pane master-detail, preserves dirty form drafts across refresh, and handles typed outcomes", async () => {
+  it("discovers screens across unknown_op -> reload, preserves live sheets & drafts, isolates multi-list pagination, reuses request_id on retry, and opens URLs natively", async () => {
     let uiEnabled = false;
     let productRev = 1;
     let notesRev = 1;
+    let serverDefaultBody = "Initial body";
+    let failNextCreateOnce = false;
+    let holdCreate: ((reply: Record<string, unknown>) => void) | null = null;
     const notes: Note[] = [
       { id: "1", title: "Alpha note", body: "Alpha markdown body" },
       { id: "2", title: "Beta note", body: "Beta markdown body" },
       { id: "3", title: "Gamma note", body: "Gamma markdown body" },
     ];
+    const secondary = [
+      { id: "s1", title: "Pinned S1" },
+      { id: "s2", title: "Pinned S2" },
+    ];
     let changesResolver: ((reply: Record<string, unknown>) => void) | null = null;
     const actionRequests: Array<{ screen: string; action: string; params: Record<string, unknown>; request_id?: string }> = [];
+    const openedUrls: string[] = [];
 
     const base = createMockBridge();
     const invoke = vi.fn(async (op: string, params: Record<string, unknown> = {}) => {
@@ -71,6 +81,8 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
           workspace: "canvas",
           chat: true,
           screens: [
+            { id: "archive", title: "Archive", icon: "clock", hidden: false, topics: [] },
+            // Listed second, marked default: true -> must become the active initial screen!
             { id: "notes", title: "Notes", icon: "file", hidden: false, topics: ["app.notes"], default: true },
             { id: "note_detail", title: "Note", hidden: true, topics: ["app.notes"] },
           ],
@@ -81,10 +93,12 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
         const screen = String(params.screen ?? "");
         const p = (params.params ?? {}) as Record<string, unknown>;
         if (screen === "notes") {
+          const q = typeof p.q === "string" ? p.q.trim().toLowerCase() : "";
+          const filtered = q ? notes.filter((n) => n.title.toLowerCase().includes(q)) : notes;
           const cursor = typeof p.cursor === "string" ? Number(p.cursor) : 0;
           const pageSize = 2;
-          const slice = notes.slice(cursor, cursor + pageSize);
-          const next = cursor + pageSize < notes.length ? String(cursor + pageSize) : undefined;
+          const slice = filtered.slice(cursor, cursor + pageSize);
+          const next = cursor + pageSize < filtered.length ? String(cursor + pageSize) : undefined;
           return {
             version: 1,
             screen: "notes",
@@ -105,6 +119,8 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                     id: "note_form",
                     action: "create",
                     submit_label: "Create",
+                    params: { workspace_id: "ws-1", rev: notesRev },
+                    values: { body: serverDefaultBody },
                     fields: [
                       { name: "title", type: "text", label: "Title", required: true },
                       { name: "body", type: "textarea", label: "Body" },
@@ -112,6 +128,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                     ],
                   },
                 },
+                { type: "open_url", label: "Docs", url: "https://example.com/docs" },
                 { type: "open_url", label: "Bad Link", url: "javascript:alert(1)" },
               ],
               children: [
@@ -120,6 +137,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                   type: "list",
                   id: "notes_list",
                   searchable: true,
+                  search_query: q,
                   detail_screen: "note_detail",
                   ...(next ? { next } : {}),
                   items: slice.map((n) => ({
@@ -129,6 +147,11 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                     icon: "file",
                     params: { id: n.id },
                   })),
+                },
+                {
+                  type: "list",
+                  id: "secondary_list",
+                  items: secondary.map((s) => ({ id: s.id, title: s.title })),
                 },
                 { type: "future_widget", title: "Upcoming feature preview" },
               ],
@@ -176,6 +199,15 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
         };
         actionRequests.push(req);
         if (req.action === "create") {
+          if (failNextCreateOnce) {
+            failNextCreateOnce = false;
+            throw new Error("network timeout");
+          }
+          if (holdCreate) {
+            return await new Promise<Record<string, unknown>>((resolve) => {
+              holdCreate = resolve;
+            });
+          }
           const title = String(req.params.title ?? "").trim();
           if (title === "taken") {
             return { version: 1, status: "invalid", errors: { title: "Title already taken." } };
@@ -194,7 +226,13 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
       return {};
     });
 
-    const bridge: Bridge = { ...base, invoke: invoke as Bridge["invoke"] };
+    const bridge: Bridge = {
+      ...base,
+      invoke: invoke as Bridge["invoke"],
+      openExternalUrl: async (url) => {
+        openedUrls.push(url);
+      },
+    };
 
     await act(async () => {
       root.render(<App bridge={bridge} />);
@@ -204,7 +242,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     await vi.waitFor(() => expect(changesResolver).not.toBeNull());
     expect(host.textContent).toContain("Your app is ready");
 
-    // Hot-reload enables Helyx.UI.Extension -> bumping helyx.product discovers Notes immediately!
+    // Hot-reload enables Helyx.UI.Extension -> default:true screen ("Notes") opens first!
     uiEnabled = true;
     productRev = 2;
     const wakeReload = changesResolver!;
@@ -215,65 +253,124 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
 
     await vi.waitFor(() => expect(host.textContent).toContain("Alpha note"));
     expect(host.textContent).toContain("Beta note");
-    expect(host.textContent).toContain("Upcoming feature preview"); // unknown-node fallback
-    expect(host.textContent).not.toContain("Gamma note"); // page 2
+    expect(host.textContent).toContain("Upcoming feature preview");
+    expect(host.textContent).not.toContain("Gamma note");
 
-    // Load more appends page 2.
+    // Load more on list 1 appends Gamma note ONLY to list 1 (secondary_list stays untouched!).
     const loadMoreBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Load more")!;
     await act(async () => loadMoreBtn.click());
     await vi.waitFor(() => expect(host.textContent).toContain("Gamma note"));
+    const secList = host.querySelector('[data-list-key="id:secondary_list"]')!;
+    expect(secList.textContent).not.toContain("Gamma note");
+    expect(secList.textContent).toContain("Pinned S1");
 
-    // Clicking a row opens Desktop's 2-pane master-detail split on the right.
+    // Click Alpha note -> opens 2-pane split; detail pane survives subsequent background refresh!
     const alphaRow = Array.from(host.querySelectorAll<HTMLButtonElement>(".hui-row-main")).find((b) =>
       b.textContent?.includes("Alpha note"),
     )!;
     await act(async () => alphaRow.click());
     await vi.waitFor(() => expect(host.querySelector(".hui-pane-detail")?.textContent).toContain("Alpha markdown body"));
 
-    // Unsafe open_url is blocked with a toast and never opens a window.
-    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    // Safe open_url uses native bridge.openExternalUrl; unsafe open_url is blocked.
+    const docsBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("Docs"))!;
     const badLinkBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("Bad Link"))!;
+    await act(async () => docsBtn.click());
     await act(async () => badLinkBtn.click());
-    expect(openSpy).not.toHaveBeenCalled();
-    openSpy.mockRestore();
+    expect(openedUrls).toEqual(["https://example.com/docs"]);
 
-    // Open New note sheet -> edit draft -> background refresh preserves dirty draft!
+    // Open New note sheet -> edit title (dirty), leave body untouched ->
+    // 1) unchanged helyx.product reload does NOT remount screen or close sheet!
+    // 2) background app.notes refresh updates untouched `body` from server while preserving dirty `title`!
     const newBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("New note"))!;
     await act(async () => newBtn.click());
     const titleInput = host.querySelector<HTMLInputElement>("#hui-note_form-title")!;
+    const bodyInput = host.querySelector<HTMLTextAreaElement>("#hui-note_form-body")!;
     const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
     await act(async () => {
       setVal.call(titleInput, "taken");
       titleInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(titleInput.value).toBe("taken");
+    expect(bodyInput.value).toBe("Initial body");
 
-    // Background app.notes change refreshes screen while sheet is open -> dirty input survives!
     await vi.waitFor(() => expect(changesResolver).not.toBeNull());
+    productRev += 1;
     notesRev += 1;
+    serverDefaultBody = "Updated server default body";
     const wakeBg = changesResolver!;
     changesResolver = null;
     await act(async () => {
       wakeBg({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev }, changed: true });
     });
     await vi.waitFor(() => expect(host.textContent).toContain(`Rev ${notesRev}`));
+    // Sheet stayed open, dirty title survived, AND untouched body updated to server's new value!
     expect(host.querySelector<HTMLInputElement>("#hui-note_form-title")!.value).toBe("taken");
+    expect(host.querySelector<HTMLTextAreaElement>("#hui-note_form-body")!.value).toBe("Updated server default body");
+    // Detail pane stayed open across refresh too!
+    expect(host.querySelector(".hui-pane-detail")?.textContent).toContain("Alpha markdown body");
 
-    // Submitting "taken" shows server inline field error without closing the sheet.
+    // Transient submit failure retains the exact same request_id on retry, AND forwards form.params!
+    failNextCreateOnce = true;
     const submitBtn = host.querySelector<HTMLButtonElement>('.hui-modal button[type="submit"]')!;
     await act(async () => submitBtn.click());
-    await vi.waitFor(() => expect(host.textContent).toContain("Title already taken."));
-    expect(host.querySelector(".hui-modal")).not.toBeNull();
-    expect(actionRequests.at(-1)?.request_id).toMatch(/^ui_/);
+    await vi.waitFor(() => expect(host.textContent).toContain("network timeout"));
+    const firstReqId = actionRequests.at(-1)!.request_id;
+    expect(actionRequests.at(-1)!.params).toMatchObject({ workspace_id: "ws-1", title: "taken" });
 
-    // Fix title and submit -> closes sheet, adds note, refreshes list.
+    // Retry unchanged -> reuses exact same request_id, receives server "invalid" field error.
+    await act(async () => submitBtn.click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Title already taken."));
+    expect(actionRequests.at(-1)!.request_id).toBe(firstReqId);
+
+    // Edit title -> rotates request_id; submit -> closes sheet & adds note!
     await act(async () => {
       setVal.call(titleInput, "Fresh note");
       titleInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => submitBtn.click());
     await vi.waitFor(() => expect(host.querySelector(".hui-modal")).toBeNull());
+    expect(actionRequests.at(-1)!.request_id).not.toBe(firstReqId);
     await vi.waitFor(() => expect(host.textContent).toContain("Fresh note"));
+
+    // Earlier in-flight sheet submission cannot close a newly reopened sheet.
+    holdCreate = () => {};
+    await act(async () => newBtn.click());
+    const t2 = host.querySelector<HTMLInputElement>("#hui-note_form-title")!;
+    await act(async () => {
+      setVal.call(t2, "Slow note");
+      t2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[type="submit"]')!.click());
+    const resolveSlow = holdCreate!;
+    holdCreate = null;
+    // Close sheet 1 and reopen sheet 2 while sheet 1's submit is still in flight.
+    await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[aria-label="Close"]')!.click());
+    await act(async () => newBtn.click());
+    expect(host.querySelector(".hui-modal")).not.toBeNull();
+    await act(async () => resolveSlow({ version: 1, status: "ok", close_sheet: true }));
+    // Sheet 2 MUST remain open!
+    expect(host.querySelector(".hui-modal")).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[aria-label="Close"]')!.click());
+
+    // Server search: filter to 1-page result ("Beta"), then clear back to "" -> full list returns!
+    const searchInput = host.querySelector<HTMLInputElement>(".hui-search-input")!;
+    await act(async () => {
+      setVal.call(searchInput, "Beta");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(host.querySelector(".hui-pane-main")?.textContent ?? "").not.toContain("Alpha note"),
+    );
+    expect(host.querySelector(".hui-pane-main")?.textContent ?? "").toContain("Beta note");
+    expect(host.querySelector(".hui-pane-detail")?.textContent ?? "").toContain("Alpha note");
+    await act(async () => {
+      setVal.call(searchInput, "");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await vi.waitFor(() =>
+      expect(host.querySelector(".hui-pane-main")?.textContent ?? "").toContain("Alpha note"),
+    );
 
     // Destructive Delete action in detail pane shows confirm modal before invoking ui.action.
     const deleteBtn = Array.from(host.querySelectorAll<HTMLButtonElement>(".hui-pane-detail button")).find((b) =>

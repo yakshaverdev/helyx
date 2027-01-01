@@ -39,7 +39,7 @@ defmodule Helyx.UI.Extension do
         access: :operator,
         deadline: @deadline_ms,
         params: %{
-          "screen" => {:required, :string},
+          "screen" => {:required, &Schema.cast_id/1},
           "params" => {:optional, &Schema.cast_params/1}
         }
       },
@@ -47,8 +47,8 @@ defmodule Helyx.UI.Extension do
         access: :operator,
         deadline: @deadline_ms,
         params: %{
-          "screen" => {:required, :string},
-          "action" => {:required, :string},
+          "screen" => {:required, &Schema.cast_id/1},
+          "action" => {:required, &Schema.cast_id/1},
           "params" => {:optional, &Schema.cast_params/1},
           "request_id" => {:optional, &Schema.cast_request_id/1}
         }
@@ -178,7 +178,15 @@ defmodule Helyx.UI.Extension do
 
   defp collect_screens(modules) do
     {valid, errors, _seen} = Enum.reduce(modules, {[], [], MapSet.new()}, &collect_one/2)
-    {Enum.reverse(valid), Enum.reverse(errors)}
+    {promote_default(Enum.reverse(valid)), Enum.reverse(errors)}
+  end
+
+  defp promote_default(screens) do
+    case Enum.find_index(screens, &(not &1.meta["hidden"] and &1.meta["default"] == true)) do
+      nil -> screens
+      0 -> screens
+      idx -> [Enum.at(screens, idx) | List.delete_at(screens, idx)]
+    end
   end
 
   defp collect_one(mod, {ok_acc, err_acc, seen}) do
@@ -198,12 +206,12 @@ defmodule Helyx.UI.Extension do
   end
 
   defp find_screen(modules, screen_id) when is_binary(screen_id) do
-    {valid, _errors} = collect_screens(modules)
-
-    case Enum.find(valid, &(&1.meta["id"] == screen_id)) do
-      nil -> :error
-      entry -> {:ok, entry}
-    end
+    Enum.find_value(modules, :error, fn mod ->
+      case safe_meta(mod) do
+        {:ok, %{"id" => ^screen_id} = meta} -> {:ok, %{module: mod, meta: meta}}
+        _ -> nil
+      end
+    end)
   end
 
   defp safe_meta(mod) when is_atom(mod) do

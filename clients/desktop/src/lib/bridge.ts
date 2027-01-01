@@ -75,6 +75,7 @@ export interface HostAdapter {
   removePairedServer(name: string): Promise<void>;
   saveLargePaste(text: string): Promise<string>;
   openInFinder(path: string): Promise<void>;
+  openExternalUrl?(url: string): Promise<void>;
   pickFolder(defaultPath?: string | null): Promise<string | null>;
   pickFiles(): Promise<string[]>;
 }
@@ -126,6 +127,8 @@ export interface Bridge {
   /** Writes a large paste to a file and gives back its path. */
   saveLargePaste(text: string): Promise<string>;
   openInFinder(path: string): Promise<void>;
+  /** Opens a validated external `https:`, `http:`, or `mailto:` URL in the OS handler. */
+  openExternalUrl?(url: string): Promise<void>;
   pickFolder(defaultPath?: string | null): Promise<string | null>;
   /** Keeps a folder as a project of this client, and gives back its project. */
   addProject(path: string): Promise<Project>;
@@ -1014,6 +1017,7 @@ export function createWireBridge(
 
     saveLargePaste: (text) => host.saveLargePaste(text),
     openInFinder: (path) => host.openInFinder(path),
+    ...(host.openExternalUrl ? { openExternalUrl: (url: string) => host.openExternalUrl!(url) } : {}),
     pickFolder: (defaultPath) => host.pickFolder(defaultPath),
     addProject: async (path) => {
       if (!memory.folders.includes(path)) {
@@ -1102,6 +1106,7 @@ export function createTauriBridge(): Bridge {
     saveLargePaste: async (text) =>
       (await invoke<{ path: string; bytes: number; reference: string }>("save_large_paste", { text })).path,
     openInFinder: (path) => invoke("open_in_finder", { path }),
+    openExternalUrl: (url) => invoke("open_external_url", { url }),
     pickFolder: async (defaultPath) => {
       const picked = await open({ directory: true, multiple: false, defaultPath: defaultPath ?? undefined });
       return typeof picked === "string" ? picked : null;

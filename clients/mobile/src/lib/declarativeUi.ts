@@ -3,7 +3,12 @@
 
 import type { ComponentType } from "react";
 import { InvokeError } from "../../../shared/invoke";
-import { parseUiScreensReply, type UiScreenMeta, type UiScreensReply } from "../../../shared/ui";
+import {
+  parseUiScreensReply,
+  startDeclarativeUiDiscovery,
+  type UiScreenMeta,
+  type UiScreensReply,
+} from "../../../shared/ui";
 import type { Store } from "./store";
 import type { Product, ScreenContribution, ShellContext } from "../shell/contributions";
 import { mobileUiIcon } from "../shell/declarativeIcons";
@@ -12,17 +17,25 @@ const SCREENS_TIMEOUT_MS = 10_000;
 
 export function buildDeclarativeMobileProduct(
   reply: UiScreensReply,
-  makeComponent: (meta: UiScreenMeta) => ComponentType<{ ctx: ShellContext }>,
+  componentCache: Map<string, ComponentType<{ ctx: ShellContext }>>,
+  makeComponent: (screenId: string) => ComponentType<{ ctx: ShellContext }>,
 ): Product | null {
   if (reply.screens.length === 0) return null;
-  const screens: ScreenContribution[] = reply.screens.map((meta) => ({
-    id: meta.id,
-    title: meta.title,
-    icon: mobileUiIcon(meta.icon),
-    hidden: meta.hidden,
-    badge: meta.badge !== undefined ? () => meta.badge! : undefined,
-    component: makeComponent(meta),
-  }));
+  const screens: ScreenContribution[] = reply.screens.map((meta) => {
+    let Comp = componentCache.get(meta.id);
+    if (!Comp) {
+      Comp = makeComponent(meta.id);
+      componentCache.set(meta.id, Comp);
+    }
+    return {
+      id: meta.id,
+      title: meta.title,
+      icon: mobileUiIcon(meta.icon),
+      hidden: meta.hidden,
+      badge: meta.badge !== undefined ? () => meta.badge! : undefined,
+      component: Comp,
+    };
+  });
   return {
     id: "helyx.ui",
     word: reply.title,
@@ -45,7 +58,26 @@ export function mergeMobileProducts(baseProducts: Product[], declarative: Produc
   return [...baseProducts, { ...declarative, screens: extraScreens }];
 }
 
-/** Fetches `ui.screens` and degrades `unknown_op`/`unavailable` to `null`. */
+/** Starts Mobile declarative discovery over `Store`'s shared `ChangesClient`. */
+export function startMobileDeclarativeDiscovery(
+  store: Store,
+  onReply: (reply: UiScreensReply | null) => void,
+  initialReply?: UiScreensReply | null,
+): () => void {
+  return startDeclarativeUiDiscovery({
+    invoke: (op, params, opts) => store.bridge.invoke(op, params, opts),
+    changes: {
+      subscribe: store.subscribeChanges,
+      ensureCursor: store.ensureChangesCursor,
+      getCursor: store.getChangesCursor,
+    },
+    initialReply,
+    onReply,
+    timeoutMs: SCREENS_TIMEOUT_MS,
+  });
+}
+
+/** Fetches `ui.screens` once and degrades `unknown_op`/`unavailable` to `null`. */
 export async function fetchDeclarativeScreens(store: Store): Promise<UiScreensReply | null | "transient_error"> {
   try {
     const raw = await store.bridge.invoke("ui.screens", {}, { timeoutMs: SCREENS_TIMEOUT_MS });
@@ -57,3 +89,5 @@ export async function fetchDeclarativeScreens(store: Store): Promise<UiScreensRe
     return "transient_error";
   }
 }
+
+export type { UiScreenMeta };

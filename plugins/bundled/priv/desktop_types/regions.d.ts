@@ -360,6 +360,7 @@ export interface Bridge {
   removePairedServer(name: string): Promise<void>;
   saveLargePaste(text: string): Promise<string>;
   openInFinder(path: string): Promise<void>;
+  openExternalUrl?(url: string): Promise<void>;
   pickFolder(defaultPath?: string | null): Promise<string | null>;
   addProject(path: string): Promise<Project>;
   pickFiles(): Promise<string[]>;

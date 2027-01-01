@@ -288,7 +288,11 @@ defmodule Helyx.UITest do
           UI.section("Overview", [
             UI.stat("Count", 42, delta: "+3", tone: "success", icon: "check"),
             UI.key_value(
-              [{"Mode", "Live"}, %{"label" => "DB", "value" => "app.db", "mono" => true}],
+              [
+                {"Mode", "Live"},
+                {"Enabled", false},
+                %{"label" => "DB", "value" => "app.db", "mono" => true}
+              ],
               title: "Info"
             ),
             UI.markdown("# Hello\n\nBody text"),
@@ -301,22 +305,33 @@ defmodule Helyx.UITest do
                 UI.open_chat("Ask AI", prompt: "Summarize", new_thread: true, icon: "chat")
               ]
             ),
-            UI.form("f1", "save", [
-              UI.field("a", "text", "A", required: true),
-              UI.field("b", "textarea", "B"),
-              UI.field("c", "number", "C", min: 0, max: 100, step: 1, value: 5),
-              UI.field("d", "select", "D", options: [%{"value" => "x", "label" => "X"}]),
-              UI.field("e", "toggle", "E", value: true),
-              UI.field("f", "segmented", "F", options: [%{"value" => "1", "label" => "One"}]),
-              UI.field("g", "date", "G", value: "2026-01-01")
-            ]),
+            UI.form(
+              "f1",
+              "save",
+              [
+                UI.field("a", "text", "A", required: true),
+                UI.field("b", "textarea", "B"),
+                UI.field("c", "number", "C", min: 0, max: 100, step: 1, value: 5),
+                UI.field("d", "select", "D", options: [%{"value" => "x", "label" => "X"}]),
+                UI.field("e", "toggle", "E", value: true),
+                UI.field("f", "segmented", "F", options: [%{"value" => "1", "label" => "One"}]),
+                UI.field("g", "date", "G", value: "2026-01-01")
+              ],
+              values: %{"a" => "hi", "d" => "x", "e" => false, "c" => 12},
+              params: %{"id" => 7}
+            ),
             UI.empty("Empty", body: "None yet", icon: "search")
           ])
         ],
         actions: [UI.navigate("other", "Other", params: %{"tab" => "all"})]
       )
 
-    assert {:ok, _clean} = Schema.validate_tree(full_tree)
+    assert {:ok, clean_tree} = Schema.validate_tree(full_tree)
+    [section] = clean_tree["children"]
+    kv = Enum.at(section["children"], 1)
+    assert Enum.at(kv["items"], 1) == %{"label" => "Enabled", "value" => "false"}
+    form = Enum.at(section["children"], 4)
+    assert form["params"] == %{"id" => 7}
 
     # Table-driven invalid trees.
     invalid_trees = [
@@ -332,7 +347,27 @@ defmodule Helyx.UITest do
       {"file url", UI.screen("S", [], actions: [UI.open_url("Bad", "file:///etc/passwd")])},
       {"url with control char",
        UI.screen("S", [], actions: [UI.open_url("Bad", "https://a.com/\n")])},
+      {"url with whitespace",
+       UI.screen("S", [], actions: [UI.open_url("Bad", "https://a.com/has space")])},
+      {"oversized navigate params",
+       UI.screen("S", [],
+         actions: [
+           UI.navigate("other", "Big", params: %{"blob" => String.duplicate("x", 40_000)})
+         ]
+       )},
       {"reserved form id", UI.screen("S", [UI.form("__proto__", "save", [])])},
+      {"invalid form value type",
+       UI.screen("S", [
+         UI.form("f", "save", [UI.field("c", "number", "C")], values: %{"c" => "not-a-number"})
+       ])},
+      {"invalid select form value",
+       UI.screen("S", [
+         UI.form("f", "save", [UI.field("d", "select", "D", options: [{"x", "X"}])],
+           values: %{"d" => "missing"}
+         )
+       ])},
+      {"invalid toggle field value",
+       UI.screen("S", [UI.form("f", "save", [UI.field("e", "toggle", "E", value: "yes")])])},
       {"duplicate list item ids",
        UI.screen("S", [UI.list([UI.list_item("1", "A"), UI.list_item("1", "B")])])},
       {"duplicate field names",
@@ -360,7 +395,11 @@ defmodule Helyx.UITest do
     huge = UI.screen("Huge", [UI.markdown(String.duplicate("a", 270_000))])
     assert {:error, :payload_too_large, _} = Schema.validate_tree(huge)
 
-    # Param & request_id casters reject unsafe/oversized inputs.
+    # Param, id, meta & request_id casters reject unsafe/oversized inputs.
+    assert {:ok, "notes"} = Schema.cast_id("notes")
+    assert :error = Schema.cast_id("__proto__")
+    assert :error = Schema.cast_id("bad id")
+    assert :error = Schema.cast_id("-leading")
     assert {:ok, %{"a" => 1}} = Schema.cast_params(%{"a" => 1})
     assert :error = Schema.cast_params(%{"__proto__" => 1})
     assert :error = Schema.cast_params(%{"big" => String.duplicate("x", 40_000)})
@@ -369,7 +408,24 @@ defmodule Helyx.UITest do
     assert :error = Schema.cast_request_id("bad\nid")
     assert :error = Schema.cast_request_id(String.duplicate("a", 200))
 
-    # Action outcome normalization.
+    assert {:error, _} = Schema.validate_meta(%{id: "x", title: "X", topics: ["invalid topic!"]})
+    assert {:error, _} = Schema.validate_meta(%{id: "x", title: String.duplicate("a", 500)})
+
+    assert {:error, _} =
+             Schema.validate_meta(%DateTime{
+               year: 2026,
+               month: 1,
+               day: 1,
+               hour: 0,
+               minute: 0,
+               second: 0,
+               std_offset: 0,
+               utc_offset: 0,
+               zone_abbr: "UTC",
+               time_zone: "Etc/UTC"
+             })
+
+    # Action outcome normalization (including structs and invalid UTF-8 rejection).
     assert {:ok, %{"status" => "ok"}} = Schema.validate_action_outcome(:ok)
 
     assert {:ok, %{"status" => "invalid", "errors" => %{"title" => "req"}}} =
@@ -380,6 +436,50 @@ defmodule Helyx.UITest do
 
     assert {:error, "action_failed", "nope"} = Schema.validate_action_outcome({:error, "nope"})
     assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome(:weird)
+    assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome({:invalid, [a: "b"]})
+    assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome({:conflict, <<255>>})
+    assert {:error, "invalid_outcome", _} = Schema.validate_action_outcome({:error, <<255>>})
+
+    assert {:error, "invalid_outcome", _} =
+             Schema.validate_action_outcome({:ok, Date.utc_today()})
+  end
+
+  defmodule NonDefaultScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta, do: %{id: "archive", title: "Archive", icon: "file"}
+
+    @impl true
+    def render(_params, _ctx), do: UI.screen("Archive", [])
+  end
+
+  defmodule SecondaryDefaultScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta, do: %{id: "home", title: "Home", icon: "check", default: true}
+
+    @impl true
+    def render(_params, _ctx), do: UI.screen("Home", [])
+  end
+
+  test "promotes default screen to index 0 and validates screen/action ids" do
+    opts = [screens: [NonDefaultScreen, SecondaryDefaultScreen, BrokenMetaScreen]]
+    assert {:ok, res} = Extension.run("ui.screens", %{}, %{}, opts)
+    assert Enum.map(res["screens"], & &1["id"]) == ["home", "archive"]
+
+    # Ops spec casts screen and action IDs strictly via Schema.cast_id/1.
+    ops = Extension.ops(opts)
+    {:required, screen_caster} = ops["ui.render"].params["screen"]
+    {:required, action_caster} = ops["ui.action"].params["action"]
+    assert :error = screen_caster.("__proto__")
+    assert :error = action_caster.("bad id")
+    assert {:ok, "home"} = screen_caster.("home")
+
+    # find_screen/2 short-circuits on match without evaluating BrokenMetaScreen later in list.
+    assert {:ok, %{"tree" => %{"title" => "Home"}}} =
+             Extension.run("ui.render", %{"screen" => "home"}, %{}, opts)
   end
 
   test "end-to-end Notes vertical slice over WebSocket isolates broken screens and supports CRUD, pagination, search, and idempotency",

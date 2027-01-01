@@ -1,7 +1,7 @@
 // Native React Native renderer for declarative `Helyx.UI` v1 screens.
 // Uses pre-compiled `DESIGN.md` components (zero downloaded executable code),
-// native per-tab stack navigation for `list.detail_screen`, native `<Sheet>`
-// forms with dirty-draft preservation, and typed `ui.action` submission.
+// live-updated `<Sheet>` forms with dirty-draft preservation, per-list pagination,
+// idempotent retries, and native per-tab stack navigation for `list.detail_screen`.
 
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
@@ -19,8 +19,11 @@ import type { ScreenParams } from "../../../shared/screenNav";
 import {
   buildFormSubmitParams,
   filterListItems,
+  findListByKey,
+  findSheetById,
   initialFormValues,
   isSafeExternalUrl,
+  listKeyOf,
   makeRequestId,
   mergeFormDraft,
   parseUiActionOutcome,
@@ -35,7 +38,6 @@ import {
   type UiListNode,
   type UiNode,
   type UiRenderReply,
-  type UiScreenMeta,
   type UiSheetAction,
 } from "../../../shared/ui";
 import { resolveUiFallbackText } from "../../../shared/uiFallback";
@@ -49,6 +51,11 @@ import { Button, Rule, Segmented, Sheet, T } from "./ui";
 
 const RENDER_TIMEOUT_MS = 15_000;
 const ACTION_TIMEOUT_MS = 15_000;
+
+interface ListPaginationState {
+  items: UiListItem[];
+  next: string | null;
+}
 
 function mergeParams(base?: ScreenParams, extra?: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -72,34 +79,25 @@ function stableParamsKey(params?: ScreenParams | Record<string, unknown>): strin
   );
 }
 
-function findFirstList(children: readonly UiNode[]): UiListNode | null {
-  for (const child of children) {
-    if (child.type === "list") return child as UiListNode;
-    if (child.type === "section") {
-      const nested = findFirstList((child as Extract<UiNode, { type: "section" }>).children);
-      if (nested) return nested;
-    }
-  }
-  return null;
-}
-
 interface MobileActionHandlers {
   screenId: string;
   ctx: ShellContext;
   busy: boolean;
+  rendering: boolean;
   onAction: (act: UiAction) => void;
   onSearchServer: (paramName: string, query: string) => void;
-  onLoadMore: (cursor: string) => void;
-  loadingMore: boolean;
-  appendedItems: UiListItem[];
-  nextCursorOverride?: string | null;
+  onLoadMore: (targetListKey: string, cursor: string) => void;
+  loadingMoreKey: string | null;
+  paginationByList: Record<string, ListPaginationState>;
   onFormSuccess: (opts: {
+    sheetInstance?: number;
     closeSheet: boolean;
     refresh: boolean;
     toast?: string;
     navigate?: { screen: string; params?: ScreenParams };
   }) => void;
   onCloseSheet?: () => void;
+  sheetInstance?: number;
 }
 
 function ActionButton({
@@ -135,6 +133,7 @@ function MobileDeclarativeForm({
   onSuccess,
   onCancel,
   inSheet = false,
+  sheetInstance,
 }: {
   form: UiFormNode;
   defaultScreenId: string;
@@ -142,11 +141,14 @@ function MobileDeclarativeForm({
   onSuccess: MobileActionHandlers["onFormSuccess"];
   onCancel?: () => void;
   inSheet?: boolean;
+  sheetInstance?: number;
 }) {
   const { c } = useTheme();
   const [draft, setDraft] = useState<Record<string, UiFieldValue>>(() => initialFormValues(form));
   const dirtyRef = useRef<Set<string>>(new Set());
   const prevFormIdRef = useRef<string>(form.id);
+  const submittingRef = useRef(false);
+  const pendingReqRef = useRef<{ key: string; id: string } | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -155,6 +157,7 @@ function MobileDeclarativeForm({
     if (prevFormIdRef.current !== form.id) {
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
+      pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
       setBanner(null);
@@ -165,6 +168,7 @@ function MobileDeclarativeForm({
 
   const setField = (name: string, value: UiFieldValue) => {
     dirtyRef.current.add(name);
+    pendingReqRef.current = null;
     setDraft((prev) => ({ ...prev, [name]: value }));
     setErrors((prev) => {
       if (!Object.prototype.hasOwnProperty.call(prev, name)) return prev;
@@ -175,13 +179,22 @@ function MobileDeclarativeForm({
   };
 
   const handleSubmit = async () => {
-    if (submitting) return;
+    if (submittingRef.current) return;
     const localErrors = validateFormLocally(form, draft);
     if (Object.keys(localErrors).length > 0) {
       setErrors(localErrors);
       setBanner(null);
       return;
     }
+    const submitParams = buildFormSubmitParams(form, draft);
+    const submitKey = `${form.screen ?? defaultScreenId}:${form.action}:${JSON.stringify(submitParams)}`;
+    const reqId =
+      pendingReqRef.current && pendingReqRef.current.key === submitKey
+        ? pendingReqRef.current.id
+        : makeRequestId();
+    pendingReqRef.current = { key: submitKey, id: reqId };
+
+    submittingRef.current = true;
     setSubmitting(true);
     setErrors({});
     setBanner(null);
@@ -191,8 +204,8 @@ function MobileDeclarativeForm({
         {
           screen: form.screen ?? defaultScreenId,
           action: form.action,
-          params: buildFormSubmitParams(form, draft),
-          request_id: makeRequestId(),
+          params: submitParams,
+          request_id: reqId,
         },
         { timeoutMs: ACTION_TIMEOUT_MS },
       );
@@ -201,10 +214,12 @@ function MobileDeclarativeForm({
         setBanner("Unexpected response from server.");
         return;
       }
+      pendingReqRef.current = null;
       if (outcome.status === "ok") {
         dirtyRef.current = new Set();
         setDraft(initialFormValues(form));
         onSuccess({
+          sheetInstance,
           closeSheet: outcome.close_sheet ?? inSheet,
           refresh: outcome.refresh !== false,
           toast: outcome.toast,
@@ -224,6 +239,7 @@ function MobileDeclarativeForm({
     } catch (err) {
       setBanner(err instanceof Error ? err.message : String(err));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -397,14 +413,30 @@ function MobileFieldRow({
   );
 }
 
-function MobileListBlock({ node, handlers }: { node: UiListNode; handlers: MobileActionHandlers }) {
+function MobileListBlock({
+  node,
+  nodePath,
+  handlers,
+}: {
+  node: UiListNode;
+  nodePath: string;
+  handlers: MobileActionHandlers;
+}) {
   const { c } = useTheme();
+  const key = listKeyOf(node, nodePath);
   const [localQuery, setLocalQuery] = useState(node.search_query ?? "");
-  const serverSearch = Boolean(node.search_param || (node.searchable && node.next));
+  const userEditedRef = useRef(false);
+  const latchedServerSearchRef = useRef(Boolean(node.search_param || (node.searchable && node.next)));
+  if (node.search_param || (node.searchable && node.next)) {
+    latchedServerSearchRef.current = true;
+  }
+  const serverSearch = latchedServerSearchRef.current;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (typeof node.search_query === "string") setLocalQuery(node.search_query);
+    if (!userEditedRef.current && typeof node.search_query === "string") {
+      setLocalQuery(node.search_query);
+    }
   }, [node.search_query]);
 
   useEffect(
@@ -414,20 +446,27 @@ function MobileListBlock({ node, handlers }: { node: UiListNode; handlers: Mobil
     [],
   );
 
+  const pageState = Object.prototype.hasOwnProperty.call(handlers.paginationByList, key)
+    ? handlers.paginationByList[key]
+    : undefined;
+
   const combinedItems = useMemo(() => {
-    if (handlers.appendedItems.length === 0) return node.items;
+    const extra = pageState?.items ?? [];
+    if (extra.length === 0) return node.items;
     const seen = new Set(node.items.map((i) => i.id));
-    return [...node.items, ...handlers.appendedItems.filter((i) => !seen.has(i.id))];
-  }, [node.items, handlers.appendedItems]);
+    return [...node.items, ...extra.filter((i) => !seen.has(i.id))];
+  }, [node.items, pageState?.items]);
 
   const visibleItems = useMemo(
     () => (node.searchable && !serverSearch ? filterListItems(combinedItems, localQuery) : combinedItems),
     [node.searchable, serverSearch, combinedItems, localQuery],
   );
 
-  const nextCursor = handlers.nextCursorOverride !== undefined ? handlers.nextCursorOverride : node.next;
+  const nextCursor = pageState ? pageState.next : (node.next ?? null);
+  const isLoadingThisList = handlers.loadingMoreKey === key;
 
   const handleQueryChange = (val: string) => {
+    userEditedRef.current = true;
     setLocalQuery(val);
     if (!serverSearch) return;
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -571,17 +610,25 @@ function MobileListBlock({ node, handlers }: { node: UiListNode; handlers: Mobil
 
       {nextCursor ? (
         <Button
-          label={handlers.loadingMore ? "Loading…" : "Load more"}
+          label={isLoadingThisList ? "Loading…" : "Load more"}
           kind="quiet"
-          disabled={handlers.loadingMore}
-          onPress={() => handlers.onLoadMore(nextCursor)}
+          disabled={isLoadingThisList || handlers.rendering || handlers.loadingMoreKey !== null}
+          onPress={() => handlers.onLoadMore(key, nextCursor)}
         />
       ) : null}
     </View>
   );
 }
 
-function MobileRenderNode({ node, handlers }: { node: UiNode; handlers: MobileActionHandlers }) {
+function MobileRenderNode({
+  node,
+  nodePath,
+  handlers,
+}: {
+  node: UiNode;
+  nodePath: string;
+  handlers: MobileActionHandlers;
+}) {
   const { c } = useTheme();
   switch (node.type) {
     case "section": {
@@ -606,14 +653,19 @@ function MobileRenderNode({ node, handlers }: { node: UiNode; handlers: MobileAc
             ) : null}
           </View>
           {sec.children.map((child, i) => (
-            <MobileRenderNode key={(child as { id?: string }).id ?? i} node={child} handlers={handlers} />
+            <MobileRenderNode
+              key={(child as { id?: string }).id ?? i}
+              node={child}
+              nodePath={`${nodePath}/${i}`}
+              handlers={handlers}
+            />
           ))}
         </View>
       );
     }
 
     case "list":
-      return <MobileListBlock node={node as UiListNode} handlers={handlers} />;
+      return <MobileListBlock node={node as UiListNode} nodePath={nodePath} handlers={handlers} />;
 
     case "form":
       return (
@@ -624,6 +676,7 @@ function MobileRenderNode({ node, handlers }: { node: UiNode; handlers: MobileAc
           onSuccess={handlers.onFormSuccess}
           onCancel={handlers.onCloseSheet}
           inSheet={Boolean(handlers.onCloseSheet)}
+          sheetInstance={handlers.sheetInstance}
         />
       );
 
@@ -789,102 +842,184 @@ export function MobileDeclarativeScreenView({
   const [reply, setReply] = useState<UiRenderReply | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [rendering, setRendering] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [queryOverride, setQueryOverride] = useState<Record<string, string>>({});
-  const [appendedItems, setAppendedItems] = useState<UiListItem[]>([]);
-  const [nextCursorOverride, setNextCursorOverride] = useState<string | null | undefined>(undefined);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [activeSheet, setActiveSheet] = useState<UiSheetAction | null>(null);
+  const [paginationByList, setPaginationByList] = useState<Record<string, ListPaginationState>>({});
+  const [loadingMoreKey, setLoadingMoreKey] = useState<string | null>(null);
+  const [activeSheetRefState, setActiveSheetRefState] = useState<{ id: string; instance: number } | null>(null);
+  const [sheetNotice, setSheetNotice] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  const renderSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const routeParamsRef = useRef(routeParams);
+  routeParamsRef.current = routeParams;
+  const queryOverrideRef = useRef(queryOverride);
+  queryOverrideRef.current = queryOverride;
+  const activeSheetStateRef = useRef(activeSheetRefState);
+  activeSheetStateRef.current = activeSheetRefState;
+  const sheetInstanceCounterRef = useRef(0);
+  const actionBusyRef = useRef(false);
+  const pendingActionReqRef = useRef<{ key: string; id: string } | null>(null);
+
+  const queryVersionRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const dirtyRef = useRef(false);
+
   const queryKey = stableParamsKey(queryOverride);
   const topics = reply?.topics ?? initialTopics;
   const topicsKey = topics.join("\u0000");
 
-  const fetchScreen = useCallback(async () => {
-    const seq = ++renderSeqRef.current;
-    try {
-      const params = mergeParams(routeParams, queryOverride);
-      const raw = await ctx.store.bridge.invoke(
-        "ui.render",
-        { screen: screenId, params },
-        { timeoutMs: RENDER_TIMEOUT_MS },
-      );
-      if (seq !== renderSeqRef.current) return;
-      const parsed = parseUiRenderReply(raw);
-      if (!parsed) {
-        setError("Unsupported screen payload.");
-        setLoading(false);
-        setRefreshing(false);
-        return;
-      }
-      setReply(parsed);
-      setAppendedItems([]);
-      setNextCursorOverride(undefined);
-      setError(null);
-      setLoading(false);
-      setRefreshing(false);
-    } catch (err) {
-      if (seq !== renderSeqRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-      setLoading(false);
-      setRefreshing(false);
+  const drainRender = useCallback(async () => {
+    if (!mountedRef.current) return;
+    if (inFlightRef.current) {
+      dirtyRef.current = true;
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx.store, screenId, routeParamsKey, queryKey]);
+    inFlightRef.current = true;
+    setRendering(true);
+    try {
+      do {
+        dirtyRef.current = false;
+        const myQueryVersion = queryVersionRef.current;
+        const params = mergeParams(routeParamsRef.current, queryOverrideRef.current);
+        try {
+          const raw = await ctx.store.bridge.invoke(
+            "ui.render",
+            { screen: screenId, params },
+            { timeoutMs: RENDER_TIMEOUT_MS },
+          );
+          if (!mountedRef.current) return;
+          if (myQueryVersion !== queryVersionRef.current) {
+            dirtyRef.current = true;
+            continue;
+          }
+          const parsed = parseUiRenderReply(raw);
+          if (!parsed) {
+            setError("Unsupported screen payload.");
+            setLoading(false);
+            setRefreshing(false);
+            continue;
+          }
+          setReply(parsed);
+          setPaginationByList({});
+          setError(null);
+          setLoading(false);
+          setRefreshing(false);
+        } catch (err) {
+          if (!mountedRef.current) return;
+          if (myQueryVersion !== queryVersionRef.current) {
+            dirtyRef.current = true;
+            continue;
+          }
+          setError(err instanceof Error ? err.message : String(err));
+          setLoading(false);
+          setRefreshing(false);
+        }
+      } while (dirtyRef.current && mountedRef.current);
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current) setRendering(false);
+    }
+  }, [ctx.store, screenId]);
 
   useEffect(() => {
-    setLoading(true);
-    void fetchScreen();
-  }, [fetchScreen]);
+    queryVersionRef.current += 1;
+    setPaginationByList({});
+    setLoading((prev) => (reply === null ? true : prev));
+    void drainRender();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screenId, routeParamsKey, queryKey, drainRender]);
 
   useEffect(() => {
     if (topics.length === 0) return;
     return ctx.store.subscribeChanges(topics, () => {
-      void fetchScreen();
+      void drainRender();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx.store, topicsKey, fetchScreen]);
+  }, [ctx.store, topicsKey, drainRender]);
+
+  const liveSheet: UiSheetAction | null = useMemo(() => {
+    if (!activeSheetRefState || !reply) return null;
+    return findSheetById(reply.tree, activeSheetRefState.id);
+  }, [activeSheetRefState, reply]);
+
+  useEffect(() => {
+    if (activeSheetRefState && reply && !liveSheet) {
+      setActiveSheetRefState(null);
+      setSheetNotice(null);
+      ctx.toast("This sheet is no longer available.");
+    }
+  }, [activeSheetRefState, reply, liveSheet, ctx]);
+
+  const surfaceFeedback = useCallback(
+    (msg: string) => {
+      if (activeSheetStateRef.current) setSheetNotice(msg);
+      ctx.toast(msg);
+    },
+    [ctx],
+  );
 
   const executeActionCall = useCallback(
     async (act: UiActionCall) => {
-      if (actionBusy) return;
+      if (actionBusyRef.current) return;
+      const targetScreen = act.screen ?? screenId;
+      const actionKey = `${targetScreen}:${act.action}:${JSON.stringify(act.params ?? {})}`;
+      const reqId =
+        pendingActionReqRef.current && pendingActionReqRef.current.key === actionKey
+          ? pendingActionReqRef.current.id
+          : makeRequestId();
+      pendingActionReqRef.current = { key: actionKey, id: reqId };
+
+      actionBusyRef.current = true;
       setActionBusy(true);
+      setSheetNotice(null);
       try {
         const raw = await ctx.store.bridge.invoke(
           "ui.action",
           {
-            screen: act.screen ?? screenId,
+            screen: targetScreen,
             action: act.action,
             params: act.params ?? {},
-            request_id: makeRequestId(),
+            request_id: reqId,
           },
           { timeoutMs: ACTION_TIMEOUT_MS },
         );
         const outcome = parseUiActionOutcome(raw);
         if (!outcome) {
-          ctx.toast("Unexpected action response.");
+          surfaceFeedback("Unexpected action response.");
           return;
         }
+        pendingActionReqRef.current = null;
         if (outcome.status === "ok") {
+          if (outcome.close_sheet) {
+            setActiveSheetRefState(null);
+            setSheetNotice(null);
+          }
           if (outcome.toast) ctx.toast(outcome.toast);
-          if (outcome.close_sheet) setActiveSheet(null);
           if (outcome.navigate) ctx.openScreen(outcome.navigate.screen, outcome.navigate.params);
-          if (outcome.refresh !== false) void fetchScreen();
+          if (outcome.refresh !== false) void drainRender();
         } else if (outcome.status === "conflict") {
-          ctx.toast(outcome.message);
+          surfaceFeedback(outcome.message);
         } else if (outcome.status === "invalid") {
           const first = Object.values(outcome.errors)[0];
-          ctx.toast(outcome.message ?? first ?? "Invalid action input.");
+          surfaceFeedback(outcome.message ?? first ?? "Invalid action input.");
         }
       } catch (err) {
-        ctx.toast(err instanceof Error ? err.message : String(err));
+        surfaceFeedback(err instanceof Error ? err.message : String(err));
       } finally {
-        setActionBusy(false);
+        actionBusyRef.current = false;
+        if (mountedRef.current) setActionBusy(false);
       }
     },
-    [actionBusy, ctx, screenId, fetchScreen],
+    [ctx, screenId, drainRender, surfaceFeedback],
   );
 
   const handleAction = useCallback(
@@ -907,60 +1042,69 @@ export function MobileDeclarativeScreenView({
         case "navigate":
           ctx.openScreen(act.screen, act.params);
           return;
-        case "sheet":
-          setActiveSheet(act);
+        case "sheet": {
+          const instance = ++sheetInstanceCounterRef.current;
+          setSheetNotice(null);
+          setActiveSheetRefState({ id: act.id, instance });
           return;
+        }
         case "open_chat":
           ctx.openChat({ prompt: act.prompt, newThread: act.new_thread });
           return;
         case "copy":
           void Clipboard.setStringAsync(act.text).then(
             () => ctx.toast(act.toast ?? "Copied"),
-            () => ctx.toast("Could not copy to clipboard."),
+            () => surfaceFeedback("Could not copy to clipboard."),
           );
           return;
         case "open_url":
           if (isSafeExternalUrl(act.url)) {
-            void Linking.openURL(act.url).catch(() => ctx.toast("Could not open link."));
+            void Linking.openURL(act.url).catch(() => surfaceFeedback("Could not open link."));
           } else {
-            ctx.toast("Blocked unsafe URL.");
+            surfaceFeedback("Blocked unsafe URL.");
           }
           return;
       }
     },
-    [ctx, executeActionCall],
+    [ctx, executeActionCall, surfaceFeedback],
   );
 
   const handleLoadMore = useCallback(
-    async (cursor: string) => {
-      if (loadingMore) return;
-      const seq = renderSeqRef.current;
-      setLoadingMore(true);
+    async (targetListKey: string, cursor: string) => {
+      if (loadingMoreKey !== null || inFlightRef.current) return;
+      const myQueryVersion = queryVersionRef.current;
+      setLoadingMoreKey(targetListKey);
       try {
-        const params = mergeParams(routeParams, { ...queryOverride, cursor });
+        const params = mergeParams(routeParamsRef.current, { ...queryOverrideRef.current, cursor });
         const raw = await ctx.store.bridge.invoke(
           "ui.render",
           { screen: screenId, params },
           { timeoutMs: RENDER_TIMEOUT_MS },
         );
-        if (seq !== renderSeqRef.current) return;
+        if (!mountedRef.current || myQueryVersion !== queryVersionRef.current) return;
         const parsed = parseUiRenderReply(raw);
         if (!parsed) return;
-        const nextList = findFirstList(parsed.tree.children);
+        const nextList = findListByKey(parsed.tree, targetListKey);
         if (nextList) {
-          setAppendedItems((prev) => {
-            const seen = new Set(prev.map((i) => i.id));
-            return [...prev, ...nextList.items.filter((i) => !seen.has(i.id))];
+          setPaginationByList((prev) => {
+            const existing = prev[targetListKey]?.items ?? [];
+            const seen = new Set(existing.map((i) => i.id));
+            return {
+              ...prev,
+              [targetListKey]: {
+                items: [...existing, ...nextList.items.filter((i) => !seen.has(i.id))],
+                next: nextList.next ?? null,
+              },
+            };
           });
-          setNextCursorOverride(nextList.next ?? null);
         }
       } catch (err) {
         ctx.toast(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoadingMore(false);
+        if (mountedRef.current) setLoadingMoreKey(null);
       }
     },
-    [loadingMore, routeParams, queryOverride, ctx, screenId],
+    [loadingMoreKey, ctx, screenId],
   );
 
   if (loading && !reply) {
@@ -984,7 +1128,7 @@ export function MobileDeclarativeScreenView({
             {error}
           </T>
         </View>
-        <Button label="Retry" kind="quiet" onPress={() => void fetchScreen()} />
+        <Button label="Retry" kind="quiet" onPress={() => void drainRender()} />
       </View>
     );
   }
@@ -996,19 +1140,25 @@ export function MobileDeclarativeScreenView({
     screenId,
     ctx,
     busy: actionBusy,
+    rendering,
     onAction: handleAction,
     onSearchServer: (paramName, query) => {
       setQueryOverride((prev) => ({ ...prev, [paramName]: query }));
     },
-    onLoadMore: (cursor) => void handleLoadMore(cursor),
-    loadingMore,
-    appendedItems,
-    nextCursorOverride,
-    onFormSuccess: ({ closeSheet, refresh, toast, navigate }) => {
-      if (closeSheet) setActiveSheet(null);
+    onLoadMore: (listKey, cursor) => void handleLoadMore(listKey, cursor),
+    loadingMoreKey,
+    paginationByList,
+    onFormSuccess: ({ sheetInstance, closeSheet, refresh, toast, navigate }) => {
+      if (
+        closeSheet &&
+        (sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance)
+      ) {
+        setActiveSheetRefState(null);
+        setSheetNotice(null);
+      }
       if (toast) ctx.toast(toast);
       if (navigate) ctx.openScreen(navigate.screen, navigate.params);
-      if (refresh) void fetchScreen();
+      if (refresh) void drainRender();
     },
   };
 
@@ -1021,7 +1171,7 @@ export function MobileDeclarativeScreenView({
             refreshing={refreshing}
             onRefresh={() => {
               setRefreshing(true);
-              void fetchScreen();
+              void drainRender();
             }}
           />
         }
@@ -1048,30 +1198,47 @@ export function MobileDeclarativeScreenView({
           </View>
         ) : null}
         {tree.children.map((child, idx) => (
-          <MobileRenderNode key={(child as { id?: string }).id ?? idx} node={child} handlers={handlers} />
+          <MobileRenderNode
+            key={(child as { id?: string }).id ?? idx}
+            node={child}
+            nodePath={`root/${idx}`}
+            handlers={handlers}
+          />
         ))}
       </ScrollView>
 
       <Sheet
-        visible={activeSheet !== null}
-        onClose={() => setActiveSheet(null)}
-        title={activeSheet?.title ?? activeSheet?.label}
+        visible={activeSheetRefState !== null && liveSheet !== null}
+        onClose={() => {
+          setActiveSheetRefState(null);
+          setSheetNotice(null);
+        }}
+        title={liveSheet?.title ?? liveSheet?.label}
       >
-        {activeSheet ? (
-          <View style={{ padding: 16 }}>
+        {activeSheetRefState && liveSheet ? (
+          <View key={activeSheetRefState.instance} style={{ padding: 16, gap: 12 }}>
+            {sheetNotice ? (
+              <View style={{ padding: 10, borderRadius: radius.block, backgroundColor: c.youSoft, borderWidth: 1, borderColor: c.you }}>
+                <T variant="ui" tone="youInk">
+                  {sheetNotice}
+                </T>
+              </View>
+            ) : null}
             <MobileRenderNode
-              node={activeSheet.content}
-              handlers={{ ...handlers, onCloseSheet: () => setActiveSheet(null) }}
+              node={liveSheet.content}
+              nodePath={`sheet:${liveSheet.id}`}
+              handlers={{
+                ...handlers,
+                sheetInstance: activeSheetRefState.instance,
+                onCloseSheet: () => {
+                  setActiveSheetRefState(null);
+                  setSheetNotice(null);
+                },
+              }}
             />
           </View>
         ) : null}
       </Sheet>
     </View>
   );
-}
-
-export function createMobileDeclarativeScreenComponent(meta: UiScreenMeta) {
-  return function MobileDeclarativeScreen({ ctx }: { ctx: ShellContext }) {
-    return <MobileDeclarativeScreenView screenId={meta.id} initialTopics={meta.topics} ctx={ctx} />;
-  };
 }

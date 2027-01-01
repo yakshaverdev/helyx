@@ -1,31 +1,53 @@
-// Auto-discovers declarative `Helyx.UI` screens from `ui.screens` on Desktop.
-// Calls `ui.screens` on connect and on every `"helyx.product"` change over the
-// shared `ChangesClient`, treating `unknown_op` as "no declarative screens right now"
-// while keeping the subscription alive for live reloads.
+// Auto-discovers declarative `Helyx.UI` screens from `ui.screens` on Desktop
+// using the single-owner `startDeclarativeUiDiscovery` runner, preserving stable
+// screen component identity across `helyx.product` reloads.
 
-import { useEffect, useMemo, useState } from "react";
+import { createElement, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import type { ChangesClient } from "../../../shared/changes";
-import { parseUiScreensReply, type UiScreensReply } from "../../../shared/ui";
+import {
+  startDeclarativeUiDiscovery,
+  type UiScreenMeta,
+  type UiScreensReply,
+} from "../../../shared/ui";
 import type { Bridge } from "../lib/bridge";
-import { InvokeError } from "../lib/invoke";
 import type { DesktopState } from "../lib/types";
 import { desktopUiIcon } from "./declarativeIcons";
-import { createDeclarativeScreenComponent } from "./DeclarativeScreen";
-import type { Product, ScreenContribution } from "./regions";
+import { DeclarativeScreenView } from "./DeclarativeScreen";
+import type { Product, ScreenContribution, ShellApi } from "./regions";
 
-const PRODUCT_TOPIC = "helyx.product";
-const SCREENS_TIMEOUT_MS = 10_000;
-
-export function buildDeclarativeDesktopProduct(reply: UiScreensReply): Product | null {
+export function buildDeclarativeDesktopProduct(
+  reply: UiScreensReply,
+  componentCache: Map<string, ComponentType<{ api: ShellApi }>>,
+  metaByIdRef: { current: Record<string, UiScreenMeta> },
+): Product | null {
   if (reply.screens.length === 0) return null;
-  const screens: ScreenContribution[] = reply.screens.map((meta) => ({
-    id: meta.id,
-    title: meta.title,
-    icon: desktopUiIcon(meta.icon),
-    hidden: meta.hidden,
-    badge: meta.badge !== undefined ? () => meta.badge! : undefined,
-    component: createDeclarativeScreenComponent(meta),
-  }));
+
+  const lookupTopics = (id: string): readonly string[] => metaByIdRef.current[id]?.topics ?? [];
+
+  const screens: ScreenContribution[] = reply.screens.map((meta) => {
+    let Comp = componentCache.get(meta.id);
+    if (!Comp) {
+      const screenId = meta.id;
+      Comp = function DeclarativeScreen({ api }: { api: ShellApi }) {
+        return createElement(DeclarativeScreenView, {
+          screenId,
+          initialTopics: lookupTopics(screenId),
+          getScreenTopics: lookupTopics,
+          api,
+        });
+      };
+      componentCache.set(meta.id, Comp);
+    }
+    return {
+      id: meta.id,
+      title: meta.title,
+      icon: desktopUiIcon(meta.icon),
+      hidden: meta.hidden,
+      badge: meta.badge !== undefined ? () => meta.badge! : undefined,
+      component: Comp,
+    };
+  });
+
   return {
     id: "helyx.ui",
     name: reply.title,
@@ -53,25 +75,36 @@ export function useDeclarativeUi(
   enabled: boolean,
   changes: ChangesClient,
 ): Product | null {
-  const [reply, setReply] = useState<UiScreensReply | null>(null);
-  const [connKey, setConnKey] = useState<string | null>(null);
+  const [entry, setEntry] = useState<{ serverKey: string; reply: UiScreensReply | null } | null>(
+    null,
+  );
+  const [conn, setConn] = useState<{ serverKey: string; epochKey: string } | null>(null);
+  const lastServerKeyRef = useRef<string | null>(null);
+  const replyRef = useRef<UiScreensReply | null>(null);
+  const componentCacheRef = useRef<Map<string, ComponentType<{ api: ShellApi }>>>(new Map());
+  const metaByIdRef = useRef<Record<string, UiScreenMeta>>({});
 
   useEffect(() => {
     if (!enabled) {
-      setConnKey(null);
-      setReply(null);
+      setConn(null);
+      setEntry(null);
+      replyRef.current = null;
+      lastServerKeyRef.current = null;
+      componentCacheRef.current.clear();
+      metaByIdRef.current = {};
       return;
     }
 
     let live = true;
     const take = (state: DesktopState) => {
       if (!live) return;
+      const serverKey = `${state.active_server.kind}:${state.data_dir ?? ""}:${state.server.kind === "connected" ? (state.server.remote ?? "") : ""}:${state.server.kind === "connected" ? (state.server.pin ?? "") : ""}`;
       if (state.server.kind !== "connected") {
-        setConnKey(null);
+        setConn(null);
         return;
       }
-      const next = `${state.server.remote ?? "local"}:${state.server.pin ?? ""}:${state.server_epoch ?? ""}`;
-      setConnKey((prev) => (prev === next ? prev : next));
+      const epochKey = `${serverKey}:${state.server_epoch ?? ""}`;
+      setConn((prev) => (prev && prev.epochKey === epochKey ? prev : { serverKey, epochKey }));
     };
 
     let off: (() => void) | null = null;
@@ -91,39 +124,42 @@ export function useDeclarativeUi(
   }, [bridge, enabled]);
 
   useEffect(() => {
-    if (!enabled || !connKey) {
-      setReply(null);
-      return;
+    if (!enabled || !conn) return;
+
+    const serverKey = conn.serverKey;
+    const serverChanged = lastServerKeyRef.current !== null && lastServerKeyRef.current !== serverKey;
+    lastServerKeyRef.current = serverKey;
+    if (serverChanged) {
+      replyRef.current = null;
+      componentCacheRef.current.clear();
+      metaByIdRef.current = {};
+      setEntry(null);
     }
 
-    let cancelled = false;
-    let seq = 0;
-
-    const loadScreens = async () => {
-      const mySeq = ++seq;
-      try {
-        const raw = await bridge.invoke("ui.screens", {}, { timeoutMs: SCREENS_TIMEOUT_MS });
-        if (cancelled || mySeq !== seq) return;
-        setReply(parseUiScreensReply(raw));
-      } catch (err) {
-        if (cancelled || mySeq !== seq) return;
-        // `unknown_op` / `unavailable` means no declarative UI right now; keep listening for reload.
-        if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "unavailable")) {
-          setReply(null);
+    return startDeclarativeUiDiscovery({
+      invoke: (op, params, opts) => bridge.invoke(op, params, opts),
+      changes,
+      initialReply: serverChanged ? null : replyRef.current,
+      onReply: (next) => {
+        replyRef.current = next;
+        const map: Record<string, UiScreenMeta> = {};
+        if (next) {
+          for (const s of next.screens) map[s.id] = s;
         }
-      }
-    };
-
-    const unsub = changes.subscribe([PRODUCT_TOPIC], () => {
-      void loadScreens();
+        metaByIdRef.current = map;
+        setEntry({ serverKey, reply: next });
+      },
     });
-    void loadScreens();
+  }, [bridge, enabled, conn, changes]);
 
-    return () => {
-      cancelled = true;
-      unsub();
-    };
-  }, [bridge, enabled, connKey, changes]);
+  const activeReply =
+    enabled && entry && (!conn || entry.serverKey === conn.serverKey) ? entry.reply : null;
 
-  return useMemo(() => (reply ? buildDeclarativeDesktopProduct(reply) : null), [reply]);
+  return useMemo(() => {
+    if (!activeReply) return null;
+    const map: Record<string, UiScreenMeta> = {};
+    for (const s of activeReply.screens) map[s.id] = s;
+    metaByIdRef.current = map;
+    return buildDeclarativeDesktopProduct(activeReply, componentCacheRef.current, metaByIdRef);
+  }, [activeReply]);
 }

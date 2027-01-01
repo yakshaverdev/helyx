@@ -1,6 +1,6 @@
 // CI drift test keeping `plugins/bundled/priv/ui/catalog.json` in exact sync
 // with `clients/shared/ui/types.ts`, Desktop `declarativeIcons.ts`,
-// Mobile `declarativeIcons.ts`, and `clients/shared/uiFallback.ts`.
+// and `clients/shared/uiFallback.ts` (Desktop-only dependencies so CI runs cleanly in isolation).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -16,12 +16,11 @@ import {
 } from "../../../shared/ui";
 import { UI_SCHEMA_VERSION } from "../../../shared/uiFallback";
 import { DESKTOP_UI_ICONS } from "../shell/declarativeIcons";
-import { MOBILE_UI_ICONS } from "../../../mobile/src/shell/declarativeIcons";
 
 const CATALOG_PATH = path.resolve(__dirname, "../../../../plugins/bundled/priv/ui/catalog.json");
 
-describe("Helyx.UI catalog.json drift check", () => {
-  it("matches shared TypeScript schema unions and Desktop + Mobile icon maps exactly", () => {
+describe("Helyx.UI catalog.json drift check (Shared + Desktop)", () => {
+  it("matches shared TypeScript schema unions and Desktop icon map exactly", () => {
     const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8")) as {
       version: number;
       workspaces: string[];
@@ -42,6 +41,5 @@ describe("Helyx.UI catalog.json drift check", () => {
     expect([...UI_ICONS]).toEqual(catalog.icons);
 
     expect(Object.keys(DESKTOP_UI_ICONS).sort()).toEqual([...catalog.icons].sort());
-    expect(Object.keys(MOBILE_UI_ICONS).sort()).toEqual([...catalog.icons].sort());
   });
 });
