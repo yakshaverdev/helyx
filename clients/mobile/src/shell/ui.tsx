@@ -187,9 +187,34 @@ export function SectionLabel({ children, tone = "ink3", right }: { children: Rea
  * A sheet of the system: the page sheet on iOS, with its drag to close, and
  * a slide on Android. Its ground is an opaque token.
  */
-export function Sheet({ visible, onClose, title, ground = "stage", children, right, scroll = true }: { visible: boolean; onClose: () => void; title?: ReactNode; ground?: "stage" | "shell" | "float"; children: ReactNode; right?: ReactNode; scroll?: boolean }) {
+export function Sheet({
+  visible,
+  onClose,
+  onDismiss,
+  title,
+  ground = "stage",
+  children,
+  right,
+  scroll = true,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onDismiss?: () => void;
+  title?: ReactNode;
+  ground?: "stage" | "shell" | "float";
+  children: ReactNode;
+  right?: ReactNode;
+  scroll?: boolean;
+}) {
   const { c } = useTheme();
   const insets = useSafeAreaInsets();
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    if (Platform.OS !== "ios" && wasVisible.current && !visible) {
+      onDismiss?.();
+    }
+    wasVisible.current = visible;
+  }, [visible, onDismiss]);
   const body = scroll ? (
     <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}>
       {children}
@@ -198,7 +223,13 @@ export function Sheet({ visible, onClose, title, ground = "stage", children, rig
     <View style={{ flex: 1, paddingBottom: insets.bottom }}>{children}</View>
   );
   return (
-    <Modal visible={visible} onRequestClose={onClose} animationType="slide" presentationStyle={Platform.OS === "ios" ? "pageSheet" : "fullScreen"}>
+    <Modal
+      visible={visible}
+      onRequestClose={onClose}
+      onDismiss={Platform.OS === "ios" ? onDismiss : undefined}
+      animationType="slide"
+      presentationStyle={Platform.OS === "ios" ? "pageSheet" : "fullScreen"}
+    >
       <View style={{ flex: 1, backgroundColor: c[ground], paddingTop: Platform.OS === "ios" ? 0 : insets.top }}>
         <View style={{ alignItems: "center", paddingTop: 6 }}>
           <View style={{ width: 36, height: 5, borderRadius: 3, backgroundColor: c.line }} />

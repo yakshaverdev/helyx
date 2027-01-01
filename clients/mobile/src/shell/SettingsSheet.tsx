@@ -3,15 +3,17 @@
 // sentence, and one control. A `rule` line divides rows. There is no `More`
 // or `Advanced` page.
 
+import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
-import { useMemo, useState, type ReactNode } from "react";
-import { View } from "react-native";
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import { Alert, View } from "react-native";
 import pkg from "../../package.json";
+import { serverShortcutUrl } from "../lib/deepLinks";
 import { providerStates } from "../lib/models";
 import type { UpdateCheck } from "../lib/ota";
 import { useOta } from "../lib/otaRuntime";
 import { formatRoute, routeKind } from "../lib/pairing";
-import { useAppState, useStore, type Appearance } from "../lib/store";
+import { serverDisplayName, serverKeyOf, useAppState, useStore, type Appearance } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
@@ -63,13 +65,24 @@ function checkText(check: UpdateCheck): string {
   }
 }
 
-export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+export function SettingsSheet({
+  visible,
+  onClose,
+  onRequestAddServer,
+  onRequestLauncher,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onRequestAddServer?: () => void;
+  onRequestLauncher?: () => void;
+}) {
   const store = useStore();
   const state = useAppState();
   const products = useProducts();
   const ota = useOta();
   const [check, setCheck] = useState<UpdateCheck | null>(null);
   const [checking, setChecking] = useState(false);
+  const afterDismiss = useRef<null | "add" | "launcher">(null);
   const ctx = createShellContext(store, state, null, {
     openScreen: (id, params) => {
       onClose();
@@ -97,6 +110,18 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
     <Sheet
       visible={visible}
       onClose={onClose}
+      onDismiss={() => {
+        const next = afterDismiss.current;
+        if (!next) return;
+        afterDismiss.current = null;
+        if (next === "add") {
+          if (onRequestAddServer) onRequestAddServer();
+          else store.setAddServerOpen(true);
+        } else if (next === "launcher") {
+          if (onRequestLauncher) onRequestLauncher();
+          else store.setLauncherOpen(true);
+        }
+      }}
       ground="stage"
       title={
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }} accessibilityRole="header">
@@ -155,7 +180,11 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
       ) : null}
 
       <Group title="Server and pairing">
-        <SettingRow first title={server?.name ?? "No server"} sentence={server?.kind === "paired" ? `Paired ${new Date(server.pairedAt * 1000).toLocaleDateString()}` : server ? "Local server" : undefined} />
+        <SettingRow
+          first
+          title={server ? serverDisplayName(server) : "No server"}
+          sentence={server?.kind === "paired" ? `Paired ${new Date(server.pairedAt * 1000).toLocaleDateString()}` : server ? "Local server" : undefined}
+        />
         {server?.routes.map((r, i) => (
           <View key={formatRoute(r)}>
             <Rule />
@@ -169,17 +198,65 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
             </View>
           </View>
         ))}
+        {server ? (
+          <SettingRow
+            title="Shortcut link"
+            sentence={serverShortcutUrl(server, state.servers)}
+            control={
+              <Button
+                label="Copy"
+                kind="quiet"
+                height={34}
+                onPress={() => {
+                  const link = serverShortcutUrl(server, state.servers);
+                  void Clipboard.setStringAsync(link).then(() => store.showToast("Copied Shortcut link"));
+                }}
+              />
+            }
+          />
+        ) : null}
         <Rule />
         <View style={{ flexDirection: "row", gap: 8, padding: 10 }}>
+          {!ota?.boot.safeMode && state.servers.length >= 2 ? (
+            <Button
+              label="All apps"
+              kind="quiet"
+              style={{ flex: 1 }}
+              onPress={() => {
+                afterDismiss.current = "launcher";
+                onClose();
+              }}
+            />
+          ) : null}
           <Button
-            label="Pair again"
+            label="Pair another"
             kind="quiet"
             style={{ flex: 1 }}
             onPress={() => {
+              afterDismiss.current = "add";
               onClose();
-              void store.forget();
             }}
           />
+          {server ? (
+            <Button
+              label="Forget"
+              kind="quiet"
+              style={{ flex: 1 }}
+              onPress={() => {
+                Alert.alert("Forget server?", `Remove "${serverDisplayName(server)}" from this device?`, [
+                  { text: "Cancel", style: "cancel" },
+                  {
+                    text: "Forget",
+                    style: "destructive",
+                    onPress: () => {
+                      onClose();
+                      void store.forget();
+                    },
+                  },
+                ]);
+              }}
+            />
+          ) : null}
         </View>
       </Group>
 
@@ -221,7 +298,7 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
       </Group>
 
       <MobilePluginSettings
-        key={server ? `${server.kind}:${server.name}` : "none"}
+        key={server ? serverKeyOf(server) : "none"}
         store={store}
         initialPlugins={declaredPlugins}
       />

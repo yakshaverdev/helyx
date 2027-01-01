@@ -23,6 +23,14 @@ src/
 
 The shell knows regions, not products. `src/shell/contributions.ts` defines the regions: grouping, row facet, inspector pill and sheet, turn footer facts, context strip, New thread fields, block views, and a Settings group. Products (such as `apps/coding_agent/clients/mobile/index.ts`) fill them. With an empty registry (safe mode), the thread list shows `Working` and `Idle`, and a thread shows no pill, strip, or footer facts. `src/__tests__/shellBoundary.test.ts` fails when a shell file holds `git`, `worktree`, `branch`, `diff`, `checkout`, `commit`, `push`, or `permission`, also inside an identifier.
 
+## Multi-server switching & Shortcuts
+
+The mobile companion stores each paired server by its TLS certificate pin (`pairing.pin.<pin>` in iOS Keychain / Android EncryptedSharedPreferences, with backward compatibility for legacy name-keyed pairings), so multiple servers can pair cleanly even when each uses the default peer device name (`iphone`).
+
+- **1 paired server:** launches straight into that app.
+- **2+ paired servers:** cold launch opens the Home launcher grid (while keeping the last active server connected), and the header exposes the App Switcher sheet.
+- **Deep links & iOS Shortcuts:** `helyx://server/<name>` (and optional `helyx://server/<name>?screen=<screenId>`) jumps directly into a paired app and screen, bypassing the Home launcher. Copy any app's Shortcut link from Settings or the App Switcher.
+
 ## Develop
 
 Use Node 22 or later.
@@ -87,10 +95,10 @@ cd clients/mobile && npx expo export --platform ios --output-dir /tmp/helyx-ios-
 # Or with a product entry (e.g. Helyx Code):
 cd clients/mobile && HELYX_APP_ENTRY=../../apps/coding_agent/clients/mobile/App.tsx npx expo export --platform ios --output-dir /tmp/helyx-ios-export
 
-helyx mobile publish --version 0.3.1 --runtime-version 0.3.0 --platform ios --export-dir /tmp/helyx-ios-export
+helyx mobile publish --version 0.4.1 --runtime-version 0.4.0 --platform ios --export-dir /tmp/helyx-ios-export
 ```
 
-OTA bundles ship JS-only changes (new fonts, images, or native modules require a native build). Each server keeps one active OTA bundle across platforms (publishing an Android bundle replaces an active iOS bundle). After two consecutive launches that fail to stay healthy for 30 seconds, the app boots into safe mode (bare shell without product modules) with one-tap rollback and automatic server rollback.
+OTA bundles ship JS-only changes (new fonts, images, native modules, or native storage/deep-link changes require a native build and a bumped `version` in `package.json`). Each server keeps one active OTA bundle across platforms (publishing an Android bundle replaces an active iOS bundle). After two consecutive launches that fail to stay healthy for 30 seconds, the app boots into safe mode (bare shell without product modules) with one-tap rollback and automatic server rollback.
 
 ## Limits of this slice
 

@@ -8,7 +8,7 @@ const GOOD = link({ a: "192.168.1.20:7878", t: "tok", p: PIN, k: "client", n: "s
 
 describe("parsePairLink", () => {
   it("parses raw links, percent-encoded helyx:// URLs, extra routes, UTF-8 bodies, and IPv6 addresses", () => {
-    expect(parsePairLink(GOOD)).toEqual({ ok: true, value: { link: GOOD, name: "studio", host: "192.168.1.20", port: 7878, routes: [] } });
+    expect(parsePairLink(GOOD)).toEqual({ ok: true, value: { link: GOOD, name: "studio", pin: PIN, host: "192.168.1.20", port: 7878, routes: [] } });
 
     const url = parsePairLink(`helyx://pair?v=1&link=${encodeURIComponent(GOOD)}`);
     expect(url.ok && url.value.link).toBe(GOOD);

@@ -273,7 +273,7 @@ defmodule CodingAgent.Serve do
 
   defp start_aux(lock, parts, dir, opts, token, authority, tls) do
     children = [
-      {Helyx.Push, name: @push_name, dir: Path.join(dir, "push")},
+      {Helyx.Push, name: @push_name, dir: Path.join(dir, "push"), server_id: tls && tls.pin},
       {Helyx.MobileBundle, name: @mobile_bundle_name, dir: Path.join(dir, "mobile_bundles")}
     ]
 

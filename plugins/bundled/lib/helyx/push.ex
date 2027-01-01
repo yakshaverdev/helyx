@@ -106,9 +106,16 @@ defmodule Helyx.Push do
   end
 
   @doc "The deep link of a session in the mobile client."
-  @spec thread_url(String.t()) :: String.t()
-  def thread_url(session_id),
-    do: "helyx://thread/" <> URI.encode(session_id, &URI.char_unreserved?/1)
+  @spec thread_url(String.t(), String.t() | nil) :: String.t()
+  def thread_url(session_id, server_id \\ nil) do
+    base = "helyx://thread/" <> URI.encode(session_id, &URI.char_unreserved?/1)
+
+    if is_binary(server_id) and server_id != "" do
+      base <> "?server=" <> URI.encode(server_id, &URI.char_unreserved?/1)
+    else
+      base
+    end
+  end
 
   @doc "A token with all but its first characters hidden."
   @spec mask(String.t()) :: String.t()
@@ -132,6 +139,7 @@ defmodule Helyx.Push do
       req_options: Keyword.get(opts, :req_options, []),
       cooldown_ms: Keyword.get(opts, :cooldown_ms, 3_000),
       max_tokens: Keyword.get(opts, :max_tokens, 64),
+      server_id: Keyword.get(opts, :server_id),
       tasks: tasks,
       sends: %{},
       sent: %{},
@@ -225,7 +233,7 @@ defmodule Helyx.Push do
 
   defp start_send(state, alert, key, now) do
     devices = Map.values(state.devices)
-    config = Map.take(state, [:endpoint, :req_options])
+    config = Map.take(state, [:endpoint, :req_options, :server_id])
 
     if map_size(state.sends) >= @max_tasks do
       {:reply, {:skip, :busy}, state}
@@ -240,7 +248,7 @@ defmodule Helyx.Push do
   # Delivery, in a Task: it answers the device ids to remove.
 
   defp deliver(config, devices, alert) do
-    messages = Enum.map(devices, &message(&1.token, alert))
+    messages = Enum.map(devices, &message(&1.token, alert, config[:server_id]))
 
     case post(config, config.endpoint, messages) do
       {:ok, %Req.Response{status: status, body: %{"data" => tickets}}}
@@ -282,14 +290,22 @@ defmodule Helyx.Push do
   defp unregistered?(_ticket), do: false
 
   @doc false
-  @spec message(String.t(), alert()) :: map()
-  def message(to, alert) do
-    data =
-      Map.merge(Map.get(alert, :data, %{}), %{
-        session_id: alert.session_id,
-        kind: Atom.to_string(alert.kind),
-        url: thread_url(alert.session_id)
-      })
+  @spec message(String.t(), alert(), String.t() | nil) :: map()
+  def message(to, alert, server_id \\ nil) do
+    base = %{
+      session_id: alert.session_id,
+      kind: Atom.to_string(alert.kind),
+      url: thread_url(alert.session_id, server_id)
+    }
+
+    base =
+      if is_binary(server_id) and server_id != "" do
+        Map.put(base, :server, server_id)
+      else
+        base
+      end
+
+    data = Map.merge(Map.get(alert, :data, %{}), base)
 
     %{
       to: to,

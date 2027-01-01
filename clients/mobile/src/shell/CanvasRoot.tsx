@@ -4,13 +4,13 @@
 // - 2–4 screens: bottom tab bar, one tab per screen.
 // - 5+ screens: 4 primary tabs + "More" sheet.
 
-import { useEffect, useReducer, useRef } from "react";
-import { BackHandler, Modal, Pressable, View } from "react-native";
+import { useEffect, useReducer, useRef, useState } from "react";
+import { BackHandler, Modal, Platform, Pressable, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { screenRouteKey } from "../../../shared/screenNav";
 import { useOta } from "../lib/otaRuntime";
-import { useAppState, useStore } from "../lib/store";
+import { serverDisplayName, useAppState, useStore } from "../lib/store";
 import { useTheme } from "../theme/ThemeProvider";
 import { TOUCH } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
@@ -31,6 +31,7 @@ import {
 } from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { Icon } from "./Icon";
+import { ServerSwitcherSheet } from "./ServerSwitcherSheet";
 import { SettingsSheet } from "./SettingsSheet";
 import { ThreadScreen } from "./ThreadScreen";
 import { ThreadsScreen } from "./ThreadsScreen";
@@ -53,8 +54,29 @@ export function CanvasRoot() {
   const allScreenIdsKey = allScreenIds.join("\u0000");
   const chatEnabled = chatEnabledOf(products);
   const [nav, dispatch] = useReducer(canvasNavReducer, tabIds[0] ?? null, initialCanvasNav);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const navRef = useRef(nav);
   navRef.current = nav;
+  const switcherOpenRef = useRef(switcherOpen);
+  switcherOpenRef.current = switcherOpen;
+  const afterChatDismissRef = useRef<null | "add" | "launcher">(null);
+  const wasChatOpenRef = useRef(nav.chatOpen);
+
+  const flushAfterChatDismiss = () => {
+    const action = afterChatDismissRef.current;
+    if (!action) return;
+    afterChatDismissRef.current = null;
+    if (action === "add") store.setAddServerOpen(true);
+    else if (action === "launcher") store.setLauncherOpen(true);
+  };
+
+  useEffect(() => {
+    if (wasChatOpenRef.current && !nav.chatOpen && Platform.OS !== "ios") {
+      flushAfterChatDismiss();
+    }
+    wasChatOpenRef.current = nav.chatOpen;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nav.chatOpen]);
 
   // Keep per-tab stacks in sync when screens hot-reload or change across servers.
   useEffect(() => {
@@ -73,7 +95,7 @@ export function CanvasRoot() {
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
       const cur = navRef.current;
-      if (cur.chatOpen || cur.settingsOpen || cur.moreOpen) return false;
+      if (cur.chatOpen || cur.settingsOpen || cur.moreOpen || switcherOpenRef.current) return false;
       if (!canGoBackCanvas(cur)) return false;
       dispatch({ type: "pop_screen" });
       return true;
@@ -108,17 +130,27 @@ export function CanvasRoot() {
     }
   };
 
+  const openThread = (id: string) => {
+    if (!chatEnabled) return;
+    dispatch({ type: "open_chat", enabled: true });
+    dispatch({ type: "select_thread", id });
+    void store.openThread(id);
+  };
+
   const openScreenRef = useRef(openScreen);
   openScreenRef.current = openScreen;
   const goBackRef = useRef(goBack);
   goBackRef.current = goBack;
   const openChatRef = useRef(openChat);
   openChatRef.current = openChat;
+  const openThreadRef = useRef(openThread);
+  openThreadRef.current = openThread;
 
   useEffect(() => {
     store.setShellNav({
       openScreen: (id, params) => openScreenRef.current(id, params),
       openChat: (opts) => openChatRef.current(opts),
+      openThread: (id) => openThreadRef.current(id),
       goBack: () => goBackRef.current(),
       canGoBack: () => canGoBackCanvas(navRef.current),
       currentRoute: () => currentCanvasRoute(navRef.current),
@@ -161,10 +193,34 @@ export function CanvasRoot() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-          {canGoBack ? <IconButton name="back" label="Back" onPress={goBack} /> : <BrandMark size={18} tone="brand" />}
-          <T variant="title" numberOfLines={1}>
-            {title}
-          </T>
+          {canGoBack ? (
+            <>
+              <IconButton name="back" label="Back" onPress={goBack} />
+              <T variant="title" numberOfLines={1} style={{ flex: 1 }}>
+                {title}
+              </T>
+            </>
+          ) : state.servers.length >= 2 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Switch app (${state.server ? serverDisplayName(state.server) : title})`}
+              onPress={() => setSwitcherOpen(true)}
+              style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: TOUCH, flexShrink: 1 }}
+            >
+              <BrandMark size={18} tone="brand" />
+              <T variant="title" numberOfLines={1} style={{ flexShrink: 1 }}>
+                {title}
+              </T>
+              <Icon name="chevronDown" size={14} color={c.ink3} />
+            </Pressable>
+          ) : (
+            <>
+              <BrandMark size={18} tone="brand" />
+              <T variant="title" numberOfLines={1}>
+                {title}
+              </T>
+            </>
+          )}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           {chatEnabled ? <IconButton name="chat" label="Chat" onPress={() => openChat()} /> : null}
@@ -274,6 +330,7 @@ export function CanvasRoot() {
         <Modal
           visible={nav.chatOpen}
           onRequestClose={() => dispatch({ type: "chat_back" })}
+          onDismiss={Platform.OS === "ios" ? flushAfterChatDismiss : undefined}
           animationType="slide"
           presentationStyle="fullScreen"
         >
@@ -287,12 +344,21 @@ export function CanvasRoot() {
               <ThreadsScreen
                 navigation={{ navigate: (_screen, params) => dispatch({ type: "select_thread", id: params.id }) }}
                 onClose={() => dispatch({ type: "close_chat" })}
+                onRequestAddServer={() => {
+                  afterChatDismissRef.current = "add";
+                  dispatch({ type: "close_chat" });
+                }}
+                onRequestLauncher={() => {
+                  afterChatDismissRef.current = "launcher";
+                  dispatch({ type: "close_chat" });
+                }}
               />
             )}
           </GestureHandlerRootView>
         </Modal>
       ) : null}
 
+      <ServerSwitcherSheet visible={switcherOpen} onClose={() => setSwitcherOpen(false)} />
       <SettingsSheet visible={nav.settingsOpen} onClose={() => dispatch({ type: "set_settings", open: false })} />
       <ToastView
         toast={state.toast}

@@ -8,22 +8,24 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, AppState, Platform, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { nativeBridge } from "../modules/helyx-ffi";
+import { createDeepLinkCoordinator, parseDeepLink } from "./lib/deepLinks";
 import { loadProductsSafely, type BootState, type OtaController } from "./lib/ota";
 import { createOta, OtaProvider, useOta as useOtaBoot, type OtaState } from "./lib/otaRuntime";
-import { parsePairLink } from "./lib/pairing";
-import { onThreadTap, registrationPayload, requestPushToken, threadIdOf } from "./lib/push";
+import { onThreadTap, registrationPayload, requestPushToken } from "./lib/push";
 import { secureStorage } from "./lib/secureStorage";
 import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { BrandMark } from "./shell/BrandMark";
 import { CanvasRoot } from "./shell/CanvasRoot";
 import { followTurnEnds, type Product, ProductsProvider, useProducts, workspaceOf } from "./shell/contributions";
+import { HomeLauncherScreen } from "./shell/HomeLauncherScreen";
 import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
+import { AddServerModal } from "./shell/ServerSwitcherSheet";
 import { ThreadScreen } from "./shell/ThreadScreen";
 import { ThreadsScreen } from "./shell/ThreadsScreen";
 import { Button, T } from "./shell/ui";
@@ -63,6 +65,7 @@ export function HelyxApp({ loadProducts = emptyProducts }: AppProps = {}) {
   const runtime = getAppRuntime();
   const [boot, setBoot] = useState<BootState | null>(null);
   const [products, setProducts] = useState<Product[]>(NO_PRODUCTS);
+  const [initialUrl, setInitialUrl] = useState<string | null | undefined>(undefined);
   const bootRef = useRef<BootState | null>(null);
   bootRef.current = boot;
 
@@ -82,7 +85,21 @@ export function HelyxApp({ loadProducts = emptyProducts }: AppProps = {}) {
         const loaded = loadProductsSafely<Product>(b, () => loadProducts(store));
         setBoot(loaded.boot);
         setProducts(loaded.products);
-        void store.boot();
+        void Linking.getInitialURL()
+          .catch(() => null)
+          .then((url) => {
+            if (!live) return;
+            setInitialUrl(url ?? null);
+            const parsed = url ? parseDeepLink(url) : null;
+            const skipLauncher = parsed?.kind === "server" || parsed?.kind === "thread";
+            const initialServerQuery =
+              parsed?.kind === "server"
+                ? parsed.name
+                : parsed?.kind === "thread"
+                  ? parsed.server
+                  : undefined;
+            return store.boot({ skipLauncher, initialServerQuery });
+          });
       });
     const sub = AppState.addEventListener("change", (s) => {
       store.appStateChanged(s);
@@ -127,7 +144,7 @@ export function HelyxApp({ loadProducts = emptyProducts }: AppProps = {}) {
         <StoreProvider value={runtime.store}>
           <OtaProvider value={otaState}>
             <ProductsProvider value={products}>
-              <Themed ready={ready} />
+              <Themed ready={ready} initialUrl={initialUrl ?? null} />
             </ProductsProvider>
           </OtaProvider>
         </StoreProvider>
@@ -150,16 +167,16 @@ function NativeRequired() {
   );
 }
 
-function Themed({ ready }: { ready: boolean }) {
+function Themed({ ready, initialUrl }: { ready: boolean; initialUrl: string | null }) {
   const state = useAppState();
   return (
     <ThemeProvider appearance={state.appearance}>
-      <Root ready={ready} />
+      <Root ready={ready} initialUrl={initialUrl} />
     </ThemeProvider>
   );
 }
 
-function Root({ ready }: { ready: boolean }) {
+export function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string | null }) {
   const { c, dark } = useTheme();
   const store = useStore();
   const state = useAppState();
@@ -191,16 +208,12 @@ function Root({ ready }: { ready: boolean }) {
       });
   }, [connected, ota]);
 
+  const [navReadyGen, setNavReadyGen] = useState(0);
+
+  // Register push token on the active server whenever it connects.
   useEffect(() => {
     if (!connected || !state.server || ota?.boot.safeMode) return;
     let live = true;
-    const stop = onThreadTap((url) => {
-      const id = threadIdOf(url);
-      if (live && id && navigation.isReady()) {
-        void store.openThread(id);
-        navigation.navigate("Thread", { id });
-      }
-    });
     async function register() {
       const extra = Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined;
       const projectId =
@@ -218,53 +231,62 @@ function Root({ ready }: { ready: boolean }) {
     void register().catch(() => {});
     return () => {
       live = false;
-      stop();
     };
   }, [connected, store, state.server, ota?.boot.safeMode]);
 
-  // A `helyx://pair?link=` link asks for confirmation before pairing; a `helyx://thread/<id>` link opens the thread.
-  // Wait until `store.boot()` finishes so we know whether we are replacing an existing server.
-  const url = Linking.useURL();
-  const lastPairUrl = useRef<string | null>(null);
+  // Deep links & notification taps (`helyx://pair?link=`, `helyx://server/<name>[?screen=]`, `helyx://thread/<id>[?server=]`).
+  // Mounted once so repeated taps on the same Shortcut always fire and notification taps never replay across reconnects.
+  const consumedInitialUrlRef = useRef<string | null>(null);
+  const deepLinks = useMemo(
+    () =>
+      createDeepLinkCoordinator(store, {
+        alert: (title, message) => Alert.alert(title, message),
+        confirmPair: ({ body, destructive, onConfirm }) => {
+          Alert.alert("Pair with server?", body, [
+            { text: "Cancel", style: "cancel" },
+            { text: "Pair", style: destructive ? "destructive" : "default", onPress: onConfirm },
+          ]);
+        },
+        confirmUnscopedThread: ({ activeDisplayName, onSwitchApp, onOpenHere }) => {
+          Alert.alert(
+            "Open thread?",
+            `This notification does not specify a server. Open it on "${activeDisplayName}"?`,
+            [
+              { text: "Cancel", style: "cancel" },
+              { text: "Switch app", onPress: onSwitchApp },
+              { text: "Open here", onPress: onOpenHere },
+            ],
+          );
+        },
+      }),
+    [store],
+  );
+  const pendingNav = useSyncExternalStore(deepLinks.subscribe, deepLinks.getPending);
+
   useEffect(() => {
-    if (!url || state.phase === "booting") return;
-    if (url.startsWith("helyx://pair?") && lastPairUrl.current !== url) {
-      lastPairUrl.current = url;
-      const parsed = parsePairLink(url);
-      if (!parsed.ok) {
-        Alert.alert("Invalid pairing link", parsed.reason);
-      } else {
-        const current = store.getState().server;
-        const target = `${parsed.value.name} (${parsed.value.host}:${parsed.value.port})`;
-        const body = current
-          ? `Replace your current server (${current.name}) and pair with ${target}?`
-          : `Pair this device with ${target}?`;
-        Alert.alert("Pair with server?", body, [
-          { text: "Cancel", style: "cancel" },
-          {
-            text: "Pair",
-            style: current ? "destructive" : "default",
-            onPress: () =>
-              void store.pair(url).then((ok) => {
-                if (!ok && store.getState().phase === "ready") {
-                  Alert.alert("Invalid pairing link", store.getState().connectError ?? "The pairing link is not valid.");
-                }
-              }),
-          },
-        ]);
-      }
-    }
-    const thread = /^helyx:\/\/thread\/([^/?#]+)/.exec(url);
-    if (thread && navigation.isReady()) {
-      try {
-        const id = decodeURIComponent(thread[1]);
-        void store.openThread(id);
-        navigation.navigate("Thread", { id });
-      } catch {
-        // Ignore malformed percent-encoding in deep links.
-      }
-    }
-  }, [url, store, state.phase]);
+    if (!initialUrl || consumedInitialUrlRef.current === initialUrl) return;
+    consumedInitialUrlRef.current = initialUrl;
+    deepLinks.handleUrl(initialUrl, { fromInitialLaunch: true });
+  }, [initialUrl, deepLinks]);
+
+  useEffect(() => {
+    const sub = Linking.addEventListener("url", ({ url: nextUrl }) => {
+      deepLinks.handleUrl(nextUrl);
+    });
+    const stopPushTap = onThreadTap((tapUrl) => {
+      if (ota?.boot.safeMode) return;
+      deepLinks.handleUrl(tapUrl);
+    });
+    return () => {
+      sub.remove();
+      stopPushTap();
+    };
+  }, [deepLinks, ota?.boot.safeMode]);
+
+  useEffect(() => {
+    if (state.phase === "booting") return;
+    deepLinks.flushQueued();
+  }, [state.phase, deepLinks]);
 
   const navTheme: NavTheme = useMemo(() => {
     const base = dark ? DarkTheme : DefaultTheme;
@@ -273,6 +295,20 @@ function Root({ ready }: { ready: boolean }) {
 
   // Safe mode always keeps the thread stack so "Ask to fix" repair chat works.
   const isThreads = Boolean(ota?.boot.safeMode) || workspaceOf(products) === "threads";
+  const showLauncher = !ota?.boot.safeMode && state.servers.length >= 2 && state.launcherOpen && state.phase !== "unpaired";
+
+  // Consume a queued `?screen=` or `helyx://thread/<id>` navigation target ONCE when
+  // fonts are ready, the matching server is active, and the workspace shell is mounted.
+  useEffect(() => {
+    if (!ready || !pendingNav) return;
+    deepLinks.consumePending({
+      showLauncher,
+      isThreads,
+      hasScreen: (id) => products.some((p) => p.screens?.some((s) => s.id === id)),
+      isThreadsNavReady: () => navigation.isReady(),
+      navigateThread: (id) => navigation.navigate("Thread", { id }),
+    });
+  }, [ready, pendingNav, deepLinks, isThreads, showLauncher, state.server, state.servers, state.phase, state.shellNavVersion, navReadyGen, products]);
 
   useEffect(() => {
     if (!isThreads) return;
@@ -291,6 +327,10 @@ function Root({ ready }: { ready: boolean }) {
           store.setDraft(followed, opts.prompt);
         }
         if (navigation.isReady()) navigation.navigate("Thread", { id: followed });
+      },
+      openThread: (id) => {
+        void store.openThread(id);
+        if (navigation.isReady()) navigation.navigate("Thread", { id });
       },
     });
     return () => store.setShellNav(null);
@@ -312,16 +352,24 @@ function Root({ ready }: { ready: boolean }) {
         <SafeModeBanner />
         {state.phase === "unpaired" ? (
           <PairingScreen />
+        ) : showLauncher ? (
+          <HomeLauncherScreen />
         ) : !isThreads ? (
           <CanvasRoot key={state.serverGen} />
         ) : (
-          <NavigationContainer ref={navigation} theme={navTheme}>
+          <NavigationContainer
+            key={state.serverGen}
+            ref={navigation}
+            theme={navTheme}
+            onReady={() => setNavReadyGen((n) => n + 1)}
+          >
             <Stack.Navigator screenOptions={{ headerShown: false, contentStyle: { backgroundColor: c.shell } }}>
               <Stack.Screen name="Threads" component={ThreadsScreen} />
               <Stack.Screen name="Thread" component={ThreadScreen} />
             </Stack.Navigator>
           </NavigationContainer>
         )}
+        <AddServerModal />
       </View>
     </ProductsProvider>
   );

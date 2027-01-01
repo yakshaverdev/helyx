@@ -38,7 +38,7 @@ public final class HelyxFfiModule: Module {
       let next = try Tunnel.newPair(
         link: link,
         fallbacks: routes,
-        storage: KeychainPairing(),
+        storage: KeychainPairing(slotPin: KeychainPairing.linkPin(link)),
         listener: Forwarder(module: self, connId: connId)
       )
       self.replace(connId: connId, next: next)
@@ -68,6 +68,10 @@ public final class HelyxFfiModule: Module {
 
     AsyncFunction("pairingName") { (link: String) -> String in
       try pairingName(link: link)
+    }
+
+    AsyncFunction("pairingPin") { (name: String) -> String? in
+      KeychainPairing.statePin(name)
     }
 
     AsyncFunction("send") { (connId: Int, epoch: Double, frames: [String]) in
@@ -182,18 +186,59 @@ enum Keychain {
 }
 
 final class KeychainPairing: PairingStorage, @unchecked Sendable {
-  static func account(_ name: String) -> String { "pairing.\(name)" }
+  private let slotPin: String?
 
-  static func state(_ name: String) -> Data? { Keychain.load(account: account(name)) }
+  init(slotPin: String? = nil) {
+    self.slotPin = slotPin
+  }
+
+  static func account(_ id: String) -> String { "pairing.\(id)" }
+
+  static func state(_ id: String) -> Data? { Keychain.load(account: account(id)) }
+
+  static func statePin(_ id: String) -> String? {
+    guard let data = Self.state(id),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let pin = obj["pin"] as? String,
+          !pin.isEmpty else { return nil }
+    return pin
+  }
+
+  static func linkPin(_ link: String) -> String? {
+    let prefix = "helyx-pair:1:"
+    guard link.hasPrefix(prefix) else { return nil }
+    var body = String(link.dropFirst(prefix.count))
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    let rem = body.count % 4
+    if rem != 0 { body += String(repeating: "=", count: 4 - rem) }
+    guard let data = Data(base64Encoded: body),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let pin = obj["p"] as? String,
+          !pin.isEmpty else { return nil }
+    return pin
+  }
 
   func save(state: Data) throws {
-    struct Named: Decodable { let name: String }
-    guard let name = try? JSONDecoder().decode(Named.self, from: state).name, Keychain.save(state, account: Self.account(name)) else {
+    struct Stored: Decodable {
+      let name: String
+      let pin: String?
+    }
+    guard let decoded = try? JSONDecoder().decode(Stored.self, from: state) else {
+      throw NetError.Invalid(reason: "the pairing was not saved in the Keychain")
+    }
+    let key = (decoded.pin.flatMap { $0.isEmpty ? nil : "pin.\($0)" }) ?? decoded.name
+    guard Keychain.save(state, account: Self.account(key)) else {
       throw NetError.Invalid(reason: "the pairing was not saved in the Keychain")
     }
   }
 
-  func load(name: String) throws -> Data? { Self.state(name) }
+  func load(name: String) throws -> Data? {
+    if let pin = slotPin, !pin.isEmpty {
+      return Self.state("pin.\(pin)")
+    }
+    return Self.state(name)
+  }
 }
 
 // MARK: - Minimal route decoding

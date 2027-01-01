@@ -79,6 +79,7 @@ export interface MobileTunnelTransport {
   disconnect(connId: number | null): Promise<void>;
   forgetPairing(name: string): Promise<void>;
   pairingName(link: string): Promise<string>;
+  pairingPin?(name: string): Promise<string | null>;
   send(connId: number, epoch: number, frames: string[]): Promise<void> | void;
   breakConnection(connId: number, epoch: number, reason: string): Promise<void> | void;
   becameActive(connId: number): Promise<void>;
@@ -100,6 +101,7 @@ export interface Bridge {
   /** Drops the saved state of a pairing from the keychain/keystore. */
   forgetPairing(name: string): Promise<void>;
   pairingName(link: string): Promise<string>;
+  pairingPin?(name: string): Promise<string | null>;
   follow(session: string): Promise<void>;
   liveSessions(): Promise<void>;
   savedSessions(after: string | null): Promise<void>;
@@ -626,9 +628,15 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
     pendingOutcomes = [];
     pendingReplies = [];
 
+    const terminalError =
+      snap.status.kind === "error" || snap.status.kind === "refused" || snap.status.kind === "closed"
+        ? statusLine(snap.status)
+        : null;
+
     return {
       line: statusLine(snap.status),
       connected: snap.status.kind === "connected",
+      terminalError,
       epoch: snap.epoch,
       extensions: snap.status.kind === "connected" ? snap.status.extensions : [],
       followLine,
@@ -859,6 +867,7 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
           if (activeConnId !== connId) return;
           updateRequestLine(send, { type: "ok" });
           if (reply.kind === "session") {
+            pendingReplies.push({ type: "started", send, session: reply.session });
             followInternal(reply.session);
           } else if (reply.kind === "providers") {
             providers = reply.providers.filter((p) => p.id !== HIDDEN_PROVIDER).map(mapProvider);
@@ -916,6 +925,7 @@ export function createWireMobileBridge(transport: MobileTunnelTransport): Bridge
 
     forgetPairing: (name) => transport.forgetPairing(name),
     pairingName: (link) => transport.pairingName(link),
+    pairingPin: (name) => (transport.pairingPin ? transport.pairingPin(name) : Promise.resolve(null)),
 
     follow: async (session) => {
       requireOpen();

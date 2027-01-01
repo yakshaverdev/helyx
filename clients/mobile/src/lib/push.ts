@@ -10,6 +10,7 @@ export interface NotificationsModule {
   getExpoPushTokenAsync(options?: { projectId?: string }): Promise<{ data: string }>;
   addNotificationResponseReceivedListener(listener: (response: unknown) => void): { remove(): void };
   getLastNotificationResponseAsync?(): Promise<unknown | null>;
+  clearLastNotificationResponseAsync?(): Promise<void>;
 }
 
 export type PushPlatform = "ios" | "android" | "web";
@@ -28,7 +29,6 @@ export type PushTokenResult =
   | { status: "unavailable" };
 
 const TOKEN = /^Expo(nent)?PushToken\[[A-Za-z0-9_-]{1,256}\]$/;
-const THREAD_URL = /^helyx:\/\/thread\/([^/?#]+)$/;
 
 /** The native module, or null when this build or runtime has none. */
 export function loadNotifications(): NotificationsModule | null {
@@ -73,9 +73,9 @@ export async function requestPushToken(
   }
 }
 
-/** The session id of a `helyx://thread/<id>` URL. */
+/** The session id of a `helyx://thread/<id>[?server=...]` URL. */
 export function threadIdOf(url: string): string | null {
-  const match = THREAD_URL.exec(url);
+  const match = /^helyx:\/\/thread\/([^/?#]+)(?:\?[^#]*)?$/.exec(url);
   if (!match) return null;
   try {
     return decodeURIComponent(match[1]);
@@ -84,28 +84,106 @@ export function threadIdOf(url: string): string | null {
   }
 }
 
+export interface ThreadTapTarget {
+  id: string;
+  server?: string;
+}
+
+/** Extracts thread id and optional server identifier from a notification response. */
+export function threadTapTargetOf(response: unknown): ThreadTapTarget | null {
+  const data = (response as { notification?: { request?: { content?: { data?: unknown } } } } | null)?.notification?.request?.content?.data;
+  if (!data || typeof data !== "object") return null;
+  const { url, session_id: sessionId, server } = data as { url?: unknown; session_id?: unknown; server?: unknown };
+  const id =
+    typeof url === "string"
+      ? threadIdOf(url)
+      : typeof sessionId === "string" && sessionId
+        ? sessionId
+        : null;
+  if (!id) return null;
+  let serverScope = typeof server === "string" && server.trim() ? server.trim() : undefined;
+  if (!serverScope && typeof url === "string") {
+    const qIndex = url.indexOf("?");
+    if (qIndex >= 0) {
+      for (const part of url.slice(qIndex + 1).split("&")) {
+        const eq = part.indexOf("=");
+        if (eq > 0 && part.slice(0, eq) === "server") {
+          try {
+            const val = decodeURIComponent(part.slice(eq + 1).replace(/\+/g, " ")).trim();
+            if (val) serverScope = val;
+          } catch {
+            // ignore malformed server param
+          }
+        }
+      }
+    }
+  }
+  return serverScope ? { id, server: serverScope } : { id };
+}
+
 /**
- * The `helyx://thread/<id>` URL of a tapped alert: its `data.url`, or one
- * made from its `data.session_id`. Null for any other alert.
+ * The `helyx://thread/<id>[?server=<name>]` URL of a tapped alert: its
+ * `data.url`, or one made from its `data.session_id`, carrying `data.server`
+ * when present. Null for any other alert.
  */
 export function threadUrlOf(response: unknown): string | null {
   const data = (response as { notification?: { request?: { content?: { data?: unknown } } } } | null)?.notification?.request?.content?.data;
   if (!data || typeof data !== "object") return null;
-  const { url, session_id: sessionId } = data as { url?: unknown; session_id?: unknown };
-  if (typeof url === "string" && threadIdOf(url) !== null) return url;
-  if (typeof sessionId === "string" && sessionId) return `helyx://thread/${encodeURIComponent(sessionId)}`;
+  const { url, session_id: sessionId, server } = data as { url?: unknown; session_id?: unknown; server?: unknown };
+  let out: string | null = null;
+  if (typeof url === "string" && threadIdOf(url) !== null) {
+    out = url;
+  } else if (typeof sessionId === "string" && sessionId) {
+    out = `helyx://thread/${encodeURIComponent(sessionId)}`;
+  }
+  if (!out) return null;
+  const serverScope = typeof server === "string" ? server.trim() : "";
+  if (serverScope && !/[?&]server=/.test(out)) {
+    const sep = out.includes("?") ? "&" : "?";
+    out = `${out}${sep}server=${encodeURIComponent(serverScope)}`;
+  }
+  return out;
+}
+
+const handledResponses = new WeakSet<object>();
+const handledIds = new Set<string>();
+
+function responseKey(response: unknown): string | null {
+  const req = (response as { notification?: { request?: { identifier?: unknown } }; actionIdentifier?: unknown } | null);
+  const id = req?.notification?.request?.identifier;
+  if (typeof id === "string" && id.length > 0) {
+    const act = typeof req?.actionIdentifier === "string" ? req.actionIdentifier : "";
+    return `${id}:${act}`;
+  }
   return null;
 }
 
 /**
  * Calls `open` with the thread URL of each tapped alert, and of the alert
- * that launched the app. It answers the function that stops listening.
+ * that launched the app (each response consumed once and cleared so reconnects
+ * never replay old taps).
  */
-export function onThreadTap(open: (url: string) => void, mod: NotificationsModule | null = loadNotifications()): () => void {
+export function onThreadTap(
+  open: (url: string) => void,
+  mod: NotificationsModule | null = loadNotifications(),
+): () => void {
   if (!mod) return () => {};
   const take = (response: unknown) => {
+    if (!response || typeof response !== "object") return;
+    const key = responseKey(response);
+    if (handledResponses.has(response) || (key !== null && handledIds.has(key))) return;
     const url = threadUrlOf(response);
-    if (url) open(url);
+    if (!url) return;
+    handledResponses.add(response);
+    if (key !== null) {
+      handledIds.add(key);
+      if (handledIds.size > 64) {
+        const oldest = handledIds.values().next().value;
+        if (oldest !== undefined) handledIds.delete(oldest);
+      }
+    }
+    void mod.clearLastNotificationResponseAsync?.().catch(() => {});
+    open(url);
   };
   const subscription = mod.addNotificationResponseReceivedListener(take);
   void mod.getLastNotificationResponseAsync?.().then(take, () => {});
