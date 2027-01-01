@@ -904,52 +904,18 @@ export class Store {
     }, { preempt: true });
   }
 
-  /** Pairs with the server of a link (a raw link or a `helyx://pair?link=` URL), plus optional extra routes and app label. */
-  async pair(text: string, extraRoutes: Route[] = [], label?: string): Promise<boolean> {
-    this.listen();
-    const parsed = parsePairLink(text);
-    if (!parsed.ok) {
-      this.set({ connectError: parsed.reason, pairError: parsed.reason });
-      return false;
-    }
-    // Validate link via Rust before touching the lifecycle queue so an invalid link
-    // never interrupts an in-flight switch, and a newer switch during validation cancels pairing.
-    const genBeforeValidate = this.cancelGen;
-    let validatedName: string;
-    try {
-      validatedName = await this.deps.bridge.pairingName(parsed.value.link);
-    } catch (error) {
-      if (this.cancelGen !== genBeforeValidate) return false;
-      const errMsg = reason(error);
-      this.set({ connectError: errMsg, pairError: errMsg });
-      return false;
-    }
-    if (this.cancelGen !== genBeforeValidate) return false;
-
-    const pin = parsed.value.pin;
-    const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
-    const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
-    const cleanLabel = sanitizeLabel(label);
-
+  /** Shared serialized enrollment flow for `pair()` and `connectLocal()`. */
+  private enrollServer<ConnectResult, Existing extends ServerConfig>(opts: {
+    findExisting: (myGen: number) => Promise<Existing | undefined | "cancelled">;
+    connect: () => Promise<ConnectResult>;
+    build: (connectResult: ConnectResult, existing: Existing | undefined) => ServerConfig;
+    saveErrorMessage: string;
+    afterPersist?: (existing: Existing | undefined) => Promise<void>;
+  }): Promise<boolean> {
     return this.enqueueLifecycle(async (myGen) => {
       if (myGen !== this.cancelGen) return false;
-      const existingByPin = this.state.servers.find(
-        (s): s is Extract<ServerConfig, { kind: "paired" }> => s.kind === "paired" && s.pin === pin,
-      );
-      // Fallback for un-migrated pinless legacy entry if boot didn't have pairingPin yet.
-      let existingLegacy: Extract<ServerConfig, { kind: "paired" }> | undefined;
-      if (!existingByPin && this.deps.bridge.pairingPin) {
-        const candidate = this.state.servers.find(
-          (s): s is Extract<ServerConfig, { kind: "paired" }> =>
-            s.kind === "paired" && !s.pin && s.name === validatedName,
-        );
-        if (candidate) {
-          const savedPin = await this.deps.bridge.pairingPin(pairingStorageIdOf(candidate)).catch(() => null);
-          if (myGen !== this.cancelGen) return false;
-          if (savedPin === pin) existingLegacy = candidate;
-        }
-      }
-      const existing = existingByPin ?? existingLegacy;
+      const existing = await opts.findExisting(myGen);
+      if (existing === "cancelled" || myGen !== this.cancelGen) return false;
       if (!existing && this.state.servers.length >= MAX_SAVED_SERVERS) {
         const errMsg = `Maximum of ${MAX_SAVED_SERVERS} saved servers reached. Forget an unused server first.`;
         this.set({ connectError: errMsg, pairError: errMsg });
@@ -983,43 +949,34 @@ export class Store {
       this.acceptSnapshots = true;
 
       try {
-        const name = await this.deps.bridge.connectPair(parsed.value.link, userFallbacks);
+        const connectResult = await opts.connect();
         const handshake = await this.waitForHandshake(myGen);
         if (!handshake.ok) {
           if (myGen !== this.cancelGen) return false;
           throw new Error(handshake.reason);
         }
 
-        const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
-        const builtServer: ServerConfig = {
-          kind: "paired",
-          name,
-          pin,
-          ...(preservedLabel ? { label: preservedLabel } : {}),
-          routes,
-          pairedAt: Math.floor(this.deps.now() / 1000),
-          routesPersisted: true,
-        };
+        const builtServer = opts.build(connectResult, existing);
         const existingKey = existing ? serverKeyOf(existing) : null;
-        const baseList = existingKey
+        const otherServers = existingKey
           ? this.state.servers.filter((s) => serverKeyOf(s) !== existingKey)
           : this.state.servers;
-        const nextServers = upsertServer(baseList, builtServer);
+        const nextServers = existingKey
+          ? this.state.servers.map((s) => (serverKeyOf(s) === existingKey ? builtServer : s))
+          : upsertServer(this.state.servers, builtServer);
         const stillCurrent = myGen === this.cancelGen;
         const persisted = await this.saveServers(nextServers, stillCurrent ? builtServer : this.state.server);
         if (!persisted) {
           if (myGen !== this.cancelGen) return false;
-          throw new Error("Could not save paired server to secure storage.");
+          throw new Error(opts.saveErrorMessage);
         }
 
-        // Only delete old OTA keys & legacy native slot AFTER durable persistence succeeded.
-        await this.clearServerOtaKeys(builtServer, baseList, Boolean(existing));
+        // Only delete old OTA keys & legacy native credentials AFTER durable persistence succeeded.
+        await this.clearServerOtaKeys(builtServer, otherServers, Boolean(existing));
         if (existing && nextServers.length === 1) {
           await clearOtaServerState(this.deps.storage);
         }
-        if (existing && pairingStorageIdOf(existing) !== `pin.${pin}`) {
-          await this.deps.bridge.forgetPairing(pairingStorageIdOf(existing)).catch(() => {});
-        }
+        await opts.afterPersist?.(existing);
 
         if (myGen !== this.cancelGen) {
           // Single-use pairing token was spent and persisted; retain in list without clobbering queued switch.
@@ -1083,6 +1040,74 @@ export class Store {
     }, { preempt: true });
   }
 
+  /** Pairs with the server of a link (a raw link or a `helyx://pair?link=` URL), plus optional extra routes and app label. */
+  async pair(text: string, extraRoutes: Route[] = [], label?: string): Promise<boolean> {
+    this.listen();
+    const parsed = parsePairLink(text);
+    if (!parsed.ok) {
+      this.set({ connectError: parsed.reason, pairError: parsed.reason });
+      return false;
+    }
+    // Validate link via Rust before touching the lifecycle queue so an invalid link
+    // never interrupts an in-flight switch, and a newer switch during validation cancels pairing.
+    const genBeforeValidate = this.cancelGen;
+    let validatedName: string;
+    try {
+      validatedName = await this.deps.bridge.pairingName(parsed.value.link);
+    } catch (error) {
+      if (this.cancelGen !== genBeforeValidate) return false;
+      const errMsg = reason(error);
+      this.set({ connectError: errMsg, pairError: errMsg });
+      return false;
+    }
+    if (this.cancelGen !== genBeforeValidate) return false;
+
+    const pin = parsed.value.pin;
+    const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
+    const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
+    const cleanLabel = sanitizeLabel(label);
+
+    return this.enrollServer<string, Extract<ServerConfig, { kind: "paired" }>>({
+      findExisting: async (myGen) => {
+        const byPin = this.state.servers.find(
+          (s): s is Extract<ServerConfig, { kind: "paired" }> => s.kind === "paired" && s.pin === pin,
+        );
+        if (byPin) return byPin;
+        if (this.deps.bridge.pairingPin) {
+          const candidate = this.state.servers.find(
+            (s): s is Extract<ServerConfig, { kind: "paired" }> =>
+              s.kind === "paired" && !s.pin && s.name === validatedName,
+          );
+          if (candidate) {
+            const savedPin = await this.deps.bridge.pairingPin(pairingStorageIdOf(candidate)).catch(() => null);
+            if (myGen !== this.cancelGen) return "cancelled";
+            if (savedPin === pin) return candidate;
+          }
+        }
+        return undefined;
+      },
+      connect: () => this.deps.bridge.connectPair(parsed.value.link, userFallbacks),
+      build: (name, existing) => {
+        const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
+        return {
+          kind: "paired",
+          name,
+          pin,
+          ...(preservedLabel ? { label: preservedLabel } : {}),
+          routes,
+          pairedAt: Math.floor(this.deps.now() / 1000),
+          routesPersisted: true,
+        };
+      },
+      saveErrorMessage: "Could not save paired server to secure storage.",
+      afterPersist: async (existing) => {
+        if (existing && pairingStorageIdOf(existing) !== `pin.${pin}`) {
+          await this.deps.bridge.forgetPairing(pairingStorageIdOf(existing)).catch(() => {});
+        }
+      },
+    });
+  }
+
   /** The fallback of the gate: a local server address and its token. */
   async connectLocal(address: string, port: number, token: string, fallbacks: Route[] = [], label?: string): Promise<boolean> {
     this.listen();
@@ -1091,127 +1116,25 @@ export class Store {
     const predictedKey = `local:${trimmedAddress.toLowerCase()}:${port}`;
     const cleanLabel = sanitizeLabel(label);
 
-    return this.enqueueLifecycle(async (myGen) => {
-      if (myGen !== this.cancelGen) return false;
-      const existing = this.state.servers.find((s) => serverKeyOf(s) === predictedKey);
-      if (!existing && this.state.servers.length >= MAX_SAVED_SERVERS) {
-        const errMsg = `Maximum of ${MAX_SAVED_SERVERS} saved servers reached. Forget an unused server first.`;
-        this.set({ connectError: errMsg, pairError: errMsg });
-        return false;
-      }
-      const prev = this.state.server;
-      if (prev) {
-        await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
-        if (myGen !== this.cancelGen) return false;
-      }
-      this.tunnelDirty = true;
-      this.acceptSnapshots = false;
-      await this.deps.bridge.disconnect().catch(() => {});
-      if (myGen !== this.cancelGen) {
-        this.acceptSnapshots = true;
-        return false;
-      }
-      if (prev) this.saveActiveDrafts();
-
-      this.reset("connection");
-      this.set({
-        phase: "connecting",
-        server: null,
-        serverGen: this.state.serverGen + 1,
-        launcherOpen: false,
-        connectError: null,
-        pairError: null,
-        ...clearedServerSessionState(),
-      });
-      this.acceptSnapshots = true;
-
-      try {
-        await this.deps.bridge.connectLocal(trimmedAddress, port, trimmedToken, fallbacks);
-        const handshake = await this.waitForHandshake(myGen);
-        if (!handshake.ok) {
-          if (myGen !== this.cancelGen) return false;
-          throw new Error(handshake.reason);
-        }
-
+    return this.enrollServer<void, Extract<ServerConfig, { kind: "local" }>>({
+      findExisting: async () =>
+        this.state.servers.find(
+          (s): s is Extract<ServerConfig, { kind: "local" }> =>
+            s.kind === "local" && serverKeyOf(s) === predictedKey,
+        ),
+      connect: () => this.deps.bridge.connectLocal(trimmedAddress, port, trimmedToken, fallbacks),
+      build: (_res, existing) => {
         const preservedLabel = cleanLabel ?? sanitizeLabel(existing?.label);
-        const builtServer: ServerConfig = {
+        return {
           kind: "local",
           name: trimmedAddress,
           ...(preservedLabel ? { label: preservedLabel } : {}),
           routes: [{ host: trimmedAddress, port }, ...fallbacks],
           token: trimmedToken,
         };
-        const baseList = this.state.servers;
-        const nextServers = upsertServer(baseList, builtServer);
-        const stillCurrent = myGen === this.cancelGen;
-        const persisted = await this.saveServers(nextServers, stillCurrent ? builtServer : this.state.server);
-        if (!persisted) {
-          if (myGen !== this.cancelGen) return false;
-          throw new Error("Could not save server to secure storage.");
-        }
-        await this.clearServerOtaKeys(builtServer, baseList, Boolean(existing));
-        if (existing && nextServers.length === 1) {
-          await clearOtaServerState(this.deps.storage);
-        }
-        if (myGen !== this.cancelGen) {
-          this.set({ servers: nextServers });
-          return false;
-        }
-        this.set({
-          phase: "ready",
-          server: builtServer,
-          servers: nextServers,
-          launcherOpen: false,
-          addServerOpen: false,
-          connectError: null,
-          pairError: null,
-          drafts: this.restoreDraftsFor(builtServer),
-        });
-        this.syncChanges(this.state.snapshot);
-        return true;
-      } catch (error) {
-        if (myGen !== this.cancelGen) return false;
-        const errMsg = reason(error);
-        this.tunnelDirty = true;
-        this.acceptSnapshots = false;
-        await this.deps.bridge.disconnect().catch(() => {});
-        if (myGen !== this.cancelGen) {
-          this.acceptSnapshots = true;
-          return false;
-        }
-        const liveServers = this.state.servers;
-        if (prev && liveServers.some((s) => serverKeyOf(s) === serverKeyOf(prev))) {
-          await this.connectTarget(prev, {
-            servers: liveServers,
-            launcherOpen: false,
-            initialError: errMsg,
-            preservePairError: errMsg,
-            myGen,
-          });
-        } else if (liveServers.length > 0) {
-          this.acceptSnapshots = true;
-          this.set({
-            phase: "ready",
-            server: null,
-            servers: liveServers,
-            launcherOpen: liveServers.length >= 2,
-            connectError: errMsg,
-            pairError: errMsg,
-          });
-        } else {
-          this.acceptSnapshots = true;
-          this.set({
-            phase: "unpaired",
-            server: null,
-            servers: [],
-            launcherOpen: false,
-            connectError: errMsg,
-            pairError: errMsg,
-          });
-        }
-        return false;
-      }
-    }, { preempt: true });
+      },
+      saveErrorMessage: "Could not save server to secure storage.",
+    });
   }
 
   /** Forgets the active server (switches to another saved server if any remain, or shows the gate). */
