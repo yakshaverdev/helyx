@@ -376,13 +376,13 @@ defmodule Helyx.Provider.AntigravityTest do
     hung = fake(tmp, "hung", [{"session/new", []}])
 
     assert {:error, :timeout} =
-             Antigravity.discover(program: Path.join(hung, "agy"), timeout_ms: 150)
+             Antigravity.discover(program: Path.join(hung, "agy"), timeout_ms: 500)
 
     flood = fake(tmp, "flood")
     File.write!(Path.join(flood, "flood"), "1")
 
     assert {:error, :timeout} =
-             Antigravity.discover(program: Path.join(flood, "agy"), timeout_ms: 100)
+             Antigravity.discover(program: Path.join(flood, "agy"), timeout_ms: 500)
   end
 
   test "caches discovery, deduplicates concurrent probes, isolates custom env, and keeps last-good on transient failure",

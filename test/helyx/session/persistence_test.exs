@@ -96,17 +96,20 @@ defmodule Helyx.Session.PersistenceTest do
     limit = memory(sup) + 1_000_000
     under = fn -> memory(sup) < limit end
 
-    {:ok, session, _} = Session.resume(core, sessions_dir: dir)
+    {:ok, session, _} = Session.resume(core, sessions_dir: dir, cwd: File.cwd!())
     await(under, "supervisor memory under #{limit}")
     # Registry rejects the duplicate start before init, so resume attaches.
-    assert {:ok, ^session, _} = Session.resume(core, sessions_dir: dir)
+    assert {:ok, ^session, _} = Session.resume(core, sessions_dir: dir, cwd: File.cwd!())
     await(under, "supervisor memory under #{limit}")
     stop_session(session, &GenServer.stop/1)
     await(fn -> DynamicSupervisor.count_children(sup).active == 0 end, "supervisor child drop")
 
     # Start message waits in the suspended supervisor's mailbox while the caller dies.
     :erlang.suspend_process(sup)
-    {caller, ref} = spawn_monitor(fn -> Session.resume(core, sessions_dir: dir) end)
+
+    {caller, ref} =
+      spawn_monitor(fn -> Session.resume(core, sessions_dir: dir, cwd: File.cwd!()) end)
+
     queued = fn -> Process.info(sup, :message_queue_len) != {:message_queue_len, 0} end
     await(queued, "the start message in the supervisor mailbox")
     Process.exit(caller, :kill)
