@@ -55,7 +55,7 @@ export function PairingScreen() {
             Pair with your server
           </T>
           <T variant="body" tone="ink2" style={{ marginTop: 8 }}>
-            On the server, run <T variant="code">helyx pair --client phone</T>, then scan the code that it shows.
+            Run <T variant="code">helyx dev --public</T> on your computer, open Desktop Settings → Servers &amp; Devices, and scan the pairing QR code.
           </T>
           <View style={{ alignSelf: "flex-start", marginTop: 12, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, backgroundColor: c.block }}>
             <T variant="meta" tone="ink3">

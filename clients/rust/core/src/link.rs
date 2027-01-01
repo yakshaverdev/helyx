@@ -33,6 +33,8 @@ pub struct Link {
     /// brackets.
     pub host: String,
     pub port: u16,
+    /// Optional fallback routes carried in the link's `"r"` array.
+    pub routes: Vec<(String, u16)>,
     /// The bootstrap token of the link, as its text.
     pub token: Token,
     /// The pin of the server's certificate: the base64url, without padding,
@@ -69,9 +71,11 @@ impl Link {
             return Err(ParseError::Pin);
         }
         let (host, port) = split_address(address)?;
+        let routes = parse_routes(&value, &host, port);
         Ok(Link {
             host,
             port,
+            routes,
             token: Token::new(token.to_owned()),
             pin: pin.to_owned(),
             name: name.to_owned(),
@@ -194,6 +198,25 @@ fn string<'a>(value: &'a Json, key: &'static str) -> Result<&'a str, ParseError>
         .get(key)
         .and_then(Json::as_str)
         .ok_or(ParseError::Field(key))
+}
+
+fn parse_routes(value: &Json, primary_host: &str, primary_port: u16) -> Vec<(String, u16)> {
+    let Some(items) = value.get("r").and_then(Json::as_array) else {
+        return Vec::new();
+    };
+    let mut routes = Vec::new();
+    for item in items.iter().take(8) {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        if let Ok((host, port)) = split_address(raw)
+            && (host.as_str(), port) != (primary_host, primary_port)
+            && !routes.iter().any(|(h, p)| h == &host && *p == port)
+        {
+            routes.push((host, port));
+        }
+    }
+    routes
 }
 
 /// The host and the port of `host:port`. An IPv6 literal is in brackets.

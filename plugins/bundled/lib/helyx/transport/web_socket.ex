@@ -279,7 +279,8 @@ defmodule Helyx.Transport.WebSocket do
   defp start_pairing(sup, _config, public, tls, hub) do
     Supervisor.start_child(
       sup,
-      {Helyx.Transport.WebSocket.Pairing, hub: hub, address: public[:address], pin: tls.pin}
+      {Helyx.Transport.WebSocket.Pairing,
+       hub: hub, address: public[:address], routes: Keyword.get(public, :routes, []), pin: tls.pin}
     )
   end
 
@@ -407,8 +408,19 @@ defmodule Helyx.Transport.WebSocket do
   defp valid_public?(public) do
     ip = public[:ip]
     port = public[:port]
-    ip?(ip) and is_integer(port) and port in 0..65_535 and is_binary(public[:address])
+    routes = Keyword.get(public, :routes, [])
+
+    ip?(ip) and is_integer(port) and port in 0..65_535 and is_binary(public[:address]) and
+      valid_routes?(routes)
   end
+
+  defp valid_routes?(routes) when is_list(routes) and length(routes) <= 8 do
+    Enum.all?(routes, fn r ->
+      match?({:ok, _}, Helyx.Transport.WebSocket.PublicListener.parse_address(r))
+    end)
+  end
+
+  defp valid_routes?(_other), do: false
 
   defp ip?({_, _, _, _}), do: true
   defp ip?({_, _, _, _, _, _, _, _}), do: true

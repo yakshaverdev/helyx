@@ -37,7 +37,9 @@ describe("pairing helpers", () => {
   });
 
   it("maps pairing error codes and preserves uncoded messages", () => {
-    expect(NO_PUBLIC_LISTENER).toBe("Start the server with --public host:port to pair remote devices.");
+    expect(NO_PUBLIC_LISTENER).toBe(
+      'Run "helyx dev --public" (or start the server with --public host:port) to pair remote devices.',
+    );
     for (const code of ["no_public_listener", "unauthorized", "not_paired"]) {
       expect(pairingError(new Error(`${code}: the server has no public listener`)), code).toBe(NO_PUBLIC_LISTENER);
     }

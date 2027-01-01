@@ -275,8 +275,9 @@ fn tls_rejects_wrong_pin_before_any_frame_and_tls_12_only_server() {
 
 #[test]
 fn pairing_and_revocation_refusals_preserve_state() {
-    // 1. Pairing refuses to overwrite another server already stored under the same name.
-    let old = net::stub::state(1, "phone", Key::generate());
+    // 1. Pairing refuses to overwrite another server (different pin) stored under the same name.
+    let mut old = net::stub::state(1, "phone", Key::generate());
+    old.pin = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
     let store = Memory::default();
     *store.state.lock().unwrap() = Some(old.clone());
     let line = run_pair_once(&net::stub::link(2, "phone", "boot-1"), &store);
@@ -292,6 +293,22 @@ fn pairing_and_revocation_refusals_preserve_state() {
         *store.state.lock().unwrap(),
         Some(old),
         "existing-name: previous state must stay intact"
+    );
+
+    // 1b. Re-pairing the same server (matching pin) at a new host/port is accepted and preserves routes.
+    let same_pin_old = net::stub::state(1, "phone", Key::generate());
+    let same_store = Memory::default();
+    *same_store.state.lock().unwrap() = Some(same_pin_old);
+    let mut moved = net::stub::link(9999, "phone", "boot-2");
+    moved.host = "192.168.1.42".into();
+    moved.routes = vec![("100.64.1.9".into(), 9999)];
+    let updated = Server::pair(&moved, &same_store).expect("same pin should allow address update");
+    assert_eq!(
+        updated.routes(),
+        vec![
+            ("192.168.1.42".to_owned(), 9999),
+            ("100.64.1.9".to_owned(), 9999),
+        ]
     );
 
     // 2. A link refused with 4401 saves nothing.

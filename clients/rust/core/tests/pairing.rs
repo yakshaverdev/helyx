@@ -70,6 +70,16 @@ fn a_good_link_parses() {
     let (h, t, n) = ("a".repeat(253), "t".repeat(43), "n".repeat(64));
     let long = pair(&h, "65535", &t, PIN, "client", &n);
     assert!(Link::parse(&long).is_ok());
+
+    // Optional fallback routes ("r") parse, deduplicate, skip primary, and ignore invalid items.
+    let with_routes = link_of(&format!(
+        r#"{{"a":"192.168.1.10:7878","t":"tok","p":"{PIN}","k":"client","n":"phone","r":["192.168.1.10:7878","100.64.1.2:7878","[::1]:7878","100.64.1.2:7878","bad:0",123]}}"#
+    ));
+    let parsed = Link::parse(&with_routes).unwrap();
+    assert_eq!(
+        parsed.routes,
+        vec![("100.64.1.2".to_owned(), 7878), ("::1".to_owned(), 7878)]
+    );
 }
 
 #[test]

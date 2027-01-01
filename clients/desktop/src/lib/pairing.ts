@@ -10,7 +10,8 @@ export { PAIR_LINK_PREFIX, validPeerName } from "../../../shared/pairing";
 export const PAIR_URL_PREFIX = "helyx://pair?link=";
 
 /** The line of a server that cannot pair, because it has no public listener. */
-export const NO_PUBLIC_LISTENER = "Start the server with --public host:port to pair remote devices.";
+export const NO_PUBLIC_LISTENER =
+  'Run "helyx dev --public" (or start the server with --public host:port) to pair remote devices.';
 
 /** The URL of a pairing link, for the QR code and the clipboard. */
 export function pairUrl(link: string): string {

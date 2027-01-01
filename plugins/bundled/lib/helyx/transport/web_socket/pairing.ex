@@ -20,6 +20,7 @@ defmodule Helyx.Transport.WebSocket.Pairing do
 
   @link_ms 600_000
   @max_links 16
+  @max_link_bytes 2_048
   @prefix "helyx-pair:1:"
   @kinds ["client"]
   @b64_32 44
@@ -101,7 +102,8 @@ defmodule Helyx.Transport.WebSocket.Pairing do
 
   @doc """
   Starts the pairing of one transport. Options: `:hub` (required), `:address`
-  (the text a link carries, `host:port`), `:pin` (the pin of the public
+  (the text a link carries, `host:port`), `:routes` (optional fallback `host:port`
+  addresses included in the link's `"r"` field), `:pin` (the pin of the public
   listener), and `:clock` (a 0-arity function of the current monotonic time
   in milliseconds, for a test).
   """
@@ -173,10 +175,19 @@ defmodule Helyx.Transport.WebSocket.Pairing do
 
   @impl true
   def init(opts) do
+    address = Keyword.fetch!(opts, :address)
+
+    routes =
+      opts
+      |> Keyword.get(:routes, [])
+      |> Enum.uniq()
+      |> Enum.reject(&(&1 == address))
+
     {:ok,
      %{
        hub: Keyword.fetch!(opts, :hub),
-       address: Keyword.fetch!(opts, :address),
+       address: address,
+       routes: routes,
        pin: Keyword.fetch!(opts, :pin),
        clock: Keyword.get(opts, :clock, &now/0),
        links: [],
@@ -192,8 +203,8 @@ defmodule Helyx.Transport.WebSocket.Pairing do
       token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
       key = :crypto.hash(:sha256, token)
 
-      link = %{"a" => state.address, "t" => token, "p" => state.pin, "k" => kind, "n" => name}
-      json = JSON.encode!(link)
+      base = %{"a" => state.address, "t" => token, "p" => state.pin, "k" => kind, "n" => name}
+      encoded_link = encode_link_within_bound(base, state.routes)
 
       entry = %{
         key: fn -> key end,
@@ -205,7 +216,7 @@ defmodule Helyx.Transport.WebSocket.Pairing do
       links = prune(state.links, state) ++ [entry]
 
       value = %{
-        "link" => @prefix <> Base.url_encode64(json, padding: false),
+        "link" => encoded_link,
         "expires_ms" => @link_ms
       }
 
@@ -360,6 +371,22 @@ defmodule Helyx.Transport.WebSocket.Pairing do
       :error ->
         state
     end
+  end
+
+  defp encode_link_within_bound(base, []), do: encode_link(base)
+
+  defp encode_link_within_bound(base, routes) do
+    candidate = encode_link(Map.put(base, "r", routes))
+
+    if byte_size(candidate) <= @max_link_bytes do
+      candidate
+    else
+      encode_link_within_bound(base, Enum.drop(routes, -1))
+    end
+  end
+
+  defp encode_link(payload) do
+    @prefix <> Base.url_encode64(JSON.encode!(payload), padding: false)
   end
 
   defp prune(links, state), do: Enum.reject(links, &(&1.expires_at <= at(state)))

@@ -199,6 +199,7 @@ pub fn link(port: u16, name: &str, token: &str) -> Link {
     Link {
         host: "127.0.0.1".into(),
         port,
+        routes: vec![],
         token: Token::new(token.into()),
         pin: pin(),
         name: name.into(),

@@ -2494,6 +2494,91 @@ defmodule HelyxCLITest do
 
       assert not_running_err =~ "helyx dev"
       refute not_running_err =~ "mix run --no-halt"
+
+      # `helyx dev --public` validates flags, passes HELYX_PUBLIC_* env vars to the server,
+      # and refuses to attach silently to an already-running server.
+      for bad_argv <- [
+            ["--public-address", "0.0.0.0:7878"],
+            ["--public-address", "[::]:7878"],
+            ["--public-address", "192.168.1.5:0"],
+            ["--public-port", "0"],
+            ["--public-port", "70000"]
+          ] do
+        assert 1 ==
+                 Dev.run(bad_argv ++ ["--dir", proj_dir, "--no-desktop"],
+                   write: fn _ -> :ok end,
+                   write_err: fn msg -> send(test_pid, {:bad_pub_err, msg}) end
+                 )
+
+        assert_receive {:bad_pub_err, msg}
+        assert msg =~ "error:"
+      end
+
+      pub_env_log = Path.join(dir, "pub_env.log")
+      pub_mix = Path.join(dir, "pub_mix")
+
+      File.write!(
+        pub_mix,
+        """
+        #!/bin/sh
+        case "$1" in
+          --version) printf 'Mix 1.20.5 (compiled with Erlang/OTP 28)\\n'; exit 0 ;;
+          deps.loadpaths) exit 0 ;;
+          run)
+            printf 'LISTEN=%s|ADDR=%s|PORT=%s\\n' "$HELYX_PUBLIC_LISTEN" "$HELYX_PUBLIC_ADDRESS" "$HELYX_PUBLIC_PORT" > "#{pub_env_log}"
+            exit 9
+            ;;
+          *) exit 0 ;;
+        esac
+        """
+      )
+
+      File.chmod!(pub_mix, 0o755)
+      pub_data_dir = Path.join(dir, "pub_dev_data")
+      File.mkdir_p!(pub_data_dir)
+
+      assert 1 ==
+               Dev.run(
+                 [
+                   "--dir",
+                   proj_dir,
+                   "--data-dir",
+                   pub_data_dir,
+                   "--no-desktop",
+                   "--public",
+                   "--public-address",
+                   "mybox.ts.net:7443",
+                   "--public-port",
+                   "8443"
+                 ],
+                 find_executable: fn
+                   "mix" -> pub_mix
+                   _ -> nil
+                 end,
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      assert String.trim(File.read!(pub_env_log)) ==
+               "LISTEN=auto|ADDR=mybox.ts.net:7443|PORT=8443"
+
+      # Refuses `--public` when a server is already running instead of attaching silently.
+      assert 1 ==
+               Dev.run(
+                 ["--dir", proj_dir, "--data-dir", pin_data_dir, "--no-desktop", "--public"],
+                 http_post: pin_post,
+                 write: fn _ -> :ok end,
+                 write_err: fn msg -> send(test_pid, {:attach_pub_err, msg}) end
+               )
+
+      assert_receive {:attach_pub_err, attach_err}
+      assert attach_err =~ "cannot apply --public to an already-running server"
+
+      # Scaffolded server delegates public TLS setup to Helyx.Transport.WebSocket.PublicListener.
+      assert File.read!(Path.join(proj_dir, "lib/watch_app/server.ex")) =~
+               "PublicListener.resolve(data_dir)"
+
+      assert File.read!(Path.join(proj_dir, "README.md")) =~ "helyx dev --public"
     end
   end
 
