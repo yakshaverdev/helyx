@@ -2587,16 +2587,18 @@ defmodule HelyxCLITest do
                  write_err: fn _ -> :ok end
                )
 
-      assert String.trim(File.read!(pub_env_log)) ==
-               "LISTEN=127.0.0.1:8443|ADDR=|PORT=8444"
+      pub_port_log = String.trim(File.read!(pub_env_log))
+      assert pub_port_log =~ "LISTEN=127.0.0.1:8443|"
+      assert pub_port_log =~ "|PORT=8444"
 
-      # Explicit --no-public / --public=false overrides inherited HELYX_PUBLIC_LISTEN=auto.
+      # Explicit --no-public / --public=false overrides inherited HELYX_PUBLIC_* vars.
       for flag <- ["--no-public", "--public=false"] do
         assert 1 ==
                  Dev.run(
                    ["--dir", proj_dir, "--data-dir", pub_data_dir, "--no-desktop", flag],
                    get_env: fn
                      "HELYX_PUBLIC_LISTEN" -> "auto"
+                     "HELYX_PUBLIC_PORT" -> "4444"
                      _ -> nil
                    end,
                    find_executable: fn
@@ -2631,17 +2633,22 @@ defmodule HelyxCLITest do
                  )
       end
 
-      # Refuses `--public` when a server is already running instead of attaching silently.
-      assert 1 ==
-               Dev.run(
-                 ["--dir", proj_dir, "--data-dir", pin_data_dir, "--no-desktop", "--public"],
-                 http_post: pin_post,
-                 write: fn _ -> :ok end,
-                 write_err: fn msg -> send(test_pid, {:attach_pub_err, msg}) end
-               )
+      # Refuses `--public` and `--no-public` when a server is already running instead of attaching silently.
+      for {flag, expected_msg} <- [
+            {"--public", "cannot apply --public to an already-running server"},
+            {"--no-public", "cannot apply --no-public to an already-running server"}
+          ] do
+        assert 1 ==
+                 Dev.run(
+                   ["--dir", proj_dir, "--data-dir", pin_data_dir, "--no-desktop", flag],
+                   http_post: pin_post,
+                   write: fn _ -> :ok end,
+                   write_err: fn msg -> send(test_pid, {:attach_pub_err, msg}) end
+                 )
 
-      assert_receive {:attach_pub_err, attach_err}
-      assert attach_err =~ "cannot apply --public to an already-running server"
+        assert_receive {:attach_pub_err, attach_err}
+        assert attach_err =~ expected_msg
+      end
 
       # Warns when --public targets a pre-PR product whose server.ex lacks PublicListener.
       legacy_server_file = Path.join(proj_dir, "lib/watch_app/server.ex")

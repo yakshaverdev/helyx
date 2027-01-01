@@ -181,25 +181,34 @@ defmodule HelyxCLI.Dev do
          write,
          write_err
        ) do
-    if public_requested?(flags) do
-      write_err.(
-        "error: cannot apply --public to an already-running server (#{data_dir}); stop it first and re-run with --public"
-      )
+    cond do
+      public_requested?(flags) ->
+        write_err.(
+          "error: cannot apply --public to an already-running server (#{data_dir}); stop it first and re-run with --public"
+        )
 
-      1
-    else
-      write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
+        1
 
-      run_attached(%{
-        project_dir: project_dir,
-        manifest: manifest,
-        data_dir: data_dir,
-        verified_server: verified_server,
-        flags: flags,
-        opts: opts,
-        write: write,
-        write_err: write_err
-      })
+      flags.public == false ->
+        write_err.(
+          "error: cannot apply --no-public to an already-running server (#{data_dir}); stop it first and re-run with --no-public"
+        )
+
+        1
+
+      true ->
+        write.("#{manifest.name} is already running (#{data_dir}); attaching watcher...")
+
+        run_attached(%{
+          project_dir: project_dir,
+          manifest: manifest,
+          data_dir: data_dir,
+          verified_server: verified_server,
+          flags: flags,
+          opts: opts,
+          write: write,
+          write_err: write_err
+        })
     end
   end
 
@@ -1172,7 +1181,11 @@ defmodule HelyxCLI.Dev do
   end
 
   defp public_server_env(%{public: false}, _toolchain_env, _get_env) do
-    [{"HELYX_PUBLIC_LISTEN", "false"}]
+    [
+      {"HELYX_PUBLIC_LISTEN", "false"},
+      {"HELYX_PUBLIC_ADDRESS", ""},
+      {"HELYX_PUBLIC_PORT", ""}
+    ]
   end
 
   defp public_server_env(flags, toolchain_env, get_env) do

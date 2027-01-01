@@ -27,13 +27,23 @@ function validHost(rawHost: string, bracketed: boolean): string | null {
   if (!host || host.length > 253 || /\s/.test(host)) return null;
   if (bracketed) {
     if (!/^[0-9a-f:.]+$/.test(host) || !host.includes(":")) return null;
-    if (host === "::" || host === "::ffff:0.0.0.0") return null;
+    if (host === "::" || host === "::ffff:0.0.0.0" || host.startsWith("ff")) return null;
+    const mapped = host.startsWith("::ffff:") ? ipv4(host.slice(7)) : null;
+    if (mapped && (mapped.every((n) => n === 0) || (mapped[0] >= 224 && mapped[0] <= 239))) return null;
     return host;
   }
   if (host.includes(":") || host.includes("[") || host.includes("]")) return null;
-  if (host === "0.0.0.0" || !/^[a-z0-9.-]+$/.test(host)) return null;
+  if (!/^[a-z0-9.-]+$/.test(host)) return null;
+  const v4 = ipv4(host);
+  if (v4) {
+    if (v4.every((n) => n === 0) || (v4[0] >= 224 && v4[0] <= 239)) return null;
+    return host;
+  }
   const labels = host.split(".");
   if (labels.some((l) => !l || l.startsWith("-") || l.endsWith("-"))) return null;
+  const lastDigits = /^\d+$/.test(labels[labels.length - 1]);
+  const allNumOrHex = labels.every((l) => /^(?:\d+|0x[0-9a-f]+)$/.test(l));
+  if (lastDigits || allNumOrHex) return null;
   return host;
 }
 
