@@ -204,10 +204,10 @@ defmodule Helyx.ProductSupervisor do
   def format_error(reason) do
     case reason do
       {:compile_failed, status, output} ->
-        format_compile_error("compile exited with status #{status}", output)
+        format_compile_error("mix compile exited with status #{status}", output)
 
       {:compile_timeout, output} ->
-        format_compile_error("compile timed out", output)
+        format_compile_error("mix compile timed out", output)
 
       {:ui_build_failed, status, output} ->
         format_compile_error("esbuild exited with status #{status}", output)

@@ -5,7 +5,7 @@ defmodule HelyxCLI.Toolchain do
 
   alias HelyxCLI.{Catalog, CodeBridge}
 
-  @type resolved :: %{mix: Path.t(), env: [{String.t(), String.t() | nil}]}
+  @type resolved :: %{mix: Path.t(), env: [{String.t(), String.t()}]}
 
   @doc "Resolves `mix` and any required env overrides (such as `mise`'s PATH) for `project_dir`."
   @spec resolve_mix(Path.t() | nil, keyword()) :: {:ok, resolved()} | {:error, String.t()}
@@ -77,6 +77,13 @@ defmodule HelyxCLI.Toolchain do
   defp use_mise?(project_dir, mise) do
     is_binary(project_dir) and is_binary(mise) and
       File.regular?(Path.join(project_dir, ".tool-versions"))
+  end
+
+  @doc false
+  @spec verify_elixir_version(Path.t() | nil, Path.t(), [{String.t(), String.t()}], keyword()) ::
+          :ok | {:error, String.t()}
+  def verify_elixir_version(project_dir, mix_exe, extra_env, opts \\ []) do
+    check_elixir_version(project_dir, mix_exe, extra_env, nil, opts)
   end
 
   defp check_elixir_version(nil, _mix_exe, _extra_env, _mise, _opts), do: :ok

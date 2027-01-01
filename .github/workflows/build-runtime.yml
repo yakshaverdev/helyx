@@ -15,7 +15,7 @@ on:
         default: false
     outputs:
       tag:
-        description: "Validated server runtime release tag"
+        description: "Validated runtime release tag"
         value: ${{ jobs.meta.outputs.tag }}
       version:
         description: "Validated Helyx version"
@@ -108,7 +108,7 @@ jobs:
           version-file: .tool-versions
           version-type: strict
 
-      - name: Build relocatable server runtime archive
+      - name: Build relocatable runtime archive
         shell: bash
         env:
           TAG: ${{ needs.meta.outputs.tag }}
@@ -116,7 +116,7 @@ jobs:
         run: |
           scripts/build_runtime.sh --tag "$TAG" --triple "$TRIPLE" --out-dir dist
 
-      - name: Verify archive under stripped PATH (no host Elixir/Erlang)
+      - name: Verify archive under stripped PATH (no host Elixir/Erlang/cc)
         shell: bash
         env:
           TAG: ${{ needs.meta.outputs.tag }}
@@ -132,43 +132,46 @@ jobs:
           RT="${SMOKE_DIR}/helyx-runtime-${TAG}-${TRIPLE}"
 
           env -i HOME="${SMOKE_DIR}/home" LANG="C.UTF-8" PATH="/usr/bin:/bin" \
-            RT="$RT" SMOKE_DIR="$SMOKE_DIR" \
+            RT="$RT" SMOKE_DIR="$SMOKE_DIR" REPO="$PWD" \
             bash -euo pipefail -c '
               command -v erl && exit 1 || true
               command -v elixir && exit 1 || true
               command -v mix && exit 1 || true
 
               "$RT/bin/esbuild" --version
+              test -x "$RT/bin/helyx_watchdog"
+              test -f "$RT/bin/helyx_watchdog.src.sha256"
 
-              MIX_VER="$(MIX_HOME="$RT/mix_home" HEX_HOME="$HOME/.helyx/hex" PATH="$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" "$RT/elixir/bin/mix" --version)"
-              echo "$MIX_VER"
+              # Verify BEAM + :crypto NIF work cleanly from the extracted path.
+              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
+                "$RT/elixir/bin/elixir" -e '\''
+                  1 = byte_size(:crypto.strong_rand_bytes(1))
+                  IO.puts("runtime smoke OK (Elixir #{System.version()}, OTP #{System.otp_release()})")
+                '\''
+
+              # Verify bundled Mix + pre-installed Hex archive + zero-cc prebuilt watchdog compiler.
+              MIX_HOME="$RT/mix_home" HEX_HOME="$HOME/.helyx/hex" \
+                PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
+                "$RT/elixir/bin/mix" --version
               ls "$RT/mix_home/archives"/hex-* >/dev/null
 
-              ERL_LIBS="$RT/framework/lib" \
-              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
-              "$RT/elixir/bin/elixir" -e '\''
-                {:ok, _} = Application.ensure_all_started(:helyx_plugins)
-                :ok = Helyx.Watchdog.check()
-                {:ok, conn} = Exqlite.Sqlite3.open(":memory:")
-                {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, "SELECT 40 + 2")
-                {:row, [42]} = Exqlite.Sqlite3.step(conn, stmt)
-                :ok = Exqlite.Sqlite3.release(conn, stmt)
-                :ok = Exqlite.Sqlite3.close(conn)
-                1 = Helyx.UI.version()
-                IO.puts("runtime smoke OK (Elixir #{System.version()}, OTP #{System.otp_release()})")
-              '\''
+              WD_PROJ="${SMOKE_DIR}/wd_probe"
+              mkdir -p "$WD_PROJ/c_src" "$WD_PROJ/lib/helyx" "$WD_PROJ/lib/mix/tasks"
+              cp "$REPO/plugins/bundled/c_src/helyx_watchdog.c" "$WD_PROJ/c_src/"
+              cp "$REPO/plugins/bundled/lib/helyx/native_build.ex" "$WD_PROJ/lib/helyx/"
+              cp "$REPO/plugins/bundled/lib/mix/tasks/compile.helyx_watchdog.ex" "$WD_PROJ/lib/mix/tasks/"
+              printf "defmodule WdProbe.MixProject do\n  use Mix.Project\n  def project, do: [app: :wd_probe, version: \"0.1.0\", compilers: Mix.compilers() ++ [:helyx_watchdog]]\nend\n" > "$WD_PROJ/mix.exs"
 
-              # Verify compile.exs loads config/config.exs for Application.compile_env/3.
-              COMP_PROJ="${SMOKE_DIR}/compile_probe"
-              mkdir -p "$COMP_PROJ/config" "$COMP_PROJ/lib" "$COMP_PROJ/ebin"
-              printf "import Config\nconfig :compile_probe, region: :east\n" > "$COMP_PROJ/config/config.exs"
-              printf "defmodule CompileProbe do\n  @region Application.compile_env(:compile_probe, :region, :fallback)\n  def region, do: @region\nend\n" > "$COMP_PROJ/lib/probe.ex"
-              ERL_LIBS="$RT/framework/lib" \
-              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
-              "$RT/elixir/bin/elixir" "$RT/compile.exs" "$COMP_PROJ" "$COMP_PROJ/ebin" "$COMP_PROJ/lib/probe.ex"
-              ERL_LIBS="$RT/framework/lib" \
-              PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
-              "$RT/elixir/bin/elixir" -pa "$COMP_PROJ/ebin" -e ":east = CompileProbe.region()"
+              (
+                cd "$WD_PROJ"
+                CC="nonexistent-cc" \
+                HELYX_PREBUILT_WATCHDOG="$RT/bin/helyx_watchdog" \
+                MIX_HOME="$RT/mix_home" \
+                HEX_HOME="$HOME/.helyx/hex" \
+                PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
+                "$RT/elixir/bin/mix" compile
+              )
+              test -x "$WD_PROJ/priv/helyx_watchdog"
             '
 
       - uses: actions/upload-artifact@v4

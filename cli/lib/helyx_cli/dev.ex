@@ -39,8 +39,8 @@ defmodule HelyxCLI.Dev do
     --data-dir DIR         Override product data directory (default: ~/.helyx/products/<app>)
     --desktop-tag TAG      Override Desktop release tag (e.g. v0.2.0 or desktop-v0.1.0)
     --desktop-app PATH     Use a local Helyx.app bundle or helyx-desktop binary
-    --runtime-tag TAG      Override server runtime release tag (e.g. v0.2.0)
-    --runtime-dir PATH     Use a local unpacked Helyx server runtime directory
+    --runtime-tag TAG      Override bundled Elixir/OTP runtime release tag (e.g. v0.2.0)
+    --runtime-dir PATH     Use a local unpacked Helyx runtime directory
     --help                 Show this help
   """
 
@@ -215,100 +215,105 @@ defmodule HelyxCLI.Dev do
   end
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
-    # Capture source baseline BEFORE compilation or deps.get so edits saved
-    # during startup are picked up on the first poll, then in Mix mode refresh
-    # only `mix.lock` after prepare_server_launch so `mix deps.get` creating
-    # mix.lock never masks source/`mix.exs` edits or triggers a false `:deps_changed`.
-    early_snap = snapshot_files(project_dir)
+    with {:ok, %{mix: mix_exe, env: toolchain_env}} <-
+           resolve_mix_toolchain(project_dir, flags, opts, write),
+         :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
+      # Capture baseline snapshot BEFORE booting server so edits saved during
+      # compilation or Desktop download are picked up immediately on first poll.
+      initial_snap = snapshot_files(project_dir)
+      desktop_worker = maybe_start_desktop_worker(flags, opts, write)
+      warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
+      write.("Starting #{manifest.name} server (#{data_dir})...")
+      server_port = spawn_server(project_dir, mix_exe, toolchain_env, data_dir, flags, opts)
+      sig_handle = install_signal_handler(self())
 
-    case prepare_server_launch(project_dir, manifest, flags, opts, write) do
-      {:ok, launch} ->
-        initial_snap = refresh_mix_lock_snapshot(early_snap, project_dir, launch)
-        desktop_worker = maybe_start_desktop_worker(flags, opts, write)
-        warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err)
-        write.("Starting #{manifest.name} server (#{data_dir})...")
-        server_port = spawn_server(project_dir, manifest, launch, data_dir, flags, opts)
-        sig_handle = install_signal_handler(self())
+      try do
+        case wait_for_server_ready(
+               server_port,
+               desktop_worker,
+               data_dir,
+               project_dir,
+               manifest,
+               opts,
+               write
+             ) do
+          {:ok, desktop_state, line_buf, verified_server} ->
+            write.("#{manifest.name} server is ready.")
 
-        try do
-          case wait_for_server_ready(
-                 server_port,
-                 desktop_worker,
-                 data_dir,
-                 project_dir,
-                 manifest,
-                 opts,
-                 write
-               ) do
-            {:ok, desktop_state, line_buf, verified_server} ->
-              write.("#{manifest.name} server is ready.")
+            enter_watch_loop(%{
+              project_dir: project_dir,
+              manifest: manifest,
+              data_dir: data_dir,
+              server_port: server_port,
+              verified_server: verified_server,
+              desktop_state: desktop_state,
+              initial_snap: initial_snap,
+              line_buf: line_buf,
+              opts: opts,
+              write: write,
+              write_err: write_err
+            })
 
-              enter_watch_loop(%{
-                project_dir: project_dir,
-                manifest: manifest,
-                data_dir: data_dir,
-                server_port: server_port,
-                verified_server: verified_server,
-                desktop_state: desktop_state,
-                initial_snap: initial_snap,
-                line_buf: line_buf,
-                opts: opts,
-                write: write,
-                write_err: write_err
-              })
+          {:error, :interrupted, desktop_state} ->
+            write.("\nStopping #{manifest.name}...")
+            cancel_desktop_worker(desktop_state)
+            0
 
-            {:error, :interrupted, desktop_state} ->
-              write.("\nStopping #{manifest.name}...")
-              cancel_desktop_worker(desktop_state)
-              0
-
-            {:error, reason, desktop_state} ->
-              cancel_desktop_worker(desktop_state)
-              write_err.("error: #{reason}")
-              1
-          end
-        after
-          stop_port(server_port)
-          remove_signal_handler(sig_handle)
+          {:error, reason, desktop_state} ->
+            cancel_desktop_worker(desktop_state)
+            write_err.("error: #{reason}")
+            1
         end
-
+      after
+        stop_port(server_port)
+        remove_signal_handler(sig_handle)
+      end
+    else
       {:error, reason} ->
         write_err.("error: #{reason}")
         1
     end
   end
 
-  defp prepare_server_launch(project_dir, manifest, flags, opts, write) do
+  defp resolve_mix_toolchain(project_dir, flags, opts, write) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
-    explicit_runtime? = explicit_runtime?(flags, get_env)
-    has_deps_dir? = File.dir?(Path.join(project_dir, "deps"))
     runtime_opts = build_runtime_opts(flags, opts, write)
 
-    cond do
-      # Explicit --runtime-dir / --runtime-tag: resolve and classify against that
-      # runtime's manifest.json versions directly (never pre-reject using CLI defaults).
-      explicit_runtime? ->
-        compile_for_runtime(runtime_opts, project_dir, manifest, opts, write)
-
-      not has_deps_dir? and ServerRuntime.product_uses_only_framework_deps?(project_dir) ->
-        prepare_runtime_or_host_mix(runtime_opts, project_dir, manifest, opts, write)
-
-      true ->
-        prepare_mix_or_bundled(project_dir, runtime_opts, opts, write)
+    if explicit_runtime?(flags, get_env) do
+      resolve_bundled_runtime(project_dir, runtime_opts, opts)
+    else
+      resolve_host_or_bundled_mix(project_dir, runtime_opts, opts)
     end
   end
 
-  # In Mix mode, `mix deps.get` may create or update `mix.lock` during startup;
-  # refresh only `mix.lock` so source and `mix.exs` edits made during startup
-  # are still observed. In Runtime mode, preserve the full early baseline.
-  defp refresh_mix_lock_snapshot(snap, project_dir, {:mix, _mix, _env}) do
-    case file_fingerprint(Path.join(project_dir, "mix.lock")) do
-      nil -> Map.delete(snap, "mix.lock")
-      fp -> Map.put(snap, "mix.lock", fp)
+  defp resolve_host_or_bundled_mix(project_dir, runtime_opts, opts) do
+    case Toolchain.resolve_mix(project_dir, opts) do
+      {:ok, resolved} ->
+        {:ok, resolved}
+
+      {:error, host_err} ->
+        fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts)
     end
   end
 
-  defp refresh_mix_lock_snapshot(snap, _project_dir, {:runtime, _runtime, _ebin}), do: snap
+  defp fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts) do
+    case resolve_bundled_runtime(project_dir, runtime_opts, opts) do
+      {:ok, bundled} ->
+        {:ok, bundled}
+
+      {:error, rt_err} ->
+        {:error, "#{host_err}\n\nAutomatic runtime fallback also failed: #{rt_err}"}
+    end
+  end
+
+  defp resolve_bundled_runtime(project_dir, runtime_opts, opts) do
+    with {:ok, runtime} <- ServerRuntime.ensure_installed(runtime_opts),
+         :ok <- ServerRuntime.verify_executable(runtime, opts),
+         %{mix: mix_exe, env: env} = bundled <- ServerRuntime.mix_toolchain(runtime, opts),
+         :ok <- Toolchain.verify_elixir_version(project_dir, mix_exe, env, opts) do
+      {:ok, bundled}
+    end
+  end
 
   defp explicit_runtime?(flags, get_env) do
     Enum.any?(
@@ -334,7 +339,6 @@ defmodule HelyxCLI.Dev do
       :run_cmd,
       :find_executable,
       :verify_runtime,
-      :compile_timeout_ms,
       :probe_timeout_ms
     ])
     |> Keyword.merge(
@@ -342,92 +346,6 @@ defmodule HelyxCLI.Dev do
       runtime_tag: flags.runtime_tag,
       write: write
     )
-  end
-
-  defp prepare_mix_or_bundled(project_dir, runtime_opts, opts, write) do
-    with {:ok, %{mix: mix_exe, env: toolchain_env}} <-
-           resolve_mix_or_bundled(project_dir, runtime_opts, opts),
-         :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
-      {:ok, {:mix, mix_exe, toolchain_env}}
-    end
-  end
-
-  defp compile_for_runtime(runtime_opts, project_dir, manifest, opts, write) do
-    with {:ok, runtime} <- ensure_verified_runtime(runtime_opts, opts) do
-      if ServerRuntime.product_uses_only_framework_deps?(project_dir, runtime) do
-        launch_runtime_compile(runtime, project_dir, manifest, opts, write)
-      else
-        run_bundled_mix_for_runtime(runtime, project_dir, opts, write)
-      end
-    end
-  end
-
-  defp prepare_runtime_or_host_mix(runtime_opts, project_dir, manifest, opts, write) do
-    case ensure_verified_runtime(runtime_opts, opts) do
-      {:ok, runtime} ->
-        launch_verified_runtime(runtime, runtime_opts, project_dir, manifest, opts, write)
-
-      {:error, rt_err} ->
-        fallback_to_host_mix(project_dir, rt_err, opts, write)
-    end
-  end
-
-  defp launch_verified_runtime(runtime, runtime_opts, project_dir, manifest, opts, write) do
-    if ServerRuntime.product_uses_only_framework_deps?(project_dir, runtime) do
-      launch_runtime_compile(runtime, project_dir, manifest, opts, write)
-    else
-      prepare_mix_or_bundled(project_dir, runtime_opts, opts, write)
-    end
-  end
-
-  defp launch_runtime_compile(runtime, project_dir, manifest, opts, write) do
-    write.("Compiling #{manifest.name}...")
-
-    with {:ok, ebin} <- ServerRuntime.compile_product(runtime, project_dir, manifest, opts) do
-      {:ok, {:runtime, runtime, ebin}}
-    end
-  end
-
-  defp run_bundled_mix_for_runtime(runtime, project_dir, opts, write) do
-    %{mix: mix_exe, env: toolchain_env} = ServerRuntime.bundled_mix_toolchain(runtime, opts)
-
-    with :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
-      {:ok, {:mix, mix_exe, toolchain_env}}
-    end
-  end
-
-  defp ensure_verified_runtime(runtime_opts, opts) do
-    with {:ok, runtime} <- ServerRuntime.ensure_installed(runtime_opts),
-         :ok <- ServerRuntime.verify_executable(runtime, opts) do
-      {:ok, runtime}
-    end
-  end
-
-  defp fallback_to_host_mix(project_dir, rt_err, opts, write) do
-    case Toolchain.resolve_mix(project_dir, opts) do
-      {:ok, %{mix: mix_exe, env: toolchain_env}} ->
-        write.("Prebuilt runtime unavailable (#{rt_err}); falling back to local `mix`.")
-
-        with :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
-          {:ok, {:mix, mix_exe, toolchain_env}}
-        end
-
-      {:error, mix_err} ->
-        {:error, "#{rt_err}\n\nFallback to local `mix` also failed:\n#{mix_err}"}
-    end
-  end
-
-  defp resolve_mix_or_bundled(project_dir, runtime_opts, opts) do
-    case Toolchain.resolve_mix(project_dir, opts) do
-      {:ok, resolved} ->
-        {:ok, resolved}
-
-      {:error, mix_err} ->
-        case ensure_verified_runtime(runtime_opts, opts) do
-          {:ok, runtime} -> {:ok, ServerRuntime.bundled_mix_toolchain(runtime, opts)}
-          {:error, _rt_err} -> {:error, mix_err}
-        end
-    end
   end
 
   defp run_attached(session) do
@@ -514,31 +432,7 @@ defmodule HelyxCLI.Dev do
     )
   end
 
-  defp spawn_server(project_dir, manifest, {:runtime, runtime, ebin}, data_dir, flags, opts) do
-    toolchain_env = ServerRuntime.runtime_env(runtime, opts)
-
-    spawn_server_cmd(
-      project_dir,
-      [runtime.elixir, "--no-halt", "-pa", ebin, runtime.boot_exs, manifest.app, project_dir],
-      toolchain_env,
-      data_dir,
-      flags,
-      opts
-    )
-  end
-
-  defp spawn_server(project_dir, _manifest, {:mix, mix_exe, toolchain_env}, data_dir, flags, opts) do
-    spawn_server_cmd(
-      project_dir,
-      [mix_exe, "run", "--no-halt"],
-      toolchain_env,
-      data_dir,
-      flags,
-      opts
-    )
-  end
-
-  defp spawn_server_cmd(project_dir, cmd_argv, toolchain_env, data_dir, flags, opts) do
+  defp spawn_server(project_dir, mix_exe, toolchain_env, data_dir, flags, opts) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
     sh = System.find_executable("sh") || "/bin/sh"
 
@@ -560,7 +454,10 @@ defmodule HelyxCLI.Dev do
       "-c",
       CodeBridge.child_wrapper(),
       "helyx-dev-server",
-      System.pid() | cmd_argv
+      System.pid(),
+      mix_exe,
+      "run",
+      "--no-halt"
     ]
 
     Port.open(
@@ -1259,9 +1156,8 @@ defmodule HelyxCLI.Dev do
 
     if File.regular?(mix_exs) and File.regular?(manifest_path) do
       with {:ok, raw} <- File.read(manifest_path),
-           {:ok, %{"app" => app} = data} when is_binary(app) <- decode_json(raw),
-           true <- ServerRuntime.valid_app_name?(app) do
-        {:ok, %{app: app, name: Map.get(data, "name") || app, module: Map.get(data, "module")}}
+           {:ok, %{"app" => app} = data} when is_binary(app) and app != "" <- decode_json(raw) do
+        {:ok, %{app: app, name: Map.get(data, "name") || app}}
       else
         _ -> {:error, "invalid product manifest at #{manifest_path}"}
       end
