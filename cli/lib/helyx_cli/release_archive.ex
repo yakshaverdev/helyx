@@ -318,44 +318,53 @@ defmodule HelyxCLI.ReleaseArchive do
     else
       trash = Path.join(stage_dir, "old-#{System.unique_integer([:positive])}")
       _ = File.rename(dest_dir, trash)
-
-      case File.rename(extracted_root, dest_dir) do
-        :ok ->
-          {:ok, dest_dir}
-
-        {:error, retry_reason} ->
-          {:error, :failed,
-           "could not install #{spec.label} into #{dest_dir}: #{:file.format_error(retry_reason || reason)}"}
-      end
+      rename_or_fallback(extracted_root, dest_dir, spec, reason)
     end
   end
 
-  # Atomic lock acquisition via directory rename of a pre-populated private dir
-  # containing `<pid>:<token>` so no waiter ever observes a lock without a pid file.
+  defp rename_or_fallback(extracted_root, dest_dir, spec, reason) do
+    case File.rename(extracted_root, dest_dir) do
+      :ok ->
+        {:ok, dest_dir}
+
+      {:error, retry_reason} ->
+        if spec.valid_extracted?.(dest_dir),
+          do: {:ok, dest_dir},
+          else:
+            {:error, :failed,
+             "could not install #{spec.label} into #{dest_dir}: #{:file.format_error(retry_reason || reason)}"}
+    end
+  end
+
+  # Atomic lock acquisition via directory rename of a private directory pre-populated
+  # with a unique marker filename `owner-<pid>-<rand>`. Because every live lock is
+  # non-empty and uniquely named, neither POSIX `rename` nor `rmdir` can ever displace
+  # a live lock, and stale-lock reclamation unlinks only the exact dead marker name.
   defp with_dest_lock(dest_dir, stage_dir, fun) do
     lock_dir = dest_dir <> ".lock"
-    token = "#{System.pid()}:#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}"
+    rand = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    marker = "owner-#{System.pid()}-#{rand}"
     my_lock = Path.join(stage_dir, "lock-#{System.unique_integer([:positive])}")
     deadline = System.monotonic_time(:millisecond) + 15_000
 
     with :ok <- wrap_io(File.mkdir_p(my_lock), "could not prepare cache lock"),
-         :ok <- wrap_io(File.write(Path.join(my_lock, "pid"), token), "could not write lock pid"),
-         :ok <- acquire_dest_lock(my_lock, lock_dir, stage_dir, deadline) do
+         :ok <- wrap_io(File.write(Path.join(my_lock, marker), ""), "could not write lock marker"),
+         :ok <- acquire_dest_lock(my_lock, lock_dir, deadline) do
       try do
         fun.()
       after
-        release_dest_lock(lock_dir, token)
+        release_dest_lock(lock_dir, marker)
       end
     end
   end
 
-  defp acquire_dest_lock(my_lock, lock_dir, stage_dir, deadline) do
+  defp acquire_dest_lock(my_lock, lock_dir, deadline) do
     case File.rename(my_lock, lock_dir) do
       :ok ->
         :ok
 
       {:error, reason} when reason in [:eexist, :enotempty] ->
-        retry_dest_lock(my_lock, lock_dir, stage_dir, deadline)
+        retry_dest_lock(my_lock, lock_dir, deadline)
 
       {:error, reason} ->
         {:error, :failed,
@@ -363,43 +372,53 @@ defmodule HelyxCLI.ReleaseArchive do
     end
   end
 
-  defp retry_dest_lock(my_lock, lock_dir, stage_dir, deadline) do
-    reclaim_if_dead(lock_dir, stage_dir)
+  defp retry_dest_lock(my_lock, lock_dir, deadline) do
+    reclaim_if_dead(lock_dir)
 
     if System.monotonic_time(:millisecond) >= deadline do
       {:error, :failed, "timed out waiting for cache lock #{lock_dir}"}
     else
       Process.sleep(25)
-      acquire_dest_lock(my_lock, lock_dir, stage_dir, deadline)
+      acquire_dest_lock(my_lock, lock_dir, deadline)
     end
   end
 
-  defp reclaim_if_dead(lock_dir, stage_dir) do
-    case read_lock_pid(Path.join(lock_dir, "pid")) do
-      {:ok, pid_str} ->
-        if not pid_alive?(pid_str) do
-          trash = Path.join(stage_dir, "stale-lock-#{System.unique_integer([:positive])}")
-          _ = File.rename(lock_dir, trash)
-        end
+  defp reclaim_if_dead(lock_dir) do
+    case File.ls(lock_dir) do
+      {:ok, []} ->
+        # Empty directory cannot be a live lock (live locks always hold their marker);
+        # POSIX rmdir fails atomically with ENOTEMPTY if a live lock appears meanwhile.
+        _ = File.rmdir(lock_dir)
+        :ok
 
-      :missing ->
+      {:ok, entries} ->
+        Enum.each(entries, &maybe_unlink_dead_marker(lock_dir, &1))
+
+      {:error, _} ->
         :ok
     end
   end
 
-  defp release_dest_lock(lock_dir, token) do
-    if File.read(Path.join(lock_dir, "pid")) == {:ok, token} do
-      _ = File.rm_rf(lock_dir)
+  defp maybe_unlink_dead_marker(lock_dir, "owner-" <> rest = marker) do
+    case Regex.run(@stage_pid_re, rest) do
+      [_, pid_str] ->
+        if not pid_alive?(pid_str) and File.rm(Path.join(lock_dir, marker)) == :ok do
+          _ = File.rmdir(lock_dir)
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp maybe_unlink_dead_marker(_lock_dir, _other), do: :ok
+
+  defp release_dest_lock(lock_dir, marker) do
+    if File.rm(Path.join(lock_dir, marker)) == :ok do
+      _ = File.rmdir(lock_dir)
     end
 
     :ok
-  end
-
-  defp read_lock_pid(pid_file) do
-    case File.read(pid_file) do
-      {:ok, raw} -> {:ok, raw |> String.trim() |> String.split(":", parts: 2) |> hd()}
-      _ -> :missing
-    end
   end
 
   defp download_file(url, dest_path, spec, opts) do

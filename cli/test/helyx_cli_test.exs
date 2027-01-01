@@ -3045,11 +3045,15 @@ defmodule HelyxCLITest do
       assert Agent.get(calls, & &1) == 6
       Agent.stop(calls)
 
-      # Concurrent repair of a corrupt cache succeeds across parallel installers without data loss.
+      # Concurrent repair of a corrupt cache with an existing dead-PID lock succeeds across
+      # parallel installers without replacing a completed install or leaving stale locks behind.
       race_cache = Path.join(dir, "race_repair_cache")
       race_dest = Path.join([race_cache, tag, triple])
       create_fake_runtime_tree(race_dest)
       File.rm!(Path.join(race_dest, "otp/erts-16.4/bin/beam.smp"))
+      dead_lock = race_dest <> ".lock"
+      File.mkdir_p!(dead_lock)
+      File.write!(Path.join(dead_lock, "owner-999999-deadbeef"), "")
 
       race_download = fn url, dest ->
         if String.ends_with?(url, "RUNTIME-SHA256SUMS.txt"),
@@ -3077,7 +3081,7 @@ defmodule HelyxCLITest do
 
       assert Enum.all?(race_results, &match?({:ok, %{root: ^race_dest}}, &1))
       assert File.regular?(Path.join(race_dest, "otp/erts-16.4/bin/beam.smp"))
-      refute File.exists?(race_dest <> ".lock")
+      refute File.exists?(dead_lock)
 
       # Symlinked cache root refuses sweep/download and leaves external .stage-* untouched.
       external_root = Path.join(dir, "external_cache_root")
