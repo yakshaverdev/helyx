@@ -957,13 +957,22 @@ export class Store {
         }
 
         const builtServer = opts.build(connectResult, existing);
+        const builtKey = serverKeyOf(builtServer);
         const existingKey = existing ? serverKeyOf(existing) : null;
-        const otherServers = existingKey
-          ? this.state.servers.filter((s) => serverKeyOf(s) !== existingKey)
-          : this.state.servers;
-        const nextServers = existingKey
-          ? this.state.servers.map((s) => (serverKeyOf(s) === existingKey ? builtServer : s))
-          : upsertServer(this.state.servers, builtServer);
+        const isMatch = (s: ServerConfig) => {
+          const k = serverKeyOf(s);
+          return k === existingKey || k === builtKey;
+        };
+        const otherServers = this.state.servers.filter((s) => !isMatch(s));
+        const replaceIdx = this.state.servers.findIndex(isMatch);
+        const nextServers =
+          replaceIdx >= 0
+            ? this.state.servers.reduce<ServerConfig[]>((acc, s, i) => {
+                if (i === replaceIdx) acc.push(builtServer);
+                else if (!isMatch(s)) acc.push(s);
+                return acc;
+              }, [])
+            : upsertServer(otherServers, builtServer);
         const stillCurrent = myGen === this.cancelGen;
         const persisted = await this.saveServers(nextServers, stillCurrent ? builtServer : this.state.server);
         if (!persisted) {

@@ -884,6 +884,36 @@ describe("replies and lifecycle", () => {
     expect(store.getState().pairError).toBe("bad token");
     store.clearConnectError();
 
+    // Re-pairing the first server keeps its position in place AND removes any duplicate entry for the same pin
+    // (e.g. a pinless legacy entry whose native pin resolves on boot to the same pin as an existing entry).
+    const legacyPinlessA: ServerConfig = {
+      kind: "paired",
+      name: "iphone-old",
+      routes: [{ host: "10.0.0.1", port: 7878 }],
+      pairedAt: 1,
+    };
+    const dupBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
+    vi.spyOn(dupBridge, "pairingPin").mockImplementation(async (id) => (id === "iphone-old" ? pinA : null));
+    const dupStorage = memory({
+      "helyx.servers": JSON.stringify({
+        version: 1,
+        activeKey: serverKeyOf(legacyPinlessA),
+        servers: [legacyPinlessA, srvB, { ...srvA, name: "iphone-dup" }],
+      }),
+    });
+    const dupStore = new Store({ bridge: dupBridge, storage: dupStorage });
+    await dupStore.boot({ skipLauncher: true });
+    await settle();
+    expect(dupStore.getState().servers).toHaveLength(3);
+    const rePairA = dupStore.pair(linkA);
+    await settle();
+    expect(await rePairA).toBe(true);
+    expect(dupStore.getState().servers.map(serverKeyOf)).toEqual([serverKeyOf(srvA), serverKeyOf(srvB)]);
+    expect(JSON.parse(dupStorage.data.get("helyx.servers")!).servers.map(serverKeyOf)).toEqual([
+      serverKeyOf(srvA),
+      serverKeyOf(srvB),
+    ]);
+
     // Cold-start boot({ initialServerQuery }) connects directly to the queried server with launcher closed.
     const coldBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
     const coldConnect = vi.spyOn(coldBridge, "connectPaired");
@@ -906,8 +936,12 @@ describe("replies and lifecycle", () => {
     const srvB: ServerConfig = { kind: "paired", name: "iphone", label: "Finance", pin: pinB, routes: [{ host: "10.0.0.2", port: 7878 }], pairedAt: 2, routesPersisted: true };
     const badLink = makeLink({ a: "10.0.0.3:7878", t: "bad-tok", p: "C".repeat(43), n: "iphone" });
 
+    const installedRec = JSON.stringify({ v: "1.2.0", s: serverKeyOf(srvB) });
+    const failureRec = JSON.stringify({ v: "1.1.0", s: serverKeyOf(srvB) });
     const { store, bridge, storage, emit } = createObservedStore({
       "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(srvA), servers: [srvA, srvB] }),
+      "helyx.ota.installedVersion": installedRec,
+      "helyx.ota.pendingFailure": failureRec,
     });
     await store.boot({ skipLauncher: true });
     await settle();
@@ -1012,6 +1046,9 @@ describe("replies and lifecycle", () => {
     storage.set = origSet;
     await store.forgetServer(`paired:pin:${pinStudio}`);
     expect(forgetGuardSpy).toHaveBeenCalledWith(`pin.${pinStudio}`);
+    // OTA history survives server switches and inactive server removal.
+    expect(await storage.get("helyx.ota.installedVersion")).toBe(installedRec);
+    expect(await storage.get("helyx.ota.pendingFailure")).toBe(failureRec);
     const backToA2 = store.selectServer(serverKeyOf(srvA));
     await settle();
     expect(await backToA2).toBe(true);
@@ -1035,6 +1072,9 @@ describe("replies and lifecycle", () => {
     expect(forgetPairingSpy).toHaveBeenCalledWith(`pin.${pinA}`);
     expect(store.getState().servers.map(serverKeyOf)).toEqual([serverKeyOf(srvB)]);
     expect(store.getState().server ? serverKeyOf(store.getState().server!) : null).toBe(serverKeyOf(srvB));
+    // OTA history also survives active server removal while another server remains.
+    expect(await storage.get("helyx.ota.installedVersion")).toBe(installedRec);
+    expect(await storage.get("helyx.ota.pendingFailure")).toBe(failureRec);
 
     // Overlapping active forget(A) + inactive forget(B) leaves only C in memory & disk; re-pairing active C preserves drafts.
     const srvC1: ServerConfig = { kind: "paired", name: "a", pin: "1".repeat(43), routes: [{ host: "10.0.1.1", port: 7878 }], pairedAt: 1, routesPersisted: true };
