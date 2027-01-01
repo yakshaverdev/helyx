@@ -53,6 +53,7 @@ interface RenderContext {
   onFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   onReloadForm: (formPath: string, formId: string) => Promise<FormRefreshResult>;
   onFeedback: (msg: string, expectedSheetInstance?: number) => void;
+  onClearSheetNotice: (expectedSheetInstance?: number) => void;
   onCloseSheet?: (expectedInstance?: number) => boolean | void;
   sheetInstance?: number;
 }
@@ -238,6 +239,7 @@ function DeclarativeForm({
   onSuccess,
   onReload,
   onFeedback,
+  onClearSheetNotice,
   onCancel,
   inSheet = false,
   sheetInstance,
@@ -249,12 +251,13 @@ function DeclarativeForm({
   onSuccess: RenderContext["onFormSuccess"];
   onReload: RenderContext["onReloadForm"];
   onFeedback: RenderContext["onFeedback"];
+  onClearSheetNotice: RenderContext["onClearSheetNotice"];
   onCancel?: RenderContext["onCloseSheet"];
   inSheet?: boolean;
   sheetInstance?: number;
 }) {
-  const latestDeps = useRef({ api, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
-  latestDeps.current = { api, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
+  const latestDeps = useRef({ api, onSuccess, onReload, onFeedback, onClearSheetNotice, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
+  latestDeps.current = { api, onSuccess, onReload, onFeedback, onClearSheetNotice, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
 
   const ctrlRef = useRef<DeclarativeFormController | null>(null);
   if (!ctrlRef.current) {
@@ -270,6 +273,7 @@ function DeclarativeForm({
       onRefresh: () =>
         latestDeps.current.onReload(latestDeps.current.formPath, ctrlRef.current!.getSnapshot().form.id),
       onCloseSheet: (inst) => latestDeps.current.onCancel?.(inst),
+      onClearSheetNotice: (inst) => latestDeps.current.onClearSheetNotice(inst),
       onToast: (msg, inst) => latestDeps.current.onFeedback(msg, inst),
     });
   }
@@ -552,6 +556,7 @@ function RenderNode({
           onSuccess={ctx.onFormSuccess}
           onReload={ctx.onReloadForm}
           onFeedback={ctx.onFeedback}
+          onClearSheetNotice={ctx.onClearSheetNotice}
           onCancel={ctx.onCloseSheet}
           inSheet={Boolean(ctx.onCloseSheet)}
           sheetInstance={ctx.sheetInstance}
@@ -839,6 +844,7 @@ export function DeclarativeScreenView({
     onFormSuccess: (ev) => ctrl.handleFormSuccess(ev),
     onReloadForm: (formPath, formId) => ctrl.reloadFormAt(formPath, formId),
     onFeedback: (msg, inst) => ctrl.showFeedback(msg, inst),
+    onClearSheetNotice: (inst) => ctrl.clearSheetNotice(inst),
   };
 
   const mainPane = (

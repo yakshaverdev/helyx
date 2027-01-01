@@ -450,6 +450,14 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
           const act = String(params.action ?? "");
           const p = (params.params ?? {}) as Record<string, unknown>;
           actions.push({ action: act, params: p });
+          if (act === "sec_op") {
+            if (holdDeleteAction) {
+              return await new Promise<Record<string, unknown>>((resolve) => {
+                holdDeleteAction = resolve;
+              });
+            }
+            return { version: 1, status: "conflict", message: "Section op failed" };
+          }
           if (act === "del_fruit") {
             listSheetItems = listSheetItems.filter((i) => i.id !== String(p.id));
             if (holdDeleteAction) {
@@ -631,6 +639,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       onSuccess: (ev) => screen.handleFormSuccess(ev),
       onRefresh: () => screen.reloadFormAt(nestedFormPath, nestedForm.id),
       onCloseSheet: (inst) => screen.closeSheet(inst),
+      onClearSheetNotice: (inst) => screen.clearSheetNotice(inst),
       onToast: (m, inst) => screen.showFeedback(m, inst),
     });
 
@@ -642,16 +651,40 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       params: { id: "new-1", lock_version: 1, scope: { ws: 1 }, name: "Item 1" },
     });
     // Failed sheet reloadLatest MUST keep sheet open, keep draft & conflict banner, and surface `sheetNotice` inside the modal!
+    // Also verify concurrent operations in the same sheet never erase a NEWER error:
+    // (a) A pending section action succeeding after a form reload fails keeps the newer reload error!
     sheetFormCtrl.setField("name", "Draft on conflict");
     sheetConflictOnce = true;
     await sheetFormCtrl.submit();
     expect(sheetFormCtrl.getSnapshot().banner).toEqual({ kind: "conflict", message: "Sheet conflict" });
+    holdDeleteAction = () => {};
+    screen.triggerAction({ type: "action", action: "sec_op", label: "Aux" }, nestedFormPath, 0);
+    await vi.waitFor(() => expect(screen.getSnapshot().actionBusy).toBe(true));
+    const resolveSecOk = holdDeleteAction!;
+    holdDeleteAction = null;
     failNextRender = true;
     await sheetFormCtrl.reloadLatest();
+    expect(screen.getSnapshot().sheetNotice).toBe("Could not reload latest data.");
+    resolveSecOk({ version: 1, status: "ok", refresh: false });
+    await vi.waitFor(() => expect(screen.getSnapshot().actionBusy).toBe(false));
+    expect(screen.getSnapshot().sheetNotice).toBe("Could not reload latest data.");
     expect(screen.getSnapshot().activeSheet).not.toBeNull();
     expect(sheetFormCtrl.getSnapshot().draft.name).toBe("Draft on conflict");
     expect(sheetFormCtrl.getSnapshot().banner).toEqual({ kind: "conflict", message: "Sheet conflict" });
-    expect(screen.getSnapshot().sheetNotice).toBe("Could not reload latest data.");
+
+    // (b) Starting a new form save clears the OLD reload notice, and if a section action fails
+    //     DURING that save's post-save refresh, the refresh preserves the NEWER section action error!
+    holdFirstRender = () => {};
+    const saveWithConcurrentErr = sheetFormCtrl.submit();
+    await vi.waitFor(() => expect(holdFirstRender).not.toBeNull());
+    expect(screen.getSnapshot().sheetNotice).toBeNull();
+    const resolveSaveRefresh = holdFirstRender!;
+    holdFirstRender = null;
+    screen.triggerAction({ type: "action", action: "sec_op", label: "Aux" }, nestedFormPath, 0);
+    await vi.waitFor(() => expect(screen.getSnapshot().sheetNotice).toBe("Section op failed"));
+    resolveSaveRefresh();
+    await saveWithConcurrentErr;
+    expect(screen.getSnapshot().sheetNotice).toBe("Section op failed");
     // Delayed reloadLatest from sheet A must NOT close a newly opened sheet B or emit a stale toast!
     let resolveDelayedReload!: () => void;
     holdFirstRender = () => {};

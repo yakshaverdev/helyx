@@ -59,6 +59,7 @@ interface MobileRenderContext {
   onFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   onReloadForm: (formPath: string, formId: string) => Promise<FormRefreshResult>;
   onFeedback: (msg: string, expectedSheetInstance?: number) => void;
+  onClearSheetNotice: (expectedSheetInstance?: number) => void;
   onCloseSheet?: (expectedInstance?: number) => boolean | void;
   sheetInstance?: number;
 }
@@ -221,6 +222,7 @@ function MobileDeclarativeForm({
   onSuccess,
   onReload,
   onFeedback,
+  onClearSheetNotice,
   onCancel,
   inSheet = false,
   sheetInstance,
@@ -232,13 +234,14 @@ function MobileDeclarativeForm({
   onSuccess: MobileRenderContext["onFormSuccess"];
   onReload: MobileRenderContext["onReloadForm"];
   onFeedback: MobileRenderContext["onFeedback"];
+  onClearSheetNotice: MobileRenderContext["onClearSheetNotice"];
   onCancel?: MobileRenderContext["onCloseSheet"];
   inSheet?: boolean;
   sheetInstance?: number;
 }) {
   const { c } = useTheme();
-  const latestDeps = useRef({ ctx, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
-  latestDeps.current = { ctx, onSuccess, onReload, onFeedback, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
+  const latestDeps = useRef({ ctx, onSuccess, onReload, onFeedback, onClearSheetNotice, onCancel, defaultScreenId, formPath, inSheet, sheetInstance });
+  latestDeps.current = { ctx, onSuccess, onReload, onFeedback, onClearSheetNotice, onCancel, defaultScreenId, formPath, inSheet, sheetInstance };
 
   const ctrlRef = useRef<DeclarativeFormController | null>(null);
   if (!ctrlRef.current) {
@@ -253,6 +256,7 @@ function MobileDeclarativeForm({
       onRefresh: () =>
         latestDeps.current.onReload(latestDeps.current.formPath, ctrlRef.current!.getSnapshot().form.id),
       onCloseSheet: (inst) => latestDeps.current.onCancel?.(inst),
+      onClearSheetNotice: (inst) => latestDeps.current.onClearSheetNotice(inst),
       onToast: (msg, inst) => latestDeps.current.onFeedback(msg, inst),
     });
   }
@@ -577,6 +581,7 @@ function MobileRenderNode({
           onSuccess={handlers.onFormSuccess}
           onReload={handlers.onReloadForm}
           onFeedback={handlers.onFeedback}
+          onClearSheetNotice={handlers.onClearSheetNotice}
           onCancel={handlers.onCloseSheet}
           inSheet={Boolean(handlers.onCloseSheet)}
           sheetInstance={handlers.sheetInstance}
@@ -841,6 +846,7 @@ export function MobileDeclarativeScreenView({
     onFormSuccess: (ev) => ctrl.handleFormSuccess(ev),
     onReloadForm: (formPath, formId) => ctrl.reloadFormAt(formPath, formId),
     onFeedback: (msg, inst) => ctrl.showFeedback(msg, inst),
+    onClearSheetNotice: (inst) => ctrl.clearSheetNotice(inst),
   };
 
   return (

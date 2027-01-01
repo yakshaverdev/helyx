@@ -131,6 +131,7 @@ export interface DeclarativeScreenController {
   confirmPendingAction: () => void;
   cancelPendingConfirm: () => void;
   closeSheet: (expectedInstance?: number) => boolean;
+  clearSheetNotice: (expectedInstance?: number) => void;
   showFeedback: (msg: string, expectedSheetInstance?: number) => void;
   handleFormSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   reloadFormAt: (formPath: string, formId: string) => Promise<FormRefreshResult>;
@@ -415,11 +416,7 @@ export function createDeclarativeScreenController(
           (startSheetInstance !== undefined
             ? snapshot.activeSheet?.instance === startSheetInstance
             : snapshot.activeSheet === null);
-        if (ownsClose) {
-        update({ activeSheet: null, sheetNotice: null });
-      } else if (ownsRoute && snapshot.sheetNotice !== null) {
-        update({ sheetNotice: null });
-      }
+        if (ownsClose) update({ activeSheet: null, sheetNotice: null });
         if (ownsRoute) {
           if (outcome.toast) deps.onToast(outcome.toast);
           if (outcome.navigate) deps.onOpenScreen(outcome.navigate.screen, outcome.navigate.params);
@@ -607,6 +604,15 @@ export function createDeclarativeScreenController(
       return false;
     },
 
+    clearSheetNotice(expectedInstance) {
+      if (expectedInstance !== undefined && snapshot.activeSheet?.instance !== expectedInstance) {
+        return;
+      }
+      if (snapshot.sheetNotice !== null) {
+        update({ sheetNotice: null });
+      }
+    },
+
     showFeedback(msg, expectedSheetInstance) {
       if (!mounted) return;
       if (snapshot.activeSheet?.instance !== expectedSheetInstance) return;
@@ -627,11 +633,7 @@ export function createDeclarativeScreenController(
           ? snapshot.activeSheet?.instance === opts.sheetInstance
           : snapshot.activeSheet === null);
 
-      if (ownsClose) {
-        update({ activeSheet: null, sheetNotice: null });
-      } else if (ownsRoute && snapshot.sheetNotice !== null) {
-        update({ sheetNotice: null });
-      }
+      if (ownsClose) update({ activeSheet: null, sheetNotice: null });
       if (ownsRoute) {
         if (opts.toast) deps.onToast(opts.toast);
         if (opts.navigate) deps.onOpenScreen(opts.navigate.screen, opts.navigate.params);
@@ -661,7 +663,7 @@ export function createDeclarativeScreenController(
             )
           : null;
         if (updatedSheet && updatedForm && updatedForm.id === opts.formId) {
-          update({ activeSheet: { ...snapshot.activeSheet, sheet: updatedSheet }, sheetNotice: null });
+          update({ activeSheet: { ...snapshot.activeSheet, sheet: updatedSheet } });
           return { ok: true, form: updatedForm };
         }
         update({ activeSheet: null, sheetNotice: null });
@@ -715,6 +717,7 @@ export interface FormControllerDeps {
   onSuccess: (opts: FormSuccessEvent) => Promise<FormRefreshResult>;
   onRefresh: () => Promise<FormRefreshResult>;
   onCloseSheet?: (expectedInstance?: number) => boolean | void;
+  onClearSheetNotice?: (expectedInstance?: number) => void;
   onToast: (msg: string, expectedSheetInstance?: number) => void;
 }
 
@@ -835,6 +838,7 @@ export function createDeclarativeFormController(
         pendingReq && pendingReq.key === submitKey ? pendingReq.id : makeRequestId();
       pendingReq = { key: submitKey, id: reqId };
 
+      if (deps.inSheet) deps.onClearSheetNotice?.(deps.sheetInstance);
       update({ submitting: true, errors: {}, banner: null });
       try {
         const raw = await deps.invoke(
@@ -928,6 +932,7 @@ export function createDeclarativeFormController(
     async reloadLatest() {
       if (snapshot.submitting) return;
       pendingReq = null;
+      if (deps.inSheet) deps.onClearSheetNotice?.(deps.sheetInstance);
       update({ submitting: true });
       try {
         const res = await deps.onRefresh();
