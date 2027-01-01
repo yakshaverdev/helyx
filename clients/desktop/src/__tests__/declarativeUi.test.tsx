@@ -44,11 +44,19 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
   it("discovers screens across unknown_op -> reload, preserves live sheets & drafts, isolates multi-list pagination, reuses request_id on retry, and opens URLs natively", async () => {
     let uiEnabled = false;
     let screensUnavailable = false;
+    let screensTransientUnknownOp = false;
+    let failNextRenderOnce = false;
     let productRev = 1;
     let notesRev = 1;
+    let formRev = 1;
     let notesTopic = "app.notes";
     let renderBanner = "v1";
     let serverDefaultBody = "Initial body";
+    let calloutRecord = { id: "rec-A", rev: 1, title: "Record A", body: "Body A" };
+    let prependSection = false;
+    let inlineRev = 1;
+    let inlineConflictOnce = false;
+    let holdInlineSave: ((reply: Record<string, unknown>) => void) | null = null;
     let failNextCreateMode: "none" | "timeout" | "action_failed" = "none";
     let holdCreate: ((reply: Record<string, unknown>) => void) | null = null;
     let holdLoadMore: ((reply: Record<string, unknown>) => void) | null = null;
@@ -96,6 +104,10 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
       }
       if (op === "ui.screens") {
         if (!uiEnabled) throw new InvokeError("unknown_op", "unknown op ui.screens");
+        if (screensTransientUnknownOp) {
+          screensTransientUnknownOp = false;
+          throw new InvokeError("unknown_op", "extension temporarily unloaded during reload");
+        }
         if (screensUnavailable) {
           screensUnavailable = false;
           throw new InvokeError("unavailable", "reloading product");
@@ -118,6 +130,10 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
         const screen = String(params.screen ?? "");
         const p = (params.params ?? {}) as Record<string, unknown>;
         if (screen === "notes") {
+          if (failNextRenderOnce) {
+            failNextRenderOnce = false;
+            throw new InvokeError("unavailable", "transient render drop");
+          }
           const q = typeof p.q === "string" ? p.q.trim().toLowerCase() : "";
           if (failSearchQuery && q === failSearchQuery) {
             throw new InvokeError("action_failed", "search failed");
@@ -149,7 +165,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                       id: "note_form",
                       action: "create",
                       submit_label: "Create",
-                      params: { workspace_id: "ws-1", rev: notesRev },
+                      params: { workspace_id: "ws-1", rev: formRev },
                       values: { body: serverDefaultBody },
                       fields: [
                         { name: "title", type: "text", label: "Title", required: true },
@@ -177,6 +193,49 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                   { type: "open_url", label: "Bad Link", url: "javascript:alert(1)" },
                 ],
                 children: [
+                  ...(prependSection
+                    ? [
+                        {
+                          type: "section",
+                          id: "sec_new",
+                          title: "Inserted Section",
+                          children: [],
+                        },
+                      ]
+                    : []),
+                  {
+                    type: "callout",
+                    title: `Spotlight ${calloutRecord.title}`,
+                    body: calloutRecord.body,
+                    actions: [
+                      {
+                        type: "sheet",
+                        id: "callout_edit",
+                        label: "Edit Spotlight",
+                        title: `Edit ${calloutRecord.title}`,
+                        content: {
+                          type: "form",
+                          id: "callout_form",
+                          action: "save_callout",
+                          params: { id: calloutRecord.id, rev: calloutRecord.rev },
+                          values: { title: calloutRecord.title, body: calloutRecord.body },
+                          fields: [
+                            { name: "title", type: "text", label: "Title", required: true },
+                            { name: "body", type: "textarea", label: "Body" },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    type: "form",
+                    id: "inline_form",
+                    action: "save_inline",
+                    submit_label: "Save Inline",
+                    params: { inline_rev: inlineRev },
+                    values: { memo: `Memo v${inlineRev}` },
+                    fields: [{ name: "memo", type: "text", label: "Memo", required: true }],
+                  },
                   { type: "stat", label: "Total", value: String(notes.length), icon: "file" },
                   {
                     type: "list",
@@ -295,6 +354,23 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
           notesRev += 1;
           return { version: 1, status: "ok", toast: "Created note", close_sheet: true };
         }
+        if (req.action === "save_callout") {
+          return { version: 1, status: "ok", toast: "Saved callout", close_sheet: true, refresh: false };
+        }
+        if (req.action === "save_inline") {
+          if (holdInlineSave) {
+            return await new Promise<Record<string, unknown>>((resolve) => {
+              holdInlineSave = resolve;
+            });
+          }
+          if (inlineConflictOnce) {
+            inlineConflictOnce = false;
+            inlineRev += 1;
+            return { version: 1, status: "conflict", message: "Inline record changed concurrently." };
+          }
+          inlineRev += 1;
+          return { version: 1, status: "ok", toast: "Saved inline" };
+        }
         if (req.action === "update") {
           return { version: 1, status: "ok", toast: "Updated", close_sheet: true, refresh: false };
         }
@@ -359,7 +435,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     const loadMoreBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent === "Load more")!;
     await act(async () => loadMoreBtn.click());
     await vi.waitFor(() => expect(host.textContent).toContain("Gamma note"));
-    const secList = host.querySelector('[data-list-key="root/2#secondary_list"]')!;
+    const secList = host.querySelector('[data-list-key="root/id:secondary_list#secondary_list"]')!;
     expect(secList.textContent).not.toContain("Gamma note");
     expect(secList.textContent).toContain("Pinned S1");
 
@@ -444,23 +520,24 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     });
     expect(bodyInput.value).toBe("Initial body");
 
-    const openRev = notesRev;
-    // 1) Hot reload (helyx.product ONLY, with temporary `unavailable` on ui.screens) updates rendered
-    //    body IN PLACE and re-subscribes when the screen's topic changes (`app.notes` -> `app.notes_v2`),
-    //    without remounting or losing the open sheet/draft!
-    // 2) Background `app.notes_v2` refresh updates untouched `body` while preserving dirty `title` AND
-    //    preserving the original `rev` concurrency token captured before the user started editing!
+    const openRev = formRev;
+    // 1) Hot reload (helyx.product ONLY, with transient `unknown_op` on ui.screens + transient `unavailable` on ui.render)
+    //    confirms removal instead of dropping screens, retries render automatically, updates rendered body IN PLACE,
+    //    and re-subscribes when the screen's topic changes (`app.notes` -> `app.notes_v2`) without losing the open sheet/draft!
+    // 2) Same-rev `app.notes_v2` refresh updates untouched `body` while preserving dirty `title`.
+    // 3) Next `app.notes_v2` refresh advances `formRev` -> freezes BOTH `rev` AND untouched `body`!
     await vi.waitFor(() => expect(changesResolver).not.toBeNull());
     productRev += 1;
     renderBanner = "v2-hot";
     notesTopic = "app.notes_v2";
-    screensUnavailable = true;
+    screensTransientUnknownOp = true;
+    failNextRenderOnce = true;
     const wakeHot = changesResolver!;
     changesResolver = null;
     await act(async () => {
       wakeHot({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev, "app.notes_v2": notesRev }, changed: true });
     });
-    await vi.waitFor(() => expect(host.textContent).toContain("v2-hot"));
+    await vi.waitFor(() => expect(host.textContent).toContain("v2-hot"), { timeout: 4_000 });
     expect(host.querySelector<HTMLInputElement>("#hui-note_form-title")!.value).toBe("taken");
 
     await vi.waitFor(() => expect(changesResolver).not.toBeNull());
@@ -472,8 +549,20 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
       wakeBg({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev - 1, "app.notes_v2": notesRev }, changed: true });
     });
     await vi.waitFor(() => expect(host.textContent).toContain(`Rev ${notesRev}`));
-    // Sheet stayed open, dirty title survived, AND untouched body updated to server's new value!
+    // Sheet stayed open, dirty title survived, AND untouched body updated (same formRev)!
     expect(host.querySelector<HTMLInputElement>("#hui-note_form-title")!.value).toBe("taken");
+    expect(host.querySelector<HTMLTextAreaElement>("#hui-note_form-body")!.value).toBe("Updated server default body");
+    // Now advance formRev + body -> dirty form freezes BOTH rev and untouched body!
+    await vi.waitFor(() => expect(changesResolver).not.toBeNull());
+    notesRev += 1;
+    formRev += 1;
+    serverDefaultBody = "Divergent rev body";
+    const wakeRevBump = changesResolver!;
+    changesResolver = null;
+    await act(async () => {
+      wakeRevBump({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev - 2, "app.notes_v2": notesRev }, changed: true });
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain(`Rev ${notesRev}`));
     expect(host.querySelector<HTMLTextAreaElement>("#hui-note_form-body")!.value).toBe("Updated server default body");
     // Detail pane stayed open across refresh too!
     expect(host.querySelector(".hui-pane-detail")?.textContent).toContain("Alpha markdown body");
@@ -530,16 +619,80 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     expect(host.querySelector(".hui-modal")).not.toBeNull();
     expect(host.querySelector(".hui-title")?.textContent).toBe("Notes");
 
-    // Brief same-server `reconnecting` preserves the open sheet and draft; switching to an offline
-    // paired server B immediately removes Server A's tabs and unmounts Server A's screen!
+    // Brief same-server `reconnecting` preserves the open sheet and draft even if user clicks the
+    // reconnect gate while disconnected!
     const t3 = host.querySelector<HTMLInputElement>("#hui-note_form-title")!;
     await act(async () => {
       setVal.call(t3, "Survives reconnect");
       t3.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => emitOverride({ server: { kind: "reconnecting" } }));
+    // Click outside (on document body / reconnect gate) while disconnected -> hidden sheet must NOT dismiss!
+    await act(async () => {
+      document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
     await act(async () => emitOverride(null));
     expect(host.querySelector<HTMLInputElement>("#hui-note_form-title")?.value).toBe("Survives reconnect");
+    await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[aria-label="Close"]')!.click());
+
+    // Callout / section shift while sheet is dirty: record switches from A -> N on refresh,
+    // dirty form stays frozen at record A (both params AND untouched body!) so N cannot contaminate A.
+    const editSpotlightBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Edit Spotlight"),
+    )!;
+    await act(async () => editSpotlightBtn.click());
+    const calloutTitle = host.querySelector<HTMLInputElement>("#hui-callout_form-title")!;
+    await act(async () => {
+      setVal.call(calloutTitle, "My A draft");
+      calloutTitle.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(changesResolver).not.toBeNull());
+    prependSection = true;
+    calloutRecord = { id: "rec-N", rev: 1, title: "Record N", body: "Body N" };
+    notesRev += 1;
+    const wakeShift = changesResolver!;
+    changesResolver = null;
+    await act(async () => {
+      wakeShift({ boot: "b1", revs: { "helyx.product": productRev, "app.notes": notesRev - 1, "app.notes_v2": notesRev }, changed: true });
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain("Inserted Section"));
+    await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[type="submit"]')!.click());
+    await vi.waitFor(() => expect(actionRequests.at(-1)?.action).toBe("save_callout"));
+    expect(actionRequests.at(-1)!.params).toEqual({
+      id: "rec-A",
+      rev: 1,
+      title: "My A draft",
+      body: "Body A",
+    });
+
+    // Inline form conflict recovery ("Reload latest") + inline form close_sheet cannot close a newly opened sheet!
+    inlineConflictOnce = true;
+    const inlineInput = host.querySelector<HTMLInputElement>("#hui-inline_form-memo")!;
+    const inlineSubmit = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent === "Save Inline",
+    )!;
+    await act(async () => {
+      setVal.call(inlineInput, "Edited memo");
+      inlineInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => inlineSubmit.click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Inline record changed concurrently."));
+    const reloadLatestBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent === "Reload latest",
+    )!;
+    await act(async () => reloadLatestBtn.click());
+    await vi.waitFor(() => expect(host.querySelector<HTMLInputElement>("#hui-inline_form-memo")!.value).toBe("Memo v2"));
+
+    // Submit inline form -> open a sheet while inline save is in flight -> resolve inline save with close_sheet: true
+    // -> newly opened sheet MUST stay open!
+    holdInlineSave = () => {};
+    await act(async () => inlineSubmit.click());
+    const resolveInline = holdInlineSave!;
+    holdInlineSave = null;
+    await act(async () => newBtn.click());
+    expect(host.querySelector(".hui-modal")).not.toBeNull();
+    await act(async () => resolveInline({ version: 1, status: "ok", close_sheet: true, refresh: false }));
+    expect(host.querySelector(".hui-modal")).not.toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('.hui-modal button[aria-label="Close"]')!.click());
 
     // Failed search disables Load more so the client never sends the failed query with the old cursor.
@@ -590,7 +743,17 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     await act(async () => confirmBtn.click());
     await vi.waitFor(() => expect(actionRequests.at(-1)?.action).toBe("delete"));
 
-    // Switching to an offline paired server B immediately removes Server A's tabs!
+    // Tunnel-vs-host server mismatch (e.g. tunnel connects to remote Server B before host active_server updates)
+    // immediately clears Server A's screens so drafts can never submit to Server B!
+    await act(async () =>
+      emitOverride({
+        server: { kind: "connected", remote: "10.0.0.9:7878", pin: "pin-B" },
+      }),
+    );
+    await vi.waitFor(() => expect(host.querySelector(".hui-screen")).toBeNull());
+    expect(host.querySelector(".sb")?.textContent ?? "").not.toContain("Archive");
+
+    // Switching to an offline paired server B also keeps Server A's tabs removed!
     await act(async () =>
       emitOverride({
         active_server: { kind: "paired", name: "Offline B", address: "10.0.0.9:7878" },

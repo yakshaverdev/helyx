@@ -341,6 +341,12 @@ export interface ListPaginationState {
 
 export type PaginationMap = Record<string, ListPaginationState>;
 
+/** Structural path segment for a child node, preferring its stable `id` when present so sibling inserts do not shift keys. */
+export function nodePathSegment(node: UiNode, index: number): string {
+  const id = (node as { id?: unknown }).id;
+  return typeof id === "string" && id.length > 0 ? `id:${id}` : String(index);
+}
+
 /** Deterministic list key combining structural path and optional `list.id` so duplicate IDs never collide. */
 export function listKeyOf(node: UiListNode, path: string): string {
   return node.id ? `${path}#${node.id}` : path;
@@ -399,7 +405,8 @@ export function findListByKey(
       const fromOwn = inActions(container.actions, path);
       if (fromOwn) return fromOwn;
       for (let i = 0; i < container.children.length; i++) {
-        const found = inNode(container.children[i], `${path}/${i}`);
+        const child = container.children[i];
+        const found = inNode(child, `${path}/${nodePathSegment(child, i)}`);
         if (found) return found;
       }
       return null;
@@ -442,7 +449,8 @@ export function findSheetByKey(
       const fromOwn = inActions(container.actions, path);
       if (fromOwn) return fromOwn;
       for (let i = 0; i < container.children.length; i++) {
-        const found = inNode(container.children[i], `${path}/${i}`);
+        const child = container.children[i];
+        const found = inNode(child, `${path}/${nodePathSegment(child, i)}`);
         if (found) return found;
       }
       return null;

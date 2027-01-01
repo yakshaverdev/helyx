@@ -77,6 +77,23 @@ function activeServerKeyOf(state: DesktopState): string {
   return `local:${state.data_dir ?? ""}`;
 }
 
+/**
+ * Ensures the connected tunnel identity matches `state.active_server` before enabling
+ * declarative screens, preventing Server A's drafts from submitting to Server B if the
+ * tunnel connects ahead of a host `active_server` update.
+ */
+function tunnelMatchesActiveServer(state: DesktopState): boolean {
+  if (state.server.kind !== "connected") return false;
+  if (state.active_server.kind === "local") {
+    return state.server.remote === null && !state.server.pin;
+  }
+  if (state.server.remote === null) return false;
+  if (state.active_server.pin && state.server.pin && state.active_server.pin !== state.server.pin) {
+    return false;
+  }
+  return true;
+}
+
 export function useDeclarativeUi(
   bridge: Bridge,
   enabled: boolean,
@@ -88,6 +105,7 @@ export function useDeclarativeUi(
   const [activeServerKey, setActiveServerKey] = useState<string | null>(null);
   const [conn, setConn] = useState<{ serverKey: string; epochKey: string } | null>(null);
   const lastServerKeyRef = useRef<string | null>(null);
+  const lastConnectedPinRef = useRef<string | null>(null);
   const replyRef = useRef<UiScreensReply | null>(null);
   const componentCacheRef = useRef<Map<string, ComponentType<{ api: ShellApi }>>>(new Map());
   const metaByIdRef = useRef<Record<string, UiScreenMeta>>({});
@@ -99,12 +117,20 @@ export function useDeclarativeUi(
       setEntry(null);
       replyRef.current = null;
       lastServerKeyRef.current = null;
+      lastConnectedPinRef.current = null;
       componentCacheRef.current.clear();
       metaByIdRef.current = {};
       return;
     }
 
     let live = true;
+    const clearCached = () => {
+      replyRef.current = null;
+      componentCacheRef.current.clear();
+      metaByIdRef.current = {};
+      setEntry(null);
+    };
+
     const take = (state: DesktopState) => {
       if (!live) return;
       const serverKey = activeServerKeyOf(state);
@@ -113,16 +139,26 @@ export function useDeclarativeUi(
       lastServerKeyRef.current = serverKey;
       setActiveServerKey(serverKey);
       if (serverChanged) {
-        replyRef.current = null;
-        componentCacheRef.current.clear();
-        metaByIdRef.current = {};
-        setEntry(null);
+        lastConnectedPinRef.current = null;
+        clearCached();
       }
+
       if (state.server.kind !== "connected") {
         setConn(null);
         return;
       }
-      const epochKey = `${serverKey}:${state.server_epoch ?? ""}`;
+      const pinChanged =
+        lastConnectedPinRef.current !== null &&
+        Boolean(state.server.pin) &&
+        lastConnectedPinRef.current !== state.server.pin;
+      if (!tunnelMatchesActiveServer(state) || pinChanged) {
+        lastConnectedPinRef.current = null;
+        clearCached();
+        setConn(null);
+        return;
+      }
+      if (state.server.pin) lastConnectedPinRef.current = state.server.pin;
+      const epochKey = `${serverKey}:${state.server.remote ?? ""}:${state.server.pin ?? ""}:${state.server_epoch ?? ""}`;
       setConn((prev) => (prev && prev.epochKey === epochKey ? prev : { serverKey, epochKey }));
     };
 

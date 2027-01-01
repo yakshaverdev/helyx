@@ -16,6 +16,7 @@ import {
   listKeyOf,
   makeRequestId,
   mergeFormDraft,
+  nodePathSegment,
   parseUiActionOutcome,
   parseUiRenderReply,
   sheetActionKey,
@@ -43,6 +44,8 @@ import { copyText, useDismiss } from "./ui";
 
 const RENDER_TIMEOUT_MS = 15_000;
 const ACTION_TIMEOUT_MS = 15_000;
+const INITIAL_RENDER_RETRY_MS = 1_000;
+const MAX_RENDER_RETRY_MS = 10_000;
 
 function mergeParams(base?: ScreenParams, extra?: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -79,6 +82,7 @@ interface ActionHandlers {
   onLoadMore: (targetListKey: string, cursor: string) => void;
   loadingMoreKey: string | null;
   paginationByList: Record<string, ListPaginationState>;
+  onRefresh: () => void;
   onFormSuccess: (opts: {
     sheetInstance?: number;
     closeSheet: boolean;
@@ -124,6 +128,7 @@ function DeclarativeForm({
   defaultScreenId,
   api,
   onSuccess,
+  onRefresh,
   onCancel,
   inSheet = false,
   sheetInstance,
@@ -132,6 +137,7 @@ function DeclarativeForm({
   defaultScreenId: string;
   api: ShellApi;
   onSuccess: ActionHandlers["onFormSuccess"];
+  onRefresh?: () => void;
   onCancel?: () => void;
   inSheet?: boolean;
   sheetInstance?: number;
@@ -141,6 +147,7 @@ function DeclarativeForm({
   latestFormRef.current = form;
   // Pin hidden params (such as optimistic concurrency tokens) while the draft is dirty.
   const baseParamsRef = useRef<Record<string, unknown> | undefined>(form.params);
+  const awaitingPostSaveRefreshRef = useRef(false);
   const dirtyRef = useRef<Set<string>>(new Set());
   const prevFormIdRef = useRef<string>(form.id);
   const submittingRef = useRef(false);
@@ -150,22 +157,47 @@ function DeclarativeForm({
   const [submitting, setSubmitting] = useState(false);
 
   // Preserve dirty field edits and concurrency params when background `ui.render` updates this form.
+  // When `form.params` changes while dirty (new revision or different record), freeze both params
+  // and untouched fields so another record's values can never contaminate this draft.
   useEffect(() => {
     if (prevFormIdRef.current !== form.id) {
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
       baseParamsRef.current = form.params;
+      awaitingPostSaveRefreshRef.current = false;
       pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
       setBanner(null);
       return;
     }
+    if (awaitingPostSaveRefreshRef.current) {
+      awaitingPostSaveRefreshRef.current = false;
+      baseParamsRef.current = form.params;
+      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      return;
+    }
     if (dirtyRef.current.size === 0) {
       baseParamsRef.current = form.params;
+      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      return;
     }
-    setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+    if (stableParamsKey(form.params) === stableParamsKey(baseParamsRef.current)) {
+      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+    }
   }, [form]);
+
+  const reloadLatest = () => {
+    const latest = latestFormRef.current;
+    dirtyRef.current = new Set();
+    awaitingPostSaveRefreshRef.current = false;
+    baseParamsRef.current = latest.params;
+    pendingReqRef.current = null;
+    setDraft(initialFormValues(latest));
+    setErrors({});
+    setBanner(null);
+    onRefresh?.();
+  };
 
   const setField = (name: string, value: UiFieldValue) => {
     dirtyRef.current.add(name);
@@ -181,6 +213,7 @@ function DeclarativeForm({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (api.state.server.kind !== "connected") return;
     // Synchronous guard prevents duplicate submissions before React commits `submitting`.
     if (submittingRef.current) return;
     const localErrors = validateFormLocally(form, draft);
@@ -220,14 +253,21 @@ function DeclarativeForm({
       // Definite server outcome received -> rotate request_id for any future submission.
       pendingReqRef.current = null;
       if (outcome.status === "ok") {
-        const latest = latestFormRef.current;
+        const shouldRefresh = outcome.refresh !== false;
         dirtyRef.current = new Set();
-        baseParamsRef.current = latest.params;
-        setDraft(initialFormValues(latest));
+        if (shouldRefresh) {
+          // Wait for the post-save refresh to deliver the new revision & defaults instead of
+          // flashing stale pre-save values or re-pinning the old concurrency token.
+          awaitingPostSaveRefreshRef.current = true;
+        } else {
+          const latest = latestFormRef.current;
+          baseParamsRef.current = latest.params;
+          setDraft(initialFormValues(latest));
+        }
         onSuccess({
           sheetInstance,
           closeSheet: outcome.close_sheet ?? inSheet,
-          refresh: outcome.refresh !== false,
+          refresh: shouldRefresh,
           toast: outcome.toast,
           navigate: outcome.navigate,
         });
@@ -258,6 +298,13 @@ function DeclarativeForm({
       {banner && (
         <div className={`hui-callout tone-${banner.kind === "conflict" ? "warning" : "danger"}`} role="alert">
           <div className="hui-callout-body">{banner.message}</div>
+          {banner.kind === "conflict" && (
+            <div className="hui-actions">
+              <button type="button" className="hui-btn sm" disabled={submitting} onClick={reloadLatest}>
+                Reload latest
+              </button>
+            </div>
+          )}
         </div>
       )}
       {form.fields.map((field) => (
@@ -614,7 +661,7 @@ function RenderNode({
               <RenderNode
                 key={(child as { id?: string }).id ?? i}
                 node={child}
-                nodePath={`${nodePath}/${i}`}
+                nodePath={`${nodePath}/${nodePathSegment(child, i)}`}
                 ctx={ctx}
               />
             ))}
@@ -633,6 +680,7 @@ function RenderNode({
           defaultScreenId={ctx.screenId}
           api={ctx.api}
           onSuccess={ctx.onFormSuccess}
+          onRefresh={ctx.onRefresh}
           onCancel={ctx.onCloseSheet}
           inSheet={Boolean(ctx.onCloseSheet)}
           sheetInstance={ctx.sheetInstance}
@@ -761,15 +809,17 @@ function SheetDialog({
 function ConfirmDialog({
   confirm,
   busy,
+  dismissEnabled,
   onCancel,
   onConfirm,
 }: {
   confirm: UiConfirm;
   busy: boolean;
+  dismissEnabled: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const ref = useDismiss<HTMLDivElement>(true, onCancel);
+  const ref = useDismiss<HTMLDivElement>(dismissEnabled, onCancel);
   return (
     <div className="hui-modal-backdrop hui-confirm-backdrop" role="presentation">
       <div ref={ref} className="hui-modal hui-confirm" role="alertdialog" aria-modal="true" aria-label={confirm.title}>
@@ -834,14 +884,28 @@ export function DeclarativeScreenView({
     null,
   );
 
+  const connected = api.state.server.kind === "connected";
+  const connectedRef = useRef(connected);
+  connectedRef.current = connected;
+
   // Refs for latest params/query, coalesced single-flight rendering, and sheet/action guards.
   const mountedRef = useRef(true);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryDelayRef = useRef(INITIAL_RENDER_RETRY_MS);
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearRetryTimer();
     };
-  }, []);
+  }, [clearRetryTimer]);
 
   const routeParamsRef = useRef(routeParams);
   routeParamsRef.current = routeParams;
@@ -869,9 +933,11 @@ export function DeclarativeScreenView({
     [baseTopics],
   );
   const topicsKey = subscribedTopics.join("\u0000");
+  const prevSubscribedTopicsRef = useRef<Set<string>>(new Set(subscribedTopics));
 
   const drainRender = useCallback(async () => {
     if (!mountedRef.current) return;
+    clearRetryTimer();
     if (inFlightRef.current) {
       dirtyRef.current = true;
       return;
@@ -901,6 +967,7 @@ export function DeclarativeScreenView({
             setLoading(false);
             continue;
           }
+          retryDelayRef.current = INITIAL_RENDER_RETRY_MS;
           renderGenRef.current += 1;
           renderedParamsRef.current = params;
           renderedQueryKeyRef.current = appliedQueryKey;
@@ -917,43 +984,72 @@ export function DeclarativeScreenView({
           }
           setError(err instanceof Error ? err.message : String(err));
           setLoading(false);
+          if (!isDefiniteServerError(err) && !dirtyRef.current && mountedRef.current) {
+            const delay = retryDelayRef.current;
+            retryDelayRef.current = Math.min(delay * 2, MAX_RENDER_RETRY_MS);
+            clearRetryTimer();
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              void drainRender();
+            }, delay);
+          }
         }
       } while (dirtyRef.current && mountedRef.current);
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) setRendering(false);
     }
-  }, [api.bridge, screenId]);
+  }, [api.bridge, screenId, clearRetryTimer]);
 
   useEffect(() => {
     queryVersionRef.current += 1;
     renderGenRef.current += 1;
+    retryDelayRef.current = INITIAL_RENDER_RETRY_MS;
+    clearRetryTimer();
     setPaginationByList({});
     setQueryMismatch(renderedQueryKeyRef.current !== null && renderedQueryKeyRef.current !== queryKey);
     setLoading((prev) => (reply === null ? true : prev));
     void drainRender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screenId, routeParamsKey, queryKey, drainRender]);
+  }, [screenId, routeParamsKey, queryKey, drainRender, clearRetryTimer]);
 
   useEffect(() => {
-    return api.subscribeChanges(subscribedTopics, () => {
+    const prev = prevSubscribedTopicsRef.current;
+    const hasNewTopic = subscribedTopics.some((t) => !prev.has(t));
+    prevSubscribedTopicsRef.current = new Set(subscribedTopics);
+    const unsub = api.subscribeChanges(subscribedTopics, () => {
       void drainRender();
     });
+    // Catch up once when a reload introduces a new topic so updates during the reload
+    // render window cannot be missed before the new subscription is registered.
+    if (hasNewTopic) void drainRender();
+    return unsub;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api.subscribeChanges, topicsKey, drainRender]);
 
   // Resolve the active sheet live by exact origin key across the tree and paginated pages,
-  // falling back to its captured snapshot so a background refresh never discards an open draft.
+  // falling back to its captured snapshot if missing or if its form ID changed.
   const liveSheet = useMemo(() => {
     if (!activeSheetRefState || !reply) return null;
     return findSheetByKey(reply.tree, activeSheetRefState.key, paginationByList);
   }, [activeSheetRefState, reply, paginationByList]);
 
-  const resolvedSheet = liveSheet ?? activeSheetRefState?.snapshot ?? null;
+  const resolvedSheet = useMemo(() => {
+    if (!activeSheetRefState) return null;
+    if (
+      liveSheet &&
+      activeSheetRefState.snapshot.content.type === "form" &&
+      (liveSheet.content.type !== "form" ||
+        (liveSheet.content as UiFormNode).id !== (activeSheetRefState.snapshot.content as UiFormNode).id)
+    ) {
+      return activeSheetRefState.snapshot;
+    }
+    return liveSheet ?? activeSheetRefState.snapshot;
+  }, [activeSheetRefState, liveSheet]);
 
   const executeActionCall = useCallback(
     async (act: UiActionCall) => {
-      if (actionBusyRef.current) return;
+      if (!connectedRef.current || actionBusyRef.current) return;
       const startSheetInstance = activeSheetStateRef.current?.instance;
       const targetScreen = act.screen ?? screenId;
       const actionKey = `${targetScreen}:${act.action}:${JSON.stringify(act.params ?? {})}`;
@@ -983,15 +1079,21 @@ export function DeclarativeScreenView({
         }
         pendingActionReqRef.current = null;
         if (outcome.status === "ok") {
-          const ownsSheet =
-            startSheetInstance === undefined ||
+          const ownsClose =
+            outcome.close_sheet === true &&
+            startSheetInstance !== undefined &&
             activeSheetStateRef.current?.instance === startSheetInstance;
-          if (ownsSheet) {
+          const ownsRoute =
+            mountedRef.current &&
+            (startSheetInstance !== undefined
+              ? activeSheetStateRef.current?.instance === startSheetInstance
+              : activeSheetStateRef.current === null);
+          if (ownsClose) setActiveSheetRefState(null);
+          if (ownsRoute) {
             if (outcome.toast) api.toast(outcome.toast);
-            if (outcome.close_sheet) setActiveSheetRefState(null);
             if (outcome.navigate) api.openScreen(outcome.navigate.screen, outcome.navigate.params);
           }
-          if (outcome.refresh !== false) void drainRender();
+          if (outcome.refresh !== false && mountedRef.current) void drainRender();
         } else if (outcome.status === "conflict") {
           api.toast(outcome.message);
         } else if (outcome.status === "invalid") {
@@ -1011,6 +1113,7 @@ export function DeclarativeScreenView({
 
   const handleAction = useCallback(
     (act: UiAction, ownerPath: string, actionIndex: number) => {
+      if (!connectedRef.current && act.type !== "copy" && act.type !== "open_url") return;
       switch (act.type) {
         case "action":
           if (act.confirm) {
@@ -1060,7 +1163,7 @@ export function DeclarativeScreenView({
 
   const handleLoadMore = useCallback(
     async (targetListKey: string, cursor: string) => {
-      if (loadingMoreKey !== null || inFlightRef.current || queryMismatch) return;
+      if (!connectedRef.current || loadingMoreKey !== null || inFlightRef.current || queryMismatch) return;
       const myRenderGen = renderGenRef.current;
       const myQueryVersion = queryVersionRef.current;
       setLoadingMoreKey(targetListKey);
@@ -1148,15 +1251,23 @@ export function DeclarativeScreenView({
     onLoadMore: (listKey, cursor) => void handleLoadMore(listKey, cursor),
     loadingMoreKey,
     paginationByList,
+    onRefresh: () => void drainRender(),
     onFormSuccess: ({ sheetInstance, closeSheet, refresh, toast, navigate }) => {
-      const ownsSheet =
-        sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance;
-      if (ownsSheet) {
-        if (closeSheet) setActiveSheetRefState(null);
+      const ownsClose =
+        closeSheet &&
+        sheetInstance !== undefined &&
+        activeSheetStateRef.current?.instance === sheetInstance;
+      const ownsRoute =
+        mountedRef.current &&
+        (sheetInstance !== undefined
+          ? activeSheetStateRef.current?.instance === sheetInstance
+          : activeSheetStateRef.current === null);
+      if (ownsClose) setActiveSheetRefState(null);
+      if (ownsRoute) {
         if (toast) api.toast(toast);
         if (navigate) api.openScreen(navigate.screen, navigate.params);
       }
-      if (refresh) void drainRender();
+      if (refresh && mountedRef.current) void drainRender();
     },
   };
 
@@ -1188,7 +1299,7 @@ export function DeclarativeScreenView({
           <RenderNode
             key={(child as { id?: string }).id ?? idx}
             node={child}
-            nodePath={`root/${idx}`}
+            nodePath={`root/${nodePathSegment(child, idx)}`}
             ctx={ctx}
           />
         ))}
@@ -1219,7 +1330,7 @@ export function DeclarativeScreenView({
           sheet={resolvedSheet}
           sheetKey={activeSheetRefState.key}
           sheetInstance={activeSheetRefState.instance}
-          dismissEnabled={pendingConfirm === null}
+          dismissEnabled={connected && pendingConfirm === null}
           ctx={ctx}
           onClose={() => setActiveSheetRefState(null)}
         />
@@ -1228,6 +1339,7 @@ export function DeclarativeScreenView({
         <ConfirmDialog
           confirm={pendingConfirm.confirm}
           busy={actionBusy}
+          dismissEnabled={connected}
           onCancel={() => setPendingConfirm(null)}
           onConfirm={() => {
             const act = pendingConfirm;

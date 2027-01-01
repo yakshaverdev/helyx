@@ -15,6 +15,7 @@ import {
   isSafeExternalUrl,
   listKeyOf,
   mergeFormDraft,
+  nodePathSegment,
   parseUiActionOutcome,
   parseUiRenderReply,
   parseUiScreensReply,
@@ -61,7 +62,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       emit({ ...store.getState().snapshot, connected: true, epoch: 1, extensions: ["changes"] });
     };
 
-    let uiPhase: "unknown" | "transient" | "unavailable" | "ready" = "unknown";
+    let uiPhase: "unknown" | "transient" | "unavailable" | "reload_unknown" | "ready" = "unknown";
     let waitResolver: ((reply: Record<string, unknown>) => void) | null = null;
     bridge.invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
       if (op === "changes.wait") {
@@ -72,6 +73,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       }
       if (op === "ui.screens") {
         if (uiPhase === "unknown") throw new InvokeError("unknown_op", "unknown op");
+        if (uiPhase === "reload_unknown") {
+          uiPhase = "ready";
+          throw new InvokeError("unknown_op", "transient reload unload");
+        }
         if (uiPhase === "transient") {
           uiPhase = "ready";
           throw new Error("temporary failure");
@@ -122,13 +127,14 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const discovered = replies[1]!;
     expect(discovered.screens.map((s) => s.id)).toEqual(["notes", "archive", "note_detail"]);
 
-    // Reload with temporary `unavailable` during product reload retries WITHOUT publishing null!
+    // Reload with temporary `unavailable` or transient `unknown_op` during ProductSupervisor reload
+    // retries WITHOUT publishing null (preserving open drafts)!
     await vi.waitFor(() => expect(waitResolver).not.toBeNull());
-    uiPhase = "unavailable";
+    uiPhase = "reload_unknown";
     const wakeReload = waitResolver!;
     waitResolver = null;
     wakeReload({ boot: "m1", revs: { "helyx.product": 3 }, changed: true });
-    await new Promise((r) => setTimeout(r, 1_700));
+    await new Promise((r) => setTimeout(r, 500));
     expect(replies).toHaveLength(2);
     expect(replies[1]).not.toBeNull();
     stop();
@@ -265,7 +271,8 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         { type: "list", id: "secondary", items: [{ id: "2", title: "B" }] },
       ],
     };
-    const primaryKey = listKeyOf(tree.children[0] as Extract<UiScreenNode["children"][number], { type: "list" }>, "root/0");
+    const primaryList = tree.children[0] as Extract<UiScreenNode["children"][number], { type: "list" }>;
+    const primaryKey = listKeyOf(primaryList, `root/${nodePathSegment(primaryList, 0)}`);
     const pagination: PaginationMap = {
       [primaryKey]: {
         items: [
@@ -276,7 +283,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     };
     expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:2`, 0, "edit"), pagination)?.content).toEqual(sheetFormB);
     expect(findSheetByKey(tree, sheetActionKey(`${primaryKey}:item:3`, 0, "edit"), pagination)?.content).toEqual(sheetFormPage2);
-    expect(findListByKey(tree, "root/1#secondary")?.items.map((i) => i.id)).toEqual(["2"]);
+    expect(findListByKey(tree, "root/id:secondary#secondary")?.items.map((i) => i.id)).toEqual(["2"]);
     expect(findListByKey(tree, nestedListKey)?.items.map((i) => i.id)).toEqual(["s1"]);
 
     // Local list filter matches title, subtitle, and badge case-insensitively.

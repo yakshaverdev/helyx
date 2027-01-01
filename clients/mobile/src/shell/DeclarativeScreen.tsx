@@ -27,6 +27,7 @@ import {
   listKeyOf,
   makeRequestId,
   mergeFormDraft,
+  nodePathSegment,
   parseUiActionOutcome,
   parseUiRenderReply,
   sheetActionKey,
@@ -54,6 +55,8 @@ import { Button, Rule, Segmented, Sheet, T } from "./ui";
 
 const RENDER_TIMEOUT_MS = 15_000;
 const ACTION_TIMEOUT_MS = 15_000;
+const INITIAL_RENDER_RETRY_MS = 1_000;
+const MAX_RENDER_RETRY_MS = 10_000;
 
 function mergeParams(base?: ScreenParams, extra?: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -88,6 +91,7 @@ interface MobileActionHandlers {
   onLoadMore: (targetListKey: string, cursor: string) => void;
   loadingMoreKey: string | null;
   paginationByList: Record<string, ListPaginationState>;
+  onRefresh: () => void;
   onFormSuccess: (opts: {
     sheetInstance?: number;
     closeSheet: boolean;
@@ -130,6 +134,7 @@ function MobileDeclarativeForm({
   defaultScreenId,
   ctx,
   onSuccess,
+  onRefresh,
   onCancel,
   inSheet = false,
   sheetInstance,
@@ -138,6 +143,7 @@ function MobileDeclarativeForm({
   defaultScreenId: string;
   ctx: ShellContext;
   onSuccess: MobileActionHandlers["onFormSuccess"];
+  onRefresh?: () => void;
   onCancel?: () => void;
   inSheet?: boolean;
   sheetInstance?: number;
@@ -147,12 +153,13 @@ function MobileDeclarativeForm({
   const latestFormRef = useRef<UiFormNode>(form);
   latestFormRef.current = form;
   const baseParamsRef = useRef<Record<string, unknown> | undefined>(form.params);
+  const awaitingPostSaveRefreshRef = useRef(false);
   const dirtyRef = useRef<Set<string>>(new Set());
   const prevFormIdRef = useRef<string>(form.id);
   const submittingRef = useRef(false);
   const pendingReqRef = useRef<{ key: string; id: string } | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ kind: "invalid" | "conflict" | "error"; message: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -160,17 +167,40 @@ function MobileDeclarativeForm({
       prevFormIdRef.current = form.id;
       dirtyRef.current = new Set();
       baseParamsRef.current = form.params;
+      awaitingPostSaveRefreshRef.current = false;
       pendingReqRef.current = null;
       setDraft(initialFormValues(form));
       setErrors({});
       setBanner(null);
       return;
     }
+    if (awaitingPostSaveRefreshRef.current) {
+      awaitingPostSaveRefreshRef.current = false;
+      baseParamsRef.current = form.params;
+      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      return;
+    }
     if (dirtyRef.current.size === 0) {
       baseParamsRef.current = form.params;
+      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+      return;
     }
-    setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+    if (stableParamsKey(form.params) === stableParamsKey(baseParamsRef.current)) {
+      setDraft((prev) => mergeFormDraft(prev, dirtyRef.current, form));
+    }
   }, [form]);
+
+  const reloadLatest = () => {
+    const latest = latestFormRef.current;
+    dirtyRef.current = new Set();
+    awaitingPostSaveRefreshRef.current = false;
+    baseParamsRef.current = latest.params;
+    pendingReqRef.current = null;
+    setDraft(initialFormValues(latest));
+    setErrors({});
+    setBanner(null);
+    onRefresh?.();
+  };
 
   const setField = (name: string, value: UiFieldValue) => {
     dirtyRef.current.add(name);
@@ -217,19 +247,24 @@ function MobileDeclarativeForm({
       );
       const outcome = parseUiActionOutcome(raw);
       if (!outcome) {
-        setBanner("Unexpected response from server.");
+        setBanner({ kind: "error", message: "Unexpected response from server." });
         return;
       }
       pendingReqRef.current = null;
       if (outcome.status === "ok") {
-        const latest = latestFormRef.current;
+        const shouldRefresh = outcome.refresh !== false;
         dirtyRef.current = new Set();
-        baseParamsRef.current = latest.params;
-        setDraft(initialFormValues(latest));
+        if (shouldRefresh) {
+          awaitingPostSaveRefreshRef.current = true;
+        } else {
+          const latest = latestFormRef.current;
+          baseParamsRef.current = latest.params;
+          setDraft(initialFormValues(latest));
+        }
         onSuccess({
           sheetInstance,
           closeSheet: outcome.close_sheet ?? inSheet,
-          refresh: outcome.refresh !== false,
+          refresh: shouldRefresh,
           toast: outcome.toast,
           navigate: outcome.navigate,
         });
@@ -237,16 +272,16 @@ function MobileDeclarativeForm({
       }
       if (outcome.status === "invalid") {
         setErrors(outcome.errors);
-        setBanner(outcome.message ?? null);
+        setBanner(outcome.message ? { kind: "invalid", message: outcome.message } : null);
         return;
       }
       if (outcome.status === "conflict") {
         if (outcome.errors) setErrors(outcome.errors);
-        setBanner(outcome.message);
+        setBanner({ kind: "conflict", message: outcome.message });
       }
     } catch (err) {
       if (isDefiniteServerError(err)) pendingReqRef.current = null;
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner({ kind: "error", message: err instanceof Error ? err.message : String(err) });
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -257,10 +292,15 @@ function MobileDeclarativeForm({
     <View style={{ gap: 14 }}>
       {form.title ? <T variant="title">{form.title}</T> : null}
       {banner ? (
-        <View style={{ padding: 12, borderRadius: radius.block, backgroundColor: c.youSoft, borderWidth: 1, borderColor: c.you }}>
+        <View style={{ padding: 12, borderRadius: radius.block, backgroundColor: c.youSoft, borderWidth: 1, borderColor: c.you, gap: 8 }}>
           <T variant="ui" tone="youInk">
-            {banner}
+            {banner.message}
           </T>
+          {banner.kind === "conflict" ? (
+            <View style={{ flexDirection: "row" }}>
+              <Button label="Reload latest" kind="quiet" height={36} disabled={submitting} onPress={reloadLatest} />
+            </View>
+          ) : null}
         </View>
       ) : null}
       {form.fields.map((field) => (
@@ -671,7 +711,7 @@ function MobileRenderNode({
             <MobileRenderNode
               key={(child as { id?: string }).id ?? i}
               node={child}
-              nodePath={`${nodePath}/${i}`}
+              nodePath={`${nodePath}/${nodePathSegment(child, i)}`}
               handlers={handlers}
             />
           ))}
@@ -689,6 +729,7 @@ function MobileRenderNode({
           defaultScreenId={handlers.screenId}
           ctx={handlers.ctx}
           onSuccess={handlers.onFormSuccess}
+          onRefresh={handlers.onRefresh}
           onCancel={handlers.onCloseSheet}
           inSheet={Boolean(handlers.onCloseSheet)}
           sheetInstance={handlers.sheetInstance}
@@ -874,12 +915,22 @@ export function MobileDeclarativeScreenView({
   const [actionBusy, setActionBusy] = useState(false);
 
   const mountedRef = useRef(true);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryDelayRef = useRef(INITIAL_RENDER_RETRY_MS);
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearRetryTimer();
     };
-  }, []);
+  }, [clearRetryTimer]);
 
   const routeParamsRef = useRef(routeParams);
   routeParamsRef.current = routeParams;
@@ -907,9 +958,11 @@ export function MobileDeclarativeScreenView({
     [baseTopics],
   );
   const topicsKey = subscribedTopics.join("\u0000");
+  const prevSubscribedTopicsRef = useRef<Set<string>>(new Set(subscribedTopics));
 
   const drainRender = useCallback(async () => {
     if (!mountedRef.current) return;
+    clearRetryTimer();
     if (inFlightRef.current) {
       dirtyRef.current = true;
       return;
@@ -940,6 +993,7 @@ export function MobileDeclarativeScreenView({
             setRefreshing(false);
             continue;
           }
+          retryDelayRef.current = INITIAL_RENDER_RETRY_MS;
           renderGenRef.current += 1;
           renderedParamsRef.current = params;
           renderedQueryKeyRef.current = appliedQueryKey;
@@ -958,28 +1012,44 @@ export function MobileDeclarativeScreenView({
           setError(err instanceof Error ? err.message : String(err));
           setLoading(false);
           setRefreshing(false);
+          if (!isDefiniteServerError(err) && !dirtyRef.current && mountedRef.current) {
+            const delay = retryDelayRef.current;
+            retryDelayRef.current = Math.min(delay * 2, MAX_RENDER_RETRY_MS);
+            clearRetryTimer();
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              void drainRender();
+            }, delay);
+          }
         }
       } while (dirtyRef.current && mountedRef.current);
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) setRendering(false);
     }
-  }, [ctx.store, screenId]);
+  }, [ctx.store, screenId, clearRetryTimer]);
 
   useEffect(() => {
     queryVersionRef.current += 1;
     renderGenRef.current += 1;
+    retryDelayRef.current = INITIAL_RENDER_RETRY_MS;
+    clearRetryTimer();
     setPaginationByList({});
     setQueryMismatch(renderedQueryKeyRef.current !== null && renderedQueryKeyRef.current !== queryKey);
     setLoading((prev) => (reply === null ? true : prev));
     void drainRender();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screenId, routeParamsKey, queryKey, drainRender]);
+  }, [screenId, routeParamsKey, queryKey, drainRender, clearRetryTimer]);
 
   useEffect(() => {
-    return ctx.store.subscribeChanges(subscribedTopics, () => {
+    const prev = prevSubscribedTopicsRef.current;
+    const hasNewTopic = subscribedTopics.some((t) => !prev.has(t));
+    prevSubscribedTopicsRef.current = new Set(subscribedTopics);
+    const unsub = ctx.store.subscribeChanges(subscribedTopics, () => {
       void drainRender();
     });
+    if (hasNewTopic) void drainRender();
+    return unsub;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ctx.store, topicsKey, drainRender]);
 
@@ -988,7 +1058,18 @@ export function MobileDeclarativeScreenView({
     return findSheetByKey(reply.tree, activeSheetRefState.key, paginationByList);
   }, [activeSheetRefState, reply, paginationByList]);
 
-  const resolvedSheet: UiSheetAction | null = liveSheet ?? activeSheetRefState?.snapshot ?? null;
+  const resolvedSheet: UiSheetAction | null = useMemo(() => {
+    if (!activeSheetRefState) return null;
+    if (
+      liveSheet &&
+      activeSheetRefState.snapshot.content.type === "form" &&
+      (liveSheet.content.type !== "form" ||
+        (liveSheet.content as UiFormNode).id !== (activeSheetRefState.snapshot.content as UiFormNode).id)
+    ) {
+      return activeSheetRefState.snapshot;
+    }
+    return liveSheet ?? activeSheetRefState.snapshot;
+  }, [activeSheetRefState, liveSheet]);
 
   const surfaceFeedback = useCallback(
     (msg: string) => {
@@ -1031,18 +1112,24 @@ export function MobileDeclarativeScreenView({
         }
         pendingActionReqRef.current = null;
         if (outcome.status === "ok") {
-          const ownsSheet =
-            startSheetInstance === undefined ||
+          const ownsClose =
+            outcome.close_sheet === true &&
+            startSheetInstance !== undefined &&
             activeSheetStateRef.current?.instance === startSheetInstance;
-          if (ownsSheet) {
-            if (outcome.close_sheet) {
-              setActiveSheetRefState(null);
-              setSheetNotice(null);
-            }
+          const ownsRoute =
+            mountedRef.current &&
+            (startSheetInstance !== undefined
+              ? activeSheetStateRef.current?.instance === startSheetInstance
+              : activeSheetStateRef.current === null);
+          if (ownsClose) {
+            setActiveSheetRefState(null);
+            setSheetNotice(null);
+          }
+          if (ownsRoute) {
             if (outcome.toast) ctx.toast(outcome.toast);
             if (outcome.navigate) ctx.openScreen(outcome.navigate.screen, outcome.navigate.params);
           }
-          if (outcome.refresh !== false) void drainRender();
+          if (outcome.refresh !== false && mountedRef.current) void drainRender();
         } else if (outcome.status === "conflict") {
           surfaceFeedback(outcome.message);
         } else if (outcome.status === "invalid") {
@@ -1198,18 +1285,26 @@ export function MobileDeclarativeScreenView({
     onLoadMore: (listKey, cursor) => void handleLoadMore(listKey, cursor),
     loadingMoreKey,
     paginationByList,
+    onRefresh: () => void drainRender(),
     onFormSuccess: ({ sheetInstance, closeSheet, refresh, toast, navigate }) => {
-      const ownsSheet =
-        sheetInstance === undefined || activeSheetStateRef.current?.instance === sheetInstance;
-      if (ownsSheet) {
-        if (closeSheet) {
-          setActiveSheetRefState(null);
-          setSheetNotice(null);
-        }
+      const ownsClose =
+        closeSheet &&
+        sheetInstance !== undefined &&
+        activeSheetStateRef.current?.instance === sheetInstance;
+      const ownsRoute =
+        mountedRef.current &&
+        (sheetInstance !== undefined
+          ? activeSheetStateRef.current?.instance === sheetInstance
+          : activeSheetStateRef.current === null);
+      if (ownsClose) {
+        setActiveSheetRefState(null);
+        setSheetNotice(null);
+      }
+      if (ownsRoute) {
         if (toast) ctx.toast(toast);
         if (navigate) ctx.openScreen(navigate.screen, navigate.params);
       }
-      if (refresh) void drainRender();
+      if (refresh && mountedRef.current) void drainRender();
     },
   };
 
@@ -1252,7 +1347,7 @@ export function MobileDeclarativeScreenView({
           <MobileRenderNode
             key={(child as { id?: string }).id ?? idx}
             node={child}
-            nodePath={`root/${idx}`}
+            nodePath={`root/${nodePathSegment(child, idx)}`}
             handlers={handlers}
           />
         ))}

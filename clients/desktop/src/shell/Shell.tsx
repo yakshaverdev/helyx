@@ -289,6 +289,21 @@ export function Frame({
   // While an ask is open the move is yours, also when its turn is open.
   const working = running && !ask;
   const connected = state.server.kind === "connected";
+  const shellServerId =
+    state.active_server.kind === "paired"
+      ? `paired:${state.active_server.name}:${state.active_server.address}:${state.active_server.pin ?? ""}`
+      : `local:${state.data_dir ?? ""}`;
+  const [connectedServerId, setConnectedServerId] = useState<string | null>(
+    connected ? shellServerId : null,
+  );
+  useEffect(() => {
+    if (connected) {
+      setConnectedServerId(shellServerId);
+    } else if (connectedServerId !== null && connectedServerId !== shellServerId) {
+      setConnectedServerId(null);
+    }
+  }, [connected, shellServerId, connectedServerId]);
+  const keepCanvasMounted = connected || connectedServerId === shellServerId;
 
   const catalog = useMemo(() => modelCatalog(state.providers), [state.providers]);
   const providers = useMemo(() => providerEntries(state.providers), [state.providers]);
@@ -794,7 +809,7 @@ export function Frame({
         )}
         <main className="stage">
           {!connected && gate}
-          {!isThreads && ScreenComp && activeScreen ? (
+          {!isThreads && keepCanvasMounted && ScreenComp && activeScreen ? (
             <div
               style={connected ? { display: "contents" } : { display: "none" }}
               hidden={!connected}

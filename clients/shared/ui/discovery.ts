@@ -17,6 +17,7 @@ const PRODUCT_TOPIC = "helyx.product";
 const DEFAULT_TIMEOUT_MS = 10_000;
 const INITIAL_RETRY_MS = 1_500;
 const MAX_RETRY_MS = 10_000;
+const CONFIRM_REMOVAL_MS = 400;
 
 export interface DiscoveryRunnerOptions {
   invoke: (op: string, params?: Record<string, unknown>, opts?: { timeoutMs?: number }) => Promise<unknown>;
@@ -26,6 +27,7 @@ export interface DiscoveryRunnerOptions {
   timeoutMs?: number;
   initialRetryMs?: number;
   maxRetryMs?: number;
+  confirmRemovalMs?: number;
 }
 
 /**
@@ -35,12 +37,14 @@ export function startDeclarativeUiDiscovery(opts: DiscoveryRunnerOptions): () =>
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const initialRetryMs = opts.initialRetryMs ?? INITIAL_RETRY_MS;
   const maxRetryMs = opts.maxRetryMs ?? MAX_RETRY_MS;
+  const confirmRemovalMs = opts.confirmRemovalMs ?? CONFIRM_REMOVAL_MS;
 
   let cancelled = false;
   let fetching = false;
   let dirty = false;
   let lastReply: UiScreensReply | null = opts.initialReply ?? null;
   let hasEmitted = opts.initialReply !== undefined;
+  let unknownOpStreak = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let wakeSleep: (() => void) | null = null;
 
@@ -77,20 +81,30 @@ export function startDeclarativeUiDiscovery(opts: DiscoveryRunnerOptions): () =>
       retryTimer = setTimeout(done, ms);
     });
 
-  const fetchOnce = async (): Promise<"done" | "retry"> => {
+  const fetchOnce = async (): Promise<"done" | "retry" | "confirm_removal"> => {
     try {
       const raw = await opts.invoke("ui.screens", {}, { timeoutMs });
       if (cancelled) return "done";
+      unknownOpStreak = 0;
       publish(parseUiScreensReply(raw));
       return "done";
     } catch (err) {
       if (cancelled) return "done";
       if (err instanceof InvokeError && err.code === "unknown_op") {
+        // During a product reload, `ProductSupervisor` briefly clears dynamic extensions
+        // before re-registering them. If screens were already discovered, confirm removal
+        // once after a brief delay before publishing `null` and unmounting open drafts.
+        if (lastReply !== null && unknownOpStreak < 2) {
+          unknownOpStreak += 1;
+          return "confirm_removal";
+        }
+        unknownOpStreak = 0;
         publish(null);
         return "done";
       }
       // Transient errors (including `"unavailable"` during product reload) retry with backoff
       // while preserving any already-mounted screens.
+      unknownOpStreak = 0;
       return "retry";
     }
   };
@@ -111,6 +125,10 @@ export function startDeclarativeUiDiscovery(opts: DiscoveryRunnerOptions): () =>
         while (!cancelled) {
           const status = await fetchOnce();
           if (cancelled || status === "done" || dirty) break;
+          if (status === "confirm_removal") {
+            await sleep(confirmRemovalMs);
+            continue;
+          }
           await sleep(delay);
           delay = Math.min(delay * 2, maxRetryMs);
         }
