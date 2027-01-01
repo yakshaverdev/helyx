@@ -13,9 +13,15 @@ import { useTheme } from "../theme/ThemeProvider";
 import { radius } from "../theme/tokens";
 import { BrandMark } from "./BrandMark";
 import { ScanView } from "./ScanView";
-import { Button, Field, Rule, SectionLabel, T } from "./ui";
+import { Button, Field, IconButton, Rule, SectionLabel, T } from "./ui";
 
-export function PairingScreen() {
+export function PairingScreen({
+  onCancel,
+  onPaired,
+}: {
+  onCancel?: () => void;
+  onPaired?: () => void;
+} = {}) {
   const { c } = useTheme();
   const store = useStore();
   const state = useAppState();
@@ -35,24 +41,51 @@ export function PairingScreen() {
 
   const pair = (text: string) => {
     setLink(text);
-    void store.pair(text, extraRoute ? [extraRoute] : []);
+    void store.pair(text, extraRoute ? [extraRoute] : []).then((ok) => {
+      if (ok) onPaired?.();
+    });
+  };
+
+  const connectLocalServer = () => {
+    void store.connectLocal(address, Number(port) || 0, token).then((ok) => {
+      if (ok) onPaired?.();
+    });
   };
 
   const routeState = (i: number) => (connecting ? (i === 0 ? "Trying" : "Standby") : "Standby");
 
   return (
     <View style={{ flex: 1, backgroundColor: c.stage }}>
+      {onCancel ? (
+        <View
+          style={{
+            paddingTop: insets.top + 4,
+            paddingHorizontal: 14,
+            height: insets.top + 52,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            backgroundColor: c.shell,
+            borderBottomWidth: 1,
+            borderBottomColor: c.rule,
+          }}
+        >
+          <T variant="title">Pair another app</T>
+          <IconButton name="close" label="Close" onPress={onCancel} />
+        </View>
+      ) : null}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView contentContainerStyle={{ paddingTop: insets.top + 48, paddingHorizontal: 24, paddingBottom: 24 }} keyboardShouldPersistTaps="handled">
-          <BrandMark size={40} tone="ink" />
-          <View style={{ flexDirection: "row", marginTop: 16 }}>
-            <T variant="title">Helyx </T>
-            <T variant="title" style={{ fontFamily: "HankenGrotesk_400Regular" }}>
-              Code
-            </T>
-          </View>
-          <T variant="heading" style={{ marginTop: 20 }} accessibilityRole="header">
-            Pair with your server
+        <ScrollView contentContainerStyle={{ paddingTop: onCancel ? 24 : insets.top + 48, paddingHorizontal: 24, paddingBottom: 24 }} keyboardShouldPersistTaps="handled">
+          {!onCancel ? (
+            <>
+              <BrandMark size={40} tone="ink" />
+              <View style={{ flexDirection: "row", marginTop: 16 }}>
+                <T variant="title">Helyx</T>
+              </View>
+            </>
+          ) : null}
+          <T variant="heading" style={{ marginTop: onCancel ? 0 : 20 }} accessibilityRole="header">
+            {onCancel ? "Add a paired server" : "Pair with your server"}
           </T>
           <T variant="body" tone="ink2" style={{ marginTop: 8 }}>
             Run <T variant="code">helyx dev --public</T> and open Desktop Settings → Servers &amp; Devices (or run <T variant="code">helyx pair --client phone</T> for Helyx Code), then scan the pairing QR code.
@@ -139,7 +172,7 @@ export function PairingScreen() {
                   <Field mono value={port} onChangeText={setPort} placeholder="7878" keyboardType="number-pad" style={{ width: 96 }} accessibilityLabel="Server port" />
                 </View>
                 <Field mono value={token} onChangeText={setToken} placeholder="Server token" secureTextEntry autoCapitalize="none" autoCorrect={false} accessibilityLabel="Server token" />
-                <Button label="Connect" kind="quiet" disabled={connecting || !address.trim() || !token.trim()} onPress={() => void store.connectLocal(address, Number(port) || 0, token)} />
+                <Button label="Connect" kind="quiet" disabled={connecting || !address.trim() || !token.trim()} onPress={connectLocalServer} />
               </View>
             ) : null}
           </View>

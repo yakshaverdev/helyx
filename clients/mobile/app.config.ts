@@ -56,7 +56,11 @@ const config: ExpoConfig = {
     intentFilters: [
       {
         action: "VIEW",
-        data: [{ scheme: "helyx", host: "pair" }, { scheme: "helyx", host: "thread" }],
+        data: [
+          { scheme: "helyx", host: "pair" },
+          { scheme: "helyx", host: "thread" },
+          { scheme: "helyx", host: "server" },
+        ],
         category: ["BROWSABLE", "DEFAULT"],
       },
     ],

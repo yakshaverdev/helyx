@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_LINK, createFakeMobileBridge } from "./fakeTransport";
 import type { KeyValue } from "../lib/secureStorage";
-import { Store, UNDO_MS } from "../lib/store";
+import { MAX_SAVED_SERVERS, Store, UNDO_MS, serverKeyOf, type ServerConfig } from "../lib/store";
 
 const NOW_MS = 1_800_000_000_000;
 const SAVED_SERVER = JSON.stringify({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20", port: 7878 }], pairedAt: 1 });
@@ -570,5 +570,139 @@ describe("replies and lifecycle", () => {
 
     offNotes();
     offTasks();
+  });
+
+  it("supports multiple saved servers, Home launcher, switching, concurrency, failure recovery, and selective forget", async () => {
+    const serverA: ServerConfig = {
+      kind: "paired",
+      name: "alpha",
+      routes: [{ host: "192.168.1.10", port: 7878 }],
+      pairedAt: 10,
+      routesPersisted: true,
+    };
+    const serverB: ServerConfig = {
+      kind: "paired",
+      name: "beta",
+      routes: [{ host: "100.64.0.20", port: 7878 }],
+      pairedAt: 20,
+      routesPersisted: true,
+    };
+    const seeded = JSON.stringify({
+      version: 1,
+      activeKey: serverKeyOf(serverA),
+      servers: [serverA, serverB],
+    });
+
+    // 1. Cold boot with 2+ servers opens Home launcher while connecting the active server; skipLauncher suppresses it.
+    const { store, bridge, storage } = await setup({
+      "helyx.servers": seeded,
+      "helyx.ota.signingKey.paired_3a_alpha": "pub-a",
+      "helyx.ota.signingKey.paired_3a_beta": "pub-b",
+    });
+    await settle();
+    expect(store.getState().servers).toHaveLength(2);
+    expect(store.getState().server?.name).toBe("alpha");
+    expect(store.getState().launcherOpen).toBe(true);
+
+    const skipped = await setup({ "helyx.servers": seeded });
+    await skipped.store.boot({ skipLauncher: true });
+    await settle();
+    expect(skipped.store.getState().launcherOpen).toBe(false);
+
+    // 2. Selecting the already-active ready server closes the launcher without bumping serverGen or reconnecting.
+    const connectPaired = vi.spyOn(bridge, "connectPaired");
+    const genBefore = store.getState().serverGen;
+    expect(await store.selectServer(serverKeyOf(serverA))).toBe(true);
+    expect(store.getState().launcherOpen).toBe(false);
+    expect(store.getState().serverGen).toBe(genBefore);
+    expect(connectPaired).not.toHaveBeenCalled();
+
+    // 3. Switching to beta bumps serverGen, clears alpha drafts, and persists activeKey.
+    store.setDraft("s-alpha", "alpha secret draft");
+    const switched = store.selectServer(serverKeyOf(serverB));
+    await settle();
+    expect(await switched).toBe(true);
+    expect(store.getState().server?.name).toBe("beta");
+    expect(store.getState().serverGen).toBe(genBefore + 1);
+    expect(store.getState().drafts).toEqual({});
+    expect(JSON.parse(storage.data.get("helyx.servers")!).activeKey).toBe(serverKeyOf(serverB));
+
+    // 4. Stale concurrent switch is ignored when a newer switch supersedes it.
+    let resolveAlpha!: () => void;
+    connectPaired.mockImplementationOnce(
+      () => new Promise<void>((r) => { resolveAlpha = r; }),
+    );
+    const slowA = store.selectServer(serverKeyOf(serverA));
+    const fastB = store.selectServer(serverKeyOf(serverB));
+    await settle();
+    resolveAlpha();
+    expect(await slowA).toBe(false);
+    expect(await fastB).toBe(true);
+    expect(store.getState().server?.name).toBe("beta");
+
+    // 5. Pairing a 3rd server keeps alpha and beta and preserves their OTA pinned keys.
+    store.setAddServerOpen(true);
+    const paired3 = store.pair(MOCK_LINK);
+    await settle();
+    expect(await paired3).toBe(true);
+    expect(store.getState().servers.map((s) => s.name)).toEqual(["alpha", "beta", "studio"]);
+    expect(store.getState().server?.name).toBe("studio");
+    expect(store.getState().addServerOpen).toBe(false);
+    expect(await storage.get("helyx.ota.signingKey.paired_3a_alpha")).toBe("pub-a");
+    expect(await storage.get("helyx.ota.signingKey.paired_3a_beta")).toBe("pub-b");
+
+    // 6. A failed pair while already paired restores the active server instead of stranding at unpaired.
+    vi.spyOn(bridge, "connectPair").mockRejectedValueOnce(new Error("token expired"));
+    expect(await store.pair(MOCK_LINK)).toBe(false);
+    await settle();
+    expect(store.getState().phase).toBe("ready");
+    expect(store.getState().server?.name).toBe("studio");
+    expect(store.getState().connectError).toMatch(/token expired/);
+    store.clearConnectError();
+    expect(store.getState().connectError).toBeNull();
+
+    // 7. Forgetting an inactive server preserves the active connection and serverGen.
+    const forgetPairing = vi.spyOn(bridge, "forgetPairing");
+    const disconnect = vi.spyOn(bridge, "disconnect");
+    const genActive = store.getState().serverGen;
+    await store.forgetServer(serverKeyOf(serverA));
+    expect(forgetPairing).toHaveBeenCalledWith("alpha");
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(store.getState().serverGen).toBe(genActive);
+    expect(store.getState().servers.map((s) => s.name)).toEqual(["beta", "studio"]);
+    expect(await storage.get("helyx.ota.signingKey.paired_3a_alpha")).toBe("");
+    expect(await storage.get("helyx.ota.signingKey.paired_3a_beta")).toBe("pub-b");
+
+    // 8. Forgetting the active server switches cleanly to the remaining server (1 left -> launcher stays closed).
+    const forgotActive = store.forget();
+    await settle();
+    await forgotActive;
+    expect(store.getState().phase).toBe("ready");
+    expect(store.getState().server?.name).toBe("beta");
+    expect(store.getState().servers.map((s) => s.name)).toEqual(["beta"]);
+    expect(store.getState().launcherOpen).toBe(false);
+
+    // 9. Forgetting the last remaining server returns to unpaired with empty storage.
+    await store.forget();
+    expect(store.getState().phase).toBe("unpaired");
+    expect(store.getState().servers).toEqual([]);
+    expect(storage.data.get("helyx.servers")).toBe("");
+    expect(storage.data.get("helyx.server")).toBe("");
+
+    // 10. Capacity cap rejects adding beyond MAX_SAVED_SERVERS without dropping the active server.
+    const fullList: ServerConfig[] = Array.from({ length: MAX_SAVED_SERVERS }, (_, i) => ({
+      kind: "paired",
+      name: `srv-${i}`,
+      routes: [{ host: `10.0.0.${i + 1}`, port: 7878 }],
+      pairedAt: i + 1,
+      routesPersisted: true,
+    }));
+    const full = await setup({
+      "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(fullList[0]), servers: fullList }),
+    });
+    await settle();
+    expect(await full.store.pair(MOCK_LINK)).toBe(false);
+    expect(full.store.getState().connectError).toMatch(/Maximum of 32/);
+    expect(full.store.getState().server?.name).toBe("srv-0");
   });
 });

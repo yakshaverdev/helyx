@@ -19,6 +19,7 @@ import { groupingOf, useProducts, type Product } from "./contributions";
 import { Icon } from "./Icon";
 import { AttentionMark } from "./Marks";
 import { NewThreadSheet } from "./NewThreadSheet";
+import { ServerSwitcherSheet } from "./ServerSwitcherSheet";
 import { SettingsSheet } from "./SettingsSheet";
 import { Menu, SectionLabel, T, ToastView, type MenuItem } from "./ui";
 import { useNow } from "./useNow";
@@ -40,7 +41,7 @@ export function ThreadsScreen({
   const now = useNow(30_000);
   const nowSeconds = Math.floor(now / 1000);
   const [query, setQuery] = useState("");
-  const [sheet, setSheet] = useState<null | { kind: "new"; cwd: string | null } | { kind: "settings" }>(null);
+  const [sheet, setSheet] = useState<null | { kind: "new"; cwd: string | null } | { kind: "settings" } | { kind: "switcher" }>(null);
   const [collapsed, setCollapsed] = useState<{ [key: string]: boolean }>({ snoozed: true, settled: true });
   const [menuFor, setMenuFor] = useState<Thread | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -105,10 +106,16 @@ export function ThreadsScreen({
         <T variant="heading" style={{ flex: 1 }} accessibilityRole="header">
           Threads
         </T>
-        <Pressable accessibilityRole="button" accessibilityLabel={`Server: ${badge}`} onPress={() => setSheet({ kind: "settings" })} style={{ minHeight: TOUCH, justifyContent: "center", paddingHorizontal: 6 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={state.servers.length >= 2 && !onClose ? `Switch app: ${badge}` : `Server: ${badge}`}
+          onPress={() => setSheet({ kind: state.servers.length >= 2 && !onClose ? "switcher" : "settings" })}
+          style={{ minHeight: TOUCH, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 6 }}
+        >
           <T variant="meta" tone="ink3">
             {badge}
           </T>
+          {state.servers.length >= 2 && !onClose ? <Icon name="chevronDown" size={12} color={c.ink3} /> : null}
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="Settings" onPress={() => setSheet({ kind: "settings" })} style={{ width: TOUCH, height: TOUCH, alignItems: "center", justifyContent: "center", marginRight: onClose ? 0 : -10 }}>
           <Icon name="gear" />
@@ -244,6 +251,7 @@ export function ThreadsScreen({
           navigation.navigate("Thread", { id });
         }}
       />
+      <ServerSwitcherSheet visible={sheet?.kind === "switcher"} onClose={() => setSheet(null)} />
       <SettingsSheet visible={sheet?.kind === "settings"} onClose={() => setSheet(null)} />
     </View>
   );

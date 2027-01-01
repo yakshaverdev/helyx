@@ -3,10 +3,12 @@
 // sentence, and one control. A `rule` line divides rows. There is no `More`
 // or `Advanced` page.
 
+import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
 import { useMemo, useState, type ReactNode } from "react";
-import { View } from "react-native";
+import { Alert, View } from "react-native";
 import pkg from "../../package.json";
+import { serverShortcutUrl } from "../lib/deepLinks";
 import { providerStates } from "../lib/models";
 import type { UpdateCheck } from "../lib/ota";
 import { useOta } from "../lib/otaRuntime";
@@ -155,7 +157,11 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
       ) : null}
 
       <Group title="Server and pairing">
-        <SettingRow first title={server?.name ?? "No server"} sentence={server?.kind === "paired" ? `Paired ${new Date(server.pairedAt * 1000).toLocaleDateString()}` : server ? "Local server" : undefined} />
+        <SettingRow
+          first
+          title={server?.name ?? "No server"}
+          sentence={server?.kind === "paired" ? `Paired ${new Date(server.pairedAt * 1000).toLocaleDateString()}` : server ? "Local server" : undefined}
+        />
         {server?.routes.map((r, i) => (
           <View key={formatRoute(r)}>
             <Rule />
@@ -169,17 +175,65 @@ export function SettingsSheet({ visible, onClose }: { visible: boolean; onClose:
             </View>
           </View>
         ))}
+        {server ? (
+          <SettingRow
+            title="Shortcut link"
+            sentence={serverShortcutUrl(server, state.servers)}
+            control={
+              <Button
+                label="Copy"
+                kind="quiet"
+                height={34}
+                onPress={() => {
+                  const link = serverShortcutUrl(server, state.servers);
+                  void Clipboard.setStringAsync(link).then(() => store.showToast("Copied Shortcut link"));
+                }}
+              />
+            }
+          />
+        ) : null}
         <Rule />
         <View style={{ flexDirection: "row", gap: 8, padding: 10 }}>
+          {state.servers.length >= 2 ? (
+            <Button
+              label="All apps"
+              kind="quiet"
+              style={{ flex: 1 }}
+              onPress={() => {
+                onClose();
+                store.setLauncherOpen(true);
+              }}
+            />
+          ) : null}
           <Button
-            label="Pair again"
+            label="Pair another"
             kind="quiet"
             style={{ flex: 1 }}
             onPress={() => {
               onClose();
-              void store.forget();
+              store.setAddServerOpen(true);
             }}
           />
+          {server ? (
+            <Button
+              label="Forget"
+              kind="quiet"
+              style={{ flex: 1 }}
+              onPress={() => {
+                Alert.alert("Forget server?", `Remove "${server.name}" from this device?`, [
+                  { text: "Cancel", style: "cancel" },
+                  {
+                    text: "Forget",
+                    style: "destructive",
+                    onPress: () => {
+                      onClose();
+                      void store.forget();
+                    },
+                  },
+                ]);
+              }}
+            />
+          ) : null}
         </View>
       </Group>
 

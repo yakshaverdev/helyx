@@ -4,7 +4,7 @@
 // - 2–4 screens: bottom tab bar, one tab per screen.
 // - 5+ screens: 4 primary tabs + "More" sheet.
 
-import { useEffect, useReducer, useRef } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { BackHandler, Modal, Pressable, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -31,6 +31,7 @@ import {
 } from "./contributions";
 import { ErrorGuard } from "./FailedPartCard";
 import { Icon } from "./Icon";
+import { ServerSwitcherSheet } from "./ServerSwitcherSheet";
 import { SettingsSheet } from "./SettingsSheet";
 import { ThreadScreen } from "./ThreadScreen";
 import { ThreadsScreen } from "./ThreadsScreen";
@@ -53,8 +54,11 @@ export function CanvasRoot() {
   const allScreenIdsKey = allScreenIds.join("\u0000");
   const chatEnabled = chatEnabledOf(products);
   const [nav, dispatch] = useReducer(canvasNavReducer, tabIds[0] ?? null, initialCanvasNav);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const navRef = useRef(nav);
   navRef.current = nav;
+  const switcherOpenRef = useRef(switcherOpen);
+  switcherOpenRef.current = switcherOpen;
 
   // Keep per-tab stacks in sync when screens hot-reload or change across servers.
   useEffect(() => {
@@ -73,7 +77,7 @@ export function CanvasRoot() {
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
       const cur = navRef.current;
-      if (cur.chatOpen || cur.settingsOpen || cur.moreOpen) return false;
+      if (cur.chatOpen || cur.settingsOpen || cur.moreOpen || switcherOpenRef.current) return false;
       if (!canGoBackCanvas(cur)) return false;
       dispatch({ type: "pop_screen" });
       return true;
@@ -161,10 +165,34 @@ export function CanvasRoot() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-          {canGoBack ? <IconButton name="back" label="Back" onPress={goBack} /> : <BrandMark size={18} tone="brand" />}
-          <T variant="title" numberOfLines={1}>
-            {title}
-          </T>
+          {canGoBack ? (
+            <>
+              <IconButton name="back" label="Back" onPress={goBack} />
+              <T variant="title" numberOfLines={1} style={{ flex: 1 }}>
+                {title}
+              </T>
+            </>
+          ) : state.servers.length >= 2 ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Switch app (${state.server?.name ?? title})`}
+              onPress={() => setSwitcherOpen(true)}
+              style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: TOUCH, flexShrink: 1 }}
+            >
+              <BrandMark size={18} tone="brand" />
+              <T variant="title" numberOfLines={1} style={{ flexShrink: 1 }}>
+                {title}
+              </T>
+              <Icon name="chevronDown" size={14} color={c.ink3} />
+            </Pressable>
+          ) : (
+            <>
+              <BrandMark size={18} tone="brand" />
+              <T variant="title" numberOfLines={1}>
+                {title}
+              </T>
+            </>
+          )}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           {chatEnabled ? <IconButton name="chat" label="Chat" onPress={() => openChat()} /> : null}
@@ -293,6 +321,7 @@ export function CanvasRoot() {
         </Modal>
       ) : null}
 
+      <ServerSwitcherSheet visible={switcherOpen} onClose={() => setSwitcherOpen(false)} />
       <SettingsSheet visible={nav.settingsOpen} onClose={() => dispatch({ type: "set_settings", open: false })} />
       <ToastView
         toast={state.toast}
