@@ -6,13 +6,19 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ScreenParams } from "../../../shared/screenNav";
 import {
+  computeChartGeometry,
+  computeProgressPercent,
   countSiblingIds,
   createDeclarativeFormController,
   createDeclarativeScreenController,
   filterListItems,
+  formatChartValue,
+  formatTableCell,
   listKeyOf,
   nodePathSegment,
+  readTableCell,
   sheetContentPath,
+  sortTableRows,
   stableParamsKey,
   type DeclarativeFormController,
   type DeclarativeScreenController,
@@ -20,14 +26,19 @@ import {
   type FormSuccessEvent,
   type ListPaginationState,
   type UiAction,
+  type UiBadgeNode,
+  type UiChartNode,
   type UiConfirm,
+  type UiDisplayNode,
   type UiField,
   type UiFieldValue,
   type UiFormNode,
   type UiListItem,
   type UiListNode,
   type UiNode,
+  type UiProgressNode,
   type UiSheetAction,
+  type UiTableNode,
 } from "../../../shared/ui";
 import { resolveUiFallbackText } from "../../../shared/uiFallback";
 import { desktopUiIcon } from "./declarativeIcons";
@@ -44,7 +55,7 @@ interface RenderContext {
   rendering: boolean;
   queryMismatch: boolean;
   onAction: (act: UiAction, ownerPath: string, actionIndex: number) => void;
-  onSelectDetail: (detailScreen: string, item: UiListItem) => void;
+  onSelectDetail: (detailScreen: string, item: Pick<UiListItem, "id" | "params">) => void;
   selectedDetailId: string | null;
   onSearchServer: (paramName: string, query: string) => void;
   onLoadMore: (targetListKey: string, cursor: string) => void;
@@ -505,6 +516,275 @@ function ListBlock({
   );
 }
 
+function TableBlock({
+  node,
+  nodePath,
+  ctx,
+}: {
+  node: UiTableNode;
+  nodePath: string;
+  ctx?: RenderContext;
+}) {
+  const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
+  const activeSort =
+    sort && node.columns.some((c) => c.key === sort.key && c.sortable) ? sort : null;
+
+  const displayRows = useMemo(
+    () => (activeSort ? sortTableRows(node.rows, activeSort.key, activeSort.dir) : node.rows),
+    [node.rows, activeSort],
+  );
+
+  const toggleSort = (colKey: string) => {
+    setSort((prev) => {
+      if (!prev || prev.key !== colKey) return { key: colKey, dir: "asc" };
+      if (prev.dir === "asc") return { key: colKey, dir: "desc" };
+      return null;
+    });
+  };
+
+  const hasRowActions = Boolean(ctx && node.rows.some((r) => r.actions && r.actions.length > 0));
+  const detailScreen = ctx ? node.detail_screen : undefined;
+
+  return (
+    <div className="hui-table-wrap">
+      {(node.title || (ctx && node.actions && node.actions.length > 0)) && (
+        <div className="hui-table-head">
+          {node.title && <div className="hui-table-title">{node.title}</div>}
+          {ctx && node.actions && node.actions.length > 0 && (
+            <div className="hui-actions">
+              {node.actions.map((a, i) => (
+                <ActionButton key={i} action={a} busy={ctx.busy} compact onClick={() => ctx.onAction(a, nodePath, i)} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {displayRows.length === 0 ? (
+        <div className="hui-empty">
+          <div className="hui-empty-title">{node.empty_title ?? "No rows"}</div>
+          {node.empty_body && <div className="hui-empty-body">{node.empty_body}</div>}
+        </div>
+      ) : (
+        <div className="hui-table-scroll">
+          <table className="hui-table">
+            <thead>
+              <tr>
+                {node.columns.map((col) => {
+                  const isSorted = activeSort?.key === col.key;
+                  const ariaSort = col.sortable
+                    ? isSorted
+                      ? activeSort.dir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                    : undefined;
+                  return (
+                    <th key={col.key} className={col.align === "right" ? "right" : undefined} aria-sort={ariaSort}>
+                      {col.sortable ? (
+                        <button
+                          type="button"
+                          className="hui-table-sort"
+                          onClick={() => toggleSort(col.key)}
+                        >
+                          <span>{col.label}</span>
+                          <Icon name={isSorted ? (activeSort.dir === "asc" ? "up" : "chevD") : "sort"} small />
+                        </button>
+                      ) : (
+                        col.label
+                      )}
+                    </th>
+                  );
+                })}
+                {hasRowActions && <th className="right" aria-label="Actions" />}
+              </tr>
+            </thead>
+            <tbody>
+              {displayRows.map((row) => {
+                const clickable = Boolean(ctx && detailScreen);
+                const selected = Boolean(clickable && ctx?.selectedDetailId === row.id);
+                const openDetail = () => {
+                  if (ctx && detailScreen) {
+                    ctx.onSelectDetail(detailScreen, { id: row.id, params: row.params });
+                  }
+                };
+                return (
+                  <tr
+                    key={row.id}
+                    className={
+                      [
+                        clickable ? "hui-table-row-clickable" : "",
+                        selected ? "hui-table-row-selected" : "",
+                        row.tone ? `tone-${row.tone}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ") || undefined
+                    }
+                    tabIndex={clickable ? 0 : undefined}
+                    onClick={clickable ? openDetail : undefined}
+                    onKeyDown={
+                      clickable
+                        ? (e) => {
+                            if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                              e.preventDefault();
+                              openDetail();
+                            }
+                          }
+                        : undefined
+                    }
+                  >
+                    {node.columns.map((col) => (
+                      <td
+                        key={col.key}
+                        className={`${col.align === "right" ? "right" : ""} ${col.mono ? "mono" : ""}`.trim() || undefined}
+                      >
+                        {formatTableCell(readTableCell(row, col.key))}
+                      </td>
+                    ))}
+                    {hasRowActions && ctx && (
+                      <td className="right" onClick={(e) => e.stopPropagation()}>
+                        <div className="hui-table-actions">
+                          {row.actions?.map((a, i) => (
+                            <ActionButton
+                              key={i}
+                              action={a}
+                              busy={ctx.busy}
+                              compact
+                              onClick={() => ctx.onAction(a, `${nodePath}:row:${row.id}`, i)}
+                            />
+                          ))}
+                        </div>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ChartBlock({ node }: { node: UiChartNode }) {
+  const geom = useMemo(
+    () => computeChartGeometry(node.kind, node.points, 400, node.height ?? 200, node.unit),
+    [node.kind, node.points, node.height, node.unit],
+  );
+  const midY = (geom.plotTop + geom.plotBottom) / 2;
+
+  return (
+    <div className="hui-chart">
+      {(node.title || node.subtitle) && (
+        <div className="hui-chart-head">
+          {node.title && <div className="hui-chart-title">{node.title}</div>}
+          {node.subtitle && <div className="hui-chart-subtitle">{node.subtitle}</div>}
+        </div>
+      )}
+      <svg
+        className="hui-chart-svg"
+        viewBox={`0 0 ${geom.width} ${geom.height}`}
+        role="img"
+        aria-label={node.title ?? `${node.kind} chart`}
+      >
+        <line className="hui-chart-grid" x1={geom.plotLeft} x2={geom.plotRight} y1={geom.plotTop} y2={geom.plotTop} />
+        <line className="hui-chart-grid" x1={geom.plotLeft} x2={geom.plotRight} y1={midY} y2={midY} strokeDasharray="3 3" />
+        <line className="hui-chart-grid" x1={geom.plotLeft} x2={geom.plotRight} y1={geom.baselineY} y2={geom.baselineY} />
+
+        <text className="hui-chart-axis" x={geom.plotLeft - 6} y={geom.plotTop + 4} textAnchor="end">
+          {geom.maxLabel}
+        </text>
+        <text className="hui-chart-axis" x={geom.plotLeft - 6} y={midY + 4} textAnchor="end">
+          {geom.midLabel}
+        </text>
+        <text className="hui-chart-axis" x={geom.plotLeft - 6} y={geom.plotBottom + 3} textAnchor="end">
+          {geom.minLabel}
+        </text>
+
+        {node.kind === "bar" ? (
+          geom.items.map((it, idx) => (
+            <rect
+              key={idx}
+              className={`hui-chart-bar ${it.tone ? `tone-${it.tone}` : ""}`}
+              x={it.x}
+              y={it.y}
+              width={it.width}
+              height={it.height}
+              rx={3}
+            >
+              <title>{`${it.label}: ${formatChartValue(it.value, node.unit)}`}</title>
+            </rect>
+          ))
+        ) : (
+          <>
+            {geom.items.length > 1 && <polyline className="hui-chart-line" points={geom.polylinePoints} />}
+            {geom.items.map((it, idx) => (
+              <circle key={idx} className="hui-chart-dot" cx={it.cx} cy={it.cy} r={3.5}>
+                <title>{`${it.label}: ${formatChartValue(it.value, node.unit)}`}</title>
+              </circle>
+            ))}
+          </>
+        )}
+
+        {geom.items.map(
+          (it, idx) =>
+            it.showLabel && (
+              <text
+                key={`lbl-${idx}`}
+                className="hui-chart-axis"
+                x={it.cx}
+                y={geom.height - 8}
+                textAnchor="middle"
+              >
+                {it.label}
+              </text>
+            ),
+        )}
+      </svg>
+    </div>
+  );
+}
+
+function BadgeBlock({ node }: { node: UiBadgeNode }) {
+  const icon = desktopUiIcon(node.icon);
+  return (
+    <span className={`hui-badge tone-${node.tone ?? "neutral"}`}>
+      {icon && <Icon name={icon} small />}
+      <span>{node.label}</span>
+    </span>
+  );
+}
+
+function ProgressBlock({ node }: { node: UiProgressNode }) {
+  const max = node.max ?? 100;
+  const pct = computeProgressPercent(node.value, max);
+  const detail = node.detail ?? `${Math.round(pct)}%`;
+  return (
+    <div className="hui-progress">
+      {(node.label || detail) && (
+        <div className="hui-progress-head">
+          <span className="hui-progress-label">{node.label ?? ""}</span>
+          <span className="hui-progress-detail">{detail}</span>
+        </div>
+      )}
+      <div
+        className="hui-progress-track"
+        role="progressbar"
+        aria-label={node.label ?? "Progress"}
+        aria-valuenow={node.value}
+        aria-valuemin={0}
+        aria-valuemax={max}
+      >
+        <div
+          className={`hui-progress-fill tone-${node.tone ?? "info"}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 function RenderNode({
   node,
   nodePath,
@@ -512,7 +792,7 @@ function RenderNode({
 }: {
   node: UiNode;
   nodePath: string;
-  ctx: RenderContext;
+  ctx?: RenderContext;
 }) {
   switch (node.type) {
     case "section": {
@@ -525,7 +805,7 @@ function RenderNode({
               <h2 className="hui-section-title">{sec.title}</h2>
               {sec.subtitle && <p className="hui-subtitle">{sec.subtitle}</p>}
             </div>
-            {sec.actions && sec.actions.length > 0 && (
+            {ctx && sec.actions && sec.actions.length > 0 && (
               <div className="hui-actions">
                 {sec.actions.map((a, i) => (
                   <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a, nodePath, i)} />
@@ -544,10 +824,13 @@ function RenderNode({
     }
 
     case "list":
-      return <ListBlock node={node as UiListNode} nodePath={nodePath} ctx={ctx} />;
+      return ctx ? <ListBlock node={node as UiListNode} nodePath={nodePath} ctx={ctx} /> : null;
+
+    case "table":
+      return <TableBlock node={node as UiTableNode} nodePath={nodePath} ctx={ctx} />;
 
     case "form":
-      return (
+      return ctx ? (
         <DeclarativeForm
           form={node as UiFormNode}
           formPath={nodePath}
@@ -561,7 +844,7 @@ function RenderNode({
           inSheet={Boolean(ctx.onCloseSheet)}
           sheetInstance={ctx.sheetInstance}
         />
-      );
+      ) : null;
 
     case "stat": {
       const stat = node as Extract<UiNode, { type: "stat" }>;
@@ -577,6 +860,15 @@ function RenderNode({
         </div>
       );
     }
+
+    case "chart":
+      return <ChartBlock node={node as UiChartNode} />;
+
+    case "badge":
+      return <BadgeBlock node={node as UiBadgeNode} />;
+
+    case "progress":
+      return <ProgressBlock node={node as UiProgressNode} />;
 
     case "key_value": {
       const kv = node as Extract<UiNode, { type: "key_value" }>;
@@ -610,7 +902,7 @@ function RenderNode({
         <div className={`hui-callout tone-${callout.tone ?? "info"}`}>
           <div className="hui-callout-title">{callout.title}</div>
           <div className="hui-callout-body">{callout.body}</div>
-          {callout.actions && callout.actions.length > 0 && (
+          {ctx && callout.actions && callout.actions.length > 0 && (
             <div className="hui-actions">
               {callout.actions.map((a, i) => (
                 <ActionButton key={i} action={a} busy={ctx.busy} compact onClick={() => ctx.onAction(a, nodePath, i)} />
@@ -629,7 +921,7 @@ function RenderNode({
           {icon && <Icon name={icon} />}
           <div className="hui-empty-title">{empty.title}</div>
           {empty.body && <div className="hui-empty-body">{empty.body}</div>}
-          {empty.actions && empty.actions.length > 0 && (
+          {ctx && empty.actions && empty.actions.length > 0 && (
             <div className="hui-actions">
               {empty.actions.map((a, i) => (
                 <ActionButton key={i} action={a} busy={ctx.busy} onClick={() => ctx.onAction(a, nodePath, i)} />
@@ -643,6 +935,15 @@ function RenderNode({
     default:
       return <div className="hui-fallback">{resolveUiFallbackText(node)}</div>;
   }
+}
+
+/** Display-only renderer for `Helyx.UI` blocks embedded inside chat `UIBlock`s. */
+export function DeclarativeBlockView({ block }: { block: UiDisplayNode }) {
+  return (
+    <div className="hui-chat-block">
+      <RenderNode node={block} nodePath="chat" />
+    </div>
+  );
 }
 
 function SheetDialog({

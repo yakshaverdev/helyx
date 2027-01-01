@@ -1,10 +1,12 @@
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { parseUiChatBlock } from "../../../shared/ui";
 import { resolveUiFallbackText } from "../../../shared/uiFallback";
 import type { Cite } from "../lib/cites";
 import { formatDuration } from "../lib/attention";
 import { callSummary, type ToolCall, type TranscriptRow } from "../lib/transcript";
 import type { TurnView } from "../lib/turns";
 import type { UiBlock } from "../lib/types";
+import { DeclarativeBlockView } from "./DeclarativeScreen";
 import { DiffCount, DiffLines } from "./DiffLines";
 import { HtmlBlock } from "./HtmlBlock";
 import { Icon } from "./icons";
@@ -435,8 +437,11 @@ export function UiBlockView({ block, onCite, cited }: { block: UiBlock; onCite?:
         </figure>
       );
     }
-    case "ui":
+    case "ui": {
+      const parsed = parseUiChatBlock(block.version, block.block);
+      if (parsed) return <DeclarativeBlockView block={parsed} />;
       return <div className="prose"><p>{resolveUiFallbackText(block.block, block.text)}</p></div>;
+    }
     default:
       return <div className="prose"><p>{(block as { text: string }).text}</p></div>;
   }

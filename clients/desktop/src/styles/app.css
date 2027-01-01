@@ -1151,3 +1151,239 @@ button.frow:not(:disabled):hover { color: var(--ink); }
   font-size: 13px;
   color: var(--ink-2);
 }
+.hui-chat-block {
+  margin: 6px 0;
+}
+.hui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--rule);
+  background: var(--block);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  width: fit-content;
+}
+.hui-badge.tone-info {
+  background: var(--agent-soft);
+  border-color: var(--agent-line);
+  color: var(--agent);
+}
+.hui-badge.tone-success {
+  background: var(--add-bg);
+  border-color: var(--add-bg);
+  color: var(--add-ink);
+}
+.hui-badge.tone-warning {
+  background: var(--you-soft);
+  border-color: var(--you-line);
+  color: var(--you-ink);
+}
+.hui-badge.tone-danger {
+  background: var(--del-bg);
+  border-color: var(--del-bg);
+  color: var(--del-ink);
+}
+.hui-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--float);
+}
+.hui-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.hui-progress-label {
+  font-weight: 500;
+  color: var(--ink);
+}
+.hui-progress-detail {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.hui-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--block);
+  overflow: hidden;
+}
+.hui-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--agent);
+}
+.hui-progress-fill.tone-neutral {
+  background: var(--ink-2);
+}
+.hui-progress-fill.tone-success {
+  background: var(--add-ink);
+}
+.hui-progress-fill.tone-warning {
+  background: var(--you);
+}
+.hui-progress-fill.tone-danger {
+  background: var(--del-ink);
+}
+.hui-chart {
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--float);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hui-chart-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hui-chart-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.hui-chart-subtitle {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.hui-chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.hui-chart-grid {
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+.hui-chart-axis {
+  fill: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.hui-chart-bar {
+  fill: var(--agent);
+}
+.hui-chart-bar.tone-neutral {
+  fill: var(--ink-2);
+}
+.hui-chart-bar.tone-success {
+  fill: var(--add-ink);
+}
+.hui-chart-bar.tone-warning {
+  fill: var(--you);
+}
+.hui-chart-bar.tone-danger {
+  fill: var(--del-ink);
+}
+.hui-chart-line {
+  fill: none;
+  stroke: var(--agent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.hui-chart-dot {
+  fill: var(--agent);
+  stroke: var(--float);
+  stroke-width: 1.5;
+}
+.hui-table-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hui-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.hui-table-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.hui-table-scroll {
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--float);
+  overflow-x: auto;
+}
+.hui-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.hui-table th,
+.hui-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: middle;
+}
+.hui-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--block);
+  white-space: nowrap;
+}
+.hui-table tr:last-child td {
+  border-bottom: 0;
+}
+.hui-table th.right,
+.hui-table td.right {
+  text-align: right;
+}
+.hui-table td.mono {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+}
+.hui-table-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+.hui-table-row-clickable {
+  cursor: pointer;
+}
+.hui-table-row-clickable:hover td {
+  background: var(--hover);
+}
+.hui-table-row-selected td {
+  background: var(--selected);
+}
+.hui-table tr.tone-success td:first-child {
+  box-shadow: inset 3px 0 0 var(--add-ink);
+}
+.hui-table tr.tone-warning td:first-child {
+  box-shadow: inset 3px 0 0 var(--you);
+}
+.hui-table tr.tone-danger td:first-child {
+  box-shadow: inset 3px 0 0 var(--del-ink);
+}
+.hui-table tr.tone-info td:first-child {
+  box-shadow: inset 3px 0 0 var(--agent);
+}
+.hui-table-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

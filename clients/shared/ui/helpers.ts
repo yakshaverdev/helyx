@@ -5,12 +5,17 @@ import { InvokeError } from "../invoke";
 import type { ScreenParams } from "../screenNav";
 import { isSupportedUiVersion } from "../uiFallback";
 import {
+  UI_CHART_KINDS,
+  UI_DISPLAY_BLOCK_TYPES,
   UI_FIELD_TYPES,
   UI_ICONS,
   UI_NODE_TYPES,
   UI_WORKSPACES,
   type UiAction,
   type UiActionOutcome,
+  type UiChartKind,
+  type UiChartPoint,
+  type UiDisplayNode,
   type UiFieldValue,
   type UiFormNode,
   type UiIconName,
@@ -23,17 +28,27 @@ import {
   type UiScreenNode,
   type UiScreensReply,
   type UiSheetAction,
+  type UiTableCellValue,
+  type UiTableNode,
+  type UiTableRow,
+  type UiTone,
   type UiWorkspace,
 } from "./types";
 
 const ICON_SET = new Set<string>(UI_ICONS);
 const WORKSPACE_SET = new Set<string>(UI_WORKSPACES);
 const NODE_TYPE_SET = new Set<string>(UI_NODE_TYPES);
+const DISPLAY_BLOCK_TYPE_SET = new Set<string>(UI_DISPLAY_BLOCK_TYPES);
+const CHART_KIND_SET = new Set<string>(UI_CHART_KINDS);
 const FIELD_TYPE_SET = new Set<string>(UI_FIELD_TYPES);
 export const UI_MAX_DEPTH = 16;
 export const UI_MAX_NODES = 1_000;
+export const UI_MAX_TABLE_COLUMNS = 16;
+export const UI_MAX_TABLE_ROWS = 200;
+export const UI_MAX_CHART_POINTS = 60;
 const MAX_TREE_DEPTH = UI_MAX_DEPTH;
 const MAX_TREE_NODES = UI_MAX_NODES;
+const RESERVED_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -205,19 +220,103 @@ function validListItem(item: unknown, depth: number, state: { count: number }): 
   return validOptionalActions(item.actions, depth + 1, state);
 }
 
+function validTableCellValue(val: unknown): boolean {
+  return (
+    val === null ||
+    typeof val === "string" ||
+    typeof val === "boolean" ||
+    (typeof val === "number" && Number.isFinite(val))
+  );
+}
+
+function validTableNode(
+  node: Record<string, unknown>,
+  depth: number,
+  state: { count: number },
+  displayOnly: boolean,
+): boolean {
+  if (!Array.isArray(node.columns) || node.columns.length === 0 || node.columns.length > UI_MAX_TABLE_COLUMNS) {
+    return false;
+  }
+  const colKeys = new Set<string>();
+  for (const col of node.columns) {
+    if (
+      !isRecord(col) ||
+      typeof col.key !== "string" ||
+      !col.key ||
+      RESERVED_KEYS.has(col.key) ||
+      colKeys.has(col.key) ||
+      typeof col.label !== "string" ||
+      !col.label ||
+      (col.align !== undefined && col.align !== "left" && col.align !== "right")
+    ) {
+      return false;
+    }
+    colKeys.add(col.key);
+  }
+  if (!Array.isArray(node.rows) || node.rows.length > UI_MAX_TABLE_ROWS) return false;
+  if (displayOnly && (node.actions !== undefined || node.detail_screen !== undefined)) return false;
+  if (!validOptionalActions(node.actions, depth + 1, state)) return false;
+  const rowIds = new Set<string>();
+  for (const row of node.rows) {
+    if (
+      !isRecord(row) ||
+      typeof row.id !== "string" ||
+      !row.id ||
+      rowIds.has(row.id) ||
+      !isRecord(row.cells)
+    ) {
+      return false;
+    }
+    if (displayOnly && (row.actions !== undefined || row.params !== undefined)) return false;
+    for (const [k, v] of Object.entries(row.cells)) {
+      if (!colKeys.has(k) || !validTableCellValue(v)) return false;
+    }
+    if (!validOptionalActions(row.actions, depth + 1, state)) return false;
+    rowIds.add(row.id);
+  }
+  return true;
+}
+
+function validChartNode(node: Record<string, unknown>): boolean {
+  if (typeof node.kind !== "string" || !CHART_KIND_SET.has(node.kind)) return false;
+  if (!Array.isArray(node.points) || node.points.length === 0 || node.points.length > UI_MAX_CHART_POINTS) {
+    return false;
+  }
+  if (
+    node.height !== undefined &&
+    (typeof node.height !== "number" || !Number.isFinite(node.height))
+  ) {
+    return false;
+  }
+  return node.points.every(
+    (p) =>
+      isRecord(p) &&
+      typeof p.label === "string" &&
+      p.label.length > 0 &&
+      typeof p.value === "number" &&
+      Number.isFinite(p.value),
+  );
+}
+
 function validNode(
   node: unknown,
   depth: number,
   state: { count: number },
   allowScreen: boolean,
+  displayOnly = false,
 ): boolean {
   if (depth > MAX_TREE_DEPTH || state.count >= MAX_TREE_NODES) return false;
   if (!isRecord(node) || typeof node.type !== "string" || !node.type) return false;
   state.count += 1;
 
   if (!NODE_TYPE_SET.has(node.type)) {
-    // Unknown node type from a newer server -> allowed so UI renders forward-compatible fallback.
-    return true;
+    // Unknown node type from a newer server -> allowed in full screens for forward-compatible fallback;
+    // rejected in chat display blocks so Transcript degrades cleanly to `block.text`.
+    return !displayOnly;
+  }
+  if (displayOnly && !DISPLAY_BLOCK_TYPE_SET.has(node.type)) {
+    return false;
   }
 
   switch (node.type) {
@@ -230,11 +329,12 @@ function validNode(
         node.children.every((c) => validNode(c, depth + 1, state, false))
       );
     case "section":
+      if (displayOnly && node.actions !== undefined) return false;
       return (
         typeof node.title === "string" &&
         Array.isArray(node.children) &&
         validOptionalActions(node.actions, depth + 1, state) &&
-        node.children.every((c) => validNode(c, depth + 1, state, false))
+        node.children.every((c) => validNode(c, depth + 1, state, false, displayOnly))
       );
     case "list":
       return (
@@ -242,6 +342,8 @@ function validNode(
         node.items.every((it) => validListItem(it, depth + 1, state)) &&
         validOptionalActions(node.actions, depth + 1, state)
       );
+    case "table":
+      return validTableNode(node, depth, state, displayOnly);
     case "form":
       return (
         typeof node.id === "string" &&
@@ -254,6 +356,18 @@ function validNode(
       );
     case "stat":
       return typeof node.label === "string" && typeof node.value === "string";
+    case "chart":
+      return validChartNode(node);
+    case "badge":
+      return typeof node.label === "string" && node.label.length > 0;
+    case "progress":
+      return (
+        typeof node.value === "number" &&
+        Number.isFinite(node.value) &&
+        node.value >= 0 &&
+        (node.max === undefined ||
+          (typeof node.max === "number" && Number.isFinite(node.max) && node.max > 0))
+      );
     case "key_value":
       return (
         Array.isArray(node.items) &&
@@ -262,16 +376,25 @@ function validNode(
     case "markdown":
       return typeof node.text === "string";
     case "callout":
+      if (displayOnly && node.actions !== undefined) return false;
       return (
         typeof node.title === "string" &&
         typeof node.body === "string" &&
         validOptionalActions(node.actions, depth + 1, state)
       );
     case "empty":
+      if (displayOnly && node.actions !== undefined) return false;
       return typeof node.title === "string" && validOptionalActions(node.actions, depth + 1, state);
     default:
-      return true;
+      return !displayOnly;
   }
+}
+
+/** Validates a display-only `Helyx.UI` block embedded inside a chat `UIBlock`. */
+export function parseUiChatBlock(version: unknown, rawBlock: unknown): UiDisplayNode | null {
+  if (!isSupportedUiVersion(version)) return null;
+  if (!validNode(rawBlock, 0, { count: 0 }, false, true)) return null;
+  return rawBlock as UiDisplayNode;
 }
 
 export function parseUiRenderReply(raw: unknown): UiRenderReply | null {
@@ -435,6 +558,16 @@ export function findListByKey(
       }
       return null;
     }
+    if (node.type === "table") {
+      const tbl = node as UiTableNode;
+      const fromOwn = inActions(tbl.actions, path);
+      if (fromOwn) return fromOwn;
+      for (const row of tbl.rows) {
+        const fromRow = inActions(row.actions, `${path}:row:${row.id}`);
+        if (fromRow) return fromRow;
+      }
+      return null;
+    }
     if (node.type === "callout" || node.type === "empty") {
       return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions, path);
     }
@@ -483,6 +616,16 @@ export function findSheetByKey(tree: UiScreenNode, targetKey: string): UiSheetAc
       for (const item of list.items) {
         const fromItem = inActions(item.actions, `${lKey}:item:${item.id}`);
         if (fromItem) return fromItem;
+      }
+      return null;
+    }
+    if (node.type === "table") {
+      const tbl = node as UiTableNode;
+      const fromOwn = inActions(tbl.actions, path);
+      if (fromOwn) return fromOwn;
+      for (const row of tbl.rows) {
+        const fromRow = inActions(row.actions, `${path}:row:${row.id}`);
+        if (fromRow) return fromRow;
       }
       return null;
     }
@@ -557,6 +700,192 @@ export function filterListItems(items: readonly UiListItem[], query: string): Ui
       .toLowerCase();
     return hay.includes(needle);
   });
+}
+
+/** Reads a `table` row cell safely without prototype-chain lookup. */
+export function readTableCell(row: UiTableRow, colKey: string): UiTableCellValue {
+  if (!Object.prototype.hasOwnProperty.call(row.cells, colKey)) return null;
+  const v = row.cells[colKey];
+  return v === undefined ? null : v;
+}
+
+/** Formats a `table` cell value for display on Desktop and Mobile. */
+export function formatTableCell(value: UiTableCellValue | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "—";
+  return value;
+}
+
+/** Stable client-side sort for `table` rows; null/empty cells always sort last. */
+export function sortTableRows(
+  rows: readonly UiTableRow[],
+  colKey: string,
+  direction: "asc" | "desc",
+): UiTableRow[] {
+  const dir = direction === "asc" ? 1 : -1;
+  return rows
+    .map((row, idx) => ({ row, idx, val: readTableCell(row, colKey) }))
+    .sort((a, b) => {
+      const aEmpty = a.val === null || a.val === "";
+      const bEmpty = b.val === null || b.val === "";
+      if (aEmpty && bEmpty) return a.idx - b.idx;
+      if (aEmpty) return 1;
+      if (bEmpty) return -1;
+      let cmp = 0;
+      if (typeof a.val === "number" && typeof b.val === "number") {
+        cmp = a.val - b.val;
+      } else if (typeof a.val === "boolean" && typeof b.val === "boolean") {
+        cmp = Number(a.val) - Number(b.val);
+      } else {
+        cmp = String(a.val).localeCompare(String(b.val), undefined, {
+          numeric: true,
+          sensitivity: "base",
+        });
+      }
+      return cmp !== 0 ? cmp * dir : a.idx - b.idx;
+    })
+    .map((entry) => entry.row);
+}
+
+/** Clamps a progress bar value/max pair to an integer-friendly percentage in `0..100`. */
+export function computeProgressPercent(value: number, max = 100): number {
+  if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return 0;
+  return Math.max(0, Math.min(100, (value / max) * 100));
+}
+
+export interface ChartGeometryItem {
+  label: string;
+  value: number;
+  tone?: UiTone;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+  showLabel: boolean;
+}
+
+export interface ChartGeometry {
+  width: number;
+  height: number;
+  plotLeft: number;
+  plotRight: number;
+  plotTop: number;
+  plotBottom: number;
+  baselineY: number;
+  minValue: number;
+  maxValue: number;
+  minLabel: string;
+  maxLabel: string;
+  midLabel: string;
+  items: ChartGeometryItem[];
+  polylinePoints: string;
+}
+
+export function formatChartValue(value: number, unit?: string): string {
+  const abs = Math.abs(value);
+  let numStr: string;
+  if (abs >= 1_000_000) numStr = `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  else if (abs >= 10_000) numStr = `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  else if (Number.isInteger(value)) numStr = String(value);
+  else numStr = value.toFixed(1).replace(/\.0$/, "");
+  return unit ? `${numStr}${unit}` : numStr;
+}
+
+/** Pure SVG layout geometry shared by Desktop `<svg>` and Mobile `react-native-svg`. */
+export function computeChartGeometry(
+  kind: UiChartKind,
+  points: readonly UiChartPoint[],
+  width = 400,
+  rawHeight = 200,
+  unit?: string,
+): ChartGeometry {
+  const height = Math.max(120, Math.min(400, Math.round(Number.isFinite(rawHeight) ? rawHeight : 200)));
+  const plotLeft = 48;
+  const plotRight = Math.max(plotLeft + 40, width - 16);
+  const plotTop = 14;
+  const plotBottom = height - 28;
+  const plotWidth = plotRight - plotLeft;
+  const plotHeight = Math.max(20, plotBottom - plotTop);
+
+  let minData = Infinity;
+  let maxData = -Infinity;
+  for (const p of points) {
+    if (p.value < minData) minData = p.value;
+    if (p.value > maxData) maxData = p.value;
+  }
+  if (!Number.isFinite(minData) || !Number.isFinite(maxData)) {
+    minData = 0;
+    maxData = 1;
+  }
+
+  let minValue = kind === "bar" ? Math.min(0, minData) : minData;
+  let maxValue = kind === "bar" ? Math.max(0, maxData) : maxData;
+  if (maxValue === minValue) {
+    if (minValue >= 0) {
+      minValue = 0;
+      maxValue = maxData > 0 ? maxData : 1;
+    } else {
+      maxValue = 0;
+      minValue = minData;
+    }
+    if (maxValue === minValue) maxValue = minValue + 1;
+  }
+
+  const span = maxValue - minValue;
+  const yOf = (val: number) => plotTop + ((maxValue - val) / span) * plotHeight;
+  const clampedZero = Math.max(minValue, Math.min(maxValue, 0));
+  const baselineY = yOf(clampedZero);
+
+  const count = Math.max(1, points.length);
+  const labelStride = count <= 7 ? 1 : Math.ceil(count / 6);
+  const slotWidth = plotWidth / count;
+  const barWidth = Math.max(4, Math.min(44, slotWidth * 0.62));
+
+  const items: ChartGeometryItem[] = points.map((p, i) => {
+    const cx =
+      kind === "line" && count > 1
+        ? plotLeft + (i / (count - 1)) * plotWidth
+        : plotLeft + slotWidth * i + slotWidth / 2;
+    const cy = yOf(p.value);
+    const barY = Math.min(cy, baselineY);
+    const barH = Math.max(2, Math.abs(baselineY - cy));
+    const showLabel = i === 0 || i === count - 1 || (i % labelStride === 0 && count - 1 - i >= labelStride / 2);
+    return {
+      label: p.label,
+      value: p.value,
+      tone: p.tone,
+      x: cx - barWidth / 2,
+      y: barY,
+      width: barWidth,
+      height: barH,
+      cx,
+      cy,
+      showLabel,
+    };
+  });
+
+  const polylinePoints = items.map((it) => `${it.cx.toFixed(1)},${it.cy.toFixed(1)}`).join(" ");
+  const midValue = minValue + span / 2;
+
+  return {
+    width,
+    height,
+    plotLeft,
+    plotRight,
+    plotTop,
+    plotBottom,
+    baselineY,
+    minValue,
+    maxValue,
+    minLabel: formatChartValue(minValue, unit),
+    maxLabel: formatChartValue(maxValue, unit),
+    midLabel: formatChartValue(midValue, unit),
+    items,
+    polylinePoints,
+  };
 }
 
 /** Computes initial values for a `form` from `form.values` and per-field defaults. */

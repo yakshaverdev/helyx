@@ -10,6 +10,9 @@
     "max_screens": 32,
     "max_topics": 16,
     "max_list_items": 200,
+    "max_table_columns": 16,
+    "max_table_rows": 200,
+    "max_chart_points": 60,
     "max_form_fields": 40,
     "max_actions": 12,
     "max_request_id_bytes": 128
@@ -22,12 +25,32 @@
     "screen",
     "section",
     "list",
+    "table",
     "form",
     "stat",
+    "chart",
+    "badge",
+    "progress",
     "key_value",
     "markdown",
     "callout",
     "empty"
+  ],
+  "display_block_types": [
+    "section",
+    "table",
+    "stat",
+    "chart",
+    "badge",
+    "progress",
+    "key_value",
+    "markdown",
+    "callout",
+    "empty"
+  ],
+  "chart_kinds": [
+    "bar",
+    "line"
   ],
   "field_types": [
     "text",
@@ -55,14 +78,34 @@
   ],
   "icons": [
     "file",
+    "folder",
+    "list",
+    "table",
+    "chart",
     "search",
+    "filter",
+    "sort",
     "plus",
+    "minus",
+    "close",
     "check",
     "pin",
+    "star",
+    "bell",
     "clock",
     "eye",
     "shield",
+    "key",
     "gear",
-    "chat"
+    "sliders",
+    "chat",
+    "copy",
+    "link",
+    "archive",
+    "code",
+    "run",
+    "server",
+    "monitor",
+    "phone"
   ]
 }

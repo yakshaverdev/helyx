@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import { Pressable, View } from "react-native";
+import { parseUiChatBlock } from "../../../shared/ui";
 import { isSupportedUiVersion, resolveUiFallbackText } from "../../../shared/uiFallback";
 import { formatDuration } from "../lib/attention";
 import { footerLabel, workLabel, type ToolRow, type TranscriptItem, type TurnSummary } from "../lib/transcript";
@@ -11,6 +12,7 @@ import type { BlockView } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius, TOUCH } from "../theme/tokens";
 import { blockViewOf, useProducts, type ShellContext, type TurnFact } from "./contributions";
+import { MobileDeclarativeBlockView } from "./DeclarativeScreen";
 import { HtmlBlock } from "./HtmlBlock";
 import { Icon } from "./Icon";
 import { AgentRing, Caret } from "./Marks";
@@ -93,6 +95,8 @@ function BlockItem({ block }: { block: BlockView }) {
     if (isSupportedUiVersion(block.version)) {
       const View_ = blockViewOf(products, "ui");
       if (View_) return <View_ block={block} />;
+      const parsed = parseUiChatBlock(block.version, block.block);
+      if (parsed) return <MobileDeclarativeBlockView block={parsed} />;
     }
     const fallback = resolveUiFallbackText(block.block, block.text);
     return (

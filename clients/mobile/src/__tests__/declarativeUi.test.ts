@@ -7,22 +7,27 @@ import { describe, expect, it, vi } from "vitest";
 import { InvokeError } from "../../../shared/invoke";
 import {
   buildFormSubmitParams,
+  computeChartGeometry,
+  computeProgressPercent,
   countSiblingIds,
   createDeclarativeFormController,
   createDeclarativeScreenController,
   filterListItems,
   findListByKey,
   findSheetByKey,
+  formatTableCell,
   initialFormValues,
   isDefiniteServerError,
   isSafeExternalUrl,
   listKeyOf,
   nodePathSegment,
   parseUiActionOutcome,
+  parseUiChatBlock,
   parseUiRenderReply,
   parseUiScreensReply,
   sheetActionKey,
   sheetContentPath,
+  sortTableRows,
   validateFormLocally,
   type UiFormNode,
   type UiScreenNode,
@@ -327,6 +332,106 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       status: "conflict",
       message: "Stale edit",
     });
+
+    // PR 4: Mobile icon parity with `catalog.json`, table sorting, progress clamping, SVG chart math,
+    // table-row sheet lookup, and strict display-only chat UIBlock validation.
+    const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8")) as { icons: string[] };
+    expect(Object.keys(MOBILE_UI_ICONS).sort()).toEqual([...catalog.icons].sort());
+
+    const rows = [
+      { id: "r1", cells: { name: "b", score: 20, ok: true } },
+      { id: "r2", cells: { name: "a", score: null, ok: false } },
+      { id: "r3", cells: { name: "c", score: 5, ok: true } },
+    ];
+    expect(sortTableRows(rows, "score", "asc").map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
+    expect(sortTableRows(rows, "score", "desc").map((r) => r.id)).toEqual(["r1", "r3", "r2"]);
+    expect(sortTableRows(rows, "name", "asc").map((r) => r.id)).toEqual(["r2", "r1", "r3"]);
+    expect(formatTableCell(null)).toBe("—");
+    expect(formatTableCell(true)).toBe("Yes");
+
+    expect(computeProgressPercent(25, 100)).toBe(25);
+    expect(computeProgressPercent(150, 100)).toBe(100);
+    expect(computeProgressPercent(-5, 100)).toBe(0);
+    expect(computeProgressPercent(10, 0)).toBe(0);
+
+    const barGeom = computeChartGeometry("bar", [
+      { label: "Mon", value: -10 },
+      { label: "Tue", value: 0 },
+      { label: "Wed", value: 25 },
+    ], 360, 180, "ms");
+    expect(barGeom.items).toHaveLength(3);
+    expect(barGeom.items.every((it) => Number.isFinite(it.x) && Number.isFinite(it.y) && it.height > 0)).toBe(true);
+    expect(barGeom.minLabel).toBe("-10ms");
+    expect(barGeom.maxLabel).toBe("25ms");
+
+    const singleLine = computeChartGeometry("line", [{ label: "Only", value: 0 }], 360, 160);
+    expect(singleLine.items).toHaveLength(1);
+    expect(Number.isFinite(singleLine.items[0].cy)).toBe(true);
+
+    // Table row sheet lookup resolves cleanly by deterministic owner path.
+    const tableTree: UiScreenNode = {
+      type: "screen",
+      title: "Metrics",
+      children: [
+        {
+          type: "table",
+          id: "svc",
+          columns: [{ key: "name", label: "Name" }],
+          rows: [
+            {
+              id: "r1",
+              cells: { name: "API" },
+              actions: [{ type: "sheet", id: "inspect", label: "Inspect", content: { type: "markdown", text: "OK" } }],
+            },
+          ],
+        },
+      ],
+    };
+    expect(findSheetByKey(tableTree, sheetActionKey("root/id:svc:row:r1", 0, "inspect"))?.title ?? "found").toBe("found");
+    expect(findSheetByKey(tableTree, sheetActionKey("root/id:svc:row:r1", 0, "inspect"))?.content).toEqual({
+      type: "markdown",
+      text: "OK",
+    });
+
+    // Display-only chat UIBlock parser accepts display blocks and rejects interactive/unknown/unsupported payloads.
+    expect(
+      parseUiChatBlock(1, {
+        type: "section",
+        title: "Overview",
+        children: [
+          { type: "badge", label: "OK", tone: "success", icon: "check" },
+          { type: "progress", value: 50 },
+          { type: "chart", kind: "line", points: [{ label: "T1", value: 1 }] },
+          { type: "table", columns: [{ key: "a", label: "A" }], rows: [{ id: "1", cells: { a: "v" } }] },
+        ],
+      }),
+    ).not.toBeNull();
+    expect(parseUiChatBlock(99, { type: "badge", label: "OK" })).toBeNull();
+    expect(parseUiChatBlock(1, { type: "future_widget", title: "X" })).toBeNull();
+    expect(parseUiChatBlock(1, { type: "form", id: "f", action: "a", fields: [] })).toBeNull();
+    expect(
+      parseUiChatBlock(1, {
+        type: "section",
+        title: "S",
+        actions: [{ type: "action", action: "x", label: "X" }],
+        children: [],
+      }),
+    ).toBeNull();
+    expect(
+      parseUiChatBlock(1, {
+        type: "table",
+        columns: [{ key: "a", label: "A" }],
+        rows: [{ id: "1", cells: { a: "v" }, actions: [{ type: "action", action: "x", label: "X" }] }],
+      }),
+    ).toBeNull();
+    expect(
+      parseUiChatBlock(1, {
+        type: "table",
+        detail_screen: "detail",
+        columns: [{ key: "a", label: "A" }],
+        rows: [{ id: "1", cells: { a: "v" } }],
+      }),
+    ).toBeNull();
   });
 
   it("drives the shared Mobile screen & form controllers across topic changes, whole-form freeze, older-render race, and stay-open sheets", async () => {
