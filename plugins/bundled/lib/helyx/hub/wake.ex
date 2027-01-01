@@ -163,11 +163,11 @@ defmodule Helyx.Hub.Wake do
       :ok ->
         row = %{row | next_try_at: now + @hold_s}
 
-        deliver = state.deliver
+        %{hub: hub, core: core, db: db, deliver: deliver} = state
 
         task =
           Task.Supervisor.async(state.sup, fn ->
-            deliver.(state.hub, state.core, state.db, row)
+            deliver.(hub, core, db, row)
           end)
 
         timer = Process.send_after(self(), {:wake_kill, task.ref}, @task_ms)

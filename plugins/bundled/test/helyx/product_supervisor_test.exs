@@ -144,8 +144,14 @@ defmodule Helyx.ProductSupervisorTest do
 
       wait_until(fn ->
         case Process.whereis(worker_name) do
-          pid when is_pid(pid) and pid != pid1 -> true
-          _ -> false
+          pid when is_pid(pid) and pid != pid1 ->
+            case Process.info(pid, :monitored_by) do
+              {:monitored_by, pids} -> sup in pids
+              _ -> false
+            end
+
+          _ ->
+            false
         end
       end)
 
