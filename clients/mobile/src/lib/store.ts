@@ -266,6 +266,8 @@ export class Store {
   private cancelGen = 0;
   private cancelWaiter: (() => void) | null = null;
   private acceptSnapshots = true;
+  private tunnelDirty = false;
+  private lastActiveKey: string | null = null;
   private draftsByServer = new Map<string, { [session: string]: string }>();
   private handshakeWaiter: ((snapshot: Snapshot) => void) | null = null;
   private commandsPendingIds = 0;
@@ -363,6 +365,7 @@ export class Store {
 
   private set(patch: Partial<AppState>) {
     this.state = { ...this.state, ...patch };
+    if (this.state.server) this.lastActiveKey = serverKeyOf(this.state.server);
     this.listeners.forEach((l) => l());
   }
 
@@ -396,11 +399,14 @@ export class Store {
     }
     const activeValid =
       this.state.server !== null && servers.some((s) => serverKeyOf(s) === serverKeyOf(this.state.server!));
-    if (!activeValid || this.state.phase === "connecting" || !this.acceptSnapshots) {
-      const target = activeValid ? this.state.server! : servers[0];
+    if (!activeValid || this.state.phase === "connecting" || !this.acceptSnapshots || this.tunnelDirty) {
+      const remembered = this.lastActiveKey
+        ? servers.find((s) => serverKeyOf(s) === this.lastActiveKey) ?? null
+        : null;
+      const target = activeValid ? this.state.server! : (remembered ?? servers[0]);
       await this.connectTarget(target, {
         servers,
-        launcherOpen: servers.length >= 2 && !activeValid,
+        launcherOpen: servers.length >= 2 && !activeValid && !remembered,
         bumpServerGen: !activeValid,
         initialError: this.state.connectError,
         preservePairError: this.state.pairError,
@@ -492,14 +498,6 @@ export class Store {
       const servers: ServerConfig[] = [];
       let activeKey = loaded.activeKey;
 
-      const localHostCounts = new Map<string, number>();
-      for (const s of loaded.servers) {
-        if (s.kind === "local") {
-          const oldScope = `local:${s.name}`;
-          localHostCounts.set(oldScope, (localHostCounts.get(oldScope) ?? 0) + 1);
-        }
-      }
-
       for (const entry of loaded.servers) {
         const idx = servers.length;
         const oldKey = serverKeyOf(entry);
@@ -520,11 +518,9 @@ export class Store {
           }
         } else if (next.legacyOtaScope && next.legacyOtaScope !== serverKeyOf(next)) {
           otaMigrations.push({ index: idx, oldScope: next.legacyOtaScope, newScope: serverKeyOf(next), explicit: true });
-        } else if (next.kind === "local") {
+        } else if (next.kind === "local" && loaded.migratedLegacy) {
           const oldScope = `local:${next.name}`;
-          if (localHostCounts.get(oldScope) === 1 || loaded.migratedLegacy) {
-            otaMigrations.push({ index: idx, oldScope, newScope: serverKeyOf(next), explicit: false });
-          }
+          otaMigrations.push({ index: idx, oldScope, newScope: serverKeyOf(next), explicit: false });
         }
         servers.push(next);
       }
@@ -632,6 +628,7 @@ export class Store {
     this.commandsSeq += 1;
     this.earlyCommandReplies.clear();
     if (scope === "connection") {
+      this.tunnelDirty = false;
       this.connectionGen += 1;
       this.lastChangesEpoch = 0;
       this.changes.setActive(false);
@@ -674,6 +671,7 @@ export class Store {
     if (!this.state.snapshot.connected || myGen !== this.cancelGen) return true;
     const deviceId = await this.deps.storage.get("helyx.push.device").catch(() => null);
     if (!deviceId || myGen !== this.cancelGen) return true;
+    this.tunnelDirty = true;
     const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), timeoutMs, myGen);
     return outcome.ok;
   }
@@ -745,6 +743,7 @@ export class Store {
   ): Promise<boolean> {
     const servers = opts.servers ?? this.state.servers;
     const launcherOpen = opts.launcherOpen ?? this.state.launcherOpen;
+    this.tunnelDirty = true;
     this.acceptSnapshots = false;
     await this.deps.bridge.disconnect().catch(() => {});
     if (opts.myGen !== this.cancelGen) {
@@ -788,6 +787,7 @@ export class Store {
   isActiveAndReady(key: string): boolean {
     return (
       this.lifecycleDepth === 0 &&
+      !this.tunnelDirty &&
       this.state.server !== null &&
       serverKeyOf(this.state.server) === key &&
       this.state.phase === "ready" &&
@@ -824,8 +824,10 @@ export class Store {
       const target = this.state.servers.find((s) => serverKeyOf(s) === key);
       if (!target) return false;
       // Re-check readiness inside the queue so a non-connection write (e.g. setServerLabel)
-      // never triggers an unnecessary disconnect/reconnect when tapping the already-connected server.
+      // never triggers an unnecessary disconnect/reconnect when tapping the already-connected server,
+      // while a preempted switch that already sent pushUnregister or closed the tunnel DOES reconnect.
       if (
+        !this.tunnelDirty &&
         this.state.server !== null &&
         serverKeyOf(this.state.server) === key &&
         this.state.phase === "ready" &&
@@ -843,6 +845,7 @@ export class Store {
       }
       // Disconnect and suppress snapshots BEFORE persisting so stale frames from the old
       // server never leak into the target server while waiting on storage.
+      this.tunnelDirty = true;
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
       if (myGen !== this.cancelGen) {
@@ -955,6 +958,7 @@ export class Store {
         await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
         if (myGen !== this.cancelGen) return false;
       }
+      this.tunnelDirty = true;
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
       if (myGen !== this.cancelGen) {
@@ -1034,6 +1038,7 @@ export class Store {
       } catch (error) {
         if (myGen !== this.cancelGen) return false;
         const errMsg = reason(error);
+        this.tunnelDirty = true;
         this.acceptSnapshots = false;
         await this.deps.bridge.disconnect().catch(() => {});
         if (myGen !== this.cancelGen) {
@@ -1096,6 +1101,7 @@ export class Store {
         await this.unregisterPushBestEffort(SWITCH_UNREGISTER_MS, myGen);
         if (myGen !== this.cancelGen) return false;
       }
+      this.tunnelDirty = true;
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
       if (myGen !== this.cancelGen) {
@@ -1163,6 +1169,7 @@ export class Store {
       } catch (error) {
         if (myGen !== this.cancelGen) return false;
         const errMsg = reason(error);
+        this.tunnelDirty = true;
         this.acceptSnapshots = false;
         await this.deps.bridge.disconnect().catch(() => {});
         if (myGen !== this.cancelGen) {
@@ -1245,10 +1252,12 @@ export class Store {
       const deviceId = await this.deps.storage.get("helyx.push.device").catch(() => null);
       let unregisterFailed = false;
       if (deviceId && myGen === this.cancelGen) {
+        this.tunnelDirty = true;
         const outcome = await this.awaitSend(() => this.deps.bridge.pushUnregister(deviceId), 3_000, myGen);
         if (!outcome.ok) unregisterFailed = true;
       }
       this.saveActiveDrafts();
+      this.tunnelDirty = true;
       this.acceptSnapshots = false;
       await this.deps.bridge.disconnect().catch(() => {});
 
@@ -1257,6 +1266,7 @@ export class Store {
       const persisted = await this.saveServers(remaining, next);
       if (!persisted) {
         if (myGen === this.cancelGen) {
+          this.saveActiveDrafts();
           await this.connectTarget(target, {
             servers: this.state.servers,
             launcherOpen: false,

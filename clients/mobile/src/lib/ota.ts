@@ -421,14 +421,15 @@ export class OtaController {
     await this.deps.storage.set(LAUNCHES, "0");
   }
 
-  private async serverIdentity(): Promise<{ scope: string | null; gen: string }> {
+  private async serverIdentity(): Promise<{ scope: string | null; legacyScope: string | null; gen: string }> {
     return {
       scope: this.deps.serverKey?.() ?? null,
+      legacyScope: this.deps.legacyServerKey?.() ?? null,
       gen: (await this.deps.storage.get(SERVER_GEN)) ?? "0",
     };
   }
 
-  private async sameServer(expected: { scope: string | null; gen: string }): Promise<boolean> {
+  private async sameServer(expected: { scope: string | null; legacyScope: string | null; gen: string }): Promise<boolean> {
     const now = await this.serverIdentity();
     return now.scope === expected.scope && now.gen === expected.gen;
   }
@@ -456,31 +457,39 @@ export class OtaController {
       if (manifest.publicKey) {
         const keyName = pinnedKeyFor(start.scope);
         let pinned = await this.deps.storage.get(keyName);
-        if (!pinned && start.scope) {
-          const legacyScope = this.deps.legacyServerKey?.() ?? null;
-          if (legacyScope && legacyScope !== start.scope) {
-            const legacyKey = pinnedKeyFor(legacyScope);
-            let legacyPin: string | null = null;
+        if (!(await this.sameServer(start))) {
+          return { state: "error", reason: "The paired server changed during update check." };
+        }
+        if (!pinned && start.scope && start.legacyScope && start.legacyScope !== start.scope) {
+          const legacyKey = pinnedKeyFor(start.legacyScope);
+          let legacyPin: string | null = null;
+          try {
+            legacyPin = await this.deps.storage.get(legacyKey);
+          } catch {
+            return { state: "error", reason: "Could not migrate legacy OTA signing key." };
+          }
+          if (!(await this.sameServer(start))) {
+            return { state: "error", reason: "The paired server changed during update check." };
+          }
+          if (legacyPin) {
             try {
-              legacyPin = await this.deps.storage.get(legacyKey);
+              await this.deps.storage.set(keyName, legacyPin);
+              await this.deps.storage.set(legacyKey, "");
+              pinned = legacyPin;
             } catch {
               return { state: "error", reason: "Could not migrate legacy OTA signing key." };
-            }
-            if (legacyPin) {
-              try {
-                await this.deps.storage.set(keyName, legacyPin);
-                await this.deps.storage.set(legacyKey, "");
-                pinned = legacyPin;
-              } catch {
-                return { state: "error", reason: "Could not migrate legacy OTA signing key." };
-              }
             }
           }
         }
         if (pinned && pinned !== manifest.publicKey) {
           return { state: "error", reason: "The server's signing key does not match the pinned key." };
         }
-        if (!pinned) await this.deps.storage.set(keyName, manifest.publicKey);
+        if (!pinned) {
+          if (!(await this.sameServer(start))) {
+            return { state: "error", reason: "The paired server changed during update check." };
+          }
+          await this.deps.storage.set(keyName, manifest.publicKey);
+        }
       }
       return checkManifest(manifest, this.deps.updates.currentVersion(), this.deps.updates.runtimeVersion());
     } catch (error) {

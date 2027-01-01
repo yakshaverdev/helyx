@@ -1321,16 +1321,189 @@ describe("replies and lifecycle", () => {
     expect(dbl2.store.getState().server ? serverKeyOf(dbl2.store.getState().server!) : null).toBe(serverKeyOf(srvC2));
     expect(dbl2.store.getState().servers.map(serverKeyOf)).toEqual([serverKeyOf(srvC2)]);
 
-    // Failed active forget preserves unsent drafts on the restored server.
-    dbl2.store.setDraft("s-hero", "draft kept on failed forget");
+    // Failed active forget preserves latest draft edits made while storage write is pending.
+    dbl2.store.setDraft("s-hero", "draft before forget");
     const origDbl2Set = dbl2.storage.set.bind(dbl2.storage);
+    let releaseForgetFail!: () => void;
+    let enteredForgetSave!: () => void;
+    const forgetSaveStarted = new Promise<void>((r) => { enteredForgetSave = r; });
     dbl2.storage.set = async (k, v) => {
-      if (k === "helyx.servers") throw new Error("disk full");
+      if (k === "helyx.servers") {
+        enteredForgetSave();
+        await new Promise<void>((r) => { releaseForgetFail = r; });
+        throw new Error("disk full");
+      }
       return origDbl2Set(k, v);
     };
     const failedForget = dbl2.store.forget();
     await settle();
+    await forgetSaveStarted;
+    dbl2.store.setDraft("s-hero", "latest edit during failed forget");
+    releaseForgetFail();
+    await settle();
     await failedForget;
-    expect(dbl2.store.getState().drafts["s-hero"]).toBe("draft kept on failed forget");
+    expect(dbl2.store.getState().drafts["s-hero"]).toBe("latest edit during failed forget");
+
+    // 14. Interrupted switches during pushUnregister, delayed disconnect, and 32-server cap error
+    //     always reconnect instead of leaving a closed tunnel marked connected.
+    const tdCtx = await setup({
+      "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(srvC1), servers: [srvC1, srvC2] }),
+      "helyx.push.device": "dev-td",
+    });
+    await settle();
+    const tdConnect = vi.spyOn(tdCtx.bridge, "connectPaired");
+
+    // (a) Switch B -> switch back to A during pushUnregister reconnects A so push re-registers.
+    let resolveUnregTd!: (n: number) => void;
+    let enteredUnregTd!: () => void;
+    const unregTdStarted = new Promise<void>((r) => { enteredUnregTd = r; });
+    vi.spyOn(tdCtx.bridge, "pushUnregister").mockImplementationOnce(
+      () => new Promise<number>((r) => { enteredUnregTd(); resolveUnregTd = r; }),
+    );
+    tdConnect.mockClear();
+    const swB1 = tdCtx.store.selectServer(serverKeyOf(srvC2));
+    await unregTdStarted;
+    const swBackA1 = tdCtx.store.selectServer(serverKeyOf(srvC1));
+    resolveUnregTd(77);
+    await settle();
+    expect(await swB1).toBe(false);
+    expect(await swBackA1).toBe(true);
+    expect(tdConnect).toHaveBeenCalledWith(`pin.${"1".repeat(43)}`, []);
+
+    // (b) Switch B -> switch back to A during delayed disconnect reconnects A (bridge stays open).
+    let releaseDisc!: () => void;
+    let enteredDisc!: () => void;
+    const discStarted = new Promise<void>((r) => { enteredDisc = r; });
+    const origDisc = tdCtx.bridge.disconnect.bind(tdCtx.bridge);
+    vi.spyOn(tdCtx.bridge, "disconnect").mockImplementationOnce(async () => {
+      await origDisc();
+      await new Promise<void>((r) => {
+        releaseDisc = r;
+        enteredDisc();
+      });
+    });
+    tdConnect.mockClear();
+    const swB2 = tdCtx.store.selectServer(serverKeyOf(srvC2));
+    await settle();
+    await discStarted;
+    const swBackA2 = tdCtx.store.selectServer(serverKeyOf(srvC1));
+    releaseDisc();
+    await settle();
+    expect(await swB2).toBe(false);
+    expect(await swBackA2).toBe(true);
+    expect(tdConnect).toHaveBeenCalledWith(`pin.${"1".repeat(43)}`, []);
+    await expect(tdCtx.bridge.follow("s-hero")).resolves.toBeUndefined();
+
+    // (c) 32-server cap error interrupting a switch during delayed disconnect restores the active tunnel.
+    const capServers: ServerConfig[] = Array.from({ length: MAX_SAVED_SERVERS }, (_, i) => ({
+      kind: "paired",
+      name: `cap-${i}`,
+      pin: String(i).padStart(43, "0"),
+      routes: [{ host: `10.0.2.${i + 1}`, port: 7878 }],
+      pairedAt: i + 1,
+      routesPersisted: true,
+    }));
+    const capCtx = await setup({
+      "helyx.servers": JSON.stringify({ version: 1, activeKey: serverKeyOf(capServers[0]), servers: capServers }),
+    });
+    await settle();
+    let releaseCapDisc!: () => void;
+    let enteredCapDisc!: () => void;
+    const capDiscStarted = new Promise<void>((r) => { enteredCapDisc = r; });
+    const origCapDisc = capCtx.bridge.disconnect.bind(capCtx.bridge);
+    vi.spyOn(capCtx.bridge, "disconnect").mockImplementationOnce(async () => {
+      await origCapDisc();
+      await new Promise<void>((r) => {
+        releaseCapDisc = r;
+        enteredCapDisc();
+      });
+    });
+    const capConnect = vi.spyOn(capCtx.bridge, "connectPaired");
+    const capSw = capCtx.store.selectServer(serverKeyOf(capServers[1]));
+    await capDiscStarted;
+    const capPair = capCtx.store.pair(MOCK_LINK);
+    releaseCapDisc();
+    await settle();
+    expect(await capSw).toBe(false);
+    expect(await capPair).toBe(false);
+    expect(capConnect).toHaveBeenCalledWith(`pin.${"0".padStart(43, "0")}`, []);
+    await expect(capCtx.bridge.follow("s-hero")).resolves.toBeUndefined();
+
+    // 15. Mid-read server switch during OtaController.checkForUpdate never copies another server's legacy pin,
+    //     and a failed legacy pin delete on :7878 forget never lets :7879 inherit :7878's pin on next boot.
+    const isoStorage = memory({
+      "helyx.ota.signingKey.local_3a_127.0.0.1": "pin-of-7878",
+    });
+    let currentOtaScope = "local:127.0.0.1:7879";
+    let currentLegacyScope: string | null = null;
+    let releaseRead!: () => void;
+    let readStarted!: () => void;
+    const waitRead = new Promise<void>((r) => { readStarted = r; });
+    const origIsoGet = isoStorage.get.bind(isoStorage);
+    isoStorage.get = async (k) => {
+      if (k === "helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879") {
+        readStarted();
+        await new Promise<void>((r) => { releaseRead = r; });
+      }
+      return origIsoGet(k);
+    };
+    const isoOta = new OtaController({
+      storage: isoStorage,
+      updates: {
+        currentVersion: () => "0.4.0",
+        runtimeVersion: () => "0.4.0",
+        isEnabled: () => true,
+        isEmbedded: () => true,
+        fetchUpdate: async () => true,
+        reload: async () => {},
+        prepareRollback: async () => true,
+      },
+      serverKey: () => currentOtaScope,
+      legacyServerKey: () => currentLegacyScope,
+      manifestUrl: () => "https://127.0.0.1:7879/ota/manifest",
+      fetchJson: async () => ({
+        version: "0.4.1",
+        runtimeVersion: "0.4.0",
+        platform: "ios",
+        sha256: "ab".repeat(32),
+        signature: "sig",
+        publicKey: "pub-7879",
+      }),
+      verifySignature: () => true,
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+    });
+    const checkingIso = isoOta.checkForUpdate();
+    await waitRead;
+    // Switch active server to :7878 (which has the pending legacy scope) mid-read.
+    currentOtaScope = "local:127.0.0.1:7878";
+    currentLegacyScope = "local:127.0.0.1";
+    releaseRead();
+    expect(await checkingIso).toEqual({
+      state: "error",
+      reason: "The paired server changed during update check.",
+    });
+    expect(await origIsoGet("helyx.ota.signingKey.local_3a_127.0.0.1")).toBe("pin-of-7878");
+    expect(await origIsoGet("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBeNull();
+
+    // Even if legacy key deletion failed when :7878 was forgotten, next boot never gives it to :7879.
+    const orphanStorage = memory({
+      "helyx.servers": JSON.stringify({
+        version: 1,
+        activeKey: "local:127.0.0.1:7879",
+        servers: [
+          { kind: "local", name: "127.0.0.1", routes: [{ host: "127.0.0.1", port: 7879 }], token: "tok2" },
+        ],
+      }),
+      "helyx.ota.signingKey.local_3a_127.0.0.1": "orphan-7878-pin",
+    });
+    const orphanStore = new Store({
+      bridge: createFakeMobileBridge(() => Math.floor(Date.now() / 1000)),
+      storage: orphanStorage,
+    });
+    await orphanStore.boot();
+    await settle();
+    expect(await orphanStorage.get("helyx.ota.signingKey.local_3a_127.0.0.1_3a_7879")).toBeNull();
+    expect(orphanStore.getState().server?.legacyOtaScope).toBeUndefined();
   });
 });
