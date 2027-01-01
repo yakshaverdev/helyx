@@ -1,18 +1,20 @@
 # Adding Desktop and Mobile Product Screens
 
-Helyx ships a neutral blank-canvas bare shell for both Desktop (Tauri + React/TypeScript) and Mobile (Expo / React Native). Products contribute screens declaratively without editing the framework shells.
+Desktop (Tauri + React/TypeScript) and Mobile (Expo / React Native) render product screens without modifying the framework shells.
 
-**Recommended default (`Helyx.UI`):** Write screens once in Elixir using `Helyx.UI` and register `Helyx.UI.Extension` in `wire_extensions/0`. Both Desktop and Mobile render declarative trees natively using pre-compiled `DESIGN.md` components—zero Node/TypeScript/Expo setup, hot-reloaded on Elixir `reload`, and 100% App Store 2.5.2 compliant. Use `Helyx.UIBlocks.html/3` for custom interactive visualizations, and opt into custom Desktop TSX or Mobile RN screens (`helyx new --custom-ui`) only when you need bespoke client components.
+- **Default (`Helyx.UI`):** Write screens once in Elixir with `Helyx.UI` and register `Helyx.UI.Extension` in `wire_extensions/0`. Both Desktop and Mobile render them natively and hot-reload on Elixir `reload`.
+- **Custom HTML widgets:** Use `Helyx.UIBlocks.html/3` for sandboxed interactive visualizations in chat.
+- **Custom client UI (optional):** Use `helyx new --custom-ui` (or add `clients/desktop/index.tsx` / `clients/mobile/`) only when you need bespoke React or React Native components.
 
 ## 1. Declarative cross-platform screens (`Helyx.UI`, default)
 
-Implement `@behaviour Helyx.UI.Screen` (`meta/0`, `render/2`, optional `handle_action/3`) and register `{Helyx.UI.Extension, title: ..., workspace: :canvas, screens: [...]}` in your product's `wire_extensions/0`.
+Implement `@behaviour Helyx.UI.Screen` (`meta/0`, `render/2`, optional `handle_action/3`) and register `{Helyx.UI.Extension, title: ..., workspace: :canvas, screens: [...]}` in `wire_extensions/0`.
 
 - **Nodes:** `UI.screen/3`, `UI.section/3`, `UI.list/2` (`UI.list_item/3`), `UI.table/3` (`UI.column/3`, `UI.table_row/3`), `UI.chart/3` (`:bar` or `:line`), `UI.stat/3`, `UI.badge/2`, `UI.progress/2`, `UI.key_value/2`, `UI.markdown/2`, `UI.callout/3`, `UI.empty/2`, and `UI.form/4` (`UI.field/4`).
 - **Actions:** `UI.action/3`, `UI.navigate/3`, `UI.sheet/3`, `UI.open_chat/2`, `UI.copy/3`, and `UI.open_url/3`.
 - **Action outcomes (`handle_action/3`):** return `:ok`, `{:ok, %{"toast" => ..., "close_sheet" => true, "navigate" => %{"screen" => ..., "params" => %{}}}}`, `{:invalid, %{"field" => "reason"}}`, `{:invalid, "summary", %{"field" => "reason"}}`, `{:conflict, "reason"}`, or `{:error, "reason"}`.
-- **Reactive updates:** list `"app.data"` (or custom topics touched with `Helyx.Changes.touch/2`) in `meta/0`'s `:topics`. Both `Helyx.ProductDB.transaction/3` and the agent's `data_write` tool touch `"app.data"` on commit, refreshing every connected Desktop and Mobile screen automatically.
-- **Idempotency:** `ctx[:request_id]` carries an opaque per-submission string (for example `ui_...`) sent by the client when retrying a form or action. Store it durably (outside the mutable item row so retries after delete never resurrect deleted items) and reject reuse with different input via `{:conflict, ...}`.
+- **Reactive updates:** list `"app.data"` (or custom topics touched with `Helyx.Changes.touch/2`) in `meta/0`'s `:topics`. Both `Helyx.ProductDB.transaction/3` and `data_write` touch `"app.data"` on commit.
+- **Idempotency:** `ctx[:request_id]` carries a per-submission string on client retries. Store it durably (outside mutable rows so retries after delete never recreate rows) and return `{:conflict, ...}` on reuse with different input.
 
 `lib/my_product/screens/items.ex`:
 
@@ -219,19 +221,19 @@ assert block["kind"] == "ui"
 
 ### Pairing Mobile and remote devices
 
-Start the server with pinned TLS enabled on your LAN (or pass `--public-address <tailscale-host:port>` for remote access):
+Start the server with TLS on your LAN (or pass `--public-address <host:port>` for remote access):
 
 ```bash
 helyx dev --public
 ```
 
-Then open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan it with Helyx Mobile. Your `Helyx.UI` screens appear immediately on Mobile with zero Expo build step.
+Open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan it with Helyx Mobile.
 
 ## 2. Custom Desktop React screens (optional — `--custom-ui`)
 
-> **Note:** Changes to `clients/desktop/index.{tsx,ts}` (and imported files) are bundled on the server via `esbuild` and hot-reloaded in Helyx Desktop when you call `product` `reload` (or `scope: "ui"` for UI-only reloads without restarting Elixir children). Custom Desktop screens compose cleanly alongside `Helyx.UI.Extension` (custom screens win on ID collision). Put JSX screen components in `.tsx` files and import them from `index.tsx` or `index.ts`.
+Changes to `clients/desktop/index.{tsx,ts}` are bundled via `esbuild` and hot-reloaded on `product` `reload` (`scope: "ui"` skips Elixir restarts). Custom screens compose alongside `Helyx.UI.Extension` (custom screens win on ID collision). Put JSX components in `.tsx` files.
 
-Start with `workspace: "canvas"` and add `ScreenContribution` entries to `screens`. When a product contributes 2+ screens, the shell automatically renders progressive navigation while keeping Settings and recovery intact.
+Start with `workspace: "canvas"` and add `ScreenContribution` entries to `screens`. When a product contributes 2+ screens, the shell renders navigation automatically.
 
 `clients/desktop/PeopleScreen.tsx`:
 
@@ -269,7 +271,7 @@ export const product: Product = {
 };
 ```
 
-Run locally with zero Node.js setup via `helyx dev` inside your product directory (it boots the server, opens the prebuilt Helyx Desktop app, and hot-reloads `lib/` and `clients/desktop/` automatically on save). Type-check custom Desktop screens anytime with `tsc --noEmit -p clients/desktop/tsconfig.json` using the type definitions shipped in `helyx_plugins` (installing `@types/react` in the project root or `clients/desktop/` automatically takes precedence over the minimal fallback):
+Run locally via `helyx dev` and type-check anytime with `tsc --noEmit -p clients/desktop/tsconfig.json`:
 
 ```bash
 helyx dev
@@ -333,14 +335,14 @@ Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same 
 
 ## 5. Calling product ops and subscribing to live changes
 
-- **Desktop & Mobile wire ops:** Both clients expose awaitable `invoke`:
+- **Wire ops:**
   - Desktop: `const res = await api.bridge.invoke<MyResult>("op_name", params);`
   - Mobile: `const res = await ctx.store.bridge.invoke<MyResult>("op_name", params);`
-  Both resolve with the parsed server reply and reject with `InvokeError` (preserving server error `code`). If your product registers `Helyx.ProductDB.Extension` in `wire_extensions/0`, screens can run read-only queries via `invoke("data.query", { sql: "SELECT * FROM ..." })`.
-- **Live refresh via the shared `changes.wait` loop:** Do not start your own `changes.wait` loop per screen. Subscribe to the shell's single shared per-connection client instead:
+  Both resolve with the parsed reply and reject with `InvokeError` (carrying server `code`). If `Helyx.ProductDB.Extension` is registered, screens can run read-only SQL via `invoke("data.query", { sql: "SELECT * FROM ..." })`.
+- **Live changes:** Subscribe to the shell's shared per-connection `changes.wait` loop (do not start your own):
   - Desktop: `const off = api.subscribeChanges(["app.people"], () => refetch());`
   - Mobile: `const off = ctx.store.subscribeChanges(["app.people"], () => refetch());`
-  Whenever server code calls `Helyx.Changes.touch(core, "app.people")` or `Helyx.ProductDB` commits (`"app.data"`), matching subscribers are notified (including topic advances that occurred while offline). Subscribers that join while disconnected (or whose initial snapshot was interrupted) receive a catch-up notification (`event.bootChanged: true`) once the connection opens, and server restarts deliver `event.bootChanged: true` to all subscribers; brief drops where both `boot` and `revs` are unchanged stay silent for already-synced subscribers.
-- Note: `welcome.extensions` (available on Desktop `api.state.server.extensions` and Mobile `ctx.state.snapshot.extensions`) lists extension IDs present at handshake time; wire ops added by a later `reload` are immediately callable on open connections without reconnecting.
+  Subscribers fire when any subscribed topic advances via `Helyx.Changes.touch/2` (or `"app.data"` on `Helyx.ProductDB` commit), on reconnect after offline advances on those topics, or with `event.bootChanged: true` on server restart or first-sync catch-up.
+- `welcome.extensions` (`api.state.server.extensions` / `ctx.state.snapshot.extensions`) lists extension IDs at handshake time; wire ops added by a later `reload` are immediately callable without reconnecting.
 
-Keep durable state on the Elixir server; screens should stay thin projections over server ops.
+Keep durable state on the Elixir server; screens stay thin projections over server ops.

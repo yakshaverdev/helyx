@@ -16,7 +16,6 @@ export interface HelyxFfiNative {
   disconnect(connId: number | null): Promise<void>;
   forgetPairing(name: string): Promise<void>;
   pairingName(link: string): Promise<string>;
-  pairingPin?(name: string): Promise<string | null>;
   send(connId: number, epoch: number, frames: string[]): Promise<void>;
   breakConnection(connId: number, epoch: number, reason: string): Promise<void>;
   becameActive(connId: number): Promise<void>;
@@ -39,7 +38,6 @@ export function nativeTransport(): MobileTunnelTransport | null {
     disconnect: (connId) => m.disconnect(connId),
     forgetPairing: (name) => m.forgetPairing(name),
     pairingName: (link) => m.pairingName(link),
-    pairingPin: (name) => (typeof m.pairingPin === "function" ? m.pairingPin(name) : Promise.resolve(null)),
     send: (connId, epoch, frames) => m.send(connId, epoch, frames),
     breakConnection: (connId, epoch, reason) => m.breakConnection(connId, epoch, reason),
     becameActive: (connId) => m.becameActive(connId),

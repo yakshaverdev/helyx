@@ -78,7 +78,7 @@ end
 
 ## Architecture
 
-Core exposes five plugin behaviours: `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook`. Server components (`Helyx.Transport.WebSocket`, `Helyx.Hub`, `Helyx.ProductSupervisor`, `Helyx.Changes`) live in `plugins/bundled`.
+Core exposes five plugin behaviours: `Helyx.Provider`, `Helyx.Tool`, `Helyx.ModelContext`, `Helyx.Compaction`, and `Helyx.Hook`. Server components (`Helyx.Transport.WebSocket`, `Helyx.Hub`, `Helyx.ProductSupervisor`, `Helyx.Changes`, `Helyx.UI`) live in `plugins/bundled`.
 
 ```text
 Clients (Helyx Desktop, Expo mobile, CLI, MCP)

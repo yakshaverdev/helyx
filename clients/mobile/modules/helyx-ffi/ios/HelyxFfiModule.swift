@@ -70,10 +70,6 @@ public final class HelyxFfiModule: Module {
       try pairingName(link: link)
     }
 
-    AsyncFunction("pairingPin") { (name: String) -> String? in
-      KeychainPairing.statePin(name)
-    }
-
     AsyncFunction("send") { (connId: Int, epoch: Double, frames: [String]) in
       guard epoch >= 0, let active = self.activeTunnel(connId: connId) else { return }
       active.send(epoch: UInt64(epoch), frames: frames)
@@ -195,14 +191,6 @@ final class KeychainPairing: PairingStorage, @unchecked Sendable {
   static func account(_ id: String) -> String { "pairing.\(id)" }
 
   static func state(_ id: String) -> Data? { Keychain.load(account: account(id)) }
-
-  static func statePin(_ id: String) -> String? {
-    guard let data = Self.state(id),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let pin = obj["pin"] as? String,
-          !pin.isEmpty else { return nil }
-    return pin
-  }
 
   static func linkPin(_ link: String) -> String? {
     let prefix = "helyx-pair:1:"

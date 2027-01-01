@@ -16,8 +16,8 @@ Events (`Helyx.Event`) are plain data, not an interface.
 ## Server and clients
 
 - **One server owns state.** Sessions, transcripts, schedules, records, and secrets live on the Elixir server (`Helyx.Transport.WebSocket`, optional `Helyx.Hub`, optional `Helyx.ProductSupervisor`).
-- **Clients stay thin.** Desktop (`clients/desktop`) and Mobile (`clients/mobile`) share a Rust transport tunnel (`clients/rust/core` + `net` + `ffi`) for WebSocket/TLS/pairing and a TypeScript wire client (`clients/shared/wire/`) that folds server snapshots and event streams into UI state.
-- **Neutral shells.** Desktop and Mobile shells know regions (`screens`, `inspector`, `settings`, `commands`, etc.), not specific products. Products plug into regions without modifying shell code.
+- **Clients stay thin.** Desktop (`clients/desktop`) and Mobile (`clients/mobile`) share a Rust transport tunnel (`clients/rust/core` + `net` + `ffi`), a TypeScript wire client (`clients/shared/wire/`), and shared `Helyx.UI` schema/controllers (`clients/shared/ui/`).
+- **Neutral shells.** Desktop and Mobile shells render declarative `Helyx.UI` screens from any connected server and also support optional product region plugins (`screens`, `inspector`, `settings`, `commands`).
 
 ## Core invariants
 

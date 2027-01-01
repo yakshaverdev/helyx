@@ -25,11 +25,11 @@ The shell knows regions, not products. `src/shell/contributions.ts` defines the 
 
 ## Multi-server switching & Shortcuts
 
-The mobile companion stores each paired server by its TLS certificate pin (`pairing.pin.<pin>` in iOS Keychain / Android EncryptedSharedPreferences, with backward compatibility for legacy name-keyed pairings), so multiple servers can pair cleanly even when each uses the default peer device name (`iphone`).
+Each paired server is stored by its TLS SPKI pin (`pairing.pin.<pin>` in iOS Keychain / Android EncryptedSharedPreferences), so multiple servers pair side-by-side even when sharing the default device name (`iphone`).
 
-- **1 paired server:** launches straight into that app.
-- **2+ paired servers:** cold launch opens the Home launcher grid (while keeping the last active server connected), and the header exposes the App Switcher sheet.
-- **Deep links & iOS Shortcuts:** `helyx://server/<name>` (and optional `helyx://server/<name>?screen=<screenId>`) jumps directly into a paired app and screen, bypassing the Home launcher. Copy any app's Shortcut link from Settings or the App Switcher.
+- **1 saved server:** launches straight into that app.
+- **2+ saved servers:** cold launch opens the Home launcher grid (while connecting the last active server); the header opens the App Switcher sheet.
+- **Deep links & iOS Shortcuts:** `helyx://server/<name>` (optional `?screen=<screenId>`) jumps straight into an app and screen, bypassing the launcher. `helyx://thread/<id>[?server=<pin-or-name>]` opens a thread. Copy any app's Shortcut URL from Settings or the App Switcher.
 
 ## Develop
 
@@ -99,10 +99,3 @@ helyx mobile publish --version 0.4.1 --runtime-version 0.4.0 --platform ios --ex
 ```
 
 OTA bundles ship JS-only changes (new fonts, images, native modules, or native storage/deep-link changes require a native build and a bumped `version` in `package.json`). Each server keeps one active OTA bundle across platforms (publishing an Android bundle replaces an active iOS bundle). After two consecutive launches that fail to stay healthy for 30 seconds, the app boots into safe mode (bare shell without product modules) with one-tap rollback and automatic server rollback.
-
-## Limits of this slice
-
-- The snapshot does not carry the effort or the permission mode of a session. The phone shows the values that it last set.
-- The wire has no "always allow" for an approval and no conversation-only restore. The ask card and the restore menu show only what the wire can do.
-- The route in use is the first route of the pairing, unless the connection line names another host.
-- The fonts are Hanken Grotesk (bundled through `@expo-google-fonts`) and the mono font of the platform.

@@ -96,7 +96,7 @@ export function serverShortcutUrl(
   // can change on auto-label), display names collide, or the display name resolves to another server
   // (e.g. a label equal to another server's certificate pin).
   const target =
-    (!hasExplicitLabel && server.kind === "paired" && server.pin) || ambiguous || !resolvesToSelf
+    (!hasExplicitLabel && server.kind === "paired") || ambiguous || !resolvesToSelf
       ? key
       : display;
   return `helyx://server/${encodeURIComponent(target)}`;

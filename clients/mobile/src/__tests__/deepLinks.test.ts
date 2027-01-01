@@ -99,6 +99,7 @@ describe("deepLinks", () => {
     const brokenSurrogate: ServerConfig = {
       kind: "paired",
       name: "studio",
+      pin: "PIN_BROKEN",
       label: `${"a".repeat(63)}\uD83D`,
       routes: [{ host: "10.0.0.1", port: 7878 }],
       pairedAt: 1,
@@ -115,7 +116,6 @@ describe("deepLinks", () => {
       label: "Alpha",
       routes: [{ host: "10.0.0.1", port: 7878 }],
       pairedAt: 1,
-      routesPersisted: true,
     };
     const beta: ServerConfig = {
       kind: "paired",
@@ -124,7 +124,6 @@ describe("deepLinks", () => {
       label: "Beta",
       routes: [{ host: "10.0.0.2", port: 7878 }],
       pairedAt: 2,
-      routesPersisted: true,
     };
     const seeded = JSON.stringify({ version: 1, activeKey: serverKeyOf(alpha), servers: [alpha, beta] });
 
@@ -257,39 +256,7 @@ describe("deepLinks", () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(openedOnGen).toEqual([{ gen: genBeforeTap + 1, screen: "reports" }]);
 
-    // 7. Upgraded legacy paired entry (no pin in storage) migrates its native pin on boot
-    //    so scoped push alerts (`?server=<pin>`) match cleanly instead of "Server not found".
-    const legacyBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
-    const legacyConnectSpy = vi.spyOn(legacyBridge, "connectPaired");
-    const legacyStore = new Store({
-      bridge: legacyBridge,
-      storage: memory({
-        "helyx.server": JSON.stringify({
-          kind: "paired",
-          name: "studio",
-          routes: [{ host: "192.168.1.20", port: 7878 }],
-          pairedAt: 1,
-        }),
-      }),
-    });
-    const lBoot = legacyStore.boot();
-    await vi.advanceTimersByTimeAsync(200);
-    await lBoot;
-    expect(legacyConnectSpy).toHaveBeenCalledWith("studio", []);
-    const legacyCoord = createDeepLinkCoordinator(legacyStore, ui);
-    legacyCoord.subscribe(() => {
-      legacyCoord.consumePending({
-        showLauncher: false,
-        isThreads: true,
-        hasScreen: () => false,
-        isThreadsNavReady: () => true,
-        navigateThread: (id) => navThreads.push(id),
-      });
-    });
-    legacyCoord.handleUrl(`helyx://thread/s-hero?server=${"A".repeat(43)}`);
-    expect(navThreads).toEqual(["s-hero"]);
-
-    // 8. Single-server warm unscoped `helyx://thread/s-hero` in Threads workspace opens and navigates immediately.
+    // 7. Single-server warm unscoped `helyx://thread/s-hero` in Threads workspace opens and navigates immediately.
     const singleBridge = createFakeMobileBridge(() => Math.floor(Date.now() / 1000));
     const singleStore = new Store({
       bridge: singleBridge,
@@ -309,7 +276,7 @@ describe("deepLinks", () => {
       });
     });
     singleCoord.handleUrl("helyx://thread/s-hero");
-    expect(navThreads).toEqual(["s-hero", "s-hero"]);
+    expect(navThreads).toEqual(["s-hero"]);
     expect(alerts).toEqual([]);
   });
 });
