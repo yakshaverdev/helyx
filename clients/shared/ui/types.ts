@@ -12,14 +12,35 @@ export const UI_NODE_TYPES = [
   "screen",
   "section",
   "list",
+  "table",
   "form",
   "stat",
+  "chart",
+  "badge",
+  "progress",
   "key_value",
   "markdown",
   "callout",
   "empty",
 ] as const;
 export type UiNodeType = (typeof UI_NODE_TYPES)[number];
+
+export const UI_DISPLAY_BLOCK_TYPES = [
+  "section",
+  "table",
+  "stat",
+  "chart",
+  "badge",
+  "progress",
+  "key_value",
+  "markdown",
+  "callout",
+  "empty",
+] as const;
+export type UiDisplayBlockType = (typeof UI_DISPLAY_BLOCK_TYPES)[number];
+
+export const UI_CHART_KINDS = ["bar", "line"] as const;
+export type UiChartKind = (typeof UI_CHART_KINDS)[number];
 
 export const UI_FIELD_TYPES = [
   "text",
@@ -47,15 +68,35 @@ export type UiTone = (typeof UI_TONES)[number];
 
 export const UI_ICONS = [
   "file",
+  "folder",
+  "list",
+  "table",
+  "chart",
   "search",
+  "filter",
+  "sort",
   "plus",
+  "minus",
+  "close",
   "check",
   "pin",
+  "star",
+  "bell",
   "clock",
   "eye",
   "shield",
+  "key",
   "gear",
+  "sliders",
   "chat",
+  "copy",
+  "link",
+  "archive",
+  "code",
+  "run",
+  "server",
+  "monitor",
+  "phone",
 ] as const;
 export type UiIconName = (typeof UI_ICONS)[number];
 
@@ -222,6 +263,71 @@ export interface UiListNode {
   actions?: UiAction[];
 }
 
+export type UiTableCellValue = string | number | boolean | null;
+
+export interface UiTableColumn {
+  key: string;
+  label: string;
+  align?: "left" | "right";
+  mono?: boolean;
+  sortable?: boolean;
+}
+
+export interface UiTableRow {
+  id: string;
+  cells: Record<string, UiTableCellValue>;
+  tone?: UiTone;
+  params?: ScreenParams;
+  actions?: UiAction[];
+}
+
+export interface UiTableNode {
+  type: "table";
+  id?: string;
+  title?: string;
+  columns: UiTableColumn[];
+  rows: UiTableRow[];
+  detail_screen?: string;
+  empty_title?: string;
+  empty_body?: string;
+  actions?: UiAction[];
+}
+
+export interface UiChartPoint {
+  label: string;
+  value: number;
+  tone?: UiTone;
+}
+
+export interface UiChartNode {
+  type: "chart";
+  id?: string;
+  title?: string;
+  subtitle?: string;
+  kind: UiChartKind;
+  points: UiChartPoint[];
+  unit?: string;
+  height?: number;
+}
+
+export interface UiBadgeNode {
+  type: "badge";
+  id?: string;
+  label: string;
+  tone?: UiTone;
+  icon?: UiIconName;
+}
+
+export interface UiProgressNode {
+  type: "progress";
+  id?: string;
+  label?: string;
+  value: number;
+  max?: number;
+  detail?: string;
+  tone?: UiTone;
+}
+
 export interface UiFormNode {
   type: "form";
   id: string;
@@ -283,16 +389,23 @@ export interface UiUnknownNode {
   [key: string]: unknown;
 }
 
-export type UiNode =
-  | UiScreenNode
+export type UiDisplayNode =
   | UiSectionNode
-  | UiListNode
-  | UiFormNode
+  | UiTableNode
   | UiStatNode
+  | UiChartNode
+  | UiBadgeNode
+  | UiProgressNode
   | UiKeyValueNode
   | UiMarkdownNode
   | UiCalloutNode
-  | UiEmptyNode
+  | UiEmptyNode;
+
+export type UiNode =
+  | UiScreenNode
+  | UiListNode
+  | UiFormNode
+  | UiDisplayNode
   | UiUnknownNode;
 
 export interface UiRenderReply {

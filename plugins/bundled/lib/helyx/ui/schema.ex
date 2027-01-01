@@ -9,6 +9,8 @@ defmodule Helyx.UI.Schema do
   @catalog UI.catalog()
   @bounds @catalog["bounds"]
   @node_types MapSet.new(@catalog["node_types"])
+  @display_block_types MapSet.new(@catalog["display_block_types"])
+  @chart_kinds MapSet.new(@catalog["chart_kinds"])
   @field_types MapSet.new(@catalog["field_types"])
   @action_types MapSet.new(@catalog["action_types"])
   @tones MapSet.new(@catalog["tones"])
@@ -26,11 +28,20 @@ defmodule Helyx.UI.Schema do
   @max_params_depth @bounds["max_params_depth"]
   @max_topics @bounds["max_topics"]
   @max_list_items @bounds["max_list_items"]
+  @max_table_columns @bounds["max_table_columns"]
+  @max_table_rows @bounds["max_table_rows"]
+  @max_chart_points @bounds["max_chart_points"]
   @max_form_fields @bounds["max_form_fields"]
   @max_actions @bounds["max_actions"]
   @max_request_id_bytes @bounds["max_request_id_bytes"]
   @max_title_bytes 256
+  @max_badge_bytes 128
   @max_message_bytes 2_048
+  @min_chart_height 120
+  @max_chart_height 400
+  @max_safe_int 9_007_199_254_740_991
+  @max_chart_magnitude 1.0e15
+  @max_cell_float 1.0e100
 
   @doc "Validates and normalizes a screen's `meta/0` map."
   @spec validate_meta(term()) :: {:ok, map()} | {:error, String.t()}
@@ -97,6 +108,83 @@ defmodule Helyx.UI.Schema do
 
   def validate_tree(_other) do
     {:error, :invalid_ui, "root node must be a map with \"type\" => \"screen\""}
+  end
+
+  @doc "Validates a display-only block for embedding inside a chat `Helyx.UIBlock`."
+  @spec validate_chat_block(term()) :: {:ok, map()} | {:error, String.t()}
+  def validate_chat_block(%{"type" => type} = block) when is_binary(type) do
+    if MapSet.member?(@display_block_types, type) do
+      with {:ok, clean, _count} <- validate_node(block, 0, 0, "block"),
+           :ok <- check_display_only(clean, "block"),
+           {:ok, size} <- safe_json_size(clean),
+           :ok <- check_chat_block_size(size) do
+        {:ok, clean}
+      end
+    else
+      {:error, "block type #{inspect(type)} is not allowed in display-only chat UI blocks"}
+    end
+  end
+
+  def validate_chat_block(_other) do
+    {:error, "chat block must be a map with a string \"type\""}
+  end
+
+  defp check_chat_block_size(size) when size <= @max_render_bytes, do: :ok
+
+  defp check_chat_block_size(size) do
+    {:error, "chat block is #{size} bytes (limit #{@max_render_bytes})"}
+  end
+
+  defp check_display_only(%{"type" => type} = node, path) do
+    cond do
+      not MapSet.member?(@display_block_types, type) ->
+        {:error, "interactive node #{inspect(type)} is not allowed in chat blocks at #{path}"}
+
+      Map.has_key?(node, "actions") ->
+        {:error, "actions are not allowed in display-only chat blocks at #{path}"}
+
+      Map.has_key?(node, "detail_screen") ->
+        {:error, "detail_screen is not allowed in display-only chat blocks at #{path}"}
+
+      type == "section" ->
+        check_display_children(node["children"], "#{path}.children")
+
+      type == "table" ->
+        check_display_table_rows(node["rows"], "#{path}.rows")
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_display_children(children, path) do
+    children
+    |> Enum.with_index()
+    |> Enum.reduce_while(:ok, fn {child, idx}, :ok ->
+      case check_display_only(child, "#{path}[#{idx}]") do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp check_display_table_rows(rows, path) do
+    rows
+    |> Enum.with_index()
+    |> Enum.reduce_while(:ok, fn {row, idx}, :ok ->
+      cond do
+        Map.has_key?(row, "actions") ->
+          {:halt,
+           {:error, "row actions are not allowed in display-only chat blocks at #{path}[#{idx}]"}}
+
+        Map.has_key?(row, "params") ->
+          {:halt,
+           {:error, "row params are not allowed in display-only chat blocks at #{path}[#{idx}]"}}
+
+        true ->
+          {:cont, :ok}
+      end
+    end)
   end
 
   @doc "Casts a wire identifier (`screen` or `action`) using the schema identifier rules."
@@ -349,6 +437,92 @@ defmodule Helyx.UI.Schema do
     end
   end
 
+  defp validate_typed_node("table", node, depth, count, path) do
+    allowed = ~w(type id title columns rows detail_screen empty_title empty_body actions)
+
+    with :ok <- check_allowed_keys(node, allowed, path),
+         {:ok, id} <- optional_id(node["id"], "#{path}.id"),
+         {:ok, title} <- optional_string(node["title"], "#{path}.title"),
+         {:ok, columns, col_keys} <- validate_table_columns(node["columns"], "#{path}.columns"),
+         {:ok, rows, count} <-
+           validate_table_rows(node["rows"], col_keys, depth + 1, count, "#{path}.rows"),
+         {:ok, detail_screen} <- optional_id(node["detail_screen"], "#{path}.detail_screen"),
+         {:ok, empty_title} <- optional_string(node["empty_title"], "#{path}.empty_title"),
+         {:ok, empty_body} <- optional_string(node["empty_body"], "#{path}.empty_body"),
+         {:ok, actions, count} <-
+           optional_actions(node["actions"], depth + 1, count, "#{path}.actions") do
+      clean =
+        %{"type" => "table", "columns" => columns, "rows" => rows}
+        |> maybe_put("id", id)
+        |> maybe_put("title", title)
+        |> maybe_put("detail_screen", detail_screen)
+        |> maybe_put("empty_title", empty_title)
+        |> maybe_put("empty_body", empty_body)
+        |> maybe_put("actions", actions)
+
+      {:ok, clean, count}
+    end
+  end
+
+  defp validate_typed_node("chart", node, _depth, count, path) do
+    allowed = ~w(type id title subtitle kind points unit height)
+
+    with :ok <- check_allowed_keys(node, allowed, path),
+         {:ok, id} <- optional_id(node["id"], "#{path}.id"),
+         {:ok, title} <- optional_string(node["title"], "#{path}.title"),
+         {:ok, subtitle} <- optional_string(node["subtitle"], "#{path}.subtitle"),
+         {:ok, kind} <- validate_chart_kind(node["kind"], "#{path}.kind"),
+         {:ok, points} <- validate_chart_points(node["points"], "#{path}.points"),
+         {:ok, unit} <- optional_bounded_string(node["unit"], 32, "#{path}.unit"),
+         {:ok, height} <- optional_chart_height(node["height"], "#{path}.height") do
+      clean =
+        %{"type" => "chart", "kind" => kind, "points" => points}
+        |> maybe_put("id", id)
+        |> maybe_put("title", title)
+        |> maybe_put("subtitle", subtitle)
+        |> maybe_put("unit", unit)
+        |> maybe_put("height", height)
+
+      {:ok, clean, count}
+    end
+  end
+
+  defp validate_typed_node("badge", node, _depth, count, path) do
+    with :ok <- check_allowed_keys(node, ~w(type id label tone icon), path),
+         {:ok, id} <- optional_id(node["id"], "#{path}.id"),
+         {:ok, label} <- require_bounded_string(node["label"], @max_badge_bytes, "#{path}.label"),
+         {:ok, tone} <- optional_tone(node["tone"], "#{path}.tone"),
+         {:ok, icon} <- optional_icon(node["icon"], "#{path}.icon") do
+      clean =
+        %{"type" => "badge", "label" => label}
+        |> maybe_put("id", id)
+        |> maybe_put("tone", tone)
+        |> maybe_put("icon", icon)
+
+      {:ok, clean, count}
+    end
+  end
+
+  defp validate_typed_node("progress", node, _depth, count, path) do
+    with :ok <- check_allowed_keys(node, ~w(type id label value max detail tone), path),
+         {:ok, id} <- optional_id(node["id"], "#{path}.id"),
+         {:ok, label} <- optional_string(node["label"], "#{path}.label"),
+         {:ok, value} <- require_non_negative_number(node["value"], "#{path}.value"),
+         {:ok, max_val} <- optional_positive_number(node["max"], "#{path}.max"),
+         {:ok, detail} <- optional_string(node["detail"], "#{path}.detail"),
+         {:ok, tone} <- optional_tone(node["tone"], "#{path}.tone") do
+      clean =
+        %{"type" => "progress", "value" => value}
+        |> maybe_put("id", id)
+        |> maybe_put("label", label)
+        |> maybe_put("max", max_val)
+        |> maybe_put("detail", detail)
+        |> maybe_put("tone", tone)
+
+      {:ok, clean, count}
+    end
+  end
+
   defp validate_typed_node("form", node, _depth, count, path) do
     allowed = ~w(type id screen action title submit_label cancel_label params fields values tone)
 
@@ -496,6 +670,202 @@ defmodule Helyx.UI.Schema do
 
   defp reverse_with_count({:ok, acc, count}), do: {:ok, Enum.reverse(acc), count}
   defp reverse_with_count(err), do: err
+
+  # --- Table columns & rows ---
+
+  defp validate_table_columns(cols, path) when is_list(cols) and cols != [] do
+    if length(cols) > @max_table_columns do
+      {:error, "#{path} exceeds maximum of #{@max_table_columns} columns"}
+    else
+      cols
+      |> Enum.with_index()
+      |> Enum.reduce_while({:ok, [], MapSet.new()}, &step_table_column(&1, &2, path))
+      |> unwrap_columns()
+    end
+  end
+
+  defp validate_table_columns([], path), do: {:error, "#{path} must have at least one column"}
+  defp validate_table_columns(_other, path), do: {:error, "#{path} must be a non-empty list"}
+
+  defp step_table_column({col, idx}, {:ok, acc, seen}, path) do
+    case validate_table_column(col, "#{path}[#{idx}]", seen) do
+      {:ok, clean, next_seen} -> {:cont, {:ok, [clean | acc], next_seen}}
+      {:error, _} = err -> {:halt, err}
+    end
+  end
+
+  defp unwrap_columns({:ok, acc, seen}), do: {:ok, Enum.reverse(acc), seen}
+  defp unwrap_columns(err), do: err
+
+  defp validate_table_column(col, path, seen) when is_map(col) do
+    with :ok <- check_allowed_keys(col, ~w(key label align mono sortable), path),
+         {:ok, key} <- validate_id(col["key"], "#{path}.key"),
+         :ok <- check_unique(seen, key, "#{path}.key"),
+         {:ok, label} <- require_non_empty_string(col["label"], "#{path}.label"),
+         {:ok, align} <- optional_align(col["align"], "#{path}.align"),
+         {:ok, mono} <- optional_bool_nil(col["mono"], "#{path}.mono"),
+         {:ok, sortable} <- optional_bool_nil(col["sortable"], "#{path}.sortable") do
+      clean =
+        %{"key" => key, "label" => label}
+        |> maybe_put("align", align)
+        |> maybe_put("mono", mono)
+        |> maybe_put("sortable", sortable)
+
+      {:ok, clean, MapSet.put(seen, key)}
+    end
+  end
+
+  defp validate_table_column(_other, path, _seen), do: {:error, "#{path} must be a map"}
+
+  defp optional_align(nil, _path), do: {:ok, nil}
+  defp optional_align(a, _path) when a in ["left", "right"], do: {:ok, a}
+  defp optional_align(a, path), do: {:error, "invalid align #{inspect(a)} at #{path}"}
+
+  defp validate_table_rows(rows, col_keys, depth, count, path) when is_list(rows) do
+    if length(rows) > @max_table_rows do
+      {:error, "#{path} exceeds maximum of #{@max_table_rows} rows"}
+    else
+      rows
+      |> Enum.with_index()
+      |> Enum.reduce_while(
+        {:ok, [], MapSet.new(), count},
+        &step_table_row(&1, &2, col_keys, depth, path)
+      )
+      |> unwrap_seen_with_count()
+    end
+  end
+
+  defp validate_table_rows(_other, _col_keys, _depth, _count, path),
+    do: {:error, "#{path} must be a list"}
+
+  defp step_table_row({row, idx}, {:ok, acc, seen, cur_count}, col_keys, depth, path) do
+    case validate_table_row(row, col_keys, depth, cur_count, "#{path}[#{idx}]", seen) do
+      {:ok, clean, next_seen, next_count} ->
+        {:cont, {:ok, [clean | acc], next_seen, next_count}}
+
+      {:error, _} = err ->
+        {:halt, err}
+    end
+  end
+
+  defp validate_table_row(row, col_keys, depth, count, path, seen) when is_map(row) do
+    with :ok <- check_allowed_keys(row, ~w(id cells tone params actions), path),
+         {:ok, id} <- validate_id(row["id"], "#{path}.id"),
+         :ok <- check_unique(seen, id, "#{path}.id"),
+         {:ok, cells} <- validate_table_cells(row["cells"], col_keys, "#{path}.cells"),
+         {:ok, tone} <- optional_tone(row["tone"], "#{path}.tone"),
+         {:ok, params} <- optional_screen_params(row["params"], "#{path}.params"),
+         {:ok, actions, next_count} <-
+           optional_actions(row["actions"], depth + 1, count, "#{path}.actions") do
+      clean =
+        %{"id" => id, "cells" => cells}
+        |> maybe_put("tone", tone)
+        |> maybe_put("params", params)
+        |> maybe_put("actions", actions)
+
+      {:ok, clean, MapSet.put(seen, id), next_count}
+    end
+  end
+
+  defp validate_table_row(_other, _col_keys, _depth, _count, path, _seen),
+    do: {:error, "#{path} must be a map"}
+
+  defp validate_table_cells(cells, col_keys, path) when is_map(cells) and not is_struct(cells) do
+    if Enum.all?(cells, &valid_table_cell?(&1, col_keys)) do
+      {:ok, cells}
+    else
+      {:error, "#{path} must map declared column keys to primitive cell values"}
+    end
+  end
+
+  defp validate_table_cells(_other, _col_keys, path), do: {:error, "#{path} must be a map"}
+
+  defp valid_table_cell?({k, v}, col_keys) do
+    is_binary(k) and MapSet.member?(col_keys, k) and valid_cell_value?(v)
+  end
+
+  defp valid_cell_value?(v) when is_binary(v), do: String.valid?(v)
+  defp valid_cell_value?(v) when is_integer(v), do: abs(v) <= @max_safe_int
+  defp valid_cell_value?(v) when is_float(v), do: abs(v) <= @max_cell_float
+  defp valid_cell_value?(v) when is_boolean(v) or is_nil(v), do: true
+  defp valid_cell_value?(_other), do: false
+
+  # --- Chart & progress helpers ---
+
+  defp validate_chart_kind(kind, path) when is_binary(kind) do
+    if MapSet.member?(@chart_kinds, kind),
+      do: {:ok, kind},
+      else: {:error, "unknown chart kind #{inspect(kind)} at #{path}"}
+  end
+
+  defp validate_chart_kind(_other, path), do: {:error, "#{path} must be \"bar\" or \"line\""}
+
+  defp validate_chart_points(points, path) when is_list(points) and points != [] do
+    if length(points) > @max_chart_points do
+      {:error, "#{path} exceeds maximum of #{@max_chart_points} points"}
+    else
+      points
+      |> Enum.with_index()
+      |> Enum.reduce_while({:ok, []}, &step_chart_point(&1, &2, path))
+      |> unwrap_list()
+    end
+  end
+
+  defp validate_chart_points([], path), do: {:error, "#{path} must have at least one point"}
+  defp validate_chart_points(_other, path), do: {:error, "#{path} must be a non-empty list"}
+
+  defp unwrap_list({:ok, acc}), do: {:ok, Enum.reverse(acc)}
+  defp unwrap_list(err), do: err
+
+  defp step_chart_point({pt, idx}, {:ok, acc}, path) do
+    case validate_chart_point(pt, "#{path}[#{idx}]") do
+      {:ok, clean} -> {:cont, {:ok, [clean | acc]}}
+      {:error, _} = err -> {:halt, err}
+    end
+  end
+
+  defp validate_chart_point(pt, path) when is_map(pt) do
+    with :ok <- check_allowed_keys(pt, ~w(label value tone), path),
+         {:ok, label} <- require_non_empty_string(pt["label"], "#{path}.label"),
+         {:ok, value} <- require_number(pt["value"], "#{path}.value"),
+         {:ok, tone} <- optional_tone(pt["tone"], "#{path}.tone") do
+      {:ok, %{"label" => label, "value" => value} |> maybe_put("tone", tone)}
+    end
+  end
+
+  defp validate_chart_point(_other, path), do: {:error, "#{path} must be a map"}
+
+  defp optional_chart_height(nil, _path), do: {:ok, nil}
+
+  defp optional_chart_height(h, _path)
+       when is_integer(h) and h >= @min_chart_height and h <= @max_chart_height,
+       do: {:ok, h}
+
+  defp optional_chart_height(_other, path),
+    do:
+      {:error, "#{path} must be an integer between #{@min_chart_height} and #{@max_chart_height}"}
+
+  defp require_number(v, _path)
+       when is_number(v) and abs(v) <= @max_chart_magnitude,
+       do: {:ok, v}
+
+  defp require_number(_other, path), do: {:error, "#{path} must be a bounded finite number"}
+
+  defp require_non_negative_number(v, _path)
+       when is_number(v) and v >= 0 and v <= @max_chart_magnitude,
+       do: {:ok, v}
+
+  defp require_non_negative_number(_other, path),
+    do: {:error, "#{path} must be a bounded number >= 0"}
+
+  defp optional_positive_number(nil, _path), do: {:ok, nil}
+
+  defp optional_positive_number(v, _path)
+       when is_number(v) and v > 0 and v <= @max_chart_magnitude,
+       do: {:ok, v}
+
+  defp optional_positive_number(_other, path),
+    do: {:error, "#{path} must be a bounded number > 0"}
 
   # --- List items ---
 

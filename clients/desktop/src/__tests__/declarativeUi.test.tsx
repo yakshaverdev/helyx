@@ -16,6 +16,7 @@ import type { Bridge } from "../lib/bridge";
 import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 import type { DesktopState } from "../lib/types";
+import { UiBlockView } from "../shell/Transcript";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -345,7 +346,67 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
           return buildNotesTree();
         }
         if (screen === "archive") {
-          return { version: 1, screen: "archive", topics: [], tree: { type: "screen", title: "Archive", children: [] } };
+          return {
+            version: 1,
+            screen: "archive",
+            topics: [],
+            tree: {
+              type: "screen",
+              title: "Archive",
+              children: [
+                { type: "badge", label: "Synced", tone: "success", icon: "chart" },
+                { type: "progress", label: "Indexed", value: 3, max: 4, detail: "3 / 4", tone: "info" },
+                {
+                  type: "chart",
+                  kind: "bar",
+                  title: "Weekly Volume",
+                  unit: "s",
+                  points: [
+                    { label: "Mon", value: 0.01 },
+                    { label: "Tue", value: 0.04, tone: "success" },
+                  ],
+                },
+                {
+                  type: "chart",
+                  kind: "line",
+                  title: "Trend",
+                  points: [
+                    { label: "W1", value: 5 },
+                    { label: "W2", value: 15 },
+                  ],
+                },
+                {
+                  type: "table",
+                  id: "archive_tbl",
+                  title: "Archived Notes",
+                  detail_screen: "note_detail",
+                  columns: [
+                    { key: "title", label: "Title", sortable: true },
+                    { key: "score", label: "Score", align: "right", mono: true, sortable: true },
+                  ],
+                  rows: [
+                    {
+                      id: "pending:1",
+                      tone: "success",
+                      cells: { title: "Gamma", score: 20 },
+                      params: { id: "1" },
+                      actions: [{ type: "action", action: "ping_row", label: "Ping" }],
+                    },
+                    { id: "2", cells: { title: "Alpha", score: 5 }, params: { id: "2" } },
+                    { id: "3", cells: { title: "EmptyScore", score: null }, params: { id: "3" } },
+                  ],
+                },
+                {
+                  type: "table",
+                  id: "archive_tbl:pending",
+                  title: "Pinned Copy",
+                  detail_screen: "note_detail",
+                  columns: [{ key: "title", label: "Title" }],
+                  rows: [{ id: "1", cells: { title: "Duplicate Row ID" }, params: { id: "1" } }],
+                },
+              ],
+            },
+          };
         }
         if (screen === "note_detail") {
           const found = notes.find((n) => n.id === String(p.id ?? ""));
@@ -878,6 +939,44 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     await act(async () => confirmBtn.click());
     await vi.waitFor(() => expect(actionRequests.at(-1)?.action).toBe("delete"));
 
+    // Navigate to Archive screen to exercise PR 4 blocks (`badge`, `progress`, SVG `chart` bar+line, sortable `table` with row detail & isolated row actions).
+    const archiveTab = Array.from(host.querySelectorAll<HTMLButtonElement>(".sb-nav button")).find((b) =>
+      b.textContent?.includes("Archive"),
+    )!;
+    await act(async () => archiveTab.click());
+    await vi.waitFor(() => expect(host.querySelector(".hui-table")).not.toBeNull());
+    expect(host.querySelector(".hui-badge")?.textContent).toContain("Synced");
+    expect(host.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("3");
+    expect(host.querySelectorAll(".hui-chart svg rect.hui-chart-bar").length).toBe(2);
+    expect(host.querySelectorAll(".hui-chart svg polyline.hui-chart-line").length).toBe(1);
+    expect(host.querySelector(".hui-chart-unit")?.textContent).toBe("s");
+    expect(host.querySelector(".hui-chart svg rect.hui-chart-bar title")?.textContent).toBe("Mon: 0.01s");
+
+    // Clicking sortable Score header sorts numerically asc (5, 20, null-last), then desc (20, 5, null-last).
+    const firstTable = host.querySelectorAll(".hui-table")[0];
+    const scoreSortBtn = Array.from(firstTable.querySelectorAll<HTMLButtonElement>(".hui-table-sort")).find((b) =>
+      b.textContent?.includes("Score"),
+    )!;
+    await act(async () => scoreSortBtn.click());
+    const ascTitles = Array.from(firstTable.querySelectorAll("tbody tr td:first-child")).map((td) => td.textContent);
+    expect(ascTitles).toEqual(["Alpha", "Gamma", "EmptyScore"]);
+    await act(async () => scoreSortBtn.click());
+    const descTitles = Array.from(firstTable.querySelectorAll("tbody tr td:first-child")).map((td) => td.textContent);
+    expect(descTitles).toEqual(["Gamma", "Alpha", "EmptyScore"]);
+
+    // Clicking row Ping button fires action without opening detail pane; clicking row 1 in table 1
+    // opens detail pane and ONLY selects row 1 in table 1 (not row 1 in table 2)!
+    const pingBtn = Array.from(firstTable.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Ping"),
+    )!;
+    await act(async () => pingBtn.click());
+    await vi.waitFor(() => expect(actionRequests.at(-1)?.action).toBe("ping_row"));
+    expect(host.querySelector(".hui-pane-detail")).toBeNull();
+    const firstRow = firstTable.querySelectorAll<HTMLTableRowElement>("tbody tr")[0];
+    await act(async () => firstRow.click());
+    await vi.waitFor(() => expect(host.querySelector(".hui-pane-detail")).not.toBeNull());
+    expect(host.querySelectorAll(".hui-table-row-selected").length).toBe(1);
+
     // Tunnel-vs-host server mismatch (e.g. tunnel connects to remote Server B before host active_server updates)
     // immediately clears Server A's screens so drafts can never submit to Server B!
     await act(async () =>
@@ -897,5 +996,111 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     );
     await vi.waitFor(() => expect(host.querySelector(".hui-screen")).toBeNull());
     expect(host.querySelector(".sb")?.textContent ?? "").not.toContain("Archive");
+  });
+
+  it("renders display-only chat UIBlocks in Transcript and degrades cut, future, or interactive blocks safely", async () => {
+    await act(async () => {
+      root.render(
+        <div>
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Metrics fallback",
+              version: 1,
+              block: {
+                type: "section",
+                title: "Build Metrics",
+                children: [
+                  { type: "badge", label: "Passing", tone: "success", icon: "check" },
+                  { type: "progress", label: "Coverage", value: 84, max: 100 },
+                  {
+                    type: "chart",
+                    kind: "bar",
+                    points: [
+                      { label: "A", value: 10 },
+                      { label: "B", value: 20 },
+                    ],
+                  },
+                  {
+                    type: "table",
+                    columns: [{ key: "k", label: "Suite" }],
+                    rows: [{ id: "1", cells: { k: "Core" } }],
+                  },
+                ],
+              },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Smuggled form fallback",
+              version: 1,
+              block: {
+                type: "form",
+                id: "evil",
+                action: "delete_all",
+                fields: [{ name: "x", type: "text", label: "X" }],
+              },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Cut block fallback",
+              version: 1,
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Future v99 fallback",
+              version: 99,
+              block: { type: "badge", label: "Should not render" },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Malformed detail fallback",
+              version: 1,
+              block: { type: "progress", value: 3, detail: { completed: 3 } },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Proto icon fallback",
+              version: 1,
+              block: { type: "badge", label: "BadIcon", icon: "constructor" },
+            }}
+          />
+          <UiBlockView
+            block={{
+              kind: "ui",
+              text: "Cut with block fallback",
+              version: 1,
+              cut: true,
+              block: { type: "badge", label: "Should be cut" },
+            }}
+          />
+        </div>,
+      );
+    });
+
+    expect(host.querySelector(".hui-chat-block .hui-badge")?.textContent).toContain("Passing");
+    expect(host.querySelector(".hui-chat-block .hui-progress")?.textContent).toContain("84%");
+    expect(host.querySelectorAll(".hui-chat-block svg rect.hui-chart-bar").length).toBe(2);
+    expect(host.querySelector(".hui-chat-block .hui-table")?.textContent).toContain("Core");
+    // Smuggled form, cut block, malformed optional fields, prototype icon, and future v99 block MUST degrade to fallback text without crashing!
+    expect(host.querySelector("form")).toBeNull();
+    expect(host.textContent).toContain("Smuggled form fallback");
+    expect(host.textContent).toContain("Cut block fallback");
+    expect(host.textContent).toContain("Future v99 fallback");
+    expect(host.textContent).toContain("Malformed detail fallback");
+    expect(host.textContent).toContain("Proto icon fallback");
+    expect(host.textContent).toContain("Cut with block fallback");
+    expect(host.textContent).not.toContain("Should not render");
+    expect(host.textContent).not.toContain("BadIcon");
+    expect(host.textContent).not.toContain("Should be cut");
   });
 });

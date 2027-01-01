@@ -5,7 +5,7 @@
 
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   Alert,
   Pressable,
@@ -15,26 +15,39 @@ import {
   TextInput,
   View,
 } from "react-native";
+import Svg, { Circle, Line, Polyline, Rect, Text as SvgText } from "react-native-svg";
 import {
+  computeChartGeometry,
+  computeProgressPercent,
   countSiblingIds,
   createDeclarativeFormController,
   createDeclarativeScreenController,
   filterListItems,
+  formatTableCell,
   listKeyOf,
   nodePathSegment,
+  readTableCell,
   sheetContentPath,
+  sortTableRows,
   stableParamsKey,
+  tableRowOwnerPath,
   type DeclarativeFormController,
   type DeclarativeScreenController,
   type FormRefreshResult,
   type FormSuccessEvent,
   type ListPaginationState,
   type UiAction,
+  type UiBadgeNode,
+  type UiChartNode,
+  type UiDisplayNode,
   type UiField,
   type UiFieldValue,
   type UiFormNode,
   type UiListNode,
   type UiNode,
+  type UiProgressNode,
+  type UiTableNode,
+  type UiTone,
 } from "../../../shared/ui";
 import { resolveUiFallbackText } from "../../../shared/uiFallback";
 import { useTheme } from "../theme/ThemeProvider";
@@ -527,6 +540,385 @@ function MobileListBlock({
   );
 }
 
+function toneAccentColor(c: ReturnType<typeof useTheme>["c"], tone?: UiTone): string {
+  switch (tone) {
+    case "success":
+      return c.addInk;
+    case "warning":
+      return c.you;
+    case "danger":
+      return c.delInk;
+    case "neutral":
+      return c.ink2;
+    default:
+      return c.agent;
+  }
+}
+
+function MobileTableBlock({
+  node,
+  nodePath,
+  handlers,
+}: {
+  node: UiTableNode;
+  nodePath: string;
+  handlers?: MobileRenderContext;
+}) {
+  const { c } = useTheme();
+  const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
+  const sortableCols = useMemo(() => node.columns.filter((col) => col.sortable), [node.columns]);
+  const activeSort =
+    sort && node.columns.some((col) => col.key === sort.key && col.sortable) ? sort : null;
+
+  const displayRows = useMemo(
+    () => (activeSort ? sortTableRows(node.rows, activeSort.key, activeSort.dir) : node.rows),
+    [node.rows, activeSort],
+  );
+
+  const toggleSort = (colKey: string) => {
+    setSort((prev) => {
+      if (!prev || prev.key !== colKey) return { key: colKey, dir: "asc" };
+      if (prev.dir === "asc") return { key: colKey, dir: "desc" };
+      return null;
+    });
+  };
+
+  const detailScreen = handlers ? node.detail_screen : undefined;
+  const primaryCol = node.columns[0];
+  const secondaryCols = node.columns.slice(1);
+
+  return (
+    <View style={{ gap: 10 }}>
+      {node.title || (handlers && node.actions && node.actions.length > 0) ? (
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          {node.title ? <T variant="label">{node.title}</T> : <View />}
+          {handlers && node.actions && node.actions.length > 0 ? (
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              {node.actions.map((a, i) => (
+                <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a, nodePath, i)} />
+              ))}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {sortableCols.length > 0 && displayRows.length > 1 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {sortableCols.map((col) => {
+            const isSorted = activeSort?.key === col.key;
+            const arrow = isSorted ? (activeSort.dir === "asc" ? " ↑" : " ↓") : "";
+            return (
+              <Pressable
+                key={col.key}
+                onPress={() => toggleSort(col.key)}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: isSorted ? c.ink : c.rule,
+                  backgroundColor: isSorted ? c.selected : c.float,
+                }}
+              >
+                <T variant="meta" tone={isSorted ? "ink" : "ink2"}>
+                  {`${col.label}${arrow}`}
+                </T>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {displayRows.length === 0 ? (
+        <View
+          style={{
+            padding: 24,
+            borderRadius: radius.block,
+            borderWidth: 1,
+            borderColor: c.rule,
+            backgroundColor: c.block,
+            alignItems: "center",
+            gap: 6,
+          }}
+        >
+          <T variant="label">{node.empty_title ?? "No rows"}</T>
+          {node.empty_body ? (
+            <T variant="body" tone="ink2" style={{ textAlign: "center" }}>
+              {node.empty_body}
+            </T>
+          ) : null}
+        </View>
+      ) : (
+        <View
+          style={{
+            borderRadius: radius.block,
+            borderWidth: 1,
+            borderColor: c.rule,
+            backgroundColor: c.float,
+            overflow: "hidden",
+          }}
+        >
+          {displayRows.map((row, idx) => (
+            <View key={row.id}>
+              {idx > 0 ? <Rule /> : null}
+              <View style={{ backgroundColor: c.float }}>
+                <Pressable
+                  disabled={!detailScreen}
+                  onPress={() => {
+                    if (handlers && detailScreen) {
+                      handlers.ctx.openScreen(detailScreen, row.params ?? { id: row.id });
+                    }
+                  }}
+                  style={({ pressed }) => ({
+                    padding: 14,
+                    paddingBottom: handlers && row.actions && row.actions.length > 0 ? 8 : 14,
+                    gap: 6,
+                    backgroundColor: pressed && detailScreen ? c.hoverF : c.float,
+                  })}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                      {row.tone && row.tone !== "neutral" ? (
+                        <View
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 999,
+                            backgroundColor: toneAccentColor(c, row.tone),
+                          }}
+                        />
+                      ) : null}
+                      <T variant={primaryCol.mono ? "code" : "label"} style={{ flex: 1 }}>
+                        {formatTableCell(readTableCell(row, primaryCol.key))}
+                      </T>
+                    </View>
+                    {detailScreen ? <Icon name="chevronRight" size={14} color={c.ink3} /> : null}
+                  </View>
+                  {secondaryCols.map((col) => (
+                    <View key={col.key} style={{ flexDirection: "row", justifyContent: "space-between", gap: 12 }}>
+                      <T variant="meta" tone="ink2">
+                        {col.label}
+                      </T>
+                      <T variant={col.mono ? "code" : "ui"} style={{ flexShrink: 1, textAlign: "right" }}>
+                        {formatTableCell(readTableCell(row, col.key))}
+                      </T>
+                    </View>
+                  ))}
+                </Pressable>
+                {handlers && row.actions && row.actions.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingHorizontal: 14, paddingBottom: 12 }}>
+                    {row.actions.map((a, i) => (
+                      <ActionButton
+                        key={i}
+                        action={a}
+                        busy={handlers.busy}
+                        compact
+                        onPress={() => handlers.onAction(a, tableRowOwnerPath(nodePath, row.id), i)}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function MobileChartBlock({ node }: { node: UiChartNode }) {
+  const { c } = useTheme();
+  const geom = useMemo(
+    () => computeChartGeometry(node.kind, node.points, 360, node.height ?? 200),
+    [node.kind, node.points, node.height],
+  );
+  const midY = (geom.plotTop + geom.plotBottom) / 2;
+
+  return (
+    <View
+      style={{
+        padding: 14,
+        borderRadius: radius.block,
+        borderWidth: 1,
+        borderColor: c.rule,
+        backgroundColor: c.float,
+        gap: 8,
+      }}
+    >
+      {node.title || node.subtitle || node.unit ? (
+        <View style={{ gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+            {node.title ? <T variant="label">{node.title}</T> : <View />}
+            {node.unit ? (
+              <T variant="meta" tone="ink3">
+                {node.unit}
+              </T>
+            ) : null}
+          </View>
+          {node.subtitle ? (
+            <T variant="meta" tone="ink3">
+              {node.subtitle}
+            </T>
+          ) : null}
+        </View>
+      ) : null}
+      <Svg width="100%" height={geom.height} viewBox={`0 0 ${geom.width} ${geom.height}`}>
+        <Line x1={geom.plotLeft} x2={geom.plotRight} y1={geom.plotTop} y2={geom.plotTop} stroke={c.rule} strokeWidth={1} />
+        <Line x1={geom.plotLeft} x2={geom.plotRight} y1={midY} y2={midY} stroke={c.rule} strokeWidth={1} strokeDasharray="3 3" />
+        <Line x1={geom.plotLeft} x2={geom.plotRight} y1={geom.baselineY} y2={geom.baselineY} stroke={c.rule} strokeWidth={1} />
+
+        <SvgText x={geom.plotLeft - 6} y={geom.plotTop + 4} fontSize={10} fill={c.ink3} textAnchor="end">
+          {geom.maxLabel}
+        </SvgText>
+        <SvgText x={geom.plotLeft - 6} y={midY + 4} fontSize={10} fill={c.ink3} textAnchor="end">
+          {geom.midLabel}
+        </SvgText>
+        <SvgText x={geom.plotLeft - 6} y={geom.plotBottom + 3} fontSize={10} fill={c.ink3} textAnchor="end">
+          {geom.minLabel}
+        </SvgText>
+
+        {node.kind === "bar" ? (
+          geom.items.map((it, idx) => (
+            <Rect
+              key={idx}
+              x={it.x}
+              y={it.y}
+              width={it.width}
+              height={it.height}
+              rx={it.height > 0 ? 3 : 0}
+              fill={toneAccentColor(c, it.tone)}
+            />
+          ))
+        ) : (
+          <>
+            {geom.items.length > 1 ? (
+              <Polyline
+                points={geom.polylinePoints}
+                fill="none"
+                stroke={c.agent}
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            ) : null}
+            {geom.items.map((it, idx) => (
+              <Circle key={idx} cx={it.cx} cy={it.cy} r={3.5} fill={c.agent} stroke={c.float} strokeWidth={1.5} />
+            ))}
+          </>
+        )}
+
+        {geom.items.map((it, idx) =>
+          it.showLabel ? (
+            <SvgText
+              key={`lbl-${idx}`}
+              x={it.cx}
+              y={geom.height - 8}
+              fontSize={10}
+              fill={c.ink3}
+              textAnchor={
+                node.kind === "line" && geom.items.length > 1
+                  ? idx === 0
+                    ? "start"
+                    : idx === geom.items.length - 1
+                      ? "end"
+                      : "middle"
+                  : "middle"
+              }
+            >
+              {it.axisLabel}
+            </SvgText>
+          ) : null,
+        )}
+      </Svg>
+    </View>
+  );
+}
+
+function MobileBadgeBlock({ node }: { node: UiBadgeNode }) {
+  const { c } = useTheme();
+  const icon = mobileUiIcon(node.icon);
+  const bg =
+    node.tone === "success"
+      ? c.addBg
+      : node.tone === "warning"
+        ? c.youSoft
+        : node.tone === "danger"
+          ? c.delBg
+          : node.tone === "info"
+            ? c.agentSoft
+            : c.block;
+  const fg =
+    node.tone === "success"
+      ? c.addInk
+      : node.tone === "warning"
+        ? c.youInk
+        : node.tone === "danger"
+          ? c.delInk
+          : node.tone === "info"
+            ? c.agent
+            : c.ink2;
+
+  return (
+    <View
+      style={{
+        alignSelf: "flex-start",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        paddingHorizontal: 10,
+        paddingVertical: 4,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: node.tone && node.tone !== "neutral" ? bg : c.rule,
+        backgroundColor: bg,
+      }}
+    >
+      {icon ? <Icon name={icon} size={13} color={fg} /> : null}
+      <T variant="meta" style={{ color: fg }}>
+        {node.label}
+      </T>
+    </View>
+  );
+}
+
+function MobileProgressBlock({ node }: { node: UiProgressNode }) {
+  const { c } = useTheme();
+  const max = node.max ?? 100;
+  const pct = computeProgressPercent(node.value, max);
+  const detail = node.detail ?? `${Math.round(pct)}%`;
+
+  return (
+    <View
+      style={{
+        padding: 12,
+        borderRadius: radius.block,
+        borderWidth: 1,
+        borderColor: c.rule,
+        backgroundColor: c.float,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <T variant="ui">{node.label ?? ""}</T>
+        <T variant="meta" tone="ink3">
+          {detail}
+        </T>
+      </View>
+      <View style={{ height: 7, borderRadius: 999, backgroundColor: c.block, overflow: "hidden" }}>
+        <View
+          style={{
+            height: "100%",
+            width: `${pct}%`,
+            borderRadius: 999,
+            backgroundColor: toneAccentColor(c, node.tone),
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
 function MobileRenderNode({
   node,
   nodePath,
@@ -534,7 +926,7 @@ function MobileRenderNode({
 }: {
   node: UiNode;
   nodePath: string;
-  handlers: MobileRenderContext;
+  handlers?: MobileRenderContext;
 }) {
   const { c } = useTheme();
   switch (node.type) {
@@ -552,7 +944,7 @@ function MobileRenderNode({
                 </T>
               ) : null}
             </View>
-            {sec.actions && sec.actions.length > 0 ? (
+            {handlers && sec.actions && sec.actions.length > 0 ? (
               <View style={{ flexDirection: "row", gap: 6 }}>
                 {sec.actions.map((a, i) => (
                   <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a, nodePath, i)} />
@@ -569,10 +961,13 @@ function MobileRenderNode({
     }
 
     case "list":
-      return <MobileListBlock node={node as UiListNode} nodePath={nodePath} handlers={handlers} />;
+      return handlers ? <MobileListBlock node={node as UiListNode} nodePath={nodePath} handlers={handlers} /> : null;
+
+    case "table":
+      return <MobileTableBlock node={node as UiTableNode} nodePath={nodePath} handlers={handlers} />;
 
     case "form":
-      return (
+      return handlers ? (
         <MobileDeclarativeForm
           form={node as UiFormNode}
           formPath={nodePath}
@@ -586,7 +981,7 @@ function MobileRenderNode({
           inSheet={Boolean(handlers.onCloseSheet)}
           sheetInstance={handlers.sheetInstance}
         />
-      );
+      ) : null;
 
     case "stat": {
       const stat = node as Extract<UiNode, { type: "stat" }>;
@@ -617,6 +1012,15 @@ function MobileRenderNode({
         </View>
       );
     }
+
+    case "chart":
+      return <MobileChartBlock node={node as UiChartNode} />;
+
+    case "badge":
+      return <MobileBadgeBlock node={node as UiBadgeNode} />;
+
+    case "progress":
+      return <MobileProgressBlock node={node as UiProgressNode} />;
 
     case "key_value": {
       const kv = node as Extract<UiNode, { type: "key_value" }>;
@@ -679,7 +1083,7 @@ function MobileRenderNode({
           <T variant="body" tone={warm ? "youInk" : "ink2"}>
             {callout.body}
           </T>
-          {callout.actions && callout.actions.length > 0 ? (
+          {handlers && callout.actions && callout.actions.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 4 }}>
               {callout.actions.map((a, i) => (
                 <ActionButton key={i} action={a} busy={handlers.busy} compact onPress={() => handlers.onAction(a, nodePath, i)} />
@@ -712,7 +1116,7 @@ function MobileRenderNode({
               {empty.body}
             </T>
           ) : null}
-          {empty.actions && empty.actions.length > 0 ? (
+          {handlers && empty.actions && empty.actions.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 4 }}>
               {empty.actions.map((a, i) => (
                 <ActionButton key={i} action={a} busy={handlers.busy} onPress={() => handlers.onAction(a, nodePath, i)} />
@@ -733,6 +1137,44 @@ function MobileRenderNode({
       );
   }
 }
+
+class MobileChatBlockGuard extends Component<
+  { fallbackText: string; bg: string; children: ReactNode },
+  { crashed: boolean }
+> {
+  state = { crashed: false };
+  static getDerivedStateFromError() {
+    return { crashed: true };
+  }
+  render() {
+    if (this.state.crashed) {
+      return (
+        <View style={{ backgroundColor: this.props.bg, borderRadius: radius.block, padding: 12 }}>
+          <T variant="body" tone="ink2">
+            {this.props.fallbackText}
+          </T>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+/** Display-only renderer for `Helyx.UI` blocks embedded inside Mobile chat `UIBlock`s. */
+export const MobileDeclarativeBlockView = memo(function MobileDeclarativeBlockView({
+  block,
+  fallbackText,
+}: {
+  block: UiDisplayNode;
+  fallbackText?: string;
+}) {
+  const { c } = useTheme();
+  return (
+    <MobileChatBlockGuard fallbackText={fallbackText ?? resolveUiFallbackText(block)} bg={c.block}>
+      <MobileRenderNode node={block} nodePath="chat" />
+    </MobileChatBlockGuard>
+  );
+});
 
 export function MobileDeclarativeScreenView({
   screenId,

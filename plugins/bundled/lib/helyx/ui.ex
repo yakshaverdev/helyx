@@ -75,6 +75,138 @@ defmodule Helyx.UI do
     |> put_opt("actions", opts, :actions)
   end
 
+  @doc "Builds a `table` node with typed columns, rows, optional local sort, and optional `detail_screen`."
+  @spec table([map()], [map()], keyword() | map()) :: map()
+  def table(columns, rows, opts \\ []) when is_list(columns) and is_list(rows) do
+    opts = to_opts(opts)
+
+    %{
+      "type" => "table",
+      "columns" => Enum.map(columns, &stringify_value/1),
+      "rows" => Enum.map(rows, &stringify_value/1)
+    }
+    |> put_opt("id", opts, :id)
+    |> put_opt("title", opts, :title)
+    |> put_opt("detail_screen", opts, :detail_screen)
+    |> put_opt("empty_title", opts, :empty_title)
+    |> put_opt("empty_body", opts, :empty_body)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds a `table` column descriptor."
+  @spec column(String.t(), String.t(), keyword() | map()) :: map()
+  def column(key, label, opts \\ []) when is_binary(key) and is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"key" => key, "label" => label}
+    |> put_opt("align", opts, :align)
+    |> put_opt("mono", opts, :mono)
+    |> put_opt("sortable", opts, :sortable)
+  end
+
+  @doc "Builds a `table` row map with a required stable `id` and `cells` map."
+  @spec table_row(String.t(), map(), keyword() | map()) :: map()
+  def table_row(id, cells, opts \\ []) when is_binary(id) and is_map(cells) do
+    opts = to_opts(opts)
+
+    %{"id" => id, "cells" => stringify_value(cells)}
+    |> put_opt("tone", opts, :tone)
+    |> put_opt("params", opts, :params)
+    |> put_opt("actions", opts, :actions)
+  end
+
+  @doc "Builds a native SVG `chart` block (`kind`: `:bar` or `:line`)."
+  @spec chart(String.t() | atom(), [map()], keyword() | map()) :: map()
+  def chart(kind, points, opts \\ []) when is_list(points) do
+    opts = to_opts(opts)
+
+    %{
+      "type" => "chart",
+      "kind" => stringify_value(kind),
+      "points" => Enum.map(points, &normalize_chart_point/1)
+    }
+    |> put_opt("id", opts, :id)
+    |> put_opt("title", opts, :title)
+    |> put_opt("subtitle", opts, :subtitle)
+    |> put_opt("unit", opts, :unit)
+    |> put_opt("height", opts, :height)
+  end
+
+  @doc "Builds a `badge` pill block."
+  @spec badge(String.t(), keyword() | map()) :: map()
+  def badge(label, opts \\ []) when is_binary(label) do
+    opts = to_opts(opts)
+
+    %{"type" => "badge", "label" => label}
+    |> put_opt("id", opts, :id)
+    |> put_opt("tone", opts, :tone)
+    |> put_opt("icon", opts, :icon)
+  end
+
+  @doc "Builds a `progress` bar block."
+  @spec progress(number(), keyword() | map()) :: map()
+  def progress(value, opts \\ []) when is_number(value) do
+    opts = to_opts(opts)
+
+    %{"type" => "progress", "value" => value}
+    |> put_opt("id", opts, :id)
+    |> put_opt("label", opts, :label)
+    |> put_opt("max", opts, :max)
+    |> put_opt("detail", opts, :detail)
+    |> put_opt("tone", opts, :tone)
+  end
+
+  @doc """
+  Wraps a validated display-only `Helyx.UI` block as a chat `Helyx.UIBlock`
+  (`%{"kind" => "ui", "text" => fallback_text, "version" => 1, "block" => clean}`).
+
+  Rejects interactive blocks (`screen`, `form`, `list`), `actions`, row `detail_screen`/`params`,
+  and any envelope that `Helyx.UIBlock.check/1` would reject or cut.
+  """
+  @spec to_ui_block(map(), String.t()) :: {:ok, Helyx.UIBlock.t()} | {:error, String.t()}
+  def to_ui_block(block, fallback_text) when is_map(block) and is_binary(fallback_text) do
+    if String.valid?(fallback_text) do
+      with {:ok, clean} <- Helyx.UI.Schema.validate_chat_block(block) do
+        envelope = %{
+          "kind" => "ui",
+          "text" => fallback_text,
+          "version" => version(),
+          "block" => clean
+        }
+
+        check_ui_block_envelope(envelope)
+      end
+    else
+      {:error, "fallback_text must be valid UTF-8"}
+    end
+  end
+
+  def to_ui_block(_block, _fallback_text),
+    do: {:error, "to_ui_block/2 requires a block map and UTF-8 fallback text"}
+
+  defp check_ui_block_envelope(envelope) do
+    case Helyx.UIBlock.check(envelope) do
+      {:ok, %{"cut" => true}} ->
+        {:error,
+         "chat block exceeds Helyx.UIBlock size limit (#{Helyx.UIBlock.max_bytes()} bytes)"}
+
+      {:ok, checked} ->
+        {:ok, checked}
+
+      :error ->
+        {:error, "chat block failed Helyx.UIBlock.check/1 validation"}
+    end
+  end
+
+  @doc "Raising variant of `to_ui_block/2`."
+  @spec to_ui_block!(map(), String.t()) :: Helyx.UIBlock.t()
+  def to_ui_block!(block, fallback_text) do
+    case to_ui_block(block, fallback_text) do
+      {:ok, ui_block} -> ui_block
+      {:error, reason} -> raise ArgumentError, "invalid Helyx.UI chat block: #{reason}"
+    end
+  end
+
   @doc "Builds a `form` node with a required stable `id` and target `action` name."
   @spec form(String.t(), String.t(), [map()], keyword() | map()) :: map()
   def form(id, action_name, fields, opts \\ [])
@@ -260,6 +392,13 @@ defmodule Helyx.UI do
 
   defp stringify_value(v) when is_list(v), do: Enum.map(v, &stringify_value/1)
   defp stringify_value(v), do: v
+
+  defp normalize_chart_point({label, value}) when is_binary(label) and is_number(value) do
+    %{"label" => label, "value" => value}
+  end
+
+  defp normalize_chart_point(%{} = point), do: stringify_value(point)
+  defp normalize_chart_point(other), do: other
 
   defp normalize_kv_item({label, value}) when is_binary(label) do
     %{"label" => label, "value" => to_string(value)}

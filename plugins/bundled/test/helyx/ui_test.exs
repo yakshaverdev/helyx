@@ -343,6 +343,89 @@ defmodule Helyx.UITest do
     form = Enum.at(section["children"], 4)
     assert form["params"] == %{"id" => 7}
 
+    # PR 4 blocks (`table`, `chart`, `badge`, `progress`) and all 30 semantic icons validate cleanly.
+    valid_v1_blocks =
+      UI.screen("Metrics", [
+        UI.badge("Healthy", tone: :success, icon: :chart),
+        UI.progress(65, label: "Sync", max: 100, detail: "65%", tone: :info),
+        UI.chart(:bar, [{"Mon", 12}, %{"label" => "Tue", "value" => -4, "tone" => "danger"}],
+          title: "Daily delta",
+          unit: "ms",
+          height: 180
+        ),
+        UI.chart(:line, [{"W1", 10.5}, {"W2", 14.0}], title: "Trend"),
+        UI.table(
+          [
+            UI.column("name", "Name", sortable: true),
+            UI.column("ms", "Latency", align: :right, mono: true, sortable: true),
+            UI.column("ok", "Healthy")
+          ],
+          [
+            UI.table_row("r1", %{"name" => "API", "ms" => 42, "ok" => true},
+              tone: :success,
+              params: %{"id" => "r1"},
+              actions: [UI.action("ping", "Ping")]
+            ),
+            UI.table_row("r2", %{"name" => "Worker", "ms" => nil, "ok" => false}, tone: :danger)
+          ],
+          title: "Services",
+          detail_screen: "service_detail"
+        )
+      ])
+
+    assert {:ok, _} = Schema.validate_tree(valid_v1_blocks)
+
+    for icon <- UI.catalog()["icons"] do
+      assert {:ok, %{"icon" => ^icon}} =
+               Schema.validate_meta(%{id: "ic", title: "Ic", icon: icon})
+    end
+
+    # Display-only chat UIBlock bridge (`UI.to_ui_block/2`) passes Core's `Helyx.UIBlock.check/1`
+    # and rejects interactive blocks, actions, detail_screen, and row params/actions.
+    chat_section =
+      UI.section("Summary", [
+        UI.badge("Live", tone: :info, icon: :server),
+        UI.progress(3, label: "Tasks", max: 5, detail: "3 / 5"),
+        UI.chart(:bar, [{"A", 5}, {"B", 9}], title: "Counts"),
+        UI.table([UI.column("k", "Key")], [UI.table_row("1", %{"k" => "alpha"})])
+      ])
+
+    assert {:ok, chat_ui_block} = UI.to_ui_block(chat_section, "Summary fallback")
+    assert chat_ui_block["kind"] == "ui"
+    assert chat_ui_block["version"] == 1
+    assert {:ok, ^chat_ui_block} = Helyx.UIBlock.check(chat_ui_block)
+    assert chat_ui_block == UI.to_ui_block!(chat_section, "Summary fallback")
+
+    invalid_chat_blocks = [
+      {"screen root", UI.screen("S", [])},
+      {"form block", UI.form("f", "save", [UI.field("a", "text", "A")])},
+      {"list block", UI.list([UI.list_item("1", "A")])},
+      {"section with actions", UI.section("S", [], actions: [UI.action("go", "Go")])},
+      {"callout with actions", UI.callout("T", "B", actions: [UI.action("go", "Go")])},
+      {"table with detail_screen", UI.table([UI.column("k", "K")], [], detail_screen: "detail")},
+      {"table row with actions",
+       UI.table([UI.column("k", "K")], [
+         UI.table_row("1", %{"k" => "a"}, actions: [UI.action("go", "Go")])
+       ])},
+      {"table row with params",
+       UI.table([UI.column("k", "K")], [UI.table_row("1", %{"k" => "a"}, params: %{"id" => "1"})])}
+    ]
+
+    for {label, bad} <- invalid_chat_blocks do
+      assert {:error, _} = UI.to_ui_block(bad, "fallback"), "expected #{label} to fail in chat"
+    end
+
+    assert_raise ArgumentError, fn -> UI.to_ui_block!(UI.screen("S", []), "fallback") end
+
+    # Chat block between Helyx.UIBlock.max_bytes() (64 KiB) and max_render_bytes (256 KiB)
+    # MUST fail to_ui_block/2 rather than silently returning a block that Core cuts.
+    oversized_chat_block = UI.markdown(String.duplicate("x", Helyx.UIBlock.max_bytes() + 1_000))
+    assert {:error, msg} = UI.to_ui_block(oversized_chat_block, "fallback")
+    assert msg =~ "size limit"
+
+    # Unsafe JS integers and unbounded magnitudes fail both chat blocks and render trees.
+    assert {:error, _} = UI.to_ui_block(UI.progress(Integer.pow(10, 100)), "fallback")
+
     # Table-driven invalid trees.
     invalid_trees = [
       {"non-screen root", UI.stat("X", 1)},
@@ -416,7 +499,41 @@ defmodule Helyx.UITest do
       {"unsupported action type",
        UI.screen("S", [],
          actions: [%{"type" => "invoke", "op" => "product.enter_safe_mode", "label" => "Boom"}]
-       )}
+       )},
+      {"table with empty columns", UI.screen("S", [UI.table([], [])])},
+      {"table with duplicate column keys",
+       UI.screen("S", [UI.table([UI.column("a", "A"), UI.column("a", "A2")], [])])},
+      {"table with undeclared cell key",
+       UI.screen("S", [
+         UI.table([UI.column("a", "A")], [UI.table_row("1", %{"other" => "x"})])
+       ])},
+      {"table with duplicate row ids",
+       UI.screen("S", [
+         UI.table([UI.column("a", "A")], [
+           UI.table_row("1", %{"a" => "x"}),
+           UI.table_row("1", %{"a" => "y"})
+         ])
+       ])},
+      {"table exceeding max columns",
+       UI.screen("S", [
+         UI.table(Enum.map(1..17, &UI.column("c#{&1}", "C#{&1}")), [])
+       ])},
+      {"chart with unknown kind", UI.screen("S", [UI.chart(:pie, [{"A", 1}])])},
+      {"chart with empty points", UI.screen("S", [UI.chart(:bar, [])])},
+      {"chart with out-of-range height",
+       UI.screen("S", [UI.chart(:bar, [{"A", 1}], height: 999)])},
+      {"chart exceeding max points",
+       UI.screen("S", [UI.chart(:line, Enum.map(1..61, &{"P#{&1}", &1}))])},
+      {"progress with negative value", UI.screen("S", [UI.progress(-1)])},
+      {"progress with zero max", UI.screen("S", [UI.progress(1, max: 0)])},
+      {"badge with empty label", UI.screen("S", [UI.badge("")])},
+      {"table cell with unsafe JS integer",
+       UI.screen("S", [
+         UI.table([UI.column("n", "N")], [UI.table_row("1", %{"n" => 9_007_199_254_740_993})])
+       ])},
+      {"chart point exceeding safe magnitude",
+       UI.screen("S", [UI.chart(:line, [{"A", 1.0e20}])])},
+      {"progress exceeding safe magnitude", UI.screen("S", [UI.progress(Integer.pow(10, 100))])}
     ]
 
     for {label, bad} <- invalid_trees do

@@ -122,7 +122,7 @@ export type UiBlock =
   | { kind: "media"; text: string; url?: string; path?: string; mime: string; alt?: string; caption?: string; width?: number; height?: number }
   // A cut `html` block holds only `text` and `cut`.
   | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean }
-  | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown> };
+  | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown>; cut?: boolean };
 // A kind that the client does not know still arrives; views draw its `text`.
 
 export interface Message {
