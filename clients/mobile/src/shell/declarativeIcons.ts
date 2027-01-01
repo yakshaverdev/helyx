@@ -37,5 +37,7 @@ export const MOBILE_UI_ICONS: Record<UiIconName, IconName> = {
 };
 
 export function mobileUiIcon(name?: UiIconName): IconName | undefined {
-  return name ? MOBILE_UI_ICONS[name] : undefined;
+  return name && Object.prototype.hasOwnProperty.call(MOBILE_UI_ICONS, name)
+    ? MOBILE_UI_ICONS[name]
+    : undefined;
 }

@@ -386,7 +386,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                   ],
                   rows: [
                     {
-                      id: "1",
+                      id: "pending:1",
                       tone: "success",
                       cells: { title: "Gamma", score: 20 },
                       params: { id: "1" },
@@ -398,7 +398,7 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
                 },
                 {
                   type: "table",
-                  id: "archive_tbl_2",
+                  id: "archive_tbl:pending",
                   title: "Pinned Copy",
                   detail_screen: "note_detail",
                   columns: [{ key: "title", label: "Title" }],

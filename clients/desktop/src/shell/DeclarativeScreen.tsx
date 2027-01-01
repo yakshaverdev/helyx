@@ -452,7 +452,7 @@ function ListBlock({
         <ul className="hui-list" role="list">
           {visibleItems.map((item) => {
             const clickable = Boolean(node.detail_screen);
-            const itemSelectionKey = `${key}:${item.id}`;
+            const itemSelectionKey = `${key}/item:${encodeURIComponent(item.id)}`;
             const selected = clickable && ctx.selectedDetailKey === itemSelectionKey;
             const icon = desktopUiIcon(item.icon);
             return (
@@ -604,7 +604,7 @@ function TableBlock({
             <tbody>
               {displayRows.map((row) => {
                 const clickable = Boolean(ctx && detailScreen);
-                const rowSelectionKey = `${nodePath}:${row.id}`;
+                const rowSelectionKey = tableRowOwnerPath(nodePath, row.id);
                 const selected = Boolean(clickable && ctx?.selectedDetailKey === rowSelectionKey);
                 const openDetail = () => {
                   if (ctx && detailScreen) {

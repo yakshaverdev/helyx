@@ -38,5 +38,7 @@ export const DESKTOP_UI_ICONS: Record<UiIconName, IconName> = {
 };
 
 export function desktopUiIcon(name?: UiIconName): IconName | undefined {
-  return name ? DESKTOP_UI_ICONS[name] : undefined;
+  return name && Object.prototype.hasOwnProperty.call(DESKTOP_UI_ICONS, name)
+    ? DESKTOP_UI_ICONS[name]
+    : undefined;
 }

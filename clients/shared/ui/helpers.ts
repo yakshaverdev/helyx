@@ -61,12 +61,16 @@ function optBool(v: unknown): boolean {
   return v === undefined || typeof v === "boolean";
 }
 
-function optTone(v: unknown): boolean {
-  return v === undefined || (typeof v === "string" && TONE_SET.has(v));
+function optTone(v: unknown, strict: boolean): boolean {
+  if (v === undefined) return true;
+  if (typeof v !== "string") return false;
+  return strict ? TONE_SET.has(v) : true;
 }
 
-function optIcon(v: unknown): boolean {
-  return v === undefined || (typeof v === "string" && ICON_SET.has(v));
+function optIcon(v: unknown, strict: boolean): boolean {
+  if (v === undefined) return true;
+  if (typeof v !== "string") return false;
+  return strict ? ICON_SET.has(v) : true;
 }
 
 function isBoundedNumber(v: unknown): v is number {
@@ -245,7 +249,7 @@ function validListItem(item: unknown, depth: number, state: { count: number }): 
     !item.title ||
     !optStr(item.subtitle) ||
     !optStr(item.meta) ||
-    !optIcon(item.icon) ||
+    !optIcon(item.icon, false) ||
     (item.badge !== undefined && typeof item.badge !== "string" && typeof item.badge !== "number")
   ) {
     return false;
@@ -309,7 +313,7 @@ function validTableNode(
       !row.id ||
       rowIds.has(row.id) ||
       !isRecord(row.cells) ||
-      !optTone(row.tone)
+      !optTone(row.tone, displayOnly)
     ) {
       return false;
     }
@@ -323,7 +327,7 @@ function validTableNode(
   return true;
 }
 
-function validChartNode(node: Record<string, unknown>): boolean {
+function validChartNode(node: Record<string, unknown>, displayOnly: boolean): boolean {
   if (!optStr(node.id) || !optStr(node.title) || !optStr(node.subtitle) || !optStr(node.unit)) {
     return false;
   }
@@ -343,7 +347,7 @@ function validChartNode(node: Record<string, unknown>): boolean {
       typeof p.label === "string" &&
       p.label.length > 0 &&
       isBoundedNumber(p.value) &&
-      optTone(p.tone),
+      optTone(p.tone, displayOnly),
   );
 }
 
@@ -414,7 +418,7 @@ function validNode(
         optStr(node.title) &&
         optStr(node.submit_label) &&
         optStr(node.cancel_label) &&
-        optTone(node.tone) &&
+        optTone(node.tone, false) &&
         Array.isArray(node.fields) &&
         node.fields.every(validField) &&
         (node.params === undefined || isRecord(node.params))
@@ -425,25 +429,25 @@ function validNode(
         typeof node.label === "string" &&
         typeof node.value === "string" &&
         optStr(node.delta) &&
-        optTone(node.tone) &&
-        optIcon(node.icon)
+        optTone(node.tone, displayOnly) &&
+        optIcon(node.icon, displayOnly)
       );
     case "chart":
-      return validChartNode(node);
+      return validChartNode(node, displayOnly);
     case "badge":
       return (
         optStr(node.id) &&
         typeof node.label === "string" &&
         node.label.length > 0 &&
-        optTone(node.tone) &&
-        optIcon(node.icon)
+        optTone(node.tone, displayOnly) &&
+        optIcon(node.icon, displayOnly)
       );
     case "progress":
       return (
         optStr(node.id) &&
         optStr(node.label) &&
         optStr(node.detail) &&
-        optTone(node.tone) &&
+        optTone(node.tone, displayOnly) &&
         isBoundedNumber(node.value) &&
         node.value >= 0 &&
         (node.max === undefined || (isBoundedNumber(node.max) && node.max > 0))
@@ -468,7 +472,7 @@ function validNode(
         optStr(node.id) &&
         typeof node.title === "string" &&
         typeof node.body === "string" &&
-        optTone(node.tone) &&
+        optTone(node.tone, displayOnly) &&
         validOptionalActions(node.actions, depth + 1, state)
       );
     case "empty":
@@ -476,7 +480,7 @@ function validNode(
         optStr(node.id) &&
         typeof node.title === "string" &&
         optStr(node.body) &&
-        optIcon(node.icon) &&
+        optIcon(node.icon, displayOnly) &&
         validOptionalActions(node.actions, depth + 1, state)
       );
     default:
@@ -911,15 +915,28 @@ function trimFixed(n: number, decimals: number): string {
   return trimmed === "-0" ? "0" : trimmed;
 }
 
+function formatExp(value: number, sig: number): string {
+  const v = normalizeZero(value);
+  if (v === 0) return "0";
+  return v.toExponential(sig).replace(/(\.\d*?[1-9])0+e/, "$1e").replace(/\.0+e/, "e");
+}
+
+function ticksDistinct(a: string, b: string, c: string): boolean {
+  return a !== b && b !== c && a !== c;
+}
+
 /** Formats a chart axis tick with precision chosen from the chart's data span (no unit suffix). */
 export function formatChartAxisValue(value: number, span: number): string {
   const v = normalizeZero(value);
   const abs = Math.abs(v);
-  // Only abbreviate large numbers when the span itself is large enough that abbreviation keeps ticks distinct.
-  if (abs >= 999_950 && span >= 100_000) {
+  if (abs >= 1e9 || (span > 0 && span < 1e-4)) {
+    return formatExp(v, 2);
+  }
+  // Only abbreviate large numbers when the span itself is large enough that 1 decimal keeps all 3 ticks distinct.
+  if (abs >= 999_950 && span >= 200_000) {
     return `${trimFixed(v / 1_000_000, 1)}M`;
   }
-  if (abs >= 10_000 && span >= 1_000) {
+  if (abs >= 10_000 && span >= 2_000) {
     return `${trimFixed(v / 1_000, 1)}k`;
   }
   if (span > 0 && span < 10) {
@@ -930,6 +947,40 @@ export function formatChartAxisValue(value: number, span: number): string {
     return trimFixed(v, 1);
   }
   return Number.isInteger(v) ? String(v) : trimFixed(v, 1);
+}
+
+/** Formats `[min, mid, max]` axis ticks so distinct numeric ticks never collapse onto duplicate strings. */
+function formatChartAxisTicks(
+  minValue: number,
+  midValue: number,
+  maxValue: number,
+  span: number,
+): [string, string, string] {
+  const maxAbs = Math.max(Math.abs(minValue), Math.abs(maxValue));
+  const distinctValues = minValue < midValue && midValue < maxValue;
+  const min0 = formatChartAxisValue(minValue, span);
+  const mid0 = formatChartAxisValue(midValue, span);
+  const max0 = formatChartAxisValue(maxValue, span);
+  if (!distinctValues || ticksDistinct(min0, mid0, max0)) {
+    return [min0, mid0, max0];
+  }
+  // Increase decimal precision (or scientific notation for very large/tiny domains) until all 3 ticks differ.
+  if (maxAbs >= 1e9 || (span > 0 && span < 1e-4)) {
+    for (let sig = 1; sig <= 8; sig++) {
+      const a = formatExp(minValue, sig);
+      const b = formatExp(midValue, sig);
+      const c = formatExp(maxValue, sig);
+      if (ticksDistinct(a, b, c)) return [a, b, c];
+    }
+  } else {
+    for (let dec = 1; dec <= 8; dec++) {
+      const a = trimFixed(minValue, dec);
+      const b = trimFixed(midValue, dec);
+      const c = trimFixed(maxValue, dec);
+      if (ticksDistinct(a, b, c)) return [a, b, c];
+    }
+  }
+  return [String(normalizeZero(minValue)), String(normalizeZero(midValue)), String(normalizeZero(maxValue))];
 }
 
 /** Formats the exact point value (preserving full precision) for tooltips and screen readers. */
@@ -979,28 +1030,31 @@ export function computeChartGeometry(
     if (maxValue === minValue) maxValue = minValue + 1;
   }
 
-  // Scale before subtraction so even large mixed-sign finite values never overflow `span` to Infinity.
+  // Use direct subtraction when `maxValue - minValue` is finite (preserving full float precision
+  // on narrow high-magnitude ranges); fall back to scaled subtraction only when span overflows.
+  const rawSpan = maxValue - minValue;
+  const useDirect = Number.isFinite(rawSpan) && rawSpan > 0;
   const scale = Math.max(Math.abs(minValue), Math.abs(maxValue), 1);
   const scaledMin = minValue / scale;
   const scaledMax = maxValue / scale;
   const scaledSpan = scaledMax - scaledMin || 1;
-  const rawSpan = maxValue - minValue;
-  const spanForFormat = Number.isFinite(rawSpan) ? rawSpan : scale * scaledSpan;
-  const midValue = (scaledMin + scaledSpan / 2) * scale;
+  const spanForFormat = useDirect ? rawSpan : scale * scaledSpan;
+  const midValue = useDirect ? minValue + rawSpan / 2 : (scaledMin + scaledSpan / 2) * scale;
 
-  const minLabel = formatChartAxisValue(minValue, spanForFormat);
-  const maxLabel = formatChartAxisValue(maxValue, spanForFormat);
-  const midLabel = formatChartAxisValue(midValue, spanForFormat);
+  const [minLabel, midLabel, maxLabel] = formatChartAxisTicks(minValue, midValue, maxValue, spanForFormat);
 
   const longestTick = Math.max(minLabel.length, maxLabel.length, midLabel.length);
-  const plotLeft = Math.max(44, Math.min(96, longestTick * 6.8 + 14));
+  const plotLeft = Math.max(44, Math.min(112, longestTick * 6.8 + 14));
   const plotRight = Math.max(plotLeft + 40, width - 22);
   const plotTop = 14;
   const plotBottom = height - 28;
   const plotWidth = plotRight - plotLeft;
   const plotHeight = Math.max(20, plotBottom - plotTop);
 
-  const yOf = (val: number) => plotTop + ((scaledMax - val / scale) / scaledSpan) * plotHeight;
+  const yOf = (val: number) =>
+    useDirect
+      ? plotTop + ((maxValue - val) / rawSpan) * plotHeight
+      : plotTop + ((scaledMax - val / scale) / scaledSpan) * plotHeight;
   const clampedZero = Math.max(minValue, Math.min(maxValue, 0));
   const baselineY = yOf(clampedZero);
 

@@ -393,6 +393,29 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     ], 360, 180);
     expect(new Set([narrowHigh.minLabel, narrowHigh.midLabel, narrowHigh.maxLabel]).size).toBe(3);
 
+    // Narrow 1M range, tiny 1e-8 range, and high-magnitude narrow precision range all produce 3 distinct ticks and exact midpoints!
+    const millionNarrow = computeChartGeometry("line", [
+      { label: "A", value: 1_000_000 },
+      { label: "B", value: 1_050_000 },
+      { label: "C", value: 1_100_000 },
+    ], 360, 180);
+    expect(new Set([millionNarrow.minLabel, millionNarrow.midLabel, millionNarrow.maxLabel]).size).toBe(3);
+
+    const tinySpan = computeChartGeometry("line", [
+      { label: "A", value: 1e-8 },
+      { label: "B", value: 2e-8 },
+      { label: "C", value: 3e-8 },
+    ], 360, 180);
+    expect(new Set([tinySpan.minLabel, tinySpan.midLabel, tinySpan.maxLabel]).size).toBe(3);
+
+    const highPrecNarrow = computeChartGeometry("line", [
+      { label: "A", value: 999_999_999_999_999 },
+      { label: "B", value: 999_999_999_999_999.5 },
+      { label: "C", value: 1_000_000_000_000_000 },
+    ], 360, 200);
+    expect(Math.abs(highPrecNarrow.items[1].cy - (highPrecNarrow.plotTop + highPrecNarrow.plotBottom) / 2)).toBeLessThan(0.01);
+    expect(new Set([highPrecNarrow.minLabel, highPrecNarrow.midLabel, highPrecNarrow.maxLabel]).size).toBe(3);
+
     const extremeSpan = computeChartGeometry("bar", [
       { label: "Lo", value: -1e308 },
       { label: "Hi", value: 1e308 },
