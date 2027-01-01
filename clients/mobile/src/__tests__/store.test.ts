@@ -53,6 +53,7 @@ describe("connect", () => {
     const paired = store.pair(`helyx://pair?link=${encodeURIComponent(MOCK_LINK)}`);
     await settle();
     expect(await paired).toBe(true);
+    expect(connectPair).toHaveBeenCalledWith(MOCK_LINK, []);
     const state = store.getState();
     expect(state.phase).toBe("ready");
     expect(state.server).toMatchObject({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20" }, { host: "100.101.7.3" }] });

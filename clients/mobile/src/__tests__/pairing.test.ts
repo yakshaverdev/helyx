@@ -14,7 +14,16 @@ describe("parsePairLink", () => {
     expect(url.ok && url.value.link).toBe(GOOD);
     expect(url.ok && url.value.name).toBe("studio");
 
-    const routed = parsePairLink(link({ a: "192.168.1.20:7878", t: "t", p: PIN, k: "client", n: "studio", r: ["100.101.7.3:7878", "bad"] }));
+    const routed = parsePairLink(
+      link({
+        a: "192.168.1.20:7878",
+        t: "t",
+        p: PIN,
+        k: "client",
+        n: "studio",
+        r: ["100.101.7.3:7878", "0.0.0.0:7878", "bad host:7878", "100.101.7.3:7878", "bad"],
+      }),
+    );
     expect(routed.ok && routed.value.routes).toEqual([{ host: "100.101.7.3", port: 7878 }]);
 
     const bytes = new TextEncoder().encode(JSON.stringify({ a: "192.168.1.20:7878", t: "tok-é", p: PIN, k: "client", n: "studio" }));

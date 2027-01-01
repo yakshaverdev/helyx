@@ -36,6 +36,7 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
           "0x0:80",
           "224.0.0.1:7878",
           "[ff02::1]:7878",
+          "[fe80::1%eth0]:80",
           "192.168.1.10:0",
           "192.168.1.10:65536",
           "192.168.1.10",
@@ -164,6 +165,40 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
              PublicListener.detect_addresses(
                ifaddrs_fun: fake_ifaddrs,
                default_route_ip_fun: fn -> {100, 88, 12, 34} end
+             )
+
+    # IPv4-only bind (0.0.0.0) omits IPv6 routes and errors if only IPv6 exists.
+    assert {:ok, {:enabled, pub_v4_only}} =
+             PublicListener.resolve(Path.join(dir, "v4_only"),
+               get_env: fn
+                 "HELYX_PUBLIC_LISTEN" -> "0.0.0.0"
+                 _ -> nil
+               end,
+               ifaddrs_fun: fake_ifaddrs,
+               default_route_ip_fun: fn -> {10, 0, 0, 5} end
+             )
+
+    assert pub_v4_only.public[:ip] == {0, 0, 0, 0}
+    assert pub_v4_only.address == "10.0.0.5:#{pub_v4_only.port}"
+
+    assert pub_v4_only.routes == [
+             "192.168.1.20:#{pub_v4_only.port}",
+             "100.88.12.34:#{pub_v4_only.port}"
+           ]
+
+    v6_only_ifaddrs = fn ->
+      {:ok,
+       [{~c"utun3", [flags: [:up, :running], addr: {0xFD7A, 0x115C, 0xA1E0, 0, 0, 0, 0, 1}]}]}
+    end
+
+    assert {:error, :no_public_address} =
+             PublicListener.resolve(Path.join(dir, "v4_no_v4"),
+               get_env: fn
+                 "HELYX_PUBLIC_LISTEN" -> "0.0.0.0"
+                 _ -> nil
+               end,
+               ifaddrs_fun: v6_only_ifaddrs,
+               default_route_ip_fun: fn -> nil end
              )
 
     loopback_only = fn ->
@@ -372,9 +407,13 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
     assert {:frame, %{"type" => "welcome"}} = welcome2
     :ssl.close(reconnected_ws)
 
-    # Pairing trims trailing fallback routes if a long hostname would exceed the 2,048-byte link cap.
-    long_host = String.duplicate("a", 240)
-    many_routes = for i <- 1..8, do: "#{String.duplicate("b", 230)}#{i}:7878"
+    # Pairing trims trailing fallback routes if long hostnames would exceed the 2,048-byte link cap.
+    long_host = Enum.map_join(1..4, ".", fn _ -> String.duplicate("a", 58) end)
+
+    many_routes =
+      for i <- 1..8 do
+        Enum.map_join(1..4, ".", fn _ -> String.duplicate("b", 55) end) <> ".r#{i}:7878"
+      end
 
     {:ok, bounded_pairing} =
       Pairing.start_link(
@@ -387,5 +426,23 @@ defmodule Helyx.Transport.WebSocket.PublicListenerTest do
     assert {:ok, %{"link" => bounded_link}} = Pairing.create(bounded_pairing, "client", "mac")
     assert byte_size(bounded_link) <= 2_048
     GenServer.stop(bounded_pairing)
+
+    # WebSocket and Pairing reject wildcard and oversized primary addresses.
+    assert {:error, :invalid_options} =
+             WebSocket.start_link(
+               core: core,
+               port: 0,
+               authority: Hub.authority(hub),
+               public: [ip: {127, 0, 0, 1}, port: 0, address: "0.0.0.0:443"],
+               tls: pub1.tls,
+               pairing: hub
+             )
+
+    assert {:error, :invalid_address} =
+             Pairing.start_link(
+               hub: hub,
+               address: "#{String.duplicate("a", 300)}:443",
+               pin: pub1.tls.pin
+             )
   end
 end

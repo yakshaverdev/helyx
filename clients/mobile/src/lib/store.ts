@@ -311,12 +311,13 @@ export class Store {
       this.set({ connectError: parsed.reason });
       return false;
     }
-    const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]);
+    const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
+    const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
     this.reset("connection");
     this.set({ phase: "connecting", connectError: null });
     try {
       const prev = this.state.server;
-      const name = await this.deps.bridge.connectPair(parsed.value.link, routes.slice(1));
+      const name = await this.deps.bridge.connectPair(parsed.value.link, userFallbacks);
       const server: ServerConfig = { kind: "paired", name, routes, pairedAt: Math.floor(this.deps.now() / 1000) };
       if (prev) await this.deps.storage.set(pinnedKeyFor(`${prev.kind}:${prev.name}`), "").catch(() => {});
       await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
@@ -951,12 +952,16 @@ function joinDraft(a: string, b: string | undefined, separator = "\n"): string {
 
 export function dedupeRoutes(routes: Route[]): Route[] {
   const seen = new Set<string>();
-  return routes.filter((r) => {
-    const key = `${r.host}:${r.port}`;
-    if (!r.host || seen.has(key)) return false;
+  const out: Route[] = [];
+  for (const r of routes) {
+    const host = r.host.trim().toLowerCase();
+    if (!host || host === "0.0.0.0" || host === "::" || host === "::ffff:0.0.0.0") continue;
+    const key = `${host}:${r.port}`;
+    if (seen.has(key)) continue;
     seen.add(key);
-    return true;
-  });
+    out.push({ host, port: r.port });
+  }
+  return out;
 }
 
 function parseServer(text: string | null): ServerConfig | null {

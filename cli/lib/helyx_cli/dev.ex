@@ -361,7 +361,7 @@ defmodule HelyxCLI.Dev do
         [
           {"HELYX_DATA_DIR", data_dir},
           {"ELIXIR_ERL_OPTIONS", erl_opts}
-        ] ++ public_server_env(flags, get_env)
+        ] ++ public_server_env(flags, toolchain_env, get_env)
 
     env = CodeBridge.clean_env_opts(extra_env, opts)
 
@@ -1127,11 +1127,14 @@ defmodule HelyxCLI.Dev do
   end
 
   defp validate_dev_flags(flags) do
+    public_flag = Keyword.get(flags, :public)
+
     with {:ok, public_address} <- validate_public_address(Keyword.get(flags, :public_address)),
-         {:ok, public_port} <- validate_public_port(Keyword.get(flags, :public_port)) do
+         {:ok, public_port} <- validate_public_port(Keyword.get(flags, :public_port)),
+         :ok <- validate_public_combination(public_flag, public_address, public_port) do
       {:ok,
        %{
-         public: Keyword.get(flags, :public, false),
+         public: public_flag,
          public_address: public_address,
          public_port: public_port,
          no_desktop: Keyword.get(flags, :no_desktop, false),
@@ -1143,8 +1146,15 @@ defmodule HelyxCLI.Dev do
     end
   end
 
+  defp validate_public_combination(false, address, port)
+       when not is_nil(address) or not is_nil(port) do
+    {:error, "cannot combine --no-public with --public-address or --public-port"}
+  end
+
+  defp validate_public_combination(_public, _address, _port), do: :ok
+
   defp public_requested?(flags) do
-    flags.public or not is_nil(flags.public_address) or not is_nil(flags.public_port)
+    flags.public == true or not is_nil(flags.public_address) or not is_nil(flags.public_port)
   end
 
   defp warn_if_server_lacks_public_listener(project_dir, manifest, flags, write_err) do
@@ -1161,9 +1171,13 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  defp public_server_env(flags, get_env) do
+  defp public_server_env(%{public: false}, _toolchain_env, _get_env) do
+    [{"HELYX_PUBLIC_LISTEN", "false"}]
+  end
+
+  defp public_server_env(flags, toolchain_env, get_env) do
     if public_requested?(flags) do
-      [{"HELYX_PUBLIC_LISTEN", resolve_public_listen_env(get_env)}]
+      [{"HELYX_PUBLIC_LISTEN", resolve_public_listen_env(toolchain_env, get_env)}]
       |> maybe_put_env("HELYX_PUBLIC_ADDRESS", flags.public_address)
       |> maybe_put_env(
         "HELYX_PUBLIC_PORT",
@@ -1174,8 +1188,10 @@ defmodule HelyxCLI.Dev do
     end
   end
 
-  defp resolve_public_listen_env(get_env) do
-    case normalize_env_val(get_env.("HELYX_PUBLIC_LISTEN")) do
+  defp resolve_public_listen_env(toolchain_env, get_env) do
+    raw = env_value(toolchain_env, "HELYX_PUBLIC_LISTEN") || get_env.("HELYX_PUBLIC_LISTEN")
+
+    case normalize_env_val(raw) do
       nil ->
         "auto"
 
@@ -1209,7 +1225,8 @@ defmodule HelyxCLI.Dev do
   end
 
   defp check_bracketed_public_address(host, port_str, raw) do
-    with {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(host)),
+    with false <- String.contains?(host, "%"),
+         {:ok, ip} <- :inet.parse_ipv6strict_address(String.to_charlist(host)),
          true <- valid_public_ip?(ip),
          {:ok, port} <- validate_public_port(port_str) do
       canonical = ip |> :inet.ntoa() |> List.to_string()

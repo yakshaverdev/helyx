@@ -109,7 +109,11 @@ defmodule Helyx.Transport.WebSocket.Pairing do
   in milliseconds, for a test).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+  def start_link(opts) do
+    with {:ok, _address, _routes} <- validate_address_and_routes(opts) do
+      GenServer.start_link(__MODULE__, opts)
+    end
+  end
 
   @doc "Makes a link for a pairing of a client, or the error of the cap."
   @spec create(GenServer.server(), String.t(), String.t()) ::
@@ -176,34 +180,60 @@ defmodule Helyx.Transport.WebSocket.Pairing do
 
   @impl true
   def init(opts) do
-    raw_address = Keyword.fetch!(opts, :address)
-    address = canonical_address(raw_address)
+    case validate_address_and_routes(opts) do
+      {:ok, address, routes} ->
+        {:ok,
+         %{
+           hub: Keyword.fetch!(opts, :hub),
+           address: address,
+           routes: routes,
+           pin: Keyword.fetch!(opts, :pin),
+           clock: Keyword.get(opts, :clock, &now/0),
+           links: [],
+           connections: %{}
+         }}
 
-    routes =
-      opts
-      |> Keyword.get(:routes, [])
-      |> Enum.map(&canonical_address/1)
-      |> Enum.uniq()
-      |> Enum.reject(&(&1 == address))
-
-    {:ok,
-     %{
-       hub: Keyword.fetch!(opts, :hub),
-       address: address,
-       routes: routes,
-       pin: Keyword.fetch!(opts, :pin),
-       clock: Keyword.get(opts, :clock, &now/0),
-       links: [],
-       connections: %{}
-     }}
-  end
-
-  defp canonical_address(raw) do
-    case Helyx.Transport.WebSocket.PublicListener.parse_address(raw) do
-      {:ok, %{address: canonical}} -> canonical
-      {:error, _} -> raw
+      {:error, reason} ->
+        {:stop, reason}
     end
   end
+
+  defp validate_address_and_routes(opts) do
+    raw_address = Keyword.fetch!(opts, :address)
+    raw_routes = Keyword.get(opts, :routes, [])
+
+    with {:ok, %{address: address}} <-
+           Helyx.Transport.WebSocket.PublicListener.parse_address(raw_address,
+             allow_zero_port: true
+           ),
+         {:ok, routes} <- normalize_routes(raw_routes, address) do
+      {:ok, address, routes}
+    end
+  end
+
+  defp normalize_routes(raw_routes, primary_address) when is_list(raw_routes) do
+    Enum.reduce_while(raw_routes, {:ok, []}, fn raw, {:ok, acc} ->
+      case Helyx.Transport.WebSocket.PublicListener.parse_address(raw) do
+        {:ok, %{address: canonical}} -> {:cont, {:ok, [canonical | acc]}}
+        {:error, _} -> {:halt, {:error, :invalid_routes}}
+      end
+    end)
+    |> case do
+      {:ok, reversed} ->
+        routes =
+          reversed
+          |> Enum.reverse()
+          |> Enum.uniq()
+          |> Enum.reject(&(&1 == primary_address))
+
+        {:ok, routes}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp normalize_routes(_other, _primary), do: {:error, :invalid_routes}
 
   @impl true
   def handle_call({:create, kind, name}, _from, state) do
@@ -214,23 +244,28 @@ defmodule Helyx.Transport.WebSocket.Pairing do
       key = :crypto.hash(:sha256, token)
 
       base = %{"a" => state.address, "t" => token, "p" => state.pin, "k" => kind, "n" => name}
-      encoded_link = encode_link_within_bound(base, state.routes)
 
-      entry = %{
-        key: fn -> key end,
-        kind: kind,
-        name: name,
-        expires_at: at(state) + @link_ms
-      }
+      case encode_link_within_bound(base, state.routes) do
+        {:ok, encoded_link} ->
+          entry = %{
+            key: fn -> key end,
+            kind: kind,
+            name: name,
+            expires_at: at(state) + @link_ms
+          }
 
-      links = prune(state.links, state) ++ [entry]
+          links = prune(state.links, state) ++ [entry]
 
-      value = %{
-        "link" => encoded_link,
-        "expires_ms" => @link_ms
-      }
+          value = %{
+            "link" => encoded_link,
+            "expires_ms" => @link_ms
+          }
 
-      {:reply, {:ok, value}, %{state | links: links}}
+          {:reply, {:ok, value}, %{state | links: links}}
+
+        {:error, reason} ->
+          {:reply, {:error, reason}, state}
+      end
     end
   end
 
@@ -383,13 +418,19 @@ defmodule Helyx.Transport.WebSocket.Pairing do
     end
   end
 
-  defp encode_link_within_bound(base, []), do: encode_link(base)
+  defp encode_link_within_bound(base, []) do
+    candidate = encode_link(base)
+
+    if byte_size(candidate) <= @max_link_bytes,
+      do: {:ok, candidate},
+      else: {:error, :bad_params}
+  end
 
   defp encode_link_within_bound(base, routes) do
     candidate = encode_link(Map.put(base, "r", routes))
 
     if byte_size(candidate) <= @max_link_bytes do
-      candidate
+      {:ok, candidate}
     else
       encode_link_within_bound(base, Enum.drop(routes, -1))
     end

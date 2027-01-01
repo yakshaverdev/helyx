@@ -20,12 +20,34 @@ export type ParseResult = { ok: true; value: PairLink } | { ok: false; reason: s
 
 const fail = (reason: string): ParseResult => ({ ok: false, reason });
 
-/** `host:port`, `[v6]:port`, or `v6::addr:port`, split at the last colon. */
+const MAX_ROUTES = 8;
+
+function validHost(rawHost: string, bracketed: boolean): string | null {
+  const host = rawHost.trim().toLowerCase();
+  if (!host || host.length > 253 || /\s/.test(host)) return null;
+  if (bracketed) {
+    if (!/^[0-9a-f:.]+$/.test(host) || !host.includes(":")) return null;
+    if (host === "::" || host === "::ffff:0.0.0.0") return null;
+    return host;
+  }
+  if (host.includes(":") || host.includes("[") || host.includes("]")) return null;
+  if (host === "0.0.0.0" || !/^[a-z0-9.-]+$/.test(host)) return null;
+  const labels = host.split(".");
+  if (labels.some((l) => !l || l.startsWith("-") || l.endsWith("-"))) return null;
+  return host;
+}
+
+/** `host:port` or `[v6]:port`, split at the last colon. */
 export function splitAddress(address: string): Route | null {
-  const at = address.lastIndexOf(":");
+  const trimmed = address.trim();
+  const at = trimmed.lastIndexOf(":");
   if (at <= 0) return null;
-  const host = address.slice(0, at).replace(/^\[(.*)\]$/, "$1").trim();
-  const port = Number(address.slice(at + 1));
+  const rawHost = trimmed.slice(0, at);
+  const bracketed = rawHost.startsWith("[") && rawHost.endsWith("]");
+  const host = validHost(bracketed ? rawHost.slice(1, -1) : rawHost, bracketed);
+  const portText = trimmed.slice(at + 1);
+  if (!/^\d+$/.test(portText)) return null;
+  const port = Number(portText);
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host, port };
 }
@@ -48,9 +70,20 @@ export function parsePairLink(text: string): ParseResult {
   if (!read.ok) return fail(FAULTS[read.fault]);
   const address = splitAddress(read.address);
   if (!address) return fail("The link has a bad address.");
-  const routes = Array.isArray(read.routes)
-    ? read.routes.flatMap((r) => (typeof r === "string" ? [splitAddress(r)].filter((x): x is Route => x !== null) : []))
-    : [];
+  const seen = new Set<string>([`${address.host}:${address.port}`]);
+  const routes: Route[] = [];
+  if (Array.isArray(read.routes)) {
+    for (const r of read.routes) {
+      if (routes.length >= MAX_ROUTES) break;
+      if (typeof r !== "string") continue;
+      const parsed = splitAddress(r);
+      if (!parsed) continue;
+      const key = `${parsed.host}:${parsed.port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      routes.push(parsed);
+    }
+  }
   return { ok: true, value: { link: read.link, name: read.name, host: address.host, port: address.port, routes } };
 }
 

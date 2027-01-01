@@ -56,22 +56,31 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   @doc """
   Parses an advertised `host:port` or `[ipv6]:port` address. Rejects wildcards
-  (`0.0.0.0`, `::`), empty hosts, and ports outside `1..65_535`.
+  (`0.0.0.0`, `::`), empty hosts, IPv6 zone IDs, and ports outside `1..65_535`
+  (or `0..65_535` when `allow_zero_port: true`).
   """
-  @spec parse_address(String.t()) ::
+  @spec parse_address(String.t(), keyword()) ::
           {:ok, %{host: String.t(), port: :inet.port_number(), address: String.t()}}
           | {:error, :invalid_address}
-  def parse_address(value) when is_binary(value) do
+  def parse_address(value, opts \\ [])
+
+  def parse_address(value, opts) when is_binary(value) do
     trimmed = String.trim(value)
+    allow_zero_port? = Keyword.get(opts, :allow_zero_port, false)
 
     case Regex.run(~r/\A(?:\[([^\]]+)\]|([A-Za-z0-9.-]+)):(\d+)\z/, trimmed) do
-      [_, bracket, "", port_str] -> validate_parsed_address(bracket, port_str, true)
-      [_, "", host, port_str] -> validate_parsed_address(host, port_str, false)
-      _other -> {:error, :invalid_address}
+      [_, bracket, "", port_str] ->
+        validate_parsed_address(bracket, port_str, true, allow_zero_port?)
+
+      [_, "", host, port_str] ->
+        validate_parsed_address(host, port_str, false, allow_zero_port?)
+
+      _other ->
+        {:error, :invalid_address}
     end
   end
 
-  def parse_address(_other), do: {:error, :invalid_address}
+  def parse_address(_other, _opts), do: {:error, :invalid_address}
 
   @doc "Parses a TCP port (`1..65_535`) from an integer or decimal string."
   @spec parse_port(integer() | String.t()) :: {:ok, :inet.port_number()} | {:error, :invalid_port}
@@ -89,9 +98,13 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   @doc "Returns the default wildcard bind IP (dual-stack `::` when IPv6 is available, else `0.0.0.0`)."
   @spec default_bind_ip() :: :inet.ip_address()
   def default_bind_ip do
-    case :inet.getaddr(~c"::1", :inet6) do
-      {:ok, _loopback} -> {0, 0, 0, 0, 0, 0, 0, 0}
-      {:error, _no_ipv6} -> {0, 0, 0, 0}
+    case :gen_udp.open(0, [:inet6]) do
+      {:ok, sock} ->
+        :gen_udp.close(sock)
+        {0, 0, 0, 0, 0, 0, 0, 0}
+
+      {:error, _no_ipv6} ->
+        {0, 0, 0, 0}
     end
   end
 
@@ -140,11 +153,12 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   def detect_addresses(opts \\ []) do
     ifaddrs_fun = Keyword.get(opts, :ifaddrs_fun, &:inet.getifaddrs/0)
     default_ip_fun = Keyword.get(opts, :default_route_ip_fun, &detect_default_route_ip/0)
+    family = Keyword.get(opts, :family, :dual)
 
     case ifaddrs_fun.() do
       {:ok, ifaddrs} ->
         default_ip = default_ip_fun.()
-        candidates = collect_candidates(ifaddrs, default_ip)
+        candidates = collect_candidates(ifaddrs, default_ip, family)
 
         case select_routes(candidates) do
           [primary | rest] -> {:ok, primary, rest}
@@ -205,7 +219,7 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
          :ok <- ensure_tls_dir(Path.join(data_dir, @tls_dir)),
          {:ok, port} <- resolve_port(data_dir, explicit_port, listen_port, explicit_addr, opts),
          {:ok, address, routes} <-
-           resolve_advertised(explicit_addr, listen_host, port, opts),
+           resolve_advertised(explicit_addr, listen_host, bind_ip, port, opts),
          {:ok, tls} <- TLS.ensure(data_dir) do
       public = [ip: bind_ip, port: port, address: address, routes: routes]
 
@@ -301,14 +315,16 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   defp resolve_port(data_dir, nil, nil, nil, opts), do: ensure_port(data_dir, opts)
 
-  defp resolve_advertised(%{address: address}, _listen_host, _port, _opts),
+  defp resolve_advertised(%{address: address}, _listen_host, _bind_ip, _port, _opts),
     do: {:ok, address, []}
 
-  defp resolve_advertised(nil, listen_host, port, _opts) when is_binary(listen_host),
+  defp resolve_advertised(nil, listen_host, _bind_ip, port, _opts) when is_binary(listen_host),
     do: {:ok, format_host_port(listen_host, port), []}
 
-  defp resolve_advertised(nil, nil, port, opts) do
-    with {:ok, primary, fallbacks} <- detect_addresses(opts) do
+  defp resolve_advertised(nil, nil, bind_ip, port, opts) do
+    family = if tuple_size(bind_ip) == 4, do: :inet, else: :dual
+
+    with {:ok, primary, fallbacks} <- detect_addresses(Keyword.put(opts, :family, family)) do
       address = format_host_port(primary, port)
       routes = Enum.map(fallbacks, &format_host_port(&1, port))
       {:ok, address, routes}
@@ -317,10 +333,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   # -- Address & port validation --
 
-  defp validate_parsed_address(host, port_str, true) do
+  defp validate_parsed_address(host, port_str, true, allow_zero_port?) do
     with {:ok, ip} <- parse_ipv6(host),
          true <- valid_advertised_ip?(ip),
-         {:ok, port} <- parse_port(port_str) do
+         {:ok, port} <- parse_port_bound(port_str, allow_zero_port?) do
       canonical = ip |> :inet.ntoa() |> List.to_string()
       {:ok, %{host: canonical, port: port, address: "[#{canonical}]:#{port}"}}
     else
@@ -328,12 +344,21 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     end
   end
 
-  defp validate_parsed_address(host, port_str, false) do
+  defp validate_parsed_address(host, port_str, false, allow_zero_port?) do
     with {:ok, canonical} <- canonical_unbracketed_host(host),
-         {:ok, port} <- parse_port(port_str) do
+         {:ok, port} <- parse_port_bound(port_str, allow_zero_port?) do
       {:ok, %{host: canonical, port: port, address: "#{canonical}:#{port}"}}
     else
       _ -> {:error, :invalid_address}
+    end
+  end
+
+  defp parse_port_bound(str, false), do: parse_port(str)
+
+  defp parse_port_bound(str, true) when is_binary(str) do
+    case Integer.parse(String.trim(str)) do
+      {port, ""} when port in 0..65_535 -> {:ok, port}
+      _other -> {:error, :invalid_port}
     end
   end
 
@@ -396,9 +421,13 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   end
 
   defp parse_ipv6(host) when is_binary(host) do
-    case :inet.parse_ipv6strict_address(String.to_charlist(host)) do
-      {:ok, ip} -> {:ok, ip}
-      {:error, _} -> :error
+    if String.contains?(host, "%") do
+      :error
+    else
+      case :inet.parse_ipv6strict_address(String.to_charlist(host)) do
+        {:ok, ip} -> {:ok, ip}
+        {:error, _} -> :error
+      end
     end
   end
 
@@ -597,9 +626,9 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   # -- Interface & route discovery --
 
-  defp collect_candidates(ifaddrs, default_ip) do
+  defp collect_candidates(ifaddrs, default_ip, family) do
     ifaddrs
-    |> Enum.flat_map(&interface_candidates/1)
+    |> Enum.flat_map(&interface_candidates(&1, family))
     |> Enum.sort_by(fn {priority, ip, _host} ->
       default_rank = if ip == default_ip and not tailscale_ip?(ip), do: 0, else: 1
       {default_rank, priority, ip}
@@ -630,7 +659,7 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   defp tailscale_ip?({0xFD7A, 0x115C, 0xA1E0, _, _, _, _, _}), do: true
   defp tailscale_ip?(_ip), do: false
 
-  defp interface_candidates({name_chars, props}) do
+  defp interface_candidates({name_chars, props}, family) do
     name = List.to_string(name_chars)
     flags = Keyword.get(props, :flags, [])
 
@@ -638,6 +667,7 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
       tunnel? = tunnel_interface?(name)
 
       for {:addr, ip} <- props,
+          family_match?(ip, family),
           priority = classify_ip(ip, tunnel?),
           priority != nil do
         {priority, ip, ip |> :inet.ntoa() |> List.to_string()}
@@ -646,6 +676,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
       []
     end
   end
+
+  defp family_match?(ip, :inet), do: is_tuple(ip) and tuple_size(ip) == 4
+  defp family_match?(ip, :inet6), do: is_tuple(ip) and tuple_size(ip) == 8
+  defp family_match?(ip, :dual), do: is_tuple(ip) and tuple_size(ip) in [4, 8]
 
   defp usable_interface?(name, flags) do
     down = String.downcase(name)

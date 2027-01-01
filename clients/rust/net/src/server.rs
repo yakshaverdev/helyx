@@ -6,7 +6,7 @@
 use crate::state::{State, Store};
 use helyx_client_core::handshake::{Credential, Token};
 use helyx_client_core::key::Key;
-use helyx_client_core::link::Link;
+use helyx_client_core::link::{Link, MAX_ROUTES, parse_address};
 use std::net::{IpAddr, Ipv6Addr};
 
 /// The server of one connection.
@@ -91,8 +91,31 @@ impl Server {
     /// those of the server: a route is only another way to reach it.
     pub fn with_fallbacks(mut self, routes: impl IntoIterator<Item = Route>) -> Server {
         match &mut self {
-            Server::Local { fallbacks, .. } | Server::Remote { fallbacks, .. } => {
+            Server::Local { fallbacks, .. } => {
                 fallbacks.extend(routes);
+            }
+            Server::Remote {
+                state, fallbacks, ..
+            } => {
+                let primary = (state.host.to_ascii_lowercase(), state.port);
+                for (host, port) in routes {
+                    if fallbacks.len() >= MAX_ROUTES {
+                        break;
+                    }
+                    let formatted = if host.contains(':') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    if let Ok((canon_host, canon_port)) = parse_address(&formatted)
+                        && (canon_host.as_str(), canon_port) != (primary.0.as_str(), primary.1)
+                        && !fallbacks
+                            .iter()
+                            .any(|(h, p)| h.eq_ignore_ascii_case(&canon_host) && *p == canon_port)
+                    {
+                        fallbacks.push((canon_host, canon_port));
+                    }
+                }
             }
         }
         self

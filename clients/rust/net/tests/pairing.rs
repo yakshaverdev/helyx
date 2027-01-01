@@ -372,12 +372,30 @@ fn pairing_and_revocation_refusals_preserve_state() {
     let mut moved = net::stub::link(9999, "phone", "boot-2");
     moved.host = "192.168.1.42".into();
     moved.routes = vec![("100.64.1.9".into(), 9999)];
-    let updated = Server::pair(&moved, &same_store).expect("same pin should allow address update");
+    let updated = Server::pair(&moved, &same_store)
+        .expect("same pin should allow address update")
+        .with_fallbacks([
+            ("0.0.0.0".to_owned(), 9999),
+            ("100.64.1.9".to_owned(), 9999),
+            ("Box.Local".to_owned(), 9999),
+            ("box.local".to_owned(), 9999),
+            ("10.0.0.1".to_owned(), 9999),
+            ("10.0.0.2".to_owned(), 9999),
+            ("10.0.0.3".to_owned(), 9999),
+            ("10.0.0.4".to_owned(), 9999),
+            ("10.0.0.5".to_owned(), 9999),
+            ("10.0.0.6".to_owned(), 9999),
+            ("10.0.0.7".to_owned(), 9999),
+            ("10.0.0.8".to_owned(), 9999),
+        ]);
+    // Primary + at most 8 validated, deduplicated fallbacks (wildcards and mixed-case duplicates dropped).
+    assert_eq!(updated.routes().len(), 9);
     assert_eq!(
-        updated.routes(),
-        vec![
+        &updated.routes()[..3],
+        &[
             ("192.168.1.42".to_owned(), 9999),
             ("100.64.1.9".to_owned(), 9999),
+            ("box.local".to_owned(), 9999),
         ]
     );
 

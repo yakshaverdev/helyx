@@ -408,10 +408,14 @@ defmodule Helyx.Transport.WebSocket do
   defp valid_public?(public) do
     ip = public[:ip]
     port = public[:port]
+    address = public[:address]
     routes = Keyword.get(public, :routes, [])
 
-    ip?(ip) and is_integer(port) and port in 0..65_535 and is_binary(public[:address]) and
-      valid_routes?(routes)
+    ip?(ip) and is_integer(port) and port in 0..65_535 and
+      match?(
+        {:ok, _},
+        Helyx.Transport.WebSocket.PublicListener.parse_address(address, allow_zero_port: true)
+      ) and valid_routes?(routes)
   end
 
   defp valid_routes?(routes) when is_list(routes) and length(routes) <= 8 do

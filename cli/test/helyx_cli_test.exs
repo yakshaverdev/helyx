@@ -2551,6 +2551,7 @@ defmodule HelyxCLITest do
                    "--public-port",
                    "8443"
                  ],
+                 get_env: fn _ -> nil end,
                  find_executable: fn
                    "mix" -> pub_mix
                    _ -> nil
@@ -2589,8 +2590,40 @@ defmodule HelyxCLITest do
       assert String.trim(File.read!(pub_env_log)) ==
                "LISTEN=127.0.0.1:8443|ADDR=|PORT=8444"
 
-      # Rejects malformed/wildcard/pseudo-IP --public-address values up front.
-      for bad_addr <- ["[box]:443", "a..b:443", "999.999.0.1:443", "[::ffff:0.0.0.0]:80"] do
+      # Explicit --no-public / --public=false overrides inherited HELYX_PUBLIC_LISTEN=auto.
+      for flag <- ["--no-public", "--public=false"] do
+        assert 1 ==
+                 Dev.run(
+                   ["--dir", proj_dir, "--data-dir", pub_data_dir, "--no-desktop", flag],
+                   get_env: fn
+                     "HELYX_PUBLIC_LISTEN" -> "auto"
+                     _ -> nil
+                   end,
+                   find_executable: fn
+                     "mix" -> pub_mix
+                     _ -> nil
+                   end,
+                   write: fn _ -> :ok end,
+                   write_err: fn _ -> :ok end
+                 )
+
+        assert String.trim(File.read!(pub_env_log)) == "LISTEN=false|ADDR=|PORT="
+      end
+
+      assert 1 ==
+               Dev.run(["--no-public", "--public-port", "8444"],
+                 write: fn _ -> :ok end,
+                 write_err: fn _ -> :ok end
+               )
+
+      # Rejects malformed/wildcard/pseudo-IP/zone-ID --public-address values up front.
+      for bad_addr <- [
+            "[box]:443",
+            "a..b:443",
+            "999.999.0.1:443",
+            "[::ffff:0.0.0.0]:80",
+            "[fe80::1%eth0]:80"
+          ] do
         assert 1 ==
                  Dev.run(["--public-address", bad_addr],
                    write: fn _ -> :ok end,
