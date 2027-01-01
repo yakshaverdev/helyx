@@ -1150,6 +1150,13 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert {:ok, _meta} = Helyx.UI.Schema.validate_meta(items_screen_mod.meta())
 
+      assert {:invalid, %{"title" => _}} =
+               items_screen_mod.handle_action(
+                 "create",
+                 %{"title" => "\0hidden"},
+                 %{core: guide_core}
+               )
+
       assert {:ok, %{"toast" => "Added item", "close_sheet" => true}} =
                items_screen_mod.handle_action(
                  "create",

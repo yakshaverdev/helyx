@@ -90,22 +90,27 @@ defmodule MyProduct.Screens.Items do
   def handle_action("create", params, ctx) do
     case Map.get(params, "title") do
       raw when is_binary(raw) ->
-        title = String.trim(raw)
+        cond do
+          not String.valid?(raw) or String.contains?(raw, <<0>>) ->
+            {:invalid, %{"title" => "Title must be valid text without NUL bytes"}}
 
-        if title == "" do
-          {:invalid, %{"title" => "Title is required"}}
-        else
-          request_id =
-            case ctx[:request_id] do
-              id when is_binary(id) and id != "" -> id
-              _ -> nil
+          String.trim(raw) == "" ->
+            {:invalid, %{"title" => "Title is required"}}
+
+          true ->
+            title = String.trim(raw)
+
+            request_id =
+              case ctx[:request_id] do
+                id when is_binary(id) and id != "" -> id
+                _ -> nil
+              end
+
+            case ProductDB.transaction(ctx.core, &insert_item(&1, title, request_id)) do
+              :ok -> {:ok, %{"toast" => "Added item", "close_sheet" => true}}
+              {:error, :request_id_conflict} -> {:conflict, "request_id already used with different input"}
+              {:error, reason} -> {:error, "save failed: #{inspect(reason)}"}
             end
-
-          case ProductDB.transaction(ctx.core, &insert_item(&1, title, request_id)) do
-            :ok -> {:ok, %{"toast" => "Added item", "close_sheet" => true}}
-            {:error, :request_id_conflict} -> {:conflict, "request_id already used with different input"}
-            {:error, reason} -> {:error, "save failed: #{inspect(reason)}"}
-          end
         end
 
       _ ->
