@@ -5,8 +5,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
   `HELYX_PUBLIC_ADDRESS`, and `HELYX_PUBLIC_PORT`).
 
   When enabled without an explicit port, allocates a high TCP port once and
-  persists it in `<data_dir>/tls/public_port` (`0o600`) so restarts reuse the
-  same port and existing mobile/desktop pairings remain valid. Auto-detects
+  persists it atomically via hard link in `<data_dir>/tls/public_port` (`0o600`)
+  so restarts reuse the same port and existing mobile/desktop pairings remain
+  valid (requires hard-link support on `<data_dir>/tls/`; on filesystems without
+  hard links, pass `--public-port` or set `HELYX_PUBLIC_PORT`). Auto-detects
   non-virtual LAN IPv4 and Tailscale (`100.64.0.0/10`) routes so generated QR
   links carry primary and fallback routes automatically.
   """
@@ -185,6 +187,10 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
 
   def format_error({:invalid_public_listen, value}) do
     "invalid HELYX_PUBLIC_LISTEN #{inspect(value)}; expected auto, ip, or ip:port"
+  end
+
+  def format_error({:public_port_file, path, reason}) when reason in [:enotsup, :exdev, :eperm] do
+    "could not persist public port at #{path} (filesystem rejected hard link: #{inspect(reason)}); pass --public-port or set HELYX_PUBLIC_PORT explicitly"
   end
 
   def format_error({:public_port_file, path, reason}) do

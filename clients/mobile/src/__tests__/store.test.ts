@@ -56,17 +56,48 @@ describe("connect", () => {
     expect(connectPair).toHaveBeenCalledWith(MOCK_LINK, []);
     const state = store.getState();
     expect(state.phase).toBe("ready");
-    expect(state.server).toMatchObject({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20" }, { host: "100.101.7.3" }] });
+    expect(state.server).toMatchObject({ kind: "paired", name: "studio", routes: [{ host: "192.168.1.20" }, { host: "100.101.7.3" }], routesPersisted: true });
     expect(JSON.parse(storage.data.get("helyx.server")!).name).toBe("studio");
     expect(store.threads().length).toBeGreaterThan(3);
+
+    // Native link rejection on replacement pairing keeps the active connection intact.
+    const pairingName = vi.spyOn(bridge, "pairingName").mockRejectedValueOnce(new Error("the link host is not valid"));
+    connectPair.mockClear();
+    expect(await store.pair(MOCK_LINK)).toBe(false);
+    expect(pairingName).toHaveBeenCalledTimes(1);
+    expect(connectPair).not.toHaveBeenCalled();
+    expect(store.getState().phase).toBe("ready");
+    expect(store.getState().server?.name).toBe("studio");
+    expect(store.getState().connectError).toMatch(/not valid/);
   });
 
   it("reconnects to a saved server at boot and notifies the bridge on foreground", async () => {
-    const { store, bridge } = await setup({ "helyx.server": SAVED_SERVER });
+    // Legacy saved server without routesPersisted still forwards its saved fallbacks.
+    const legacySaved = JSON.stringify({
+      kind: "paired",
+      name: "studio",
+      routes: [{ host: "192.168.1.20", port: 7878 }, { host: "100.101.7.3", port: 7878 }],
+      pairedAt: 1,
+    });
+    const { store, bridge } = await setup({ "helyx.server": legacySaved });
     const becameActive = vi.spyOn(bridge, "becameActive");
     await settle();
     expect(store.getState().phase).toBe("ready");
     expect(store.getState().snapshot.recordsFeed).toBe(true);
+
+    // New saved server with routesPersisted: true relies on native Rust State without re-passing UI routes.
+    const modernSaved = JSON.stringify({
+      kind: "paired",
+      name: "studio",
+      routes: [{ host: "192.168.1.20", port: 7878 }, { host: "backup.local", port: 443 }],
+      pairedAt: 2,
+      routesPersisted: true,
+    });
+    const modern = await setup({ "helyx.server": modernSaved });
+    const connectPaired = vi.spyOn(modern.bridge, "connectPaired");
+    await modern.store.boot();
+    await settle();
+    expect(connectPaired).toHaveBeenCalledWith("studio", []);
 
     store.appStateChanged("background");
     store.appStateChanged("active");

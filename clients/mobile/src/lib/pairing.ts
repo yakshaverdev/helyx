@@ -27,9 +27,11 @@ export function splitAddress(address: string): Route | null {
   const trimmed = address.trim();
   const at = trimmed.lastIndexOf(":");
   if (at <= 0) return null;
-  const host = trimmed.slice(0, at).replace(/^\[(.*)\]$/, "$1").trim().toLowerCase();
+  const rawHost = trimmed.slice(0, at);
+  const bracketed = rawHost.startsWith("[") && rawHost.endsWith("]");
+  const host = (bracketed ? rawHost.slice(1, -1) : rawHost).trim().toLowerCase();
   const portText = trimmed.slice(at + 1);
-  if (!host || /\s/.test(host) || !/^\d+$/.test(portText)) return null;
+  if (!host || (!bracketed && host.includes(":")) || /\s/.test(host) || !/^\d+$/.test(portText)) return null;
   const port = Number(portText);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host, port };

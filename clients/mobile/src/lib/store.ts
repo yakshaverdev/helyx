@@ -27,7 +27,7 @@ const MODELS_KEY = "helyx.models";
 const APPEARANCE_KEY = "helyx.appearance";
 
 export type ServerConfig =
-  | { kind: "paired"; name: string; routes: Route[]; pairedAt: number }
+  | { kind: "paired"; name: string; routes: Route[]; pairedAt: number; routesPersisted?: boolean }
   | { kind: "local"; name: string; routes: Route[]; token: string };
 
 export type Appearance = "system" | "light" | "dark";
@@ -295,8 +295,12 @@ export class Store {
     this.set({ phase: "connecting", server, connectError: null });
     const [first, ...fallbacks] = server.routes;
     try {
-      if (server.kind === "paired") await this.deps.bridge.connectPaired(server.name, fallbacks);
-      else await this.deps.bridge.connectLocal(first.host, first.port, server.token, fallbacks);
+      // New pairings persist routes in native State; only legacy configs without `routesPersisted` pass UI routes.
+      if (server.kind === "paired") {
+        await this.deps.bridge.connectPaired(server.name, server.routesPersisted ? [] : fallbacks);
+      } else {
+        await this.deps.bridge.connectLocal(first.host, first.port, server.token, fallbacks);
+      }
       this.set({ phase: "ready" });
     } catch (error) {
       this.set({ phase: "ready", connectError: reason(error) });
@@ -311,6 +315,13 @@ export class Store {
       this.set({ connectError: parsed.reason });
       return false;
     }
+    // Validate with Rust before resetting any active connection so a bad replacement link never disconnects.
+    try {
+      await this.deps.bridge.pairingName(parsed.value.link);
+    } catch (error) {
+      this.set({ connectError: reason(error) });
+      return false;
+    }
     const routes = dedupeRoutes([{ host: parsed.value.host, port: parsed.value.port }, ...parsed.value.routes, ...extraRoutes]).slice(0, 9);
     const userFallbacks = dedupeRoutes(extraRoutes).slice(0, 8);
     this.reset("connection");
@@ -318,7 +329,13 @@ export class Store {
     try {
       const prev = this.state.server;
       const name = await this.deps.bridge.connectPair(parsed.value.link, userFallbacks);
-      const server: ServerConfig = { kind: "paired", name, routes, pairedAt: Math.floor(this.deps.now() / 1000) };
+      const server: ServerConfig = {
+        kind: "paired",
+        name,
+        routes,
+        pairedAt: Math.floor(this.deps.now() / 1000),
+        routesPersisted: true,
+      };
       if (prev) await this.deps.storage.set(pinnedKeyFor(`${prev.kind}:${prev.name}`), "").catch(() => {});
       await this.deps.storage.set(pinnedKeyFor(`${server.kind}:${server.name}`), "").catch(() => {});
       await this.deps.storage.set(PINNED_KEY, "").catch(() => {});

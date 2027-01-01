@@ -31,6 +31,7 @@ describe("parsePairLink", () => {
     expect(utf8.ok && utf8.value.name).toBe("studio");
 
     expect(splitAddress("[fd00::1]:7878")).toEqual({ host: "fd00::1", port: 7878 });
+    expect(splitAddress("fd00::1:7878")).toBeNull();
   });
 
   it("refuses malformed, oversized, non-client, or invalid-UTF-8 pairing links", () => {
