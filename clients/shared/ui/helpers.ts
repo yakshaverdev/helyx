@@ -921,6 +921,11 @@ function formatExp(value: number, sig: number): string {
   return v.toExponential(sig).replace(/(\.\d*?[1-9])0+e/, "$1e").replace(/\.0+e/, "e");
 }
 
+function formatFullExp(value: number): string {
+  const v = normalizeZero(value);
+  return v === 0 ? "0" : v.toExponential();
+}
+
 function ticksDistinct(a: string, b: string, c: string): boolean {
   return a !== b && b !== c && a !== c;
 }
@@ -947,7 +952,7 @@ function formatChartAxisTicks(
       const out = tryFormat((v) => formatExp(v, sig));
       if (out) return out;
     }
-    return [String(normalizeZero(minValue)), String(normalizeZero(midValue)), String(normalizeZero(maxValue))];
+    return [formatFullExp(minValue), formatFullExp(midValue), formatFullExp(maxValue)];
   }
 
   if (maxAbs >= 999_950 && span >= 200_000) {
@@ -968,7 +973,7 @@ function formatChartAxisTicks(
     const out = tryFormat((v) => trimFixed(v, dec));
     if (out) return out;
   }
-  return [String(normalizeZero(minValue)), String(normalizeZero(midValue)), String(normalizeZero(maxValue))];
+  return [formatFullExp(minValue), formatFullExp(midValue), formatFullExp(maxValue)];
 }
 
 /** Formats the exact point value (preserving full precision) for tooltips and screen readers. */

@@ -416,14 +416,21 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(Math.abs(highPrecNarrow.items[1].cy - (highPrecNarrow.plotTop + highPrecNarrow.plotBottom) / 2)).toBeLessThan(0.01);
     expect(new Set([highPrecNarrow.minLabel, highPrecNarrow.midLabel, highPrecNarrow.maxLabel]).size).toBe(3);
 
-    // Crossing the 1e9 boundary uses ONE consistent notation across all three ticks with distinct numeric values.
-    const billionBoundary = computeChartGeometry("line", [
-      { label: "A", value: 999_880_000 },
-      { label: "B", value: 999_990_000 },
-      { label: "C", value: 1_000_100_000 },
-    ], 360, 180);
-    expect(new Set([billionBoundary.minLabel, billionBoundary.midLabel, billionBoundary.maxLabel]).size).toBe(3);
-    expect(new Set([Number(billionBoundary.minLabel), Number(billionBoundary.midLabel), Number(billionBoundary.maxLabel)]).size).toBe(3);
+    // Crossing the 1e9 and 1e-6 boundaries uses ONE consistent exponential notation across all three ticks with finite distinct values.
+    for (const vals of [
+      [999_880_000, 999_990_000, 1_000_100_000],
+      [9.999999999e-7, 1e-6, 1.0000000001e-6],
+    ]) {
+      const geom = computeChartGeometry(
+        "line",
+        vals.map((value, i) => ({ label: `P${i}`, value })),
+        360,
+        180,
+      );
+      const ticks = [geom.minLabel, geom.midLabel, geom.maxLabel];
+      expect(ticks.every((t) => /e[+-]\d+$/.test(t) && Number.isFinite(Number(t)))).toBe(true);
+      expect(new Set(ticks.map(Number)).size).toBe(3);
+    }
 
     const extremeSpan = computeChartGeometry("bar", [
       { label: "Lo", value: -1e308 },
