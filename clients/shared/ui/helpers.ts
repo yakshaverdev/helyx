@@ -925,31 +925,7 @@ function ticksDistinct(a: string, b: string, c: string): boolean {
   return a !== b && b !== c && a !== c;
 }
 
-/** Formats a chart axis tick with precision chosen from the chart's data span (no unit suffix). */
-export function formatChartAxisValue(value: number, span: number): string {
-  const v = normalizeZero(value);
-  const abs = Math.abs(v);
-  if (abs >= 1e9 || (span > 0 && span < 1e-4)) {
-    return formatExp(v, 2);
-  }
-  // Only abbreviate large numbers when the span itself is large enough that 1 decimal keeps all 3 ticks distinct.
-  if (abs >= 999_950 && span >= 200_000) {
-    return `${trimFixed(v / 1_000_000, 1)}M`;
-  }
-  if (abs >= 10_000 && span >= 2_000) {
-    return `${trimFixed(v / 1_000, 1)}k`;
-  }
-  if (span > 0 && span < 10) {
-    const decimals = Math.min(6, Math.max(1, Math.ceil(-Math.log10(span)) + 1));
-    return trimFixed(v, decimals);
-  }
-  if (span > 0 && span < 100) {
-    return trimFixed(v, 1);
-  }
-  return Number.isInteger(v) ? String(v) : trimFixed(v, 1);
-}
-
-/** Formats `[min, mid, max]` axis ticks so distinct numeric ticks never collapse onto duplicate strings. */
+/** Formats `[min, mid, max]` axis ticks using ONE consistent notation across all three ticks. */
 function formatChartAxisTicks(
   minValue: number,
   midValue: number,
@@ -958,27 +934,39 @@ function formatChartAxisTicks(
 ): [string, string, string] {
   const maxAbs = Math.max(Math.abs(minValue), Math.abs(maxValue));
   const distinctValues = minValue < midValue && midValue < maxValue;
-  const min0 = formatChartAxisValue(minValue, span);
-  const mid0 = formatChartAxisValue(midValue, span);
-  const max0 = formatChartAxisValue(maxValue, span);
-  if (!distinctValues || ticksDistinct(min0, mid0, max0)) {
-    return [min0, mid0, max0];
-  }
-  // Increase decimal precision (or scientific notation for very large/tiny domains) until all 3 ticks differ.
+
+  const tryFormat = (fmt: (v: number) => string): [string, string, string] | null => {
+    const a = fmt(minValue);
+    const b = fmt(midValue);
+    const c = fmt(maxValue);
+    return !distinctValues || ticksDistinct(a, b, c) ? [a, b, c] : null;
+  };
+
   if (maxAbs >= 1e9 || (span > 0 && span < 1e-4)) {
     for (let sig = 1; sig <= 8; sig++) {
-      const a = formatExp(minValue, sig);
-      const b = formatExp(midValue, sig);
-      const c = formatExp(maxValue, sig);
-      if (ticksDistinct(a, b, c)) return [a, b, c];
+      const out = tryFormat((v) => formatExp(v, sig));
+      if (out) return out;
     }
-  } else {
-    for (let dec = 1; dec <= 8; dec++) {
-      const a = trimFixed(minValue, dec);
-      const b = trimFixed(midValue, dec);
-      const c = trimFixed(maxValue, dec);
-      if (ticksDistinct(a, b, c)) return [a, b, c];
-    }
+    return [String(normalizeZero(minValue)), String(normalizeZero(midValue)), String(normalizeZero(maxValue))];
+  }
+
+  if (maxAbs >= 999_950 && span >= 200_000) {
+    const out = tryFormat((v) => (normalizeZero(v) === 0 ? "0" : `${trimFixed(v / 1_000_000, 1)}M`));
+    if (out) return out;
+  } else if (maxAbs >= 10_000 && span >= 2_000) {
+    const out = tryFormat((v) => (normalizeZero(v) === 0 ? "0" : `${trimFixed(v / 1_000, 1)}k`));
+    if (out) return out;
+  }
+
+  const startDec =
+    span > 0 && span < 10
+      ? Math.min(6, Math.max(1, Math.ceil(-Math.log10(span)) + 1))
+      : span > 0 && span < 100
+        ? 1
+        : 0;
+  for (let dec = startDec; dec <= 8; dec++) {
+    const out = tryFormat((v) => trimFixed(v, dec));
+    if (out) return out;
   }
   return [String(normalizeZero(minValue)), String(normalizeZero(midValue)), String(normalizeZero(maxValue))];
 }
