@@ -699,6 +699,18 @@ defmodule Helyx.UITest do
     %{"ok" => false, "error" => %{"code" => "not_found"}} =
       ws_call(sock, "nf1", "ui.render", %{"screen" => "missing"})
 
+    # While ProductSupervisor marks dynamic extensions as reloading, ui.screens returns
+    # `unavailable` (transient retry) rather than `unknown_op` (permanent removal).
+    :ok = Helyx.Transport.WebSocket.ProductExtensions.mark_reloading(core_name, self())
+
+    %{"ok" => false, "error" => %{"code" => "unavailable"}} =
+      ws_call(sock, "rel1", "ui.screens")
+
+    :ok = Helyx.Transport.WebSocket.ProductExtensions.clear(core_name)
+
+    %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
+      ws_call(sock, "rel2", "ui.screens")
+
     :gen_tcp.close(sock)
   end
 end

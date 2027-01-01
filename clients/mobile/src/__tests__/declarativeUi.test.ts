@@ -7,6 +7,9 @@ import { describe, expect, it, vi } from "vitest";
 import { InvokeError } from "../../../shared/invoke";
 import {
   buildFormSubmitParams,
+  countSiblingIds,
+  createDeclarativeFormController,
+  createDeclarativeScreenController,
   filterListItems,
   findListByKey,
   findSheetByKey,
@@ -62,15 +65,10 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       emit({ ...store.getState().snapshot, connected: true, epoch: 1, extensions: ["changes"] });
     };
 
-    let uiPhase: "unknown" | "transient" | "unavailable" | "reload_unknown" | "ready" = "unknown";
-    let reloadingStatus = false;
+    let uiPhase: "unknown" | "transient" | "unavailable" | "ready" = "unknown";
+    let unavailableLeft = 0;
     let waitResolver: ((reply: Record<string, unknown>) => void) | null = null;
     bridge.invoke = vi.fn(async (op: string, params?: Record<string, unknown>) => {
-      if (op === "product.status") {
-        const cur = reloadingStatus;
-        reloadingStatus = false;
-        return { mode: "full", running: true, reloading: cur };
-      }
       if (op === "changes.wait") {
         if (!params || !("after" in params)) return { boot: "m1", revs: { "helyx.product": 1 } };
         return await new Promise<Record<string, unknown>>((resolve) => {
@@ -79,16 +77,12 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       }
       if (op === "ui.screens") {
         if (uiPhase === "unknown") throw new InvokeError("unknown_op", "unknown op");
-        if (uiPhase === "reload_unknown") {
-          uiPhase = "ready";
-          throw new InvokeError("unknown_op", "transient reload unload");
-        }
         if (uiPhase === "transient") {
           uiPhase = "ready";
           throw new Error("temporary failure");
         }
-        if (uiPhase === "unavailable") {
-          uiPhase = "ready";
+        if (uiPhase === "unavailable" && unavailableLeft > 0) {
+          unavailableLeft -= 1;
           throw new InvokeError("unavailable", "reloading product");
         }
         return {
@@ -133,11 +127,11 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     const discovered = replies[1]!;
     expect(discovered.screens.map((s) => s.id)).toEqual(["notes", "archive", "note_detail"]);
 
-    // Reload with temporary `unknown_op` while `product.status` reports `reloading: true`
-    // retries WITHOUT publishing null (preserving open drafts across arbitrary reload durations)!
+    // Reload returning sustained `unavailable` (from ProductSupervisor reload marking) retries
+    // WITHOUT publishing null (preserving open drafts across arbitrary reload durations)!
     await vi.waitFor(() => expect(waitResolver).not.toBeNull());
-    uiPhase = "reload_unknown";
-    reloadingStatus = true;
+    uiPhase = "unavailable";
+    unavailableLeft = 2;
     const wakeReload = waitResolver!;
     waitResolver = null;
     wakeReload({ boot: "m1", revs: { "helyx.product": 3 }, changed: true });
@@ -311,7 +305,7 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     expect(isSafeExternalUrl("https://example.com/\n")).toBe(false);
     expect(isSafeExternalUrl("https:// foo")).toBe(false);
 
-    // Duplicate sibling node IDs in raw wire JSON still resolve distinct keys via index fallback!
+    // Duplicate sibling node IDs in raw wire JSON still resolve distinct keys via O(n) countSiblingIds!
     const dupTree: UiScreenNode = {
       type: "screen",
       title: "Dup",
@@ -320,13 +314,14 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
         { type: "list", id: "same", items: [{ id: "b", title: "B" }] },
       ],
     };
+    const dupCounts = countSiblingIds(dupTree.children);
     const dupKey0 = listKeyOf(
       dupTree.children[0] as Extract<UiScreenNode["children"][number], { type: "list" }>,
-      `root/${nodePathSegment(dupTree.children[0], 0, dupTree.children)}`,
+      `root/${nodePathSegment(dupTree.children[0], 0, dupCounts)}`,
     );
     const dupKey1 = listKeyOf(
       dupTree.children[1] as Extract<UiScreenNode["children"][number], { type: "list" }>,
-      `root/${nodePathSegment(dupTree.children[1], 1, dupTree.children)}`,
+      `root/${nodePathSegment(dupTree.children[1], 1, dupCounts)}`,
     );
     expect(dupKey0).not.toBe(dupKey1);
     expect(findListByKey(dupTree, dupKey1)?.items.map((i) => i.id)).toEqual(["b"]);
@@ -354,5 +349,203 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
       status: "conflict",
       message: "Stale edit",
     });
+  });
+
+  it("drives the shared Mobile screen & form controllers across topic changes, whole-form freeze, older-render race, and stay-open sheets", async () => {
+    let topic = "app.v1";
+    let rev = 1;
+    let lockVersion = 1;
+    let createdId: string | null = null;
+    let holdFirstRender: (() => void) | null = null;
+    let renderCount = 0;
+    const subscribedLog: string[][] = [];
+    const actions: Array<{ action: string; params: Record<string, unknown> }> = [];
+    let changeHandler: (() => void) | null = null;
+
+    const makeTree = () => ({
+      version: 1,
+      screen: "items",
+      topics: [topic],
+      tree: {
+        type: "screen",
+        title: `Items v${rev}`,
+        actions: [
+          {
+            type: "sheet",
+            id: "stay_sheet",
+            label: "Stay",
+            content: {
+              type: "form",
+              id: "stay_form",
+              action: createdId ? "update" : "create",
+              params: createdId
+                ? { id: createdId, lock_version: lockVersion, scope: { ws: 1 } }
+                : {},
+              values: { name: `Item ${lockVersion}` },
+              fields: [{ name: "name", type: "text", label: "Name", required: true }],
+            },
+          },
+        ],
+        children: [
+          {
+            type: "form",
+            id: "inline",
+            action: rev === 1 ? "save_a" : "save_b",
+            params: rev === 1 ? {} : { id: "rec-B", rev },
+            values: rev === 1 ? { memo: "A1" } : { body: "B2" },
+            fields:
+              rev === 1
+                ? [{ name: "memo", type: "text", label: "Memo", required: true }]
+                : [{ name: "body", type: "text", label: "Body", required: true }],
+          },
+        ],
+      },
+    });
+
+    const screen = createDeclarativeScreenController({
+      screenId: "items",
+      invoke: async (op, params = {}) => {
+        if (op === "ui.render") {
+          renderCount += 1;
+          if (holdFirstRender) {
+            await new Promise<void>((r) => {
+              holdFirstRender = r;
+            });
+          }
+          return makeTree();
+        }
+        if (op === "ui.action") {
+          const act = String(params.action ?? "");
+          const p = (params.params ?? {}) as Record<string, unknown>;
+          actions.push({ action: act, params: p });
+          if (act === "create") {
+            createdId = "new-1";
+            return { version: 1, status: "ok", close_sheet: false };
+          }
+          if (act === "update") {
+            lockVersion += 1;
+            return { version: 1, status: "ok", close_sheet: false };
+          }
+          return { version: 1, status: "ok" };
+        }
+        return {};
+      },
+      subscribeChanges: (topics, fn) => {
+        subscribedLog.push([...topics]);
+        changeHandler = fn;
+        return () => {};
+      },
+      getInitialTopics: () => ["app.v1"],
+      onOpenScreen: () => {},
+      onOpenChat: () => {},
+      onToast: () => {},
+      onCopy: () => {},
+      onOpenUrl: () => {},
+      initialRetryMs: 20,
+    });
+
+    screen.start();
+    await vi.waitFor(() => expect(screen.getSnapshot().reply?.tree.title).toBe("Items v1"));
+    expect(subscribedLog.at(-1)).toEqual(["helyx.product", "app.v1"]);
+
+    // 1) Reload switching topic from `app.v1` -> `app.v2` re-subscribes AND runs a catch-up render!
+    const countBeforeReload = renderCount;
+    topic = "app.v2";
+    changeHandler!();
+    await vi.waitFor(() => expect(subscribedLog.at(-1)).toEqual(["helyx.product", "app.v2"]));
+    await vi.waitFor(() => expect(renderCount).toBeGreaterThanOrEqual(countBeforeReload + 2));
+
+    // 2) Dirty inline form freezes the ENTIRE UiFormNode (action, empty params, AND fields!)
+    //    AND an older in-flight render cannot clear `submitting` before the post-save refresh finishes!
+    const inlineForm = screen.getSnapshot().reply!.tree.children[0] as UiFormNode;
+    const formCtrl = createDeclarativeFormController({
+      initialForm: inlineForm,
+      formPath: "root/id:inline",
+      defaultScreenId: "items",
+      inSheet: false,
+      invoke: async (_op, params = {}) => {
+        actions.push({ action: String(params.action ?? ""), params: (params.params ?? {}) as Record<string, unknown> });
+        return { version: 1, status: "ok" };
+      },
+      onSuccess: (ev) => screen.handleFormSuccess(ev),
+      onRefresh: () => screen.reloadFormAt("root/id:inline", inlineForm.id),
+      onToast: () => {},
+    });
+
+    formCtrl.setField("memo", "My A edit");
+    rev = 2;
+    await screen.refresh();
+    formCtrl.syncForm(screen.getSnapshot().reply!.tree.children[0] as UiFormNode);
+    // Still frozen on A's fields (`memo`), A's action (`save_a`), and A's empty params (`{}`)!
+    expect(formCtrl.getSnapshot().form.action).toBe("save_a");
+    expect(formCtrl.getSnapshot().form.fields.map((f) => f.name)).toEqual(["memo"]);
+
+    // Start an older background render, then submit -> older render finishes, submitting STILL true until post-save render finishes!
+    holdFirstRender = () => {};
+    const olderRender = screen.refresh();
+    const resolveOlder = holdFirstRender!;
+    holdFirstRender = null;
+
+    const savePromise = formCtrl.submit();
+    await vi.waitFor(() => expect(formCtrl.getSnapshot().submitting).toBe(true));
+    let resolvePostSave!: () => void;
+    holdFirstRender = () => {};
+    resolveOlder();
+    await olderRender;
+    await vi.waitFor(() => expect(holdFirstRender).not.toBeNull());
+    resolvePostSave = holdFirstRender!;
+    holdFirstRender = null;
+    // Duplicate submit while waiting for post-save render is blocked!
+    const countAfterFirstSave = actions.length;
+    await formCtrl.submit();
+    expect(actions.length).toBe(countAfterFirstSave);
+    expect(actions.at(-1)).toEqual({ action: "save_a", params: { memo: "My A edit" } });
+    resolvePostSave();
+    await savePromise;
+    expect(formCtrl.getSnapshot().submitting).toBe(false);
+    expect(formCtrl.getSnapshot().form.action).toBe("save_b");
+
+    // 3) Stay-open sheet (`close_sheet: false`): Save 1 creates (`{}` -> `{ id: "new-1", lock_version: 1, scope: { ws: 1 } }`),
+    //    Save 2 updates with `lock_version: 1`, Save 3 updates with `lock_version: 2`!
+    const sheetAct = screen.getSnapshot().reply!.tree.actions![0];
+    screen.triggerAction(sheetAct, "root", 0);
+    const openSheet = screen.getSnapshot().activeSheet!;
+    const sheetFormCtrl = createDeclarativeFormController({
+      initialForm: openSheet.sheet.content as UiFormNode,
+      formPath: sheetContentPath(openSheet.key),
+      defaultScreenId: "items",
+      inSheet: true,
+      sheetInstance: openSheet.instance,
+      invoke: async (_op, params = {}) => {
+        const act = String(params.action ?? "");
+        const p = (params.params ?? {}) as Record<string, unknown>;
+        actions.push({ action: act, params: p });
+        if (act === "create") {
+          createdId = "new-1";
+          return { version: 1, status: "ok", close_sheet: false };
+        }
+        lockVersion += 1;
+        return { version: 1, status: "ok", close_sheet: false };
+      },
+      onSuccess: (ev) => screen.handleFormSuccess(ev),
+      onRefresh: async () => null,
+      onCloseSheet: () => screen.closeSheet(),
+      onToast: () => {},
+    });
+
+    await sheetFormCtrl.submit();
+    expect(actions.at(-1)).toEqual({ action: "create", params: { name: "Item 1" } });
+    await sheetFormCtrl.submit();
+    expect(actions.at(-1)).toEqual({
+      action: "update",
+      params: { id: "new-1", lock_version: 1, scope: { ws: 1 }, name: "Item 1" },
+    });
+    await sheetFormCtrl.submit();
+    expect(actions.at(-1)).toEqual({
+      action: "update",
+      params: { id: "new-1", lock_version: 2, scope: { ws: 1 }, name: "Item 2" },
+    });
+
+    screen.stop();
   });
 });

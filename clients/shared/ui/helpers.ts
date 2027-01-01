@@ -341,23 +341,31 @@ export interface ListPaginationState {
 
 export type PaginationMap = Record<string, ListPaginationState>;
 
+/** Counts string `id` occurrences across a sibling list once in O(n). */
+export function countSiblingIds(siblings: readonly UiNode[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const s of siblings) {
+    const id = (s as { id?: unknown }).id;
+    if (typeof id === "string" && id.length > 0) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 /**
  * Structural path segment for a child node. Uses its stable `id` when unique among
- * `siblings` (so sibling inserts do not shift keys), falling back to `index` if
- * absent or duplicated in raw wire JSON so duplicate sibling IDs never collide.
+ * siblings (O(1) via precomputed `idCounts`), falling back to `index` if absent
+ * or duplicated in raw wire JSON so duplicate sibling IDs never collide.
  */
-export function nodePathSegment(node: UiNode, index: number, siblings?: readonly UiNode[]): string {
+export function nodePathSegment(
+  node: UiNode,
+  index: number,
+  idCounts?: ReadonlyMap<string, number>,
+): string {
   const id = (node as { id?: unknown }).id;
   if (typeof id === "string" && id.length > 0) {
-    if (!siblings) return `id:${id}`;
-    let matches = 0;
-    for (const s of siblings) {
-      if ((s as { id?: unknown }).id === id) {
-        matches += 1;
-        if (matches > 1) return String(index);
-      }
-    }
-    return `id:${id}`;
+    if (!idCounts || idCounts.get(id) === 1) return `id:${id}`;
   }
   return String(index);
 }
@@ -419,9 +427,10 @@ export function findListByKey(
       const container = node as Extract<UiNode, { type: "screen" | "section" }>;
       const fromOwn = inActions(container.actions, path);
       if (fromOwn) return fromOwn;
+      const counts = countSiblingIds(container.children);
       for (let i = 0; i < container.children.length; i++) {
         const child = container.children[i];
-        const found = inNode(child, `${path}/${nodePathSegment(child, i, container.children)}`);
+        const found = inNode(child, `${path}/${nodePathSegment(child, i, counts)}`);
         if (found) return found;
       }
       return null;
@@ -463,9 +472,10 @@ export function findSheetByKey(
       const container = node as Extract<UiNode, { type: "screen" | "section" }>;
       const fromOwn = inActions(container.actions, path);
       if (fromOwn) return fromOwn;
+      const counts = countSiblingIds(container.children);
       for (let i = 0; i < container.children.length; i++) {
         const child = container.children[i];
-        const found = inNode(child, `${path}/${nodePathSegment(child, i, container.children)}`);
+        const found = inNode(child, `${path}/${nodePathSegment(child, i, counts)}`);
         if (found) return found;
       }
       return null;
@@ -490,6 +500,26 @@ export function findSheetByKey(
     return null;
   }
 
+  return inNode(tree, "root");
+}
+
+/** Finds a `form` node at `targetPath` in `tree` (root or inside sections) using the same O(n) path indexing as rendering. */
+export function findFormByPath(tree: UiScreenNode, targetPath: string): UiFormNode | null {
+  function inNode(node: UiNode, path: string): UiFormNode | null {
+    if (node.type === "form" && path === targetPath) {
+      return node as UiFormNode;
+    }
+    if (node.type === "screen" || node.type === "section") {
+      const container = node as Extract<UiNode, { type: "screen" | "section" }>;
+      const counts = countSiblingIds(container.children);
+      for (let i = 0; i < container.children.length; i++) {
+        const child = container.children[i];
+        const found = inNode(child, `${path}/${nodePathSegment(child, i, counts)}`);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
   return inNode(tree, "root");
 }
 

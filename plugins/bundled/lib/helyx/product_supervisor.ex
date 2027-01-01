@@ -948,8 +948,10 @@ defmodule Helyx.ProductSupervisor do
   defp apply_reload_plan(state, plan, was_full?, had_ui_boot_worker?, ui_result) do
     # Disable product plugins and stop product children BEFORE loading new code
     # so no live session can dispatch newly loaded product tools without their
-    # matching hooks while children are restarting.
-    stopped = stop_and_disable(state)
+    # matching hooks while children are restarting. Keep dynamic extensions marked
+    # as reloading when `was_full?` so wire clients receive `unavailable` (retry)
+    # instead of `unknown_op` during the reload window.
+    stopped = stop_and_disable(state, reloading: was_full?)
 
     with :ok <- Reloader.check_soft_purge(plan, stopped.core),
          {:ok, loaded, unloaded} <- Reloader.apply_plan(plan) do
@@ -1029,7 +1031,7 @@ defmodule Helyx.ProductSupervisor do
   end
 
   defp start_full(state) do
-    state = stop_and_disable(state)
+    state = stop_and_disable(state, reloading: state.reloading != nil)
 
     with :ok <- check_product_module(state.product_module),
          {:ok, plugins} <- resolve_plugins(state),
@@ -1098,8 +1100,13 @@ defmodule Helyx.ProductSupervisor do
     %{state | mode: :safe, last_error: formatted, reloading: reloading}
   end
 
-  defp stop_and_disable(state) do
-    ProductExtensions.clear(state.core)
+  defp stop_and_disable(state, opts \\ []) do
+    if Keyword.get(opts, :reloading, false) do
+      ProductExtensions.mark_reloading(state.core, self())
+    else
+      ProductExtensions.clear(state.core)
+    end
+
     disable_core_plugins(state.core)
 
     %{
@@ -1121,8 +1128,15 @@ defmodule Helyx.ProductSupervisor do
       pid when is_pid(pid) ->
         ref = Process.monitor(pid)
 
-        if state.mode == :full and state.indexed_wire_extensions != nil do
-          ProductExtensions.put_indexed(state.core, self(), state.indexed_wire_extensions)
+        cond do
+          state.mode == :full and state.indexed_wire_extensions != nil ->
+            ProductExtensions.put_indexed(state.core, self(), state.indexed_wire_extensions)
+
+          state.reloading != nil ->
+            ProductExtensions.mark_reloading(state.core, self())
+
+          true ->
+            :ok
         end
 
         %{state | ext_store_ref: ref, ext_store_timer: nil}
