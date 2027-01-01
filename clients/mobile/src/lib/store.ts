@@ -315,7 +315,7 @@ export class Store {
       this.set({ connectError: parsed.reason });
       return false;
     }
-    // Validate with Rust before resetting any active connection so a bad replacement link never disconnects.
+    // Validate with Rust before resetting any active connection so a malformed replacement link never disconnects.
     try {
       await this.deps.bridge.pairingName(parsed.value.link);
     } catch (error) {

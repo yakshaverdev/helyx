@@ -80,8 +80,11 @@ describe("connect", () => {
       pairedAt: 1,
     });
     const { store, bridge } = await setup({ "helyx.server": legacySaved });
+    const legacyConnectPaired = vi.spyOn(bridge, "connectPaired");
     const becameActive = vi.spyOn(bridge, "becameActive");
+    await store.boot();
     await settle();
+    expect(legacyConnectPaired).toHaveBeenCalledWith("studio", [{ host: "100.101.7.3", port: 7878 }]);
     expect(store.getState().phase).toBe("ready");
     expect(store.getState().snapshot.recordsFeed).toBe(true);
 

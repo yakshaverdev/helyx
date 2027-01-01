@@ -235,7 +235,16 @@ function Root({ ready }: { ready: boolean }) {
           : `Pair this device with ${target}?`;
         Alert.alert("Pair with server?", body, [
           { text: "Cancel", style: "cancel" },
-          { text: "Pair", style: current ? "destructive" : "default", onPress: () => void store.pair(url) },
+          {
+            text: "Pair",
+            style: current ? "destructive" : "default",
+            onPress: () =>
+              void store.pair(url).then((ok) => {
+                if (!ok && store.getState().phase === "ready") {
+                  Alert.alert("Invalid pairing link", store.getState().connectError ?? "The pairing link is not valid.");
+                }
+              }),
+          },
         ]);
       }
     }

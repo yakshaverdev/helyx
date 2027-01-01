@@ -189,8 +189,8 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
     "invalid HELYX_PUBLIC_LISTEN #{inspect(value)}; expected auto, ip, or ip:port"
   end
 
-  def format_error({:public_port_file, path, reason}) when reason in [:enotsup, :exdev, :eperm] do
-    "could not persist public port at #{path} (filesystem rejected hard link: #{inspect(reason)}); pass --public-port or set HELYX_PUBLIC_PORT explicitly"
+  def format_error({:public_port_file, path, {:hard_link, reason}}) do
+    "could not persist public port at #{path} (hard link failed: #{inspect(reason)}); pass --public-port or set HELYX_PUBLIC_PORT explicitly"
   end
 
   def format_error({:public_port_file, path, reason}) do
@@ -541,7 +541,7 @@ defmodule Helyx.Transport.WebSocket.PublicListener do
         case :file.make_link(tmp, path) do
           :ok -> {:ok, port}
           {:error, :eexist} -> read_persisted_port(path)
-          {:error, reason} -> {:error, {:public_port_file, path, reason}}
+          {:error, reason} -> {:error, {:public_port_file, path, {:hard_link, reason}}}
         end
       end
     after
