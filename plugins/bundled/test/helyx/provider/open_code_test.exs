@@ -305,10 +305,60 @@ defmodule Helyx.Provider.OpenCodeTest do
 
     stored = OpenCode.stored_id("ses_1")
 
-    assert [{:resume_id, ^stored, 2}, {:done, _}] =
+    assert [{:resume_id, ^stored, 0}, {:done, _}] =
              run_turn(lost, work, [resume_id: OpenCode.stored_id("ses_0")], msgs)
 
     assert [_] = sent_params(lost, "session/new")
+
+    assert [%{"prompt" => [%{"text" => history_text}, %{"text" => "c"}]}] =
+             sent_params(lost, "session/prompt")
+
+    assert history_text =~ "<conversation-history>"
+    assert history_text =~ "User:\na"
+    assert history_text =~ "Assistant:\nb"
+
+    # Replay byte budget accounts for framing and JSON encoding overhead (400,000-byte limit):
+    # exact 400,000-byte block passes with cut 0; framing and quote-escaping overflows cut.
+    exact = fake(work, "exact_limit", [{"session/prompt", [stop("end_turn", "@")]}])
+
+    exact_msgs = [
+      Message.user(String.duplicate("a", 399_902)),
+      %Message{role: :assistant, content: [%Message.Text{text: "b"}]},
+      Message.user("next")
+    ]
+
+    assert [{:resume_id, ^stored, 0}, {:done, _}] = run_turn(exact, work, [], exact_msgs)
+
+    assert [%{"prompt" => [exact_block, %{"text" => "next"}]}] =
+             sent_params(exact, "session/prompt")
+
+    assert byte_size(JSON.encode!(exact_block)) == 400_000
+
+    for {name, body} <- [
+          {"framing_over", String.duplicate("a", 399_950)},
+          {"escaped_over", String.duplicate("\"", 210_000)}
+        ] do
+      capped = fake(work, name, [{"session/prompt", [stop("end_turn", "@")]}])
+
+      big_msgs = [
+        Message.user(body),
+        %Message{role: :assistant, content: [%Message.Text{text: "reply"}]},
+        Message.user("next")
+      ]
+
+      assert [{:resume_id, ^stored, cut}, {:done, _}] = run_turn(capped, work, [], big_msgs)
+      assert cut >= 1
+
+      [%{"prompt" => blocks}] = sent_params(capped, "session/prompt")
+
+      case blocks do
+        [history_block, %{"text" => "next"}] ->
+          assert byte_size(JSON.encode!(history_block)) <= 400_000
+
+        [%{"text" => "next"}] ->
+          :ok
+      end
+    end
   end
 
   test "merges permission into existing OPENCODE_CONFIG_CONTENT without clobbering user keys",

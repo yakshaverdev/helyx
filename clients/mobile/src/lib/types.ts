@@ -36,7 +36,7 @@ export interface LiveSession {
   running: boolean;
 }
 
-export type ParentKind = "child" | "thread";
+export type ParentKind = "child" | "thread" | "fork";
 
 export interface Record {
   session: string;

@@ -21,7 +21,7 @@ Remote Desktop and Mobile clients connect over built-in TLS using single-use `he
 
 - **Requests:** `{"type": "req", "id": "<string>", "op": "<name>", "params": {...}}`
 - **Replies:** `{"type": "res", "id": "<string>", "ok": true, "result": {...}}` or `{"type": "res", "id": "<string>", "ok": false, "error": {"code": "<error_code>", "text": "..."}}`
-- **Core ops:** `sessions.live`, `sessions.saved`, `start`, `resume`, `subscribe`, `unsubscribe`, `prompt`, `steer`, `follow_up`, `abort`, `stop`, `answer`, `history`, `providers.list`, `set_model`, `set_mode`, `commands.list`, `compact`, `records.subscribe`, `records.unsubscribe`, plus Hub/pairing and optional extension ops (`worktrees.*`, `git.*`, `checkpoints.*`, `mobile.*`).
+- **Core ops:** `sessions.live`, `sessions.saved`, `start`, `resume`, `fork`, `subscribe`, `unsubscribe`, `prompt`, `steer`, `follow_up`, `abort`, `stop`, `answer`, `history`, `providers.list`, `set_model`, `set_mode`, `commands.list`, `compact`, `records.subscribe`, `records.unsubscribe`, plus Hub/pairing and optional extension ops (`worktrees.*`, `git.*`, `checkpoints.*`, `mobile.*`).
 - **Subscriptions & acks:** `subscribe` returns a `snapshot` (or `replay` events when resuming with `after: {instance_id, seq}`), followed by `{"type": "event", "sub": "...", "event": {"seq": N, ...}}` frames and `session_end`. Clients send separate `{"type": "ack", "sub": "...", "seq": N}` frames for back-pressure; unacked buffers past the limit close with `4408`.
 - **Keepalive:** Server pings every 15 s and closes idle connections after 45 s (`4408`).
 
@@ -85,7 +85,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "too_many_links" | "no_public_listener"
            | "unavailable"
 
-op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "start" | "resume" | "subscribe"
+op = "sessions.live" | "providers.list" | "commands.list" | "sessions.saved" | "start" | "resume" | "fork" | "subscribe"
    | "unsubscribe" | "history" | "prompt" | "steer" | "follow_up"
    | "abort" | "set_model" | "set_mode" | "compact" | "stop" | "answer"
    | "pair.create" | "pair.revoke" | "pair.list"
@@ -107,6 +107,10 @@ params.start           = {cwd?: string | null, model?: string, effort?: string,
                           permission_mode?: permission_mode,
                           interaction_mode?: interaction_mode}
 params.resume          = {id: string} | {cwd: string}
+params.fork            = {session: string, at?: string, cwd?: string | null,
+                          model?: string, effort?: string,
+                          permission_mode?: permission_mode,
+                          interaction_mode?: interaction_mode}
 params.subscribe       = {session: string, tail?: int,
                           after?: {instance_id: string, seq: int}, answers?: bool}
 params.unsubscribe     = {sub: string}
@@ -166,6 +170,7 @@ result.commands.list  = {commands: [slash_command]}
 result.sessions.saved = {items: [saved_session], next: string | null}
 result.start          = {session: string}
 result.resume         = {session: string}
+result.fork           = {session: string}
 result.subscribe      = {sub: string, replay: [event]} | {sub: string, snapshot: snapshot}
 result.history        = {messages: [message], older: int, next: string | null}
 result.unsubscribe, result.prompt, result.steer, result.follow_up,
@@ -215,8 +220,8 @@ record   = {session: string, project: string | null, title: string,
             archived_at: int | null, last_read_seq: int,
             inbox: "working" | "waiting" | "active" | "settled" | "archived",
             unread: bool}
-# the link of a child to the call that started it, or of a thread to its session
-parent   = {session: string, kind: "child" | "thread"}
+# the link of a child to the call that started it, of a thread to its session, or of a fork to its source session
+parent   = {session: string, kind: "child" | "thread" | "fork"}
 record_change = {kind: "new" | "changed", record: record}
               | {kind: "removed", session: string}
 project  = {id: string, name: string, icon: string | null, created_at: int}

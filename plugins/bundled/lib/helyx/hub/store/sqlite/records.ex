@@ -21,7 +21,7 @@ defmodule Helyx.Hub.Store.SQLite.Records do
     COALESCE(r.thread_of, s.parent_session_id),
     CASE
       WHEN r.thread_of IS NOT NULL THEN 'thread'
-      WHEN s.parent_session_id IS NOT NULL THEN 'child'
+      WHEN s.parent_session_id IS NOT NULL THEN COALESCE(s.parent_kind, 'child')
       ELSE NULL
     END,
     r.pinned,

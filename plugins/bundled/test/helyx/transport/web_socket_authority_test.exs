@@ -211,6 +211,52 @@ defmodule Helyx.Transport.WebSocketAuthorityTest do
     end
   end
 
+  @tag :tmp_dir
+  test "fork op enforces Authority.check and forks persisted history at latest or message_id", %{
+    tmp_dir: dir
+  } do
+    core = :"core_fork_#{System.unique_integer([:positive])}"
+    table = :ets.new(__MODULE__, [:public, :set])
+    set_answers(table, %{})
+    start_supervised!({Helyx.Core, name: core, plugins: [Fake], sessions_dir: dir}, id: :f_core)
+    auth = {Recorder, {self(), table}}
+    ws = start_supervised!({WebSocket, core: core, port: 0, authority: auth}, id: :f_ws)
+    s = Client.open(WebSocket.port(ws))
+    on_exit(fn -> :gen_tcp.close(s) end)
+
+    {:ok, src} = Helyx.Sessions.start(core, model: "fake/echo", cwd: dir)
+    {:ok, _snap, ref} = Helyx.Session.subscribe(src)
+    :ok = Helyx.Session.prompt(src, "turn one")
+    _ = Helyx.Test.Events.collect_until(:turn_end)
+    :ok = Helyx.Session.prompt(src, "turn two")
+    _ = Helyx.Test.Events.collect_until(:turn_end)
+    Process.demonitor(ref, [:flush])
+
+    {:ok, %{messages: [u1, a1, _u2, _a2]}} =
+      Helyx.Store.load_session(Helyx.Core.store(core), src.id)
+
+    # Authority denial rejects fork before creating any session in Store.
+    set_answers(table, %{check: fn _, "fork", _ -> {:error, "forbidden"} end})
+    assert_err(s, "1", "fork", "forbidden", %{"session" => src.id, "at" => a1.id})
+    assert_receive {:check, [:user, "fork", %{"session" => src_id, "at" => at_id}]}
+    assert {src_id, at_id} == {src.id, a1.id}
+    assert {:ok, [[1]]} = Helyx.DB.all(Helyx.Core.store(core), "SELECT count(*) FROM sessions")
+
+    # Allowing fork succeeds with exact prefix cut and maps errors cleanly.
+    set_answers(table, %{})
+
+    assert %{"ok" => true, "result" => %{"session" => forked_id}} =
+             req(s, "2", "fork", %{"session" => src.id, "at" => a1.id})
+
+    {:ok, loaded} = Helyx.Store.load_session(Helyx.Core.store(core), forked_id)
+    assert loaded.parent == %{kind: :fork, id: src.id, at: a1.id}
+    assert Enum.map(loaded.messages, & &1.id) == [u1.id, a1.id]
+
+    assert_err(s, "3", "fork", "unknown_message", %{"session" => src.id, "at" => "AAAAAAAAAAAA"})
+    assert_err(s, "4", "fork", "not_found", %{"session" => "bad"})
+    assert_err(s, "5", "fork", "not_found", %{"session" => @missing})
+  end
+
   defp params("prompt", id), do: %{"session" => id, "text" => "hi"}
   defp params("history", id), do: %{"session" => id, "instance_id" => "x", "before" => "y"}
   defp params("sessions.live", _id), do: %{}

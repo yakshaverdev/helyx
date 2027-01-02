@@ -74,14 +74,14 @@ defmodule Helyx.StoreTest do
   end
 
   describe "WAL setup, schema invariants, and permissions" do
-    test "opens in WAL mode with _helyx_meta v2 and rejects unknown or foreign databases", %{
+    test "opens in WAL mode with _helyx_meta v3 and rejects unknown or foreign databases", %{
       dir: dir,
       tmp_dir: tmp
     } do
       assert File.regular?(Store.db_path(dir))
       assert query!(dir, "PRAGMA journal_mode") == [["wal"]]
 
-      assert query!(dir, "SELECT version FROM _helyx_meta WHERE component = 'core'") == [[2]]
+      assert query!(dir, "SELECT version FROM _helyx_meta WHERE component = 'core'") == [[3]]
 
       other = Path.join(tmp, "future")
       seed = start_supervised!({Store, dir: other}, id: :future_seed)
@@ -125,7 +125,7 @@ defmodule Helyx.StoreTest do
       inc_seed = start_supervised!({Store, dir: incomplete}, id: :inc_seed)
       :ok = Store.execute(inc_seed, "DROP TABLE session_entries;")
       stop_supervised!(:inc_seed)
-      assert {:error, {:unknown_version, 2}} = Store.start_link(dir: incomplete)
+      assert {:error, {:unknown_version, 3}} = Store.start_link(dir: incomplete)
 
       # Read-only or non-0600 valid DB is normalized to 0600 and immediately writable.
       for {label, perm} <- [
@@ -162,7 +162,7 @@ defmodule Helyx.StoreTest do
       assert {:ok, []} = Helyx.DB.all(shared_store, "SELECT id FROM sessions")
 
       assert query!(shared, "SELECT component, version FROM _helyx_meta ORDER BY component") ==
-               [["core", 2], ["hub", 1]]
+               [["core", 3], ["hub", 1]]
 
       stop_supervised!(:shared_meta)
 

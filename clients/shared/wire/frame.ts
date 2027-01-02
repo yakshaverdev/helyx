@@ -84,7 +84,7 @@ const PROVIDER_KINDS = ["api", "harness"] as const;
 const PROVIDER_REASONS = ["not_found", "unauthenticated", "no_models", "unavailable"] as const;
 const RECORD_STATUSES = ["idle", "running", "waiting", "stopped"] as const;
 const INBOX_STATES = ["working", "waiting", "active", "settled", "archived"] as const;
-const PARENT_KINDS = ["child", "thread"] as const;
+const PARENT_KINDS = ["child", "thread", "fork"] as const;
 const RECORD_CHANGE_KINDS = ["new", "changed", "removed"] as const;
 
 /** Decodes a raw JSON text frame within `maxBytes` (`SERVER_FRAME_BYTES`). */
@@ -707,6 +707,7 @@ function parseReply(op: string, map: JsonObject): WireReply {
       return hasExtra ? { kind: "session", session, extra } : { kind: "session", session };
     }
     case "resume":
+    case "fork":
       return { kind: "session", session: reqString(map, "session", "session") };
     case "sessions.search":
       return {

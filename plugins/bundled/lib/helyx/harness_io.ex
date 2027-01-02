@@ -216,10 +216,10 @@ defmodule Helyx.HarnessIO do
     {prompt, Enum.reverse(history)}
   end
 
-  def cap_replay(entries, total, encode) do
+  def cap_replay(entries, total, encode, overhead \\ 0) do
     {closed, open} = Enum.split(entries, open_start(entries))
     open = encode_entries(open, encode)
-    open_bytes = Enum.sum(Enum.map(open, &entry_bytes/1))
+    open_bytes = overhead + Enum.sum(Enum.map(open, &entry_bytes/1))
 
     if open_bytes > @replay_max_bytes do
       {:error, {:replay_over_limit, open_bytes}}

@@ -458,4 +458,48 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
     expect(() => parseServerFrame(mkUpdate("a".repeat(16_385)), () => null)).toThrow(ProtocolBreakError);
     expect(() => parseServerFrame(mkUpdate("\uD800"), () => null)).toThrow(ProtocolBreakError);
   });
+
+  it("parses fork op replies and fork record parent links", () => {
+    expect(KNOWN_OPS_SET.has("fork")).toBe(true);
+    const reply = parseServerFrame(
+      { type: "res", id: "1", ok: true, result: { session: "FORKED000001" } },
+      (id) => (id === "1" ? { kind: "known", op: "fork" } : null),
+    );
+    expect(reply).toEqual({ type: "res", id: "1", ok: true, reply: { kind: "session", session: "FORKED000001" } });
+
+    const rec = parseServerFrame(
+      {
+        type: "record",
+        change: {
+          kind: "new",
+          record: {
+            session: "FORKED000001",
+            project: null,
+            title: "",
+            labels: [],
+            archived: false,
+            created_at: 1,
+            updated_at: 1,
+            cwd: "/tmp",
+            model: "fake/echo",
+            prompt: "hi",
+            active_at: 1,
+            parent: { session: "SOURCE000001", kind: "fork" },
+            status: "idle",
+            pinned: false,
+            snoozed_until: null,
+            settled_at: null,
+            archived_at: null,
+            last_read_seq: 0,
+            inbox: "active",
+            unread: false,
+          },
+        },
+      },
+      () => null,
+    );
+    expect(rec.type === "record" && rec.frame.kind === "change" && rec.frame.change.kind === "changed"
+      ? rec.frame.change.record.parent
+      : null).toEqual({ session: "SOURCE000001", kind: "fork" });
+  });
 });
