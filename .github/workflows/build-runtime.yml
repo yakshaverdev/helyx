@@ -143,6 +143,10 @@ jobs:
               test -f "$RT/bin/helyx_watchdog.src.sha256"
               test -x "$RT/bin/helyx_quickjs"
               test -f "$RT/bin/helyx_quickjs.src.sha256"
+              test -s "$RT/licenses/quickjs-ng/LICENSE"
+              test -s "$RT/licenses/quickjs-ng/UNICODE-LICENSE"
+              grep -q "Fabrice Bellard" "$RT/licenses/quickjs-ng/LICENSE"
+              grep -q "UNICODE LICENSE V3" "$RT/licenses/quickjs-ng/UNICODE-LICENSE"
 
               # Verify BEAM + :crypto NIF work cleanly from the extracted path.
               PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \

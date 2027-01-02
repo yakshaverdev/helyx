@@ -8,7 +8,7 @@ set -euo pipefail
 #   - Relocatable Erlang/OTP 28 (docs/tests/unused apps stripped)
 #   - Elixir 1.20.5 (elixir, elixirc, mix, ex_unit, logger, iex, eex)
 #   - Pre-installed Hex & Rebar3 in `mix_home/`
-#   - Prebuilt native `bin/helyx_watchdog` & `bin/helyx_quickjs` (+ `.src.sha256`)
+#   - Prebuilt native `bin/helyx_watchdog` & `bin/helyx_quickjs` (+ `.src.sha256` & `licenses/quickjs-ng/`)
 #   - Prebuilt native `bin/esbuild`
 #   - `manifest.json`
 #
@@ -68,7 +68,7 @@ STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/helyx-runtime-build.XXXXXX")"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 STAGE="${STAGE_PARENT}/${ROOT_NAME}"
 
-mkdir -p "${STAGE}/otp" "${STAGE}/elixir" "${STAGE}/mix_home" "${STAGE}/bin"
+mkdir -p "${STAGE}/otp" "${STAGE}/elixir" "${STAGE}/mix_home" "${STAGE}/bin" "${STAGE}/licenses/quickjs-ng"
 
 echo "==> Building native helpers (helyx_watchdog, helyx_quickjs) and installing esbuild in ${BUNDLED_DIR}"
 (
@@ -95,6 +95,17 @@ cp "${WATCHDOG_BIN}" "${STAGE}/bin/helyx_watchdog"
 chmod 0755 "${STAGE}/bin/helyx_watchdog"
 cp "${QUICKJS_BIN}" "${STAGE}/bin/helyx_quickjs"
 chmod 0755 "${STAGE}/bin/helyx_quickjs"
+cp "${BUNDLED_DIR}/c_src/quickjs/LICENSE" "${STAGE}/licenses/quickjs-ng/LICENSE"
+
+python3 - "${QUICKJS_C}" "${STAGE}/licenses/quickjs-ng/UNICODE-LICENSE" <<'PY'
+import re, sys
+src, out = sys.argv[1], sys.argv[2]
+text = open(src, "r", encoding="utf-8").read()
+match = re.search(r"/\*\s*(UNICODE LICENSE V3.*?)\*/", text, re.S)
+if not match:
+    sys.exit("error: UNICODE LICENSE V3 notice not found in quickjs-amalgam.c")
+open(out, "w", encoding="utf-8").write(match.group(1).strip() + "\n")
+PY
 
 python3 - "${STAGE}/bin/helyx_watchdog.src.sha256" "${WATCHDOG_SRC}" <<'PY'
 import hashlib, sys

@@ -63,7 +63,7 @@ defmodule Helyx.Session.Runs.Nested do
         parent_pid,
         name,
         arguments,
-        expected_source \\ {:any, :any}
+        expected_source
       ) do
     case Runs.find_task(runs, &(&1.task.pid == parent_pid)) do
       {_task_ref, %Entry{kind: {:nested, _, _, _}}} ->
