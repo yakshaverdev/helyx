@@ -68,24 +68,31 @@ defmodule Helyx.Provider.OpenAI.Messages do
   defp plan_inline_image(
          %Image{content_type: ct, data: b64, size: size, id: id, revision: rev},
          slot,
+         %{supports_images?: false} = state
+       ) do
+    bytes = size || div(byte_size(b64) * 3, 4)
+
+    put_part(
+      state,
+      slot,
+      text_omission(
+        "image",
+        ct,
+        [id: id, revision: rev],
+        "#{bytes} bytes; provider does not support image input"
+      )
+    )
+  end
+
+  defp plan_inline_image(
+         %Image{content_type: ct, data: b64, size: size, id: id, revision: rev},
+         slot,
          state
        ) do
     bytes = size || div(byte_size(b64) * 3, 4)
     key = image_dedup_key(id, rev, b64)
 
     cond do
-      not state.supports_images? ->
-        put_part(
-          state,
-          slot,
-          text_omission(
-            "image",
-            ct,
-            [id: id, revision: rev],
-            "#{bytes} bytes; provider does not support image input"
-          )
-        )
-
       MapSet.member?(state.seen_image_keys, key) ->
         put_part(state, slot, %{type: "text", text: duplicate_image_notice(id, ct, rev)})
 

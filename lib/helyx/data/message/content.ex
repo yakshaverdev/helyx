@@ -24,13 +24,15 @@ defmodule Helyx.Message.Content do
   @mime_regex ~r/\A[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}\z/
 
   @sensitive_exact_keys MapSet.new(~w(
-    key pwd auth sig jwt bearer authorization credential credentials
+    key pwd auth sig jwt bearer authorization credential credentials awsaccesskeyid
   ))
 
   @sensitive_key_suffixes ~w(
-    token secret password passwd apikey signature credential credentials
+    token secret password passwd apikey privatekey secretkey accesskey
+    signature credential credentials
   )
 
+  @cut_marker "\n[… cut …]\n"
   @text_cut_suffix "\n[… cut: result exceeded 65536 byte text limit]"
 
   @type user_block :: Text.t() | Data.t() | Image.t() | FileRef.t()
@@ -546,7 +548,8 @@ defmodule Helyx.Message.Content do
   defp opt_bytes(s) when is_binary(s), do: byte_size(s)
 
   defp normalize_tool_block(%Text{text: text}, {:ok, acc, budget}) when is_binary(text) do
-    {:cont, {:ok, [{:text, Message.cut_result(text)} | acc], budget}}
+    clean = if String.valid?(text), do: text, else: String.replace_invalid(text)
+    {:cont, {:ok, [{:text, clean} | acc], budget}}
   end
 
   defp normalize_tool_block(%Data{} = block, {:ok, acc, budget}) do
@@ -578,46 +581,70 @@ defmodule Helyx.Message.Content do
   defp normalize_tool_block(_other, _acc), do: {:halt, :error}
 
   # Reserve space for omission notices first so total text (prose + notices) stays
-  # strictly <= max_result_bytes, block count stays <= @max_blocks, and re-running
-  # normalize_tool_blocks/1 is strictly idempotent.
+  # strictly <= max_result_bytes, block count stays <= @max_blocks, tail output is
+  # preserved on single-pass head+tail cuts, an overflow marker is always emitted
+  # when text is cut, and re-running normalize_tool_blocks/1 is strictly idempotent.
   defp apply_tool_text_budget(staged) do
-    notice_bytes =
-      Enum.reduce(staged, 0, fn
-        {:notice, msg}, sum -> sum + byte_size(msg)
-        _other, sum -> sum
+    {notice_bytes, text_bytes} =
+      Enum.reduce(staged, {0, 0}, fn
+        {:notice, msg}, {nb, tb} -> {nb + byte_size(msg), tb}
+        {:text, text}, {nb, tb} -> {nb, tb + byte_size(text)}
+        _other, acc -> acc
       end)
 
-    remaining = max(0, Message.max_result_bytes() - notice_bytes)
+    text_cap = max(0, Message.max_result_bytes() - notice_bytes)
 
-    {blocks, _left} =
-      Enum.reduce(staged, {[], remaining}, &finalize_staged_block/2)
-
-    Enum.reverse(blocks)
-  end
-
-  defp finalize_staged_block({:notice, msg}, {acc, left}),
-    do: {[%Text{text: msg} | acc], left}
-
-  defp finalize_staged_block({:text, ""}, {acc, left}),
-    do: {[%Text{text: ""} | acc], left}
-
-  defp finalize_staged_block({:text, _text}, {acc, left}) when left <= 0,
-    do: {acc, 0}
-
-  defp finalize_staged_block({:text, text}, {acc, left}) when byte_size(text) <= left,
-    do: {[%Text{text: text} | acc], left - byte_size(text)}
-
-  defp finalize_staged_block({:text, text}, {acc, left}) do
-    if left > byte_size(@text_cut_suffix) do
-      keep = left - byte_size(@text_cut_suffix)
-      head = text |> binary_part(0, keep) |> String.replace_invalid("")
-      {[%Text{text: head <> @text_cut_suffix} | acc], 0}
+    if text_bytes <= text_cap do
+      Enum.map(staged, &unwrap_staged_block/1)
     else
-      {acc, 0}
+      keep_budget = max(0, text_cap - byte_size(@text_cut_suffix))
+      {blocks, _left} = Enum.reduce(staged, {[], keep_budget}, &finalize_overflow_block/2)
+      Enum.reverse(blocks)
     end
   end
 
-  defp finalize_staged_block(block, {acc, left}), do: {[block | acc], left}
+  defp unwrap_staged_block({:notice, msg}), do: %Text{text: msg}
+  defp unwrap_staged_block({:text, text}), do: %Text{text: text}
+  defp unwrap_staged_block(block), do: block
+
+  defp finalize_overflow_block({:notice, msg}, {acc, left}),
+    do: {[%Text{text: msg} | acc], left}
+
+  defp finalize_overflow_block({:text, ""}, {acc, left}),
+    do: {[%Text{text: ""} | acc], left}
+
+  defp finalize_overflow_block({:text, _text}, {acc, :done}),
+    do: {acc, :done}
+
+  defp finalize_overflow_block({:text, text}, {acc, left}) when byte_size(text) <= left,
+    do: {[%Text{text: text} | acc], left - byte_size(text)}
+
+  defp finalize_overflow_block({:text, text}, {acc, left}) do
+    trimmed = head_tail_slice(text, left) <> @text_cut_suffix
+    {[%Text{text: trimmed} | acc], :done}
+  end
+
+  defp finalize_overflow_block(block, {acc, left}), do: {[block | acc], left}
+
+  defp head_tail_slice(_text, budget) when budget <= 0, do: ""
+
+  defp head_tail_slice(text, budget) when byte_size(text) <= budget, do: text
+
+  defp head_tail_slice(text, budget) do
+    marker_bytes = byte_size(@cut_marker)
+
+    if budget <= marker_bytes + 1 do
+      text |> binary_part(0, budget) |> String.replace_invalid("")
+    else
+      total = byte_size(text)
+      room = budget - marker_bytes
+      head_room = div(room, 2)
+      tail_room = room - head_room
+      head = text |> binary_part(0, head_room) |> String.replace_invalid("")
+      tail = text |> binary_part(total - tail_room, tail_room) |> String.replace_invalid("")
+      IO.iodata_to_binary([head, @cut_marker, tail])
+    end
+  end
 
   defp check_data(%Data{data: data, content_type: ct, id: id, revision: rev}, budget) do
     with true <- valid_mime?(ct),

@@ -284,6 +284,12 @@ defmodule Helyx.Session.MultimodalContentTest do
            :invalid_content},
           {[%FileRef{id: "https://host/f#!access_token=abc", content_type: "application/pdf"}],
            :invalid_content},
+          {[%FileRef{id: "https://host/f?private_key=abc", content_type: "application/pdf"}],
+           :invalid_content},
+          {[%FileRef{id: "https://host/f?secret_key=abc", content_type: "application/pdf"}],
+           :invalid_content},
+          {[%FileRef{id: "https://host/f?AWSAccessKeyId=abc", content_type: "application/pdf"}],
+           :invalid_content},
           {[%FileRef{id: "https://host/f?api-key=abc", content_type: "application/pdf"}],
            :invalid_content},
           {[%FileRef{id: "https://host/f?session_token=abc", content_type: "application/pdf"}],
@@ -338,6 +344,29 @@ defmodule Helyx.Session.MultimodalContentTest do
     assert Enum.any?(norm_32, &match?(%Data{data: %{"rev" => "r32"}, revision: "r32"}, &1))
     # Strict idempotency: normalizing again keeps block 32 and exact output unchanged.
     assert {:ok, ^norm_32} = Content.normalize_tool_blocks(norm_32)
+
+    # Full-budget first block + trailing warning still emits an explicit cut notice,
+    # and a 100 KB log + rejected FileRef preserves the tail ("REAL ERROR") in a single cut.
+    assert {:ok, [%Text{text: cut_with_warn}]} =
+             Content.normalize_tool_blocks([
+               %Text{text: String.duplicate("a", Message.max_result_bytes())},
+               %Text{text: "WARNING"}
+             ])
+
+    assert byte_size(cut_with_warn) <= Message.max_result_bytes()
+    assert cut_with_warn =~ "result exceeded 65536 byte text limit"
+
+    assert {:ok, [%Text{text: log_cut}, %Text{text: cred_notice}]} =
+             Content.normalize_tool_blocks([
+               %Text{text: String.duplicate("x", 100_000) <> "\nREAL ERROR"},
+               %FileRef{id: "https://h/f?private_key=leak", content_type: "text/plain"}
+             ])
+
+    assert log_cut =~ "REAL ERROR"
+    assert byte_size(log_cut) + byte_size(cred_notice) <= Message.max_result_bytes()
+
+    assert {:ok, [%Text{text: ^log_cut}, %Text{text: ^cred_notice}]} =
+             Content.normalize_tool_blocks([%Text{text: log_cut}, %Text{text: cred_notice}])
 
     deep = Enum.reduce(1..70, "leaf", fn _, acc -> [acc] end)
 
