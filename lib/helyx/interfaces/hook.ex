@@ -26,8 +26,11 @@ defmodule Helyx.Hook do
           required(:session_id) => String.t(),
           required(:turn_id) => String.t(),
           required(:call_id) => String.t(),
+          required(:execution_id) => String.t(),
+          required(:message_id) => String.t() | nil,
           required(:provider) => String.t() | nil,
-          optional(:parent_call_id) => String.t() | nil
+          optional(:parent_call_id) => String.t() | nil,
+          optional(:parent_execution_id) => String.t() | nil
         }
   @type result :: {:ok | :error, String.t()}
   @type settle :: %{

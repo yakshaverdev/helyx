@@ -166,10 +166,18 @@ defmodule Helyx.Tool do
 
   @doc """
   Returns the context of the calling tool or hook Task: its Core, session id,
-  modes, `max_output_tokens`, tool names, active `tool` and `call_id` (`nil`
-  for `before_settle` hooks), turn `model` ref, `:provider_opts`,
+  modes, `max_output_tokens`, tool names, active `tool`, `call_id`, Core-owned
+  `execution_id`, `turn_id`, and originating assistant `message_id` (`nil` for
+  `before_settle` hooks, and `message_id: nil` for harness `/mcp` calls that
+  lack a stored assistant message), turn `model` ref, `:provider_opts`,
   `model_context` plugin, and `source` pid (or `nil`). Raises outside a tool or
   hook Task.
+
+  In persisted sessions (`:sessions_dir` set), `execution_id` is durable before
+  the tool runs and recoverable after a crash (`Helyx.Store.load_session/3` and
+  `Helyx.Session.Transcript.repair/1`). In-memory sessions still populate
+  `execution_id` for in-process correlation, but cannot recover it after the
+  session process stops.
   """
   @spec context() :: %{
           required(:core) => Helyx.Core.name(),
@@ -181,7 +189,11 @@ defmodule Helyx.Tool do
           required(:tools) => [String.t()],
           required(:tool) => String.t() | nil,
           required(:call_id) => String.t() | nil,
+          required(:execution_id) => String.t() | nil,
+          required(:turn_id) => String.t() | nil,
+          required(:message_id) => String.t() | nil,
           optional(:parent_call_id) => String.t() | nil,
+          optional(:parent_execution_id) => String.t() | nil,
           required(:model) => String.t(),
           required(:provider_opts) => keyword(),
           required(:model_context) => module() | nil,

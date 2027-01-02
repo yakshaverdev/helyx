@@ -1,0 +1,766 @@
+defmodule Helyx.Session.ExecutionIdTest do
+  use ExUnit.Case, async: true
+
+  import Helyx.Test.Events, only: [collect_until: 1, of_type: 2]
+  import Helyx.Test.SessionCase, only: [start_core: 2, stop_session: 2]
+
+  alias Helyx.{Message, Session, Sessions, Store}
+
+  # Scripted in-process provider whose turn behaviour is registered per core.
+  defmodule ScriptProvider do
+    @behaviour Helyx.Provider
+
+    @impl true
+    def id, do: "script"
+
+    @impl true
+    def init(_model, _tools, opts) do
+      {:ok, %{core: Keyword.get(opts, :core), turn: nil, script: nil}}
+    end
+
+    @impl true
+    def info(_msg, state), do: {:ok, [], state}
+
+    @impl true
+    def request({:turn, turn_id, context}, from, state) do
+      script = :persistent_term.get({__MODULE__, state.core})
+      {events, next_script} = script.(:turn, turn_id, context, state)
+
+      {:ok, [{:reply, from, :ok} | Enum.map(events, &{:event, turn_id, &1})],
+       %{state | turn: turn_id, script: next_script}}
+    end
+
+    def request({:tool_result, turn_id, call_id, result}, from, state) do
+      {events, next_script} = state.script.(:tool_result, turn_id, call_id, result)
+
+      {:ok, [{:reply, from, :ok} | Enum.map(events, &{:event, turn_id, &1})],
+       %{state | script: next_script}}
+    end
+
+    def request(:abort, from, state), do: {:ok, [{:reply, from, :ok}], state}
+    def request(:close, from, state), do: {:ok, [{:reply, from, :ok}], state}
+  end
+
+  # Audit hook that records every before_tool/after_tool input and optionally denies.
+  defmodule AuditHook do
+    @behaviour Helyx.Hook
+
+    @impl true
+    def limit(_point), do: 5_000
+
+    @impl true
+    def before_tool(input) do
+      core = Helyx.Tool.context().core
+      {test, mode} = :persistent_term.get({__MODULE__, core})
+      send(test, {:hook, :before_tool, input})
+
+      case mode do
+        :allow -> :allow
+        {:deny, reason} -> {:deny, reason}
+      end
+    end
+
+    @impl true
+    def after_tool(input) do
+      core = Helyx.Tool.context().core
+      {test, _mode} = :persistent_term.get({__MODULE__, core})
+      send(test, {:hook, :after_tool, input, input.result})
+      :keep
+    end
+  end
+
+  # Probe tool supporting progress, ask, nested child calls, and in-run Store inspection.
+  defmodule ProbeTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "probe"
+
+    @impl true
+    def description, do: "inspects tool context and exercises asks/progress/nesting"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(args, _cwd) do
+      ctx = Helyx.Tool.context()
+      {test, sessions_dir} = :persistent_term.get({__MODULE__, ctx.core})
+      send(test, {:probe_ctx, args["tag"], ctx})
+
+      if args["check_store"] && is_binary(sessions_dir) do
+        {:ok, resumed} = Store.load_session(Helyx.Core.store(ctx.core), ctx.session_id)
+        send(test, {:probe_store, args["tag"], resumed.tool_executions})
+      end
+
+      if args["progress"], do: Helyx.Tool.progress(args["progress"])
+
+      if args["ask"] do
+        {:ok, %{"ok" => true}} = Helyx.Tool.ask(%{"prompt" => args["ask"]})
+      end
+
+      if args["nest"] do
+        ref =
+          Helyx.Tool.start_call("probe", %{
+            "tag" => "child",
+            "check_store" => true,
+            "progress" => "child-step"
+          })
+
+        receive do
+          {^ref, {:ok, text}} -> {:ok, "parent:" <> text}
+          {^ref, other} -> {:error, "child failed: " <> inspect(other)}
+        end
+      else
+        {:ok, "ok:" <> to_string(args["tag"])}
+      end
+    end
+  end
+
+  # Side-effecting mail draft tool backed by an Agent fake destination keyed by execution_id.
+  defmodule MailDraftTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "create_draft"
+
+    @impl true
+    def description, do: "creates a mail draft keyed by execution_id"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def concurrent?, do: true
+
+    @impl true
+    def run(args, _cwd) do
+      ctx = Helyx.Tool.context()
+      {dest, test} = :persistent_term.get({__MODULE__, ctx.core})
+      exec_id = ctx.execution_id
+
+      status =
+        Agent.get_and_update(dest, fn state ->
+          if Map.has_key?(state.drafts, exec_id) do
+            {{:duplicate, state.drafts[exec_id]}, %{state | dupes: state.dupes + 1}}
+          else
+            draft = %{id: "draft-#{map_size(state.drafts) + 1}", exec_id: exec_id, args: args}
+            {{:created, draft}, %{state | drafts: Map.put(state.drafts, exec_id, draft)}}
+          end
+        end)
+
+      send(test, {:draft_written, args["tag"], exec_id, status})
+
+      if args["block"] do
+        receive do
+          :release -> :ok
+        end
+      end
+
+      {:ok, inspect(status)}
+    end
+  end
+
+  # Side-effecting document revision publisher with ambiguous/unconfirmed writes.
+  defmodule DocPublishTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "publish_revision"
+
+    @impl true
+    def description, do: "publishes a document revision keyed by execution_id"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(args, _cwd) do
+      ctx = Helyx.Tool.context()
+      {pub, test} = :persistent_term.get({__MODULE__, ctx.core})
+      exec_id = ctx.execution_id
+
+      rev =
+        Agent.get_and_update(pub, fn state ->
+          case Map.fetch(state.by_exec, exec_id) do
+            {:ok, existing} ->
+              {{:already_committed, existing}, state}
+
+            :error ->
+              entry = %{
+                rev: state.next_rev,
+                exec_id: exec_id,
+                doc: args["doc"],
+                body: args["body"]
+              }
+
+              next = %{
+                state
+                | next_rev: state.next_rev + 1,
+                  by_exec: Map.put(state.by_exec, exec_id, entry)
+              }
+
+              {{:committed, entry}, next}
+          end
+        end)
+
+      send(test, {:doc_published, exec_id, rev})
+
+      if args["drop_confirmation"] do
+        receive do
+          :never -> :ok
+        end
+      end
+
+      {:ok, inspect(rev)}
+    end
+  end
+
+  defp register_pt(key, value) do
+    :persistent_term.put(key, value)
+    on_exit(fn -> :persistent_term.erase(key) end)
+  end
+
+  defp assistant_calls_script(calls_per_turn) do
+    fn :turn, _turn_id, _ctx, _state ->
+      calls = Agent.get_and_update(calls_per_turn, fn [head | tail] -> {head, tail} end)
+      pending = MapSet.new(calls, & &1.id)
+
+      events =
+        Enum.map(calls, &{:tool_call, &1}) ++
+          [{:message_end, :tool_use, nil}] ++
+          Enum.map(calls, &{:tool_request, &1.id, &1.name, &1.arguments})
+
+      {events, result_collector(pending)}
+    end
+  end
+
+  defp result_collector(pending) do
+    fn :tool_result, _turn_id, call_id, result ->
+      remaining = MapSet.delete(pending, call_id)
+
+      if MapSet.size(remaining) == 0 do
+        {[
+           {:tool_result, call_id, result},
+           {:text_delta, "done"},
+           {:done, %{stop_reason: :end_turn, usage: nil}}
+         ], nil}
+      else
+        {[{:tool_result, call_id, result}], result_collector(remaining)}
+      end
+    end
+  end
+
+  defp hook_entries(dir, session_id) do
+    case Store.with_db(dir, &Store.list_entries/1) do
+      {:ok, {:ok, rows}} ->
+        for %{session_id: ^session_id, type: "hook", payload: entry} <- rows, do: entry
+
+      _ ->
+        []
+    end
+  end
+
+  @tag :tmp_dir
+  test "correlates execution_id across context, hooks, audit, asks, progress, results, nested calls, and unmapped requests",
+       %{tmp_dir: dir} do
+    core =
+      start_core([ScriptProvider, AuditHook, ProbeTool],
+        sessions_dir: dir
+      )
+
+    register_pt({AuditHook, core}, {self(), :allow})
+    register_pt({ProbeTool, core}, {self(), dir})
+
+    turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             # Turn 1: single call exercising progress + ask + nested child call.
+             [
+               %Message.ToolCall{
+                 id: "c1",
+                 name: "probe",
+                 arguments: %{
+                   "tag" => "t1",
+                   "progress" => "step-1",
+                   "ask" => "approve?",
+                   "nest" => true
+                 }
+               }
+             ],
+             # Turn 2: two calls with identical args in one message, reusing "c1".
+             [
+               %Message.ToolCall{id: "c1", name: "probe", arguments: %{"tag" => "dup"}},
+               %Message.ToolCall{id: "c2", name: "probe", arguments: %{"tag" => "dup"}}
+             ],
+             # Turn 3: deliberate retry of the same logical operation with reused call_id "c1".
+             [
+               %Message.ToolCall{id: "c1", name: "probe", arguments: %{"tag" => "dup"}}
+             ]
+           ]
+         end},
+        id: :turns_agent
+      )
+
+    register_pt({ScriptProvider, core}, assistant_calls_script(turns))
+
+    {:ok, session} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(session, answers: true)
+
+    # Turn 1: answer the ask when it arrives and collect all turn events.
+    :ok = Session.prompt(session, "run probe")
+
+    assert_receive {:helyx_event, %{type: :ask, data: ask}}
+    assert is_binary(ask.execution_id)
+    assert ask.call_id == "c1"
+
+    snap =
+      Task.async(fn ->
+        {:ok, snap, _ref} = Session.subscribe(session)
+        snap
+      end)
+      |> Task.await()
+
+    assert [%{ask_id: ask_id, execution_id: snap_exec_id}] = snap.asks
+    assert ask_id == ask.ask_id
+    assert snap_exec_id == ask.execution_id
+
+    :ok = Session.answer(session, ask.ask_id, %{"ok" => true})
+    events1 = collect_until(:turn_end)
+    turn1_id = List.last(events1).turn_id
+
+    [%{message: %Message{role: :assistant, id: msg1_id}}] =
+      Enum.filter(
+        of_type(events1, :message_end),
+        &(&1.message.role == :assistant and &1.message.stop_reason == :tool_use)
+      )
+
+    expected_t1_exec = "#{msg1_id}:0"
+    assert ask.execution_id == expected_t1_exec
+
+    # Parent tool context + nested child tool context.
+    assert_receive {:probe_ctx, "t1", parent_ctx}
+    assert parent_ctx.execution_id == expected_t1_exec
+    assert parent_ctx.message_id == msg1_id
+    assert parent_ctx.turn_id == turn1_id
+    assert parent_ctx.session_id == session.id
+    refute Map.has_key?(parent_ctx, :parent_execution_id)
+
+    assert_receive {:probe_ctx, "child", child_ctx}
+    assert child_ctx.parent_execution_id == expected_t1_exec
+    assert String.starts_with?(child_ctx.execution_id, expected_t1_exec <> "/")
+    assert child_ctx.message_id == msg1_id
+    assert child_ctx.turn_id == turn1_id
+
+    # Nested tool_execution was persisted in Store BEFORE the child tool executed.
+    assert_receive {:probe_store, "child", persisted_execs}
+
+    assert Enum.any?(persisted_execs, fn entry ->
+             entry.execution_id == child_ctx.execution_id and
+               entry.parent_execution_id == expected_t1_exec and
+               entry.parent_call_id == "c1" and
+               entry.tool == "probe" and
+               entry.turn_id == turn1_id
+           end)
+
+    # Hooks received identical execution_ids for parent and nested child.
+    assert_receive {:hook, :before_tool,
+                    %{call_id: "c1", execution_id: ^expected_t1_exec, message_id: ^msg1_id}}
+
+    assert_receive {:hook, :after_tool, %{call_id: "c1", execution_id: ^expected_t1_exec},
+                    {:ok, _}}
+
+    child_exec_id = child_ctx.execution_id
+
+    assert_receive {:hook, :before_tool,
+                    %{
+                      execution_id: ^child_exec_id,
+                      parent_execution_id: ^expected_t1_exec,
+                      parent_call_id: "c1",
+                      message_id: ^msg1_id
+                    }}
+
+    assert_receive {:hook, :after_tool,
+                    %{execution_id: ^child_exec_id, parent_execution_id: ^expected_t1_exec},
+                    {:ok, _}}
+
+    # Tool progress events carried execution_id (and parent_execution_id for nested child).
+    updates = of_type(events1, :tool_execution_update)
+    assert Enum.any?(updates, &(&1.call_id == "c1" and &1.execution_id == expected_t1_exec))
+
+    assert Enum.any?(
+             updates,
+             &(&1.execution_id == child_exec_id and &1.parent_execution_id == expected_t1_exec)
+           )
+
+    # Recorded tool_execution_end preserves provider call_id and carries execution_id.
+    assert [%{message: %Message{tool_call_id: "c1", execution_id: ^expected_t1_exec}}] =
+             of_type(events1, :tool_execution_end)
+
+    # Hook audit entries in SQLite carry execution_id and parent_execution_id.
+    audits = hook_entries(dir, session.id)
+
+    assert Enum.any?(
+             audits,
+             &(&1["point"] == "before_tool" and &1["execution_id"] == expected_t1_exec)
+           )
+
+    assert Enum.any?(
+             audits,
+             &(&1["point"] == "before_tool" and
+                 &1["execution_id"] == child_exec_id and
+                 &1["parent_execution_id"] == expected_t1_exec)
+           )
+
+    # Turn 2: two identical-arg calls in one assistant message get distinct execution_ids,
+    # and reused call_id "c1" gets a new execution_id distinct from Turn 1.
+    :ok = Session.prompt(session, "identical calls")
+    events2 = collect_until(:turn_end)
+
+    [%{message: r2a}, %{message: r2b}] = of_type(events2, :tool_execution_end)
+    assert r2a.execution_id != r2b.execution_id
+    assert r2a.execution_id != expected_t1_exec
+    assert r2b.execution_id != expected_t1_exec
+
+    # Turn 3: deliberate retry gets a fresh execution_id distinct from earlier attempts.
+    :ok = Session.prompt(session, "retry")
+    events3 = collect_until(:turn_end)
+    [%{message: r3}] = of_type(events3, :tool_execution_end)
+    assert r3.tool_call_id == "c1"
+    assert r3.execution_id not in [expected_t1_exec, r2a.execution_id, r2b.execution_id]
+
+    # Unmapped harness-style tool_request (arrives with no assistant tool_call yet):
+    # persists "x:..." in Store BEFORE tool runs, and keeps the exact same execution_id
+    # even if the provider later emits tool_call + tool_result for that call_id.
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _turn_id, _ctx, _state ->
+        call = %Message.ToolCall{
+          id: "mcp_1",
+          name: "probe",
+          arguments: %{"tag" => "mcp", "check_store" => true}
+        }
+
+        {[{:tool_request, call.id, call.name, call.arguments}],
+         fn :tool_result, _tid, "mcp_1", result ->
+           {[
+              {:tool_call, call},
+              {:message_end, :tool_use, nil},
+              {:tool_result, "mcp_1", result},
+              {:text_delta, "done"},
+              {:done, %{stop_reason: :end_turn, usage: nil}}
+            ], nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(session, "unmapped mcp call")
+    events4 = collect_until(:turn_end)
+
+    assert_receive {:probe_ctx, "mcp", mcp_ctx}
+    assert String.starts_with?(mcp_ctx.execution_id, "x:")
+    assert is_nil(mcp_ctx.message_id)
+
+    assert_receive {:probe_store, "mcp", mcp_persisted}
+
+    assert Enum.any?(mcp_persisted, fn entry ->
+             entry.execution_id == mcp_ctx.execution_id and
+               entry.call_id == "mcp_1" and
+               entry.tool == "probe"
+           end)
+
+    mcp_exec_id = mcp_ctx.execution_id
+
+    assert [%{message: %Message{tool_call_id: "mcp_1", execution_id: ^mcp_exec_id}}] =
+             of_type(events4, :tool_execution_end)
+
+    # In-memory session (sessions_dir: nil) populates execution_id in-process without persistence.
+    mem_core = start_core([ScriptProvider, AuditHook, ProbeTool], [])
+    register_pt({AuditHook, mem_core}, {self(), :allow})
+    register_pt({ProbeTool, mem_core}, {self(), nil})
+
+    mem_turns =
+      start_supervised!(
+        {Agent,
+         fn -> [[%Message.ToolCall{id: "m1", name: "probe", arguments: %{"tag" => "mem"}}]] end},
+        id: :mem_turns
+      )
+
+    register_pt({ScriptProvider, mem_core}, assistant_calls_script(mem_turns))
+    {:ok, mem_session} = Sessions.start(mem_core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(mem_session)
+    :ok = Session.prompt(mem_session, "in memory")
+    mem_events = collect_until(:turn_end)
+
+    assert_receive {:probe_ctx, "mem", mem_ctx}
+    assert is_binary(mem_ctx.execution_id)
+    mem_exec_id = mem_ctx.execution_id
+
+    assert [%{message: %Message{execution_id: ^mem_exec_id}}] =
+             of_type(mem_events, :tool_execution_end)
+  end
+
+  @tag :tmp_dir
+  test "mail draft recovery: crash/restart, delayed duplicate, concurrent calls, revoked access, and older transcript",
+       %{tmp_dir: dir} do
+    dest = start_supervised!({Agent, fn -> %{drafts: %{}, dupes: 0} end}, id: :mail_dest)
+    core = start_core([ScriptProvider, AuditHook, MailDraftTool], sessions_dir: dir)
+    register_pt({AuditHook, core}, {self(), :allow})
+    register_pt({MailDraftTool, core}, {dest, self()})
+
+    # 1. Crash after external draft write, before tool_result is saved.
+    turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               %Message.ToolCall{
+                 id: "draft_1",
+                 name: "create_draft",
+                 arguments: %{"tag" => "crash1", "to" => "a@example.com", "block" => true}
+               }
+             ]
+           ]
+         end},
+        id: :mail_turns_1
+      )
+
+    register_pt({ScriptProvider, core}, assistant_calls_script(turns))
+    {:ok, session} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, "draft email")
+
+    assert_receive {:draft_written, "crash1", crashed_exec_id, {:created, draft1}}
+    stop_session(session, &Process.exit(&1, :kill))
+
+    # Resume repairs the open call with the exact execution_id and interrupted warning.
+    {:ok, resumed, _} = Sessions.resume(core, id: session.id)
+    {:ok, snap, _ref} = Session.subscribe(resumed)
+
+    repaired =
+      Enum.find(snap.messages, &(&1.role == :tool_result and &1.tool_call_id == "draft_1"))
+
+    assert repaired.execution_id == crashed_exec_id
+    assert repaired.is_error == true
+    assert Message.text(repaired) =~ "Check its effects before you repeat it."
+
+    # Recovery reconciles against the destination using execution_id -> finds existing draft,
+    # creating zero duplicates.
+    existing = Agent.get(dest, &Map.get(&1.drafts, repaired.execution_id))
+    assert existing == draft1
+    assert Agent.get(dest, &map_size(&1.drafts)) == 1
+
+    # Delayed duplicate delivery for the same execution_id is rejected idempotently.
+    dup_status =
+      Agent.get_and_update(dest, fn state ->
+        if Map.has_key?(state.drafts, crashed_exec_id) do
+          {{:duplicate, state.drafts[crashed_exec_id]}, %{state | dupes: state.dupes + 1}}
+        else
+          {:unexpected, state}
+        end
+      end)
+
+    assert dup_status == {:duplicate, draft1}
+    assert Agent.get(dest, &{map_size(&1.drafts), &1.dupes}) == {1, 1}
+
+    # 2. Concurrent calls with identical args: one finishes, one crashes mid-flight.
+    turns2 =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               %Message.ToolCall{
+                 id: "c_ok",
+                 name: "create_draft",
+                 arguments: %{"tag" => "ok", "to" => "team@example.com", "body" => "same"}
+               },
+               %Message.ToolCall{
+                 id: "c_crash",
+                 name: "create_draft",
+                 arguments: %{
+                   "tag" => "stuck",
+                   "to" => "team@example.com",
+                   "body" => "same",
+                   "block" => true
+                 }
+               }
+             ]
+           ]
+         end},
+        id: :mail_turns_2
+      )
+
+    register_pt({ScriptProvider, core}, assistant_calls_script(turns2))
+    :ok = Session.prompt(resumed, "send two concurrent drafts")
+
+    assert_receive {:draft_written, "ok", ok_exec_id, {:created, _}}
+    assert_receive {:draft_written, "stuck", stuck_exec_id, {:created, _}}
+    assert ok_exec_id != stuck_exec_id
+    # Wait until the completed call's tool_execution_end is persisted before crashing the second.
+    assert_receive {:helyx_event,
+                    %{type: :tool_execution_end, data: %{message: %{tool_call_id: "c_ok"}}}}
+
+    stop_session(resumed, &Process.exit(&1, :kill))
+
+    {:ok, resumed2, _} = Sessions.resume(core, id: session.id)
+    {:ok, snap2, _ref} = Session.subscribe(resumed2)
+    results2 = Enum.filter(snap2.messages, &(&1.role == :tool_result))
+
+    ok_msg = Enum.find(results2, &(&1.tool_call_id == "c_ok"))
+    stuck_msg = Enum.find(results2, &(&1.tool_call_id == "c_crash"))
+    assert ok_msg.execution_id == ok_exec_id and ok_msg.is_error == false
+    assert stuck_msg.execution_id == stuck_exec_id and stuck_msg.is_error == true
+    assert Agent.get(dest, &map_size(&1.drafts)) == 3
+
+    # 3. Revoked access on restart: before_tool denies the call, tool never runs.
+    :persistent_term.put({AuditHook, core}, {self(), {:deny, "mail access revoked"}})
+
+    turns3 =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               %Message.ToolCall{
+                 id: "c_denied",
+                 name: "create_draft",
+                 arguments: %{"tag" => "denied"}
+               }
+             ]
+           ]
+         end},
+        id: :mail_turns_3
+      )
+
+    register_pt({ScriptProvider, core}, assistant_calls_script(turns3))
+    :ok = Session.prompt(resumed2, "try again after revoke")
+    events_denied = collect_until(:turn_end)
+
+    refute_received {:draft_written, "denied", _, _}
+    assert Agent.get(dest, &map_size(&1.drafts)) == 3
+
+    [%{message: denied_msg}] = of_type(events_denied, :tool_execution_end)
+    assert denied_msg.is_error == true
+    assert Message.text(denied_msg) =~ "mail access revoked"
+
+    assert Enum.any?(
+             hook_entries(dir, session.id),
+             &(&1["answer"] == "deny" and &1["execution_id"] == denied_msg.execution_id)
+           )
+
+    stop_session(resumed2, fn _ -> Sessions.stop(resumed2) end)
+
+    # 4. Older pre-#1008 transcript (no execution_id stored on message JSON) backfills on resume.
+    old_sid = "OLDTRANS0001"
+    {:ok, handle} = Store.create_session(Helyx.Core.store(core), old_sid, nil, "script/ok")
+    call0 = %Message.ToolCall{id: "old_0", name: "create_draft", arguments: %{}}
+    call1 = %Message.ToolCall{id: "old_1", name: "create_draft", arguments: %{}}
+
+    assistant = %Message{
+      role: :assistant,
+      id: "OLDMSG000001",
+      content: [call0, call1],
+      stop_reason: :tool_use
+    }
+
+    old_result = %{
+      Message.tool_result(call0, {:ok, "done"})
+      | id: "OLDRES000001",
+        execution_id: nil
+    }
+
+    {:ok, handle} =
+      Store.append_message(handle, %{
+        Message.user("legacy")
+        | id: "OLDUSR000001",
+          origin: %{kind: :user, id: nil}
+      })
+
+    {:ok, handle} = Store.append_message(handle, assistant)
+    {:ok, _handle} = Store.append_message(handle, old_result)
+
+    # Seed destination as if call1 had applied externally under its deterministic execution_id.
+    Agent.update(dest, fn state ->
+      %{state | drafts: Map.put(state.drafts, "OLDMSG000001:1", %{id: "legacy-draft"})}
+    end)
+
+    {:ok, legacy_session, _} = Sessions.resume(core, id: old_sid)
+    {:ok, legacy_snap, _ref} = Session.subscribe(legacy_session)
+    legacy_results = Enum.filter(legacy_snap.messages, &(&1.role == :tool_result))
+
+    assert [
+             %Message{tool_call_id: "old_0", execution_id: "OLDMSG000001:0", is_error: false},
+             %Message{tool_call_id: "old_1", execution_id: "OLDMSG000001:1", is_error: true}
+           ] = legacy_results
+
+    assert %{id: "legacy-draft"} = Agent.get(dest, &Map.get(&1.drafts, "OLDMSG000001:1"))
+  end
+
+  @tag :tmp_dir
+  test "document revision publish: unconfirmed write stays unknown until reconciled by execution_id",
+       %{tmp_dir: dir} do
+    pub = start_supervised!({Agent, fn -> %{next_rev: 1, by_exec: %{}} end}, id: :doc_pub)
+    core = start_core([ScriptProvider, DocPublishTool], sessions_dir: dir)
+    register_pt({DocPublishTool, core}, {pub, self()})
+
+    turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               %Message.ToolCall{
+                 id: "pub_1",
+                 name: "publish_revision",
+                 arguments: %{"doc" => "spec", "body" => "v2", "drop_confirmation" => true}
+               }
+             ],
+             [
+               %Message.ToolCall{
+                 id: "pub_1",
+                 name: "publish_revision",
+                 arguments: %{"doc" => "spec", "body" => "v3"}
+               }
+             ]
+           ]
+         end},
+        id: :doc_turns
+      )
+
+    register_pt({ScriptProvider, core}, assistant_calls_script(turns))
+
+    {:ok, session} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, "publish v2")
+
+    # External write succeeded, then session stopped before confirming.
+    assert_receive {:doc_published, exec_id_1, {:committed, %{rev: 1, body: "v2"}}}
+    stop_session(session, &Process.exit(&1, :kill))
+
+    # On resume, the outcome remains unknown (interrupted error carrying execution_id).
+    {:ok, resumed, _} = Sessions.resume(core, id: session.id)
+    {:ok, snap, _ref} = Session.subscribe(resumed)
+
+    repaired = Enum.find(snap.messages, &(&1.role == :tool_result and &1.tool_call_id == "pub_1"))
+    assert repaired.execution_id == exec_id_1
+    assert repaired.is_error == true
+    assert Message.text(repaired) =~ "may have run in full, in part, or not at all"
+
+    # Reconciling by execution_id resolves the ambiguous write without creating a duplicate v2.
+    assert %{rev: 1, body: "v2"} = Agent.get(pub, &Map.get(&1.by_exec, repaired.execution_id))
+
+    # A deliberate subsequent publish attempt receives a fresh execution_id.
+    :ok = Session.prompt(resumed, "publish v3")
+    events2 = collect_until(:turn_end)
+
+    assert_receive {:doc_published, exec_id_2, {:committed, %{rev: 2, body: "v3"}}}
+    assert exec_id_2 != exec_id_1
+
+    assert [%{message: %Message{execution_id: ^exec_id_2, is_error: false}}] =
+             of_type(events2, :tool_execution_end)
+  end
+end

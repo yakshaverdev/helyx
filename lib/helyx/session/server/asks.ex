@@ -46,12 +46,16 @@ defmodule Helyx.Session.Server.Asks do
         reply(state, from, {:error, :not_running})
 
       Enum.any?(state.subscribers, fn {_pid, entry} -> elem(entry, 3) end) ->
-        ask = %{
-          ask_id: Id.new(),
-          call_id: parent_call_id || call_id,
-          tool: tool,
-          request: request
-        }
+        execution_id = Runs.execution_id_for_task(state.runs, state.phase.turn.id, pid)
+
+        ask =
+          %{
+            ask_id: Id.new(),
+            call_id: parent_call_id || call_id,
+            tool: tool,
+            request: request
+          }
+          |> then(&if(execution_id, do: Map.put(&1, :execution_id, execution_id), else: &1))
 
         state |> put_asks(asks(state) ++ [{ask.ask_id, from, ask, pid}]) |> emit(:ask, ask)
 

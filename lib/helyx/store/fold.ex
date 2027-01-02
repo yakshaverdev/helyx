@@ -20,6 +20,7 @@ defmodule Helyx.Store.Fold do
       compacted: nil,
       activated: [],
       activated_order: [],
+      tool_executions: [],
       count: 0,
       system_hash: :unset
     }
@@ -44,7 +45,8 @@ defmodule Helyx.Store.Fold do
            compacted: acc.compacted,
            resume_ids: acc.resume_ids,
            activated: acc.activated,
-           activated_order: acc.activated_order
+           activated_order: acc.activated_order,
+           tool_executions: Enum.reverse(acc.tool_executions)
          }}
 
       {:error, _reason} = error ->
@@ -184,6 +186,38 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry("hook", _entry, acc), do: {:ok, acc}
 
+  defp fold_entry(
+         "tool_execution",
+         %{
+           "execution_id" => exec_id,
+           "turn_id" => turn_id,
+           "call_id" => call_id,
+           "tool" => tool
+         } = entry,
+         acc
+       )
+       when is_binary(turn_id) and is_binary(call_id) and is_binary(tool) do
+    if Message.execution_id?(exec_id) do
+      item = %{
+        execution_id: exec_id,
+        turn_id: turn_id,
+        call_id: call_id,
+        tool: tool,
+        message_id: optional_binary(entry["message_id"]),
+        position: optional_non_neg_int(entry["position"]),
+        parent_execution_id: optional_execution_id(entry["parent_execution_id"]),
+        parent_call_id: optional_binary(entry["parent_call_id"])
+      }
+
+      {:ok, %{acc | tool_executions: [item | acc.tool_executions]}}
+    else
+      {:error, {:invalid_entry, "a tool execution entry has an invalid execution_id"}}
+    end
+  end
+
+  defp fold_entry("tool_execution", _entry, _acc),
+    do: {:error, {:invalid_entry, "a tool execution entry is not valid"}}
+
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}
 
@@ -199,6 +233,14 @@ defmodule Helyx.Store.Fold do
     do: {id, if(wire_tokens?(entry["tokens_after"]), do: entry["tokens_after"])}
 
   defp compacted(_entry), do: nil
+
+  defp optional_binary(v) when is_binary(v), do: v
+  defp optional_binary(_v), do: nil
+
+  defp optional_non_neg_int(v) when is_integer(v) and v >= 0, do: v
+  defp optional_non_neg_int(_v), do: nil
+
+  defp optional_execution_id(v), do: if(Message.execution_id?(v), do: v, else: nil)
 
   defp format_markdown_message(%Message{role: :user} = m),
     do: ["\n## User\n\n", Message.render_text(m), "\n"]

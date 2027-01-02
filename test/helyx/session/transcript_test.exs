@@ -15,10 +15,15 @@ defmodule Helyx.Session.TranscriptTest do
     do: %Message{role: :assistant, id: "m", content: content, model: model}
 
   defp result(id), do: Message.tool_result(call(id), {:ok, "done"})
+  defp with_exec(msg, place \\ 0), do: %{msg | execution_id: "m:#{place}"}
 
   # Its id is derived from the assistant message "m" and the place of the call.
   defp interrupted(id, place \\ 0),
-    do: %{Message.tool_result(call(id), {:error, @interrupted}) | id: "m:#{place}"}
+    do: %{
+      Message.tool_result(call(id), {:error, @interrupted})
+      | id: "m:#{place}",
+        execution_id: "m:#{place}"
+    }
 
   defp used(cost),
     do: %{assistant([]) | usage: %Helyx.Usage{input: 1, cost: cost, cost_kind: cost && :list}}
@@ -66,20 +71,20 @@ defmodule Helyx.Session.TranscriptTest do
 
     cases = [
       {"empty", [], []},
-      {"no open calls", clean, clean},
-      {"stored aborted stays", kept_aborted, kept_aborted},
+      {"no open calls", clean, [u_hi, a1, with_exec(result("a")), assistant([])]},
+      {"stored aborted stays", kept_aborted, [a1, with_exec(aborted), u_next]},
       {"unanswered before user", [a1, u_next, assistant([])],
        [a1, interrupted("a"), u_next, assistant([])]},
       {"late result after user dropped", [a1, u_next, result("a")],
        [a1, interrupted("a"), u_next]},
       {"unknown, duplicate, and leading/trailing orphans dropped", orphans,
-       [u_hi, ab, result("a"), result("b"), u_next]},
+       [u_hi, ab, with_exec(result("a"), 0), with_exec(result("b"), 1), u_next]},
       {"one of two answered puts interrupted after answered", [ab, result("b"), u_next],
-       [ab, result("b"), interrupted("a"), u_next]},
+       [ab, with_exec(result("b"), 1), interrupted("a", 0), u_next]},
       {"reused call id answered only after its own message", reused,
-       List.insert_at(reused, 3, interrupted("a"))},
+       [a1, with_exec(result("a")), a1, interrupted("a"), u_next, a1, with_exec(result("a"))]},
       {"trailing open calls answered at end", [u_hi, ab],
-       [u_hi, ab, interrupted("a"), interrupted("b", 1)]}
+       [u_hi, ab, interrupted("a", 0), interrupted("b", 1)]}
     ]
 
     for {label, transcript, expected} <- cases do
@@ -92,8 +97,12 @@ defmodule Helyx.Session.TranscriptTest do
     # A call id that repeats in one message gets one derived id for each place.
     repeated = [%{assistant([call("a"), call("b"), call("a")]) | id: "Xy"}, result("a")]
 
-    assert [_assistant, _result, %Message{id: "Xy:1"}, %Message{id: "Xy:2"}] =
-             Transcript.repair(repeated)
+    assert [
+             _assistant,
+             %Message{execution_id: "Xy:0"},
+             %Message{id: "Xy:1", execution_id: "Xy:1"},
+             %Message{id: "Xy:2", execution_id: "Xy:2"}
+           ] = Transcript.repair(repeated)
   end
 
   test "resume/3 sums usages, tracks unknown cost on uncut/cut turns, and handles switches" do

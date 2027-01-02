@@ -6,7 +6,7 @@ defmodule Helyx.Session.Runs do
   # `Helyx.Session.Server`.
 
   alias Helyx.Message.ToolCall
-  alias Helyx.Session.{ApprovalChains, Background, Progress, ToolRegistry, Turn}
+  alias Helyx.Session.{ApprovalChains, Background, Id, Progress, ToolRegistry, Transcript, Turn}
   alias Helyx.Session.Runs.{Chain, Nested}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, IdleStop, Records, Settle, Sources}
   alias Helyx.Session.Server.{State, Steering, Summary, ToolRuns, TurnInactivity, TurnLoop, Wait}
@@ -20,7 +20,7 @@ defmodule Helyx.Session.Runs do
   defmodule Entry do
     @moduledoc false
     @enforce_keys [:task, :kind]
-    defstruct [:task, :kind, :turn_id, :tool, :progress_token, handles: []]
+    defstruct [:task, :kind, :turn_id, :tool, :progress_token, :execution, handles: []]
 
     @type kind ::
             {:call, String.t()}
@@ -40,6 +40,7 @@ defmodule Helyx.Session.Runs do
             turn_id: String.t() | nil,
             tool: module() | nil,
             progress_token: reference() | nil,
+            execution: map() | nil,
             handles: [term()]
           }
   end
@@ -163,6 +164,25 @@ defmodule Helyx.Session.Runs do
     end)
   end
 
+  @spec execution_id_for_task(t(), String.t(), pid()) :: String.t() | nil
+  def execution_id_for_task(%__MODULE__{tasks: tasks}, turn_id, pid) do
+    Enum.find_value(tasks, fn
+      {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, execution: %{execution_id: id}}} ->
+        id
+
+      {_ref,
+       %Entry{
+         turn_id: ^turn_id,
+         task: %{pid: ^pid},
+         kind: {:hook, _chain_id, %{context: %{execution_id: id}}}
+       }} ->
+        id
+
+      _other ->
+        nil
+    end)
+  end
+
   @spec turn_task?(t(), String.t(), pid()) :: boolean()
   def turn_task?(%__MODULE__{tasks: tasks}, turn_id, pid) do
     Enum.any?(tasks, fn
@@ -200,24 +220,26 @@ defmodule Helyx.Session.Runs do
     MapSet.new(task_mods ++ job_mods)
   end
 
-  @spec run_tool(State.t(), String.t(), ToolCall.t(), map(), map() | nil) :: State.t()
-  def run_tool(state, turn_id, call, context, snapshot \\ nil)
+  @spec run_tool(State.t(), String.t(), ToolCall.t(), map(), map() | nil, map() | nil) ::
+          State.t()
+  def run_tool(state, turn_id, call, context, snapshot \\ nil, execution \\ nil)
 
   def run_tool(
         %State{runs: %__MODULE__{unconfirmed: [_ | _]}} = state,
         turn_id,
         call,
         _context,
-        _snapshot
+        _snapshot,
+        _execution
       ),
       do: deliver_tool_result(state, turn_id, call.id, checked({:error, refusal()}))
 
-  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, nil) do
+  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, nil, execution) do
     {state, snapshot} = Helyx.Session.Server.Calls.sync_plugins(state)
-    run_tool(state, turn_id, call, context, snapshot)
+    run_tool(state, turn_id, call, context, snapshot, execution)
   end
 
-  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, snapshot) do
+  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, snapshot, execution) do
     case lookup_tool(state, call.name) do
       :error ->
         deliver_tool_result(
@@ -228,6 +250,8 @@ defmodule Helyx.Session.Runs do
         )
 
       {:ok, tool} ->
+        execution = execution || resolve_execution(state, call.id)
+        state = maybe_persist_execution(state, turn_id, call, execution, nil, nil)
         cwd = state.cwd
         hooks = snapshot.hooks
 
@@ -239,11 +263,16 @@ defmodule Helyx.Session.Runs do
             tools: live_tool_names(state),
             source: source_pid(state.runs, tool),
             tool: call.name,
-            call_id: call.id
+            call_id: call.id,
+            execution_id: execution.execution_id,
+            turn_id: turn_id,
+            message_id: execution.message_id
           })
 
         {progress_token, progress_ctx, state} =
-          Progress.register(state, turn_id, call.id, nil, call.name)
+          Progress.register(state, turn_id, call.id, nil, call.name,
+            execution_id: execution.execution_id
+          )
 
         {_task, state} =
           spawn_task(
@@ -256,11 +285,48 @@ defmodule Helyx.Session.Runs do
               Process.put(:helyx_progress, progress_ctx)
               Chain.run(tool, call, cwd, turn_id, hooks)
             end,
-            progress_token
+            progress_token,
+            execution
           )
 
         state
     end
+  end
+
+  defp resolve_execution(%State{phase: %{turn: %Turn{} = turn}} = state, call_id) do
+    case Transcript.resolve_call(state.transcript, turn.partial, turn.message_id, call_id) do
+      {:persisted, exec_id, msg_id, place} ->
+        %{execution_id: exec_id, message_id: msg_id, position: place, persist?: false}
+
+      {:partial, exec_id, msg_id, place} ->
+        %{execution_id: exec_id, message_id: msg_id, position: place, persist?: true}
+
+      :unmapped ->
+        %{execution_id: "x:" <> Id.new(), message_id: nil, position: nil, persist?: true}
+    end
+  end
+
+  defp resolve_execution(_state, _call_id),
+    do: %{execution_id: "x:" <> Id.new(), message_id: nil, position: nil, persist?: true}
+
+  @doc false
+  def maybe_persist_execution(state, _turn_id, _call, %{persist?: false}, _p_exec, _p_call),
+    do: state
+
+  def maybe_persist_execution(state, turn_id, call, execution, parent_exec_id, parent_call_id) do
+    entry = %{
+      "type" => "tool_execution",
+      "execution_id" => execution.execution_id,
+      "turn_id" => turn_id,
+      "call_id" => call.id,
+      "tool" => call.name,
+      "message_id" => execution.message_id,
+      "position" => execution.position,
+      "parent_execution_id" => parent_exec_id,
+      "parent_call_id" => parent_call_id
+    }
+
+    Records.tool_execution(state, entry)
   end
 
   @spec start_nested(
@@ -305,22 +371,34 @@ defmodule Helyx.Session.Runs do
 
       hooks ->
         cwd = state.cwd
+        execution = resolve_execution(state, call.id)
 
         extra = %{
           core: state.core,
           plugin_generation: snapshot.generation,
           tools: Map.keys(ToolRegistry.modules(state.registry)),
           tool: call.name,
-          call_id: call.id
+          call_id: call.id,
+          execution_id: execution.execution_id,
+          turn_id: turn_id,
+          message_id: execution.message_id
         }
 
         context = Map.merge(context, extra)
 
         {_task, state} =
-          spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
-            Process.put(:helyx_call, context)
-            Chain.approve(call, cwd, turn_id, hooks, provider)
-          end)
+          spawn_task(
+            state,
+            {:approval, call.id},
+            turn_id,
+            nil,
+            fn ->
+              Process.put(:helyx_call, context)
+              Chain.approve(call, cwd, turn_id, hooks, provider)
+            end,
+            nil,
+            execution
+          )
 
         state
     end
@@ -337,6 +415,9 @@ defmodule Helyx.Session.Runs do
       tools: live_tool_names(state),
       tool: nil,
       call_id: nil,
+      execution_id: nil,
+      turn_id: turn_id,
+      message_id: nil,
       source: nil
     }
 
@@ -1009,7 +1090,10 @@ defmodule Helyx.Session.Runs do
         record = %{
           point: run.point,
           call_id: hook_call_id(run.call_id),
+          execution_id: Map.get(run.input, :execution_id),
+          message_id: Map.get(run.input, :message_id),
           parent_call_id: Map.get(run.input, :parent_call_id),
+          parent_execution_id: Map.get(run.input, :parent_execution_id),
           hook: run.module,
           outcome: outcome,
           call: run.record,
@@ -1049,7 +1133,15 @@ defmodule Helyx.Session.Runs do
   defp hook_outcome(answer, _run), do: answer
 
   @doc false
-  def spawn_task(%State{} = state, kind, turn_id, tool, fun, progress_token \\ nil) do
+  def spawn_task(
+        %State{} = state,
+        kind,
+        turn_id,
+        tool,
+        fun,
+        progress_token \\ nil,
+        execution \\ nil
+      ) do
     session = self()
     background_dir = state.background_dir
 
@@ -1065,7 +1157,8 @@ defmodule Helyx.Session.Runs do
       kind: kind,
       turn_id: turn_id,
       tool: tool,
-      progress_token: progress_token
+      progress_token: progress_token,
+      execution: execution
     }
 
     state = put_entry(state, task.ref, entry)

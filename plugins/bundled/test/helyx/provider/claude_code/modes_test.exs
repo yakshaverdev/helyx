@@ -138,4 +138,89 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     {_from, [{:reply, _, :ok}], _} = request(state, {:tool_result, "t1", call_id, {:ok, "x"}})
     assert_received {^ref, {:ok, "x"}}
   end
+
+  defmodule McpExecProbe do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "mcp_exec_probe"
+
+    @impl true
+    def description, do: "records execution_id and Store persistence during /mcp calls"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(_args, _cwd) do
+      ctx = Helyx.Tool.context()
+      test = :persistent_term.get({__MODULE__, ctx.core})
+      {:ok, resumed} = Helyx.Store.load_session(Helyx.Core.store(ctx.core), ctx.session_id)
+      send(test, {:mcp_exec_probe, ctx, resumed.tool_executions})
+      {:ok, "probed:" <> ctx.execution_id}
+    end
+  end
+
+  test "bridged /mcp tool call persists x: execution_id in Store before tool runs",
+       %{bin: bin, work: work, sessions: sessions} do
+    core = :"core_mcp_exec_#{System.unique_integer([:positive])}"
+    mcp_sessions = Path.join(Path.dirname(sessions), "mcp_exec_sessions")
+
+    start_supervised!(
+      {Helyx.Core, name: core, sessions_dir: mcp_sessions, plugins: [ClaudeCode, McpExecProbe]},
+      id: core
+    )
+
+    start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0}, id: {:ws, core})
+    :persistent_term.put({McpExecProbe, core}, self())
+    on_exit(fn -> :persistent_term.erase({McpExecProbe, core}) end)
+
+    # Fake claude invokes POST /mcp with tools/call for mcp_exec_probe during the turn.
+    mcp_script = """
+    python3 - "$d/args.1" <<'PY'
+    import json, os, sys, urllib.request
+    url = None
+    with open(sys.argv[1]) as fh:
+      for line in fh:
+        line = line.strip()
+        if line.startswith("--mcp-config="):
+          url = json.loads(line.split("=", 1)[1])["mcpServers"]["helyx"]["url"]
+    assert url, "missing --mcp-config"
+    payload = json.dumps({
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {"name": "mcp_exec_probe", "arguments": {}}
+    }).encode()
+    req = urllib.request.Request(
+      url,
+      data=payload,
+      headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["HELYX_MCP_TOKEN"],
+      },
+      method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      body = json.loads(resp.read().decode())
+      assert body["result"]["isError"] is False, body
+    PY
+    printf '%s\\n' '#{result("done.", 1)}'
+    """
+
+    turn(bin, 1, 1, [lifecycle("queued"), lifecycle("started"), init()], mcp_script)
+
+    {:ok, session} = Helyx.Sessions.start(core, cwd: work, model: "claude-code/haiku")
+    {:ok, _snap, _ref} = Helyx.Session.subscribe(session)
+    :ok = Helyx.Session.prompt(session, "call mcp tool")
+    _events = Helyx.Test.Events.collect_until(:turn_end)
+
+    assert_receive {:mcp_exec_probe, ctx, persisted_execs}
+    assert String.starts_with?(ctx.execution_id, "x:")
+    assert is_nil(ctx.message_id)
+
+    assert Enum.any?(persisted_execs, fn entry ->
+             entry.execution_id == ctx.execution_id and entry.tool == "mcp_exec_probe"
+           end)
+  end
 end

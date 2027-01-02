@@ -69,6 +69,17 @@ defmodule Helyx.Store do
     @moduledoc """
     State restored from `Helyx.Store.load_session/3`.
     """
+    @type tool_execution :: %{
+            execution_id: String.t(),
+            turn_id: String.t(),
+            call_id: String.t(),
+            tool: String.t(),
+            message_id: String.t() | nil,
+            position: non_neg_integer() | nil,
+            parent_execution_id: String.t() | nil,
+            parent_call_id: String.t() | nil
+          }
+
     @enforce_keys [:handle, :id, :cwd, :model, :messages]
     defstruct [
       :handle,
@@ -82,7 +93,8 @@ defmodule Helyx.Store do
       :tools,
       resume_ids: %{},
       activated: [],
-      activated_order: []
+      activated_order: [],
+      tool_executions: []
     ]
 
     @type t :: %__MODULE__{
@@ -97,7 +109,8 @@ defmodule Helyx.Store do
             tools: [String.t()] | nil,
             resume_ids: %{String.t() => Transcript.label()},
             activated: [String.t()],
-            activated_order: [String.t()]
+            activated_order: [String.t()],
+            tool_executions: [tool_execution()]
           }
   end
 
@@ -287,6 +300,15 @@ defmodule Helyx.Store do
   @spec append_hook(t(), map()) :: {:ok, t()} | {:error, term()}
   def append_hook(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "hook", entry)
+
+  @doc """
+  Appends a durable tool execution entry recorded before an external side effect
+  for tool calls that lack an already-persisted assistant message (such as
+  harness `/mcp` requests, nested tool calls, or partial-message tool requests).
+  """
+  @spec append_tool_execution(t(), map()) :: {:ok, t()} | {:error, term()}
+  def append_tool_execution(%__MODULE__{} = handle, entry) when is_map(entry),
+    do: append_for(handle, "tool_execution", entry)
 
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`

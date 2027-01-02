@@ -19,6 +19,7 @@ defmodule Helyx.Message.JSON do
         "stop_reason" => stop_reason && Atom.to_string(stop_reason),
         "tool_call_id" => message.tool_call_id,
         "tool_name" => message.tool_name,
+        "execution_id" => message.execution_id,
         "usage" => message.usage && usage_to_map(message.usage)
       }
       |> Map.reject(fn {_key, value} -> value in [nil, false] end)

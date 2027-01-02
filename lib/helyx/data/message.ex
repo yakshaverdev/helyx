@@ -4,7 +4,8 @@ defmodule Helyx.Message do
   holding a list of content blocks. Field names match those stored in
   `Helyx.Store`.
 
-  A tool result links to its call via `tool_call_id` and `tool_name`, marks
+  A tool result links to its call via `tool_call_id` and `tool_name`, carries
+  Core's durable `execution_id` for crash recovery and deduplication, marks
   failures with `is_error`, and carries client-only `ui_blocks` that are never
   sent to the model.
 
@@ -102,6 +103,7 @@ defmodule Helyx.Message do
     :stop_reason,
     :tool_call_id,
     :tool_name,
+    :execution_id,
     :usage,
     is_error: false,
     ui_blocks: []
@@ -127,6 +129,7 @@ defmodule Helyx.Message do
           stop_reason: stop_reason() | nil,
           tool_call_id: String.t() | nil,
           tool_name: String.t() | nil,
+          execution_id: String.t() | nil,
           is_error: boolean(),
           usage: Helyx.Usage.t() | nil,
           ui_blocks: [Helyx.UIBlock.t()]
@@ -221,6 +224,16 @@ defmodule Helyx.Message do
   """
   @spec hook_origin(module()) :: origin()
   def hook_origin(module), do: %{kind: :hook, id: inspect(module)}
+
+  @doc """
+  Whether `id` is a valid Core tool execution id: valid UTF-8 of 1 to 64 bytes
+  with no NUL byte.
+  """
+  @spec execution_id?(term()) :: boolean()
+  def execution_id?(id),
+    do:
+      is_binary(id) and byte_size(id) in 1..64 and String.valid?(id) and
+        not String.contains?(id, <<0>>)
 
   @doc """
   Whether `id` is a valid approval id of a provider: valid

@@ -29,10 +29,11 @@ defmodule Helyx.Session.HookEntry do
     }
 
     entry =
-      case Map.get(record, :parent_call_id) do
-        nil -> entry
-        parent_id -> Map.put(entry, "parent_call_id", parent_id)
-      end
+      entry
+      |> maybe_put("execution_id", Map.get(record, :execution_id))
+      |> maybe_put("message_id", Map.get(record, :message_id))
+      |> maybe_put("parent_call_id", Map.get(record, :parent_call_id))
+      |> maybe_put("parent_execution_id", Map.get(record, :parent_execution_id))
 
     case record.call do
       nil ->
@@ -46,4 +47,7 @@ defmodule Helyx.Session.HookEntry do
         })
     end
   end
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 end

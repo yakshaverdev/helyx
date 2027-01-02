@@ -99,6 +99,7 @@ export interface WireMessage {
   stop_reason: string | null;
   tool_call_id: string | null;
   tool_name: string | null;
+  execution_id?: string;
   is_error: boolean;
   usage: Usage | null;
   /** Raw checked UI block JSON objects (tool_result messages only, max 8). */
@@ -116,6 +117,7 @@ export interface WireQueue {
 export interface WireAsk {
   ask_id: string;
   call_id: string;
+  execution_id?: string;
   tool: string;
   request: JsonObject;
 }
@@ -164,6 +166,8 @@ export type TurnOutcome =
 export interface ToolProgress {
   call_id: string;
   tool: string;
+  execution_id?: string;
+  parent_execution_id?: string;
   parent_call_id: string | null;
   text: string | null;
   ui_blocks: JsonObject[];

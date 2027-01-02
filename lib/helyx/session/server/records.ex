@@ -52,9 +52,12 @@ defmodule Helyx.Session.Server.Records do
       |> Progress.clear_call(call_id)
       |> close_if(&match?(%Message.ToolCall{id: ^call_id}, &1))
 
-    case Enum.find(Transcript.open_calls(state.transcript), &(&1.id == call_id)) do
+    with {msg_id, open} <- Transcript.open_call_entries(state.transcript),
+         {call, place} <- Enum.find(open, fn {call, _place} -> call.id == call_id end) do
+      exec_id = execution_id_for_call(state, call_id, msg_id, place)
+      record_result(call, exec_id, result, state, UIBlocks.result_blocks(state, call_id))
+    else
       nil -> state
-      call -> record_result(call, result, state, UIBlocks.result_blocks(state, call_id))
     end
   end
 
@@ -153,6 +156,9 @@ defmodule Helyx.Session.Server.Records do
   def system_prompt(state, system),
     do: persist(state, &Store.append_system_prompt(&1, system))
 
+  def tool_execution(state, entry) when is_map(entry),
+    do: persist(state, &Store.append_tool_execution(&1, entry))
+
   defp persist_compaction(state, append, tokens_after) do
     last_id = with %Message{id: id} <- List.last(state.transcript), do: id
     state = persist(state, &append.(&1, last_id))
@@ -204,10 +210,16 @@ defmodule Helyx.Session.Server.Records do
 
   defp close_if(state, _block?), do: state
 
-  defp record_result(call, result, state, blocks \\ []) do
-    message = %{Message.tool_result(call, result) | id: Id.new(), ui_blocks: blocks}
+  defp record_result(call, exec_id, result, state, blocks \\ []) do
+    message = %{
+      Message.tool_result(call, result)
+      | id: Id.new(),
+        execution_id: exec_id,
+        ui_blocks: blocks
+    }
 
     state
+    |> drop_execution(call.id)
     |> UIBlocks.call_end(call.id)
     |> Asks.result_joined(call.id)
     |> append_message(message)
@@ -215,12 +227,39 @@ defmodule Helyx.Session.Server.Records do
     |> emit(:tool_execution_end, %{message: message})
   end
 
+  defp drop_execution(%State{phase: %{turn: %Turn{executions: execs} = turn} = phase} = state, id)
+       when is_map_key(execs, id),
+       do: %{state | phase: %{phase | turn: %{turn | executions: Map.delete(execs, id)}}}
+
+  defp drop_execution(state, _id), do: state
+
   defp abort_open_calls(%State{} = state) do
-    Enum.reduce(
-      Transcript.open_calls(state.transcript),
-      state,
-      &record_result(&1, Session.aborted_result(), &2)
-    )
+    case Transcript.open_call_entries(state.transcript) do
+      {msg_id, open} ->
+        Enum.reduce(open, state, fn {call, place}, acc ->
+          exec_id = execution_id_for_call(acc, call.id, msg_id, place)
+          record_result(call, exec_id, Session.aborted_result(), acc)
+        end)
+
+      nil ->
+        state
+    end
+  end
+
+  defp execution_id_for_call(
+         %State{phase: %{turn: %Turn{executions: execs}}},
+         call_id,
+         msg_id,
+         place
+       ) do
+    case Map.fetch(execs, call_id) do
+      {:ok, %{execution_id: id}} -> id
+      :error -> if is_binary(msg_id), do: Transcript.execution_id(msg_id, place)
+    end
+  end
+
+  defp execution_id_for_call(_state, _call_id, msg_id, place) do
+    if is_binary(msg_id), do: Transcript.execution_id(msg_id, place)
   end
 
   defp append_message(%State{} = state, %Message{} = message) do

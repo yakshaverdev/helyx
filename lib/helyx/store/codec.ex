@@ -22,6 +22,7 @@ defmodule Helyx.Store.Codec do
       stop_reason: decode_stop_reason(entry["stop_reason"]),
       tool_call_id: optional_string(entry["tool_call_id"]),
       tool_name: optional_string(entry["tool_name"]),
+      execution_id: decode_execution_id(entry["execution_id"]),
       is_error: decode_is_error(entry["is_error"]),
       usage: decode_usage(Map.fetch(entry, "usage")),
       ui_blocks: decode_ui_blocks(role, Map.fetch(entry, "ui_blocks"), entry["id"])
@@ -106,6 +107,10 @@ defmodule Helyx.Store.Codec do
 
   defp optional_string(nil), do: nil
   defp optional_string(value) when is_binary(value), do: value
+
+  defp decode_execution_id(value) do
+    if Message.execution_id?(value), do: value, else: nil
+  end
 
   defp decode_is_error(nil), do: false
   defp decode_is_error(value) when is_boolean(value), do: value
