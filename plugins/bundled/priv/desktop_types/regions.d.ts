@@ -97,6 +97,14 @@ export interface Hunk {
   lines: DiffLine[];
 }
 
+export interface CodeTraceCall {
+  name: string;
+  count: number;
+  ok: number;
+  error: number;
+  ms: number;
+}
+
 export type UiBlock =
   | { kind: "approval"; text: string; tool: string; provider: string | null; arguments: string }
   | { kind: "form"; text: string; questions: FormQuestion[] }
@@ -107,6 +115,7 @@ export type UiBlock =
   | { kind: "diagram"; text: string; source: string }
   | { kind: "media"; text: string; url?: string; path?: string; mime: string; alt?: string; caption?: string; width?: number; height?: number }
   | { kind: "html"; text: string; title?: string; html?: string; height?: number; cut?: boolean }
+  | { kind: "code_trace"; text: string; duration_ms?: number; total?: number; failed?: number; calls?: CodeTraceCall[]; cut?: boolean }
   | { kind: "ui"; text: string; version?: number; block?: Record<string, unknown>; cut?: boolean };
 
 export interface Message {

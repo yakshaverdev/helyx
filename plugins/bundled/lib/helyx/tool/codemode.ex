@@ -8,9 +8,8 @@ defmodule Helyx.Tool.Codemode do
   - `:allow` — `nil` (default: all live tools except exclusions), or a list of tool
     names, `{:group, name}`, or `:mcp`
   - `:exclude` — extra tool names to exclude
-  - `:max_calls` (default `64`), `:max_data_writes` (default `5`),
-    `:max_in_flight` (default `8`), `:max_discovery_calls` (default `64`),
-    `:max_aggregate_bytes` (default `4_194_304`)
+  - `:max_calls` (default `64`), `:max_in_flight` (default `8`),
+    `:max_discovery_calls` (default `64`), `:max_aggregate_bytes` (default `4_194_304`)
   - `:cpu_ms` (default `2_000`), `:wall_ms` (default `60_000`),
     `:heap_bytes` (default `67_108_864`)
   - `:sandbox` — `:auto` (default), `:required`, or `:off`
@@ -30,7 +29,6 @@ defmodule Helyx.Tool.Codemode do
   @max_in_flight_cap 24
   @start_ms 5_000
   @default_max_calls 64
-  @default_max_data_writes 5
   @default_max_in_flight 8
   @default_max_discovery_calls 64
   @default_max_aggregate_bytes 4 * 1_048_576
@@ -43,7 +41,6 @@ defmodule Helyx.Tool.Codemode do
     :allow,
     :exclude,
     :max_calls,
-    :max_data_writes,
     :max_in_flight,
     :max_discovery_calls,
     :max_aggregate_bytes,
@@ -81,8 +78,7 @@ defmodule Helyx.Tool.Codemode do
       "filter/join large results, or paginate APIs without loading intermediate payloads into context. " <>
       "Available globals: `await call(name, args)`, `await tools.<name>(args)`, `await search(query, limit?)`, " <>
       "`await describe(name)`, `text(val)`, `console.log(...)`. Return a JSON-serializable value or emit with `text()`. " <>
-      "Tools with an output schema resolve to parsed JSON; others resolve to text strings. " <>
-      "Batch SQLite writes into a single statement rather than looping `data_write`."
+      "Tools with an output schema resolve to parsed JSON; others resolve to text strings."
   end
 
   @impl true
@@ -152,7 +148,6 @@ defmodule Helyx.Tool.Codemode do
       allow: nil,
       exclude: @default_exclude,
       max_calls: @default_max_calls,
-      max_data_writes: @default_max_data_writes,
       max_in_flight: @default_max_in_flight,
       max_discovery_calls: @default_max_discovery_calls,
       max_aggregate_bytes: @default_max_aggregate_bytes,
@@ -285,7 +280,6 @@ defmodule Helyx.Tool.Codemode do
             pending_bytes: 0,
             total_calls: 0,
             discovery_calls: 0,
-            data_writes: 0,
             aggregate_bytes: 0,
             last_stderr: nil,
             trace: []
@@ -506,10 +500,6 @@ defmodule Helyx.Tool.Codemode do
       state.pending_bytes + frame_bytes > @max_pending_arg_bytes ->
         {:error, "codemode pending call queue exceeded #{@max_pending_arg_bytes} bytes"}
 
-      name == "data_write" and state.data_writes >= state.cfg.max_data_writes ->
-        {:error,
-         "codemode reached max data_write calls (#{state.cfg.max_data_writes}); batch writes into one SQL statement"}
-
       true ->
         :ok
     end
@@ -521,14 +511,11 @@ defmodule Helyx.Tool.Codemode do
     do: "tool not available in codemode: #{name} (some tool sources are still starting)"
 
   defp enqueue_tool_call(state, id, name, args, frame_bytes) do
-    data_writes = state.data_writes + if(name == "data_write", do: 1, else: 0)
-
     %{
       state
       | pending_calls: :queue.in({id, name, args, frame_bytes}, state.pending_calls),
         pending_bytes: state.pending_bytes + frame_bytes,
-        total_calls: state.total_calls + 1,
-        data_writes: data_writes
+        total_calls: state.total_calls + 1
     }
   end
 
@@ -583,48 +570,33 @@ defmodule Helyx.Tool.Codemode do
     {:done, finish_error(state, "stopped because #{name} was denied: #{reason}")}
   end
 
-  defp handle_nested_reply(state, ref, {:ok, text}) do
+  defp handle_nested_reply(state, ref, {status, text}) when status in [:ok, :error] do
     {%{id: id, name: name, started_ms: started_ms}, in_flight} = Map.pop!(state.in_flight, ref)
     ms = max(now() - started_ms, 0)
     bytes = state.aggregate_bytes + byte_size(text)
-    trace = [%{name: name, status: :ok, ms: ms} | state.trace]
+    trace = [%{name: name, status: status, ms: ms} | state.trace]
 
     state =
       %{state | in_flight: in_flight, aggregate_bytes: bytes, trace: trace}
       |> dispatch_pending_calls()
       |> maybe_resume_wall()
 
-    if bytes > state.cfg.max_aggregate_bytes do
-      send_error_reply(
-        state.port,
-        id,
-        "codemode aggregate tool output exceeded #{state.cfg.max_aggregate_bytes} bytes"
-      )
-    else
-      value = decode_for_js(state.permitted.by_name[name], text)
-      send_reply(state.port, id, true, value)
+    cond do
+      bytes > state.cfg.max_aggregate_bytes ->
+        send_error_reply(
+          state.port,
+          id,
+          "codemode aggregate tool output exceeded #{state.cfg.max_aggregate_bytes} bytes"
+        )
+
+      status == :ok ->
+        value = decode_for_js(state.permitted.by_name[name], text)
+        send_reply(state.port, id, true, value)
+
+      true ->
+        send_error_reply(state.port, id, text)
     end
 
-    {:continue, state}
-  end
-
-  defp handle_nested_reply(state, ref, {:error, text}) do
-    {%{id: id, name: name, started_ms: started_ms}, in_flight} = Map.pop!(state.in_flight, ref)
-    ms = max(now() - started_ms, 0)
-    bytes = state.aggregate_bytes + byte_size(text)
-    trace = [%{name: name, status: :error, ms: ms} | state.trace]
-
-    state =
-      %{state | in_flight: in_flight, aggregate_bytes: bytes, trace: trace}
-      |> dispatch_pending_calls()
-      |> maybe_resume_wall()
-
-    reply_text =
-      if bytes > state.cfg.max_aggregate_bytes,
-        do: "codemode aggregate tool output exceeded #{state.cfg.max_aggregate_bytes} bytes",
-        else: text
-
-    send_error_reply(state.port, id, reply_text)
     {:continue, state}
   end
 

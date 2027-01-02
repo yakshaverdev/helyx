@@ -505,51 +505,72 @@ defmodule Helyx.WatchdogTest do
     end
 
     @tag :tmp_dir
-    test "HELYX_PREBUILT_WATCHDOG installs without cc when source SHA matches and falls back on mismatch",
+    test "HELYX_PREBUILT_WATCHDOG and HELYX_PREBUILT_QUICKJS install without cc and fall back per target on mismatch",
          %{tmp_dir: dir} do
       src_dir = Path.join(dir, "c_src")
-      File.mkdir_p!(src_dir)
-      src = Path.join(src_dir, "helyx_watchdog.c")
-      File.write!(src, "/* watchdog v1 */\n")
-      src_sha = :crypto.hash(:sha256, File.read!(src)) |> Base.encode16(case: :lower)
+      qjs_dir = Path.join(src_dir, "quickjs")
+      File.mkdir_p!(qjs_dir)
 
-      prebuilt = Path.join(dir, "prebuilt_watchdog")
-      File.write!(prebuilt, "#!/bin/sh\necho prebuilt-ok\n")
-      File.chmod!(prebuilt, 0o755)
-      File.write!(prebuilt <> ".src.sha256", src_sha <> "\n")
+      wd_src = Path.join(src_dir, "helyx_watchdog.c")
+      qjs_src = Path.join(src_dir, "helyx_quickjs.c")
+      qjs_h = Path.join(qjs_dir, "quickjs.h")
+      qjs_c = Path.join(qjs_dir, "quickjs-amalgam.c")
+
+      File.write!(wd_src, "/* watchdog v1 */\n")
+      File.write!(qjs_src, "/* quickjs bridge v1 */\n")
+      File.write!(qjs_h, "/* quickjs header v1 */\n")
+      File.write!(qjs_c, "/* quickjs amalgam v1 */\n")
+
+      {:ok, wd_sha} = Mix.Tasks.Compile.HelyxWatchdog.source_digest([wd_src])
+      {:ok, qjs_sha} = Mix.Tasks.Compile.HelyxWatchdog.source_digest([qjs_src, qjs_h, qjs_c])
+
+      prebuilt_wd = Path.join(dir, "prebuilt_watchdog")
+      File.write!(prebuilt_wd, "#!/bin/sh\necho prebuilt-wd-ok\n")
+      File.chmod!(prebuilt_wd, 0o755)
+      File.write!(prebuilt_wd <> ".src.sha256", wd_sha <> "\n")
+
+      prebuilt_qjs = Path.join(dir, "prebuilt_quickjs")
+      File.write!(prebuilt_qjs, "#!/bin/sh\necho prebuilt-qjs-ok\n")
+      File.chmod!(prebuilt_qjs, 0o755)
+      File.write!(prebuilt_qjs <> ".src.sha256", qjs_sha <> "\n")
 
       parent = self()
 
-      fallback = fn _targets, _opts ->
-        send(parent, :native_build_invoked)
+      fallback = fn targets, _opts ->
+        send(parent, {:native_build_invoked, targets})
         {:ok, []}
       end
 
       assert {:ok, []} =
                Mix.Tasks.Compile.HelyxWatchdog.compile_in(dir,
-                 prebuilt: prebuilt,
+                 prebuilt: prebuilt_wd,
+                 prebuilt_quickjs: prebuilt_qjs,
                  fallback: fallback
                )
 
-      assert File.read!(Path.join(dir, "priv/helyx_watchdog")) =~ "prebuilt-ok"
-      refute_received :native_build_invoked
+      assert File.read!(Path.join(dir, "priv/helyx_watchdog")) =~ "prebuilt-wd-ok"
+      assert File.read!(Path.join(dir, "priv/helyx_quickjs")) =~ "prebuilt-qjs-ok"
+      refute_received {:native_build_invoked, _}
 
       assert {:noop, []} =
                Mix.Tasks.Compile.HelyxWatchdog.compile_in(dir,
-                 prebuilt: prebuilt,
+                 prebuilt: prebuilt_wd,
+                 prebuilt_quickjs: prebuilt_qjs,
                  fallback: fallback
                )
 
-      # Editing c_src/helyx_watchdog.c invalidates the prebuilt match and falls back to NativeBuild.
-      File.write!(src, "/* watchdog v2 */\n")
+      # Editing quickjs source invalidates only helyx_quickjs and compiles only that target.
+      File.write!(qjs_src, "/* quickjs bridge v2 */\n")
 
       assert {:ok, []} =
                Mix.Tasks.Compile.HelyxWatchdog.compile_in(dir,
-                 prebuilt: prebuilt,
+                 prebuilt: prebuilt_wd,
+                 prebuilt_quickjs: prebuilt_qjs,
                  fallback: fallback
                )
 
-      assert_received :native_build_invoked
+      assert_received {:native_build_invoked, [%{dst: qjs_dst}]}
+      assert Path.basename(qjs_dst) == "helyx_quickjs"
     end
   end
 end

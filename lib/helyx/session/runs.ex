@@ -6,15 +6,14 @@ defmodule Helyx.Session.Runs do
   # `Helyx.Session.Server`.
 
   alias Helyx.Message.ToolCall
-  alias Helyx.Session.{ApprovalChains, Background, Id, Input, ToolQueue, ToolRegistry, Turn}
-  alias Helyx.Session.Runs.Chain
-  alias Helyx.Session.Server.{Approvals, Asks, Calls, Flow, IdleStop, Records, Settle, Sources}
+  alias Helyx.Session.{ApprovalChains, Background, ToolRegistry, Turn}
+  alias Helyx.Session.Runs.{Chain, Nested}
+  alias Helyx.Session.Server.{Approvals, Asks, Flow, IdleStop, Records, Settle, Sources}
   alias Helyx.Session.Server.{State, Steering, Summary, ToolRuns, TurnInactivity, TurnLoop, Wait}
 
   @release_ms 20_000
   @stop_yield_slack_ms 2_000
   @max_server_tasks 16
-  @max_nested_args_bytes 1_048_576
 
   def release_ms, do: @release_ms
 
@@ -83,20 +82,9 @@ defmodule Helyx.Session.Runs do
             release_ms: @release_ms,
             connect_ms: 30_000
 
-  @type nested_origin :: {:any | nil | module(), :any | nil | String.t()}
-
-  @type nested_state :: %{
-          turn_id: String.t(),
-          parent_pid: pid(),
-          queue: ToolQueue.t(),
-          refs: %{String.t() => reference()},
-          sources: %{String.t() => nested_origin()},
-          halted?: boolean()
-        }
-
   @type t :: %__MODULE__{
           tasks: %{reference() => Entry.t()},
-          nested: %{String.t() => nested_state()},
+          nested: %{String.t() => Nested.state()},
           releases: %{reference() => Job.t()},
           release_queue: [Job.t()],
           exiting: MapSet.t(pid()),
@@ -141,12 +129,8 @@ defmodule Helyx.Session.Runs do
   end
 
   @spec nested_running?(t(), String.t(), String.t()) :: boolean()
-  def nested_running?(%__MODULE__{nested: nested}, root_id, nested_id) do
-    case nested do
-      %{^root_id => %{queue: %ToolQueue{running: running}}} -> is_map_key(running, nested_id)
-      _other -> false
-    end
-  end
+  def nested_running?(%__MODULE__{} = runs, root_id, nested_id),
+    do: Nested.running?(runs, root_id, nested_id)
 
   @spec asker?(t(), String.t(), pid(), {:tool | :hook, String.t()}) :: boolean()
   def asker?(%__MODULE__{tasks: tasks}, turn_id, pid, {:tool, call_id}) do
@@ -267,387 +251,10 @@ defmodule Helyx.Session.Runs do
           pid(),
           String.t(),
           map(),
-          nested_origin()
+          Nested.origin()
         ) :: State.t()
-  def start_nested(
-        %State{runs: runs} = state,
-        ref,
-        parent_pid,
-        name,
-        arguments,
-        expected_source \\ {:any, :any}
-      ) do
-    case find_task(runs, &(&1.task.pid == parent_pid)) do
-      {_task_ref, %Entry{kind: {:nested, _, _, _}}} ->
-        send(parent_pid, {ref, {:error, "nested tool calls cannot start another nested call"}})
-        state
-
-      {_task_ref, %Entry{kind: {:call, root_id}, turn_id: turn_id}} ->
-        enqueue_nested(state, root_id, turn_id, parent_pid, ref, name, arguments, expected_source)
-
-      _other ->
-        send(parent_pid, {ref, {:error, "only a running tool call can start nested calls"}})
-        state
-    end
-  end
-
-  defp enqueue_nested(
-         %State{phase: %{turn: %Turn{id: turn_id} = turn}, runs: runs} = state,
-         root_id,
-         turn_id,
-         parent_pid,
-         ref,
-         name,
-         arguments,
-         expected_source
-       ) do
-    cond do
-      provider_dying?(state) ->
-        send(parent_pid, {ref, {:error, "the provider is stopping"}})
-        state
-
-      not match?(%{^root_id => {_bytes, false}}, turn.tool_queue.running) ->
-        send(
-          parent_pid,
-          {ref, {:error, "only a non-concurrent tool call can start nested calls"}}
-        )
-
-        state
-
-      runs.unconfirmed != [] ->
-        send(parent_pid, {ref, {:error, refusal()}})
-        state
-
-      match?(%{^root_id => %{halted?: true}}, runs.nested) ->
-        send(parent_pid, {ref, {:error, "nested calls halted after denial"}})
-        state
-
-      not Helyx.Tool.name?(name) ->
-        send(parent_pid, {ref, {:error, "invalid tool name"}})
-        state
-
-      Input.json_object(arguments, @max_nested_args_bytes) != :ok ->
-        send(parent_pid, {ref, {:error, "invalid tool arguments"}})
-        state
-
-      true ->
-        {state, snapshot} = Calls.sync_plugins(state)
-
-        req = %{
-          root_id: root_id,
-          turn_id: turn_id,
-          parent_pid: parent_pid,
-          ref: ref,
-          name: name,
-          arguments: arguments,
-          expected_source: expected_source
-        }
-
-        enqueue_nested_lookup(state, snapshot, req)
-    end
-  end
-
-  defp enqueue_nested(
-         state,
-         _root_id,
-         _turn_id,
-         parent_pid,
-         ref,
-         _name,
-         _arguments,
-         _expected_source
-       ) do
-    send(parent_pid, {ref, {:error, "the parent turn is no longer running"}})
-    state
-  end
-
-  defp enqueue_nested_lookup(
-         state,
-         snapshot,
-         %{parent_pid: parent_pid, ref: ref, name: name} = req
-       ) do
-    case lookup_tool(state, name) do
-      :error ->
-        send(parent_pid, {ref, {:error, "unknown tool: #{name}"}})
-        state
-
-      {:ok, _tool} ->
-        if source_matches?(state.registry, name, req.expected_source) do
-          queue_nested_call(state, snapshot, req)
-        else
-          send(parent_pid, {ref, {:error, "tool source changed before call started: #{name}"}})
-          state
-        end
-    end
-  end
-
-  defp queue_nested_call(
-         state,
-         snapshot,
-         %{
-           root_id: root_id,
-           turn_id: turn_id,
-           parent_pid: parent_pid,
-           ref: ref,
-           name: name,
-           arguments: arguments,
-           expected_source: expected_source
-         }
-       ) do
-    {:ok, bytes} = Helyx.Message.encoded_size(arguments)
-    nested_id = Id.new()
-    call = %ToolCall{id: nested_id, name: name, arguments: arguments}
-    concurrent_fn = fn tool_name -> match?({_t, true}, state.registry.tools[tool_name]) end
-
-    nested_entry =
-      Map.get(state.runs.nested, root_id, %{
-        turn_id: turn_id,
-        parent_pid: parent_pid,
-        queue: %ToolQueue{},
-        refs: %{},
-        sources: %{},
-        halted?: false
-      })
-
-    nested_entry = %{
-      nested_entry
-      | refs: Map.put(nested_entry.refs, nested_id, ref),
-        sources: Map.put(nested_entry.sources, nested_id, expected_source)
-    }
-
-    {:ok, step} =
-      ToolQueue.request(
-        nested_entry.queue,
-        call,
-        bytes,
-        concurrent_fn.(name),
-        concurrent_fn
-      )
-
-    state
-    |> put_nested(root_id, nested_entry)
-    |> apply_nested_step(root_id, step, snapshot)
-  end
-
-  defp apply_nested_step(state, root_id, {queue, effects}, snapshot) do
-    case state.runs.nested do
-      %{^root_id => entry} ->
-        state = put_nested(state, root_id, %{entry | queue: queue})
-        Enum.reduce(effects, state, &nested_effect(&2, root_id, &1, snapshot))
-
-      _other ->
-        state
-    end
-  end
-
-  defp nested_effect(
-         %State{phase: %{turn: %Turn{id: turn_id} = turn}} = state,
-         root_id,
-         {:run, %ToolCall{id: call_id} = call},
-         snapshot
-       ) do
-    if provider_dying?(state) do
-      state
-    else
-      case state.runs.nested do
-        %{^root_id => %{turn_id: ^turn_id, refs: %{^call_id => ref}, sources: sources}} ->
-          expected_source = Map.get(sources, call_id, {:any, :any})
-          spawn_nested_call(state, turn, root_id, ref, call, expected_source, snapshot)
-
-        _other ->
-          state
-      end
-    end
-  end
-
-  defp nested_effect(state, _root_id, {:run, _call}, _snapshot), do: state
-
-  defp nested_effect(state, root_id, {:result, nested_id, result}, _snapshot) do
-    case state.runs.nested do
-      %{^root_id => %{parent_pid: parent_pid, refs: refs, sources: sources} = entry} ->
-        {ref, refs} = Map.pop(refs, nested_id)
-        sources = Map.delete(sources, nested_id)
-        if ref, do: send(parent_pid, {ref, result})
-        put_nested(state, root_id, %{entry | refs: refs, sources: sources})
-
-      _other ->
-        state
-    end
-  end
-
-  defp spawn_nested_call(
-         %State{runs: %__MODULE__{unconfirmed: [_ | _]}} = state,
-         _turn,
-         root_id,
-         _ref,
-         call,
-         _expected_source,
-         _snapshot
-       ),
-       do: finish_nested(state, root_id, call.id, {:error, refusal()})
-
-  defp spawn_nested_call(
-         state,
-         %Turn{id: turn_id} = turn,
-         root_id,
-         ref,
-         call,
-         expected_source,
-         snapshot
-       ) do
-    cond do
-      not source_matches?(state.registry, call.name, expected_source) ->
-        finish_nested(
-          state,
-          root_id,
-          call.id,
-          {:error, "tool source changed before call started: #{call.name}"}
-        )
-
-      match?(:error, lookup_tool(state, call.name)) ->
-        finish_nested(state, root_id, call.id, {:error, "unknown tool: #{call.name}"})
-
-      true ->
-        {:ok, tool} = lookup_tool(state, call.name)
-        cwd = state.cwd
-        hooks = snapshot.hooks
-
-        context =
-          state
-          |> State.tool_context(turn)
-          |> Map.merge(%{
-            core: state.core,
-            plugin_generation: snapshot.generation,
-            tool_md5: tool_md5(tool),
-            tools: live_tool_names(state),
-            source: source_pid(state.runs, tool),
-            tool: call.name,
-            call_id: call.id,
-            parent_call_id: root_id
-          })
-
-        {_task, state} =
-          spawn_task(state, {:nested, call.id, root_id, ref}, turn_id, tool, fn ->
-            Process.put(:helyx_call, context)
-            Chain.run_nested(tool, call, cwd, turn_id, hooks, root_id)
-          end)
-
-        state
-    end
-  end
-
-  defp provider_dying?(%State{
-         phase: %{provider: %Helyx.Session.Server.Flow.Provider{status: :dying}}
-       }),
-       do: true
-
-  defp provider_dying?(_state), do: false
-
-  defp source_matches?(_registry, _name, {:any, :any}), do: true
-
-  defp source_matches?(%ToolRegistry{} = registry, name, {expected_source, expected_group}) do
-    source_ok?(registry, name, expected_source) and
-      group_ok?(registry, name, expected_source, expected_group)
-  end
-
-  defp source_ok?(_registry, _name, :any), do: true
-  defp source_ok?(%ToolRegistry{} = registry, name, nil), do: is_map_key(registry.fixed, name)
-
-  defp source_ok?(%ToolRegistry{} = registry, name, expected_source)
-       when is_atom(expected_source) do
-    not is_map_key(registry.fixed, name) and
-      match?({^expected_source, _concurrent?}, registry.tools[name])
-  end
-
-  defp group_ok?(_registry, _name, _source, :any), do: true
-
-  defp group_ok?(%ToolRegistry{} = registry, name, _source, nil),
-    do: is_map_key(registry.fixed, name)
-
-  defp group_ok?(%ToolRegistry{} = registry, name, expected_source, expected_group)
-       when is_binary(expected_group) do
-    not is_map_key(registry.fixed, name) and
-      Enum.any?(registry.groups, fn {{src, grp}, %{entries: entries}} ->
-        grp == expected_group and (expected_source == :any or src == expected_source) and
-          Enum.any?(entries, &(&1.name == name))
-      end)
-  end
-
-  defp finish_nested(state, root_id, nested_id, {:denied, _reason} = result) do
-    case state.runs.nested do
-      %{^root_id => %{turn_id: turn_id, parent_pid: parent_pid, refs: refs} = entry} ->
-        {denied_ref, other_refs} = Map.pop(refs, nested_id)
-        if denied_ref, do: send(parent_pid, {denied_ref, result})
-
-        for {_other_id, other_ref} <- other_refs do
-          send(parent_pid, {other_ref, {:error, "cancelled after nested tool denial"}})
-        end
-
-        state =
-          state
-          |> TurnInactivity.touch()
-          |> put_nested(root_id, %{
-            entry
-            | queue: %ToolQueue{},
-              refs: %{},
-              sources: %{},
-              halted?: true
-          })
-
-        cancel_nested_siblings(state, turn_id, root_id)
-
-      _other ->
-        state
-    end
-  end
-
-  defp finish_nested(state, root_id, nested_id, result) do
-    case state.runs.nested do
-      %{^root_id => %{queue: queue}} when is_map_key(queue.running, nested_id) ->
-        {state, snapshot} = Calls.sync_plugins(state)
-        concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
-        step = ToolQueue.result(queue, nested_id, result, concurrent_fn)
-        state |> TurnInactivity.touch() |> apply_nested_step(root_id, step, snapshot)
-
-      _other ->
-        state
-    end
-  end
-
-  defp cancel_nested_siblings(%State{runs: runs} = state, turn_id, root_id) do
-    pairs =
-      for {ref, %Entry{turn_id: ^turn_id, kind: {:nested, nested_id, ^root_id, _ref}}} <-
-            runs.tasks,
-          do: {ref, nested_id}
-
-    {nested_refs, nested_ids} = Enum.unzip(pairs)
-
-    hook_refs =
-      for {ref, %Entry{turn_id: ^turn_id, kind: {:hook, hook_chain_id, _run}}} <- runs.tasks,
-          hook_chain_id in nested_ids,
-          do: ref
-
-    refs = nested_refs ++ hook_refs
-
-    if refs == [] do
-      state
-    else
-      entries = for ref <- refs, entry = Map.get(runs.tasks, ref), entry != nil, do: entry
-      state = end_orphan_asks(state, entries)
-      kill_and_release(state, refs, turn_id)
-    end
-  end
-
-  defp put_nested(%State{runs: runs} = state, root_id, entry),
-    do: %{state | runs: %{runs | nested: Map.put(runs.nested, root_id, entry)}}
-
-  defp drop_nested(%State{runs: runs} = state, root_id),
-    do: %{state | runs: %{runs | nested: Map.delete(runs.nested, root_id)}}
-
-  defp drop_nested_for_turn(%State{runs: runs} = state, turn_id) do
-    kept = Map.reject(runs.nested, fn {_root_id, entry} -> entry.turn_id == turn_id end)
-    %{state | runs: %{runs | nested: kept}}
-  end
+  def start_nested(state, ref, parent_pid, name, arguments, expected_source \\ {:any, :any}),
+    do: Nested.start(state, ref, parent_pid, name, arguments, expected_source)
 
   @spec start_provider(State.t(), module(), (:timer.tref() -> term())) ::
           {:ok, pid(), State.t()} | {:error, String.t(), State.t()}
@@ -810,7 +417,7 @@ defmodule Helyx.Session.Runs do
           {{:ok, %{id: String.t(), dir: String.t()}} | {:error, String.t()}, State.t()}
   def background(%State{runs: runs} = state, pid) do
     with {ref, %Entry{kind: kind} = entry} <- tool_call_task(runs, pid),
-         false <- active_nested?(runs, kind),
+         false <- Nested.active?(runs, kind),
          {:ok, id} <-
            Background.reserve(runs.background, live_runs(runs, ref), state.background_dir) do
       {{:ok, %{id: id, dir: state.background_dir}},
@@ -822,28 +429,14 @@ defmodule Helyx.Session.Runs do
     end
   end
 
-  defp active_nested?(runs, {:call, call_id}), do: has_nested_work?(runs, call_id)
-  defp active_nested?(runs, {:placed, call_id, _id}), do: has_nested_work?(runs, call_id)
-  defp active_nested?(_runs, _kind), do: false
-
-  defp has_nested_work?(runs, call_id) do
-    case runs.nested do
-      %{^call_id => %{refs: refs}} when map_size(refs) > 0 ->
-        true
-
-      _other ->
-        Enum.any?(runs.tasks, &match?({_ref, %Entry{kind: {:nested, _, ^call_id, _}}}, &1))
-    end
-  end
-
   @spec started(State.t(), pid(), {:ok | :error, String.t()}) :: {:ok | :no_place, State.t()}
   def started(%State{runs: runs} = state, pid, {status, text}) do
     case tool_call_task(runs, pid) do
       {ref, %Entry{kind: {:placed, call_id, id}, turn_id: turn_id} = entry} ->
         state =
           state
-          |> cancel_nested_siblings(turn_id, call_id)
-          |> drop_nested(call_id)
+          |> Nested.cancel_siblings(turn_id, call_id)
+          |> Nested.drop(call_id)
           |> put_entry(ref, %{entry | kind: {:run, id}})
 
         result = checked({status, Background.start(id, text)})
@@ -903,7 +496,7 @@ defmodule Helyx.Session.Runs do
           not match?({:run, _id}, kind),
           do: ref
 
-    state = state |> drop_nested_for_turn(turn_id) |> kill_and_release(refs, turn_id)
+    state = state |> Nested.drop_for_turn(turn_id) |> kill_and_release(refs, turn_id)
     {releasing_turn?(state.runs, turn_id, :foreground), state}
   end
 
@@ -927,7 +520,7 @@ defmodule Helyx.Session.Runs do
 
     state =
       %{state | runs: %{runs | releases: releases, release_queue: release_queue}}
-      |> drop_nested_for_turn(turn_id)
+      |> Nested.drop_for_turn(turn_id)
       |> kill_and_release(refs, turn_id)
 
     {task_ids ++ release_ids, releasing_turn?(state.runs, turn_id, :all), state}
@@ -1150,7 +743,8 @@ defmodule Helyx.Session.Runs do
     end)
   end
 
-  defp end_orphan_asks(state, orphans),
+  @doc false
+  def end_orphan_asks(state, orphans),
     do: Enum.reduce(orphans, state, &Asks.ended(&2, &1.task.pid))
 
   defp pop_orphans(%State{runs: runs} = state, %Entry{} = entry) do
@@ -1160,7 +754,7 @@ defmodule Helyx.Session.Runs do
 
       chain_id ->
         turn_id = entry.turn_id
-        {nested_refs, nested_ids} = nested_orphans(runs.tasks, entry, turn_id, chain_id)
+        {nested_refs, nested_ids} = Nested.orphans(runs.tasks, entry, turn_id, chain_id)
 
         hook_refs =
           for {ref, %Entry{turn_id: ^turn_id, kind: {:hook, hook_chain_id, _run}}} <- runs.tasks,
@@ -1169,25 +763,13 @@ defmodule Helyx.Session.Runs do
 
         {gone, tasks} = Map.split(runs.tasks, nested_refs ++ hook_refs)
         state = %{state | runs: %{runs | tasks: tasks}}
-        state = if call_kind?(entry.kind), do: drop_nested(state, chain_id), else: state
+        state = if call_kind?(entry.kind), do: Nested.drop(state, chain_id), else: state
         {Map.values(gone), state}
     end
   end
 
-  defp nested_orphans(tasks, %Entry{kind: kind}, turn_id, chain_id) do
-    if call_kind?(kind) do
-      pairs =
-        for {ref, %Entry{turn_id: ^turn_id, kind: {:nested, nested_id, ^chain_id, _ref}}} <-
-              tasks,
-            do: {ref, nested_id}
-
-      Enum.unzip(pairs)
-    else
-      {[], []}
-    end
-  end
-
-  defp kill_and_release(%State{runs: runs} = state, refs, turn_id) do
+  @doc false
+  def kill_and_release(%State{runs: runs} = state, refs, turn_id) do
     {gone, tasks} = Map.split(runs.tasks, refs)
     entries = Map.values(gone)
     for entry <- entries, do: shutdown_task(entry.task)
@@ -1336,7 +918,7 @@ defmodule Helyx.Session.Runs do
          %Entry{kind: {:nested, nested_id, root_id, _ref}},
          result
        ),
-       do: finish_nested(state, root_id, nested_id, nested_checked(result))
+       do: Nested.finish(state, root_id, nested_id, result)
 
   defp deliver_entry_outcome(state, %Entry{kind: {:call, call_id}, turn_id: turn_id}, result),
     do: deliver_tool_result(state, turn_id, call_id, checked(result))
@@ -1436,7 +1018,8 @@ defmodule Helyx.Session.Runs do
   defp hook_outcome(:limit, run), do: {:failed, "it ran past its limit of #{run.ms} ms"}
   defp hook_outcome(answer, _run), do: answer
 
-  defp spawn_task(%State{} = state, kind, turn_id, tool, fun) do
+  @doc false
+  def spawn_task(%State{} = state, kind, turn_id, tool, fun) do
     session = self()
     background_dir = state.background_dir
 
@@ -1487,26 +1070,30 @@ defmodule Helyx.Session.Runs do
     end
   end
 
-  defp lookup_tool(%State{registry: registry, runs: runs}, name) do
+  @doc false
+  def lookup_tool(%State{registry: registry, runs: runs}, name) do
     case Map.fetch(ToolRegistry.modules(registry), name) do
       {:ok, tool} -> if source_live?(runs, tool), do: {:ok, tool}, else: :error
       :error -> :error
     end
   end
 
-  defp live_tool_names(%State{registry: registry, runs: runs}) do
+  @doc false
+  def live_tool_names(%State{registry: registry, runs: runs}) do
     for {name, tool} <- ToolRegistry.modules(registry), source_live?(runs, tool), do: name
   end
 
   defp source_live?(runs, tool), do: not Helyx.Tool.source?(tool) or source_pid(runs, tool) != nil
 
-  defp tool_md5(tool) when is_atom(tool) do
+  @doc false
+  def tool_md5(tool) when is_atom(tool) do
     tool.module_info(:md5)
   rescue
     _ -> nil
   end
 
-  defp source_pid(%__MODULE__{tasks: tasks}, plugin) do
+  @doc false
+  def source_pid(%__MODULE__{tasks: tasks}, plugin) do
     Enum.find_value(tasks, fn
       {_ref, %Entry{kind: {:source, ^plugin}, task: %{pid: pid}}} -> pid
       _other -> nil
@@ -1546,7 +1133,8 @@ defmodule Helyx.Session.Runs do
   defp placed({:call, call_id}, id), do: {:placed, call_id, id}
   defp placed({:placed, call_id, _place}, id), do: {:placed, call_id, id}
 
-  defp find_task(%__MODULE__{tasks: tasks}, match?) do
+  @doc false
+  def find_task(%__MODULE__{tasks: tasks}, match?) do
     Enum.find(tasks, fn {_ref, entry} -> match?.(entry) end)
   end
 
@@ -1571,7 +1159,8 @@ defmodule Helyx.Session.Runs do
   defp release_error(left) when map_size(left) == 0, do: nil
   defp release_error(_left), do: {:error, "a resource of the call could not be released"}
 
-  defp refusal, do: unreleased() <> "; the call was not run"
+  @doc false
+  def refusal, do: unreleased() <> "; the call was not run"
   defp unreleased, do: "a resource from an earlier call could not be released"
 
   defp down_reason({:exit, :killed}), do: :provider_timeout
@@ -1594,31 +1183,6 @@ defmodule Helyx.Session.Runs do
 
   defp checked({status, text}), do: {status, Helyx.Message.cut_result(text)}
   defp checked({status, text, blocks}), do: {status, Helyx.Message.cut_result(text), blocks}
-
-  defp nested_checked({:exit, reason}) do
-    Helyx.Reason.log("nested tool crashed", reason)
-    {:error, "tool crashed: " <> Helyx.Reason.text(reason)}
-  end
-
-  defp nested_checked({status, text, _blocks}), do: nested_checked({status, text})
-
-  defp nested_checked({:denied, text}) when is_binary(text) do
-    text = if String.valid?(text), do: text, else: String.replace_invalid(text)
-    max = Helyx.Tool.max_nested_result_bytes()
-
-    if byte_size(text) > max,
-      do: {:denied, Helyx.Message.cut_result(text)},
-      else: {:denied, text}
-  end
-
-  defp nested_checked({status, text}) when status in [:ok, :error] and is_binary(text) do
-    text = if String.valid?(text), do: text, else: String.replace_invalid(text)
-    max = Helyx.Tool.max_nested_result_bytes()
-
-    if byte_size(text) > max,
-      do: {:error, "nested tool result exceeded #{max} bytes"},
-      else: {status, text}
-  end
 
   defp nop(state, _a, _b), do: state
 end

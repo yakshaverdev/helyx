@@ -27,6 +27,15 @@ defmodule Mix.Tasks.Compile.HelyxWatchdog do
     force? = Keyword.get(opts, :force?, false)
     fallback = Keyword.get(opts, :fallback, &Helyx.NativeBuild.compile/2)
 
+    {prebuilt_built?, to_compile} =
+      root
+      |> native_entries(opts)
+      |> Enum.reduce({false, []}, &resolve_entry(&1, &2, force?))
+
+    finish_compile(Enum.reverse(to_compile), prebuilt_built?, fallback, force?)
+  end
+
+  defp native_entries(root, opts) do
     qjs_dir = Path.join(root, "c_src/quickjs")
     qjs_h = Path.join(qjs_dir, "quickjs.h")
     qjs_c = Path.join(qjs_dir, "quickjs-amalgam.c")
@@ -37,7 +46,7 @@ defmodule Mix.Tasks.Compile.HelyxWatchdog do
     quickjs_src = Path.join(root, "c_src/helyx_quickjs.c")
     quickjs_dst = Path.join(root, "priv/helyx_quickjs")
 
-    entries = [
+    [
       %{
         prebuilt: Keyword.get(opts, :prebuilt),
         sources: [watchdog_src],
@@ -64,25 +73,23 @@ defmodule Mix.Tasks.Compile.HelyxWatchdog do
         }
       }
     ]
+  end
 
-    {prebuilt_built?, to_compile} =
-      Enum.reduce(entries, {false, []}, fn entry, {built?, compile_acc} ->
-        case install_prebuilt(entry.prebuilt, entry.sources, entry.dst, force?) do
-          {:ok, :ok} -> {true, compile_acc}
-          {:ok, :noop} -> {built?, compile_acc}
-          :fallback -> {built?, [entry.target | compile_acc]}
-        end
-      end)
+  defp resolve_entry(entry, {built?, compile_acc}, force?) do
+    case install_prebuilt(entry.prebuilt, entry.sources, entry.dst, force?) do
+      {:ok, :ok} -> {true, compile_acc}
+      {:ok, :noop} -> {built?, compile_acc}
+      :fallback -> {built?, [entry.target | compile_acc]}
+    end
+  end
 
-    case Enum.reverse(to_compile) do
-      [] ->
-        {if(prebuilt_built?, do: :ok, else: :noop), []}
+  defp finish_compile([], true, _fallback, _force?), do: {:ok, []}
+  defp finish_compile([], false, _fallback, _force?), do: {:noop, []}
 
-      targets ->
-        case fallback.(targets, force?: force?) do
-          {:ok, diagnostics} -> {:ok, diagnostics}
-          {:noop, diagnostics} -> {if(prebuilt_built?, do: :ok, else: :noop), diagnostics}
-        end
+  defp finish_compile(targets, prebuilt_built?, fallback, force?) do
+    case fallback.(targets, force?: force?) do
+      {:ok, diagnostics} -> {:ok, diagnostics}
+      {:noop, diagnostics} -> {if(prebuilt_built?, do: :ok, else: :noop), diagnostics}
     end
   end
 

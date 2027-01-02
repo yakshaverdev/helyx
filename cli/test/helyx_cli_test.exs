@@ -3195,6 +3195,7 @@ defmodule HelyxCLITest do
       assert env_map["MIX_HOME"] == resolved.mix_home
       assert env_map["HEX_HOME"] == Path.join([dir, ".helyx", "hex"])
       assert env_map["HELYX_PREBUILT_WATCHDOG"] == resolved.watchdog
+      assert env_map["HELYX_PREBUILT_QUICKJS"] == resolved.quickjs
       assert String.starts_with?(env_map["PATH"], Path.join(resolved.root, "bin") <> ":")
 
       hang_exe = Path.join(dir, "hang_elixir")
@@ -3254,6 +3255,7 @@ defmodule HelyxCLITest do
       assert out1 =~ "mix:deps.loadpaths --no-compile"
       assert out1 =~ "mix:run --no-halt"
       assert out1 =~ "WATCHDOG=#{Path.join(rt_dir, "bin/helyx_watchdog")}"
+      assert out1 =~ "QUICKJS=#{Path.join(rt_dir, "bin/helyx_quickjs")}"
 
       # Missing host mix automatically falls back to cached bundled runtime.
       auto_cache = Path.join(dir, "auto_cache")
@@ -3305,6 +3307,7 @@ defmodule HelyxCLITest do
         """
         #!/bin/sh
         echo "WATCHDOG=${HELYX_PREBUILT_WATCHDOG:-UNSET}" >> "#{no_cc_mix_log}"
+        echo "QUICKJS=${HELYX_PREBUILT_QUICKJS:-UNSET}" >> "#{no_cc_mix_log}"
         case "$1" in
           --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
           deps.loadpaths|local.hex|local.rebar) exit 0 ;;
@@ -3337,6 +3340,9 @@ defmodule HelyxCLITest do
       assert File.read!(no_cc_mix_log) =~
                "WATCHDOG=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_watchdog"])}"
 
+      assert File.read!(no_cc_mix_log) =~
+               "QUICKJS=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_quickjs"])}"
+
       # mise-supplied PATH lacking `cc` still attaches HELYX_PREBUILT_WATCHDOG even if host has /usr/bin/cc.
       mise_proj = Path.join(dir, "mise_no_cc_proj")
       File.mkdir_p!(Path.join(mise_proj, "priv"))
@@ -3367,6 +3373,7 @@ defmodule HelyxCLITest do
         """
         #!/bin/sh
         echo "WATCHDOG=${HELYX_PREBUILT_WATCHDOG:-UNSET}" >> "#{mise_mix_log}"
+        echo "QUICKJS=${HELYX_PREBUILT_QUICKJS:-UNSET}" >> "#{mise_mix_log}"
         case "$1" in
           --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
           deps.loadpaths|local.hex|local.rebar) exit 0 ;;
@@ -3410,6 +3417,9 @@ defmodule HelyxCLITest do
 
       assert File.read!(mise_mix_log) =~
                "WATCHDOG=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_watchdog"])}"
+
+      assert File.read!(mise_mix_log) =~
+               "QUICKJS=#{Path.join([auto_cache, auto_tag, triple, "bin/helyx_quickjs"])}"
     end
   end
 
@@ -3437,6 +3447,11 @@ defmodule HelyxCLITest do
       String.duplicate("a", 64) <> "\n"
     )
 
+    File.write!(
+      Path.join(root, "bin/helyx_quickjs.src.sha256"),
+      String.duplicate("b", 64) <> "\n"
+    )
+
     elixir_script =
       if is_binary(log_file) do
         """
@@ -3454,6 +3469,7 @@ defmodule HelyxCLITest do
         #!/bin/sh
         echo "mix:$*" >> "#{log_file}"
         echo "WATCHDOG=${HELYX_PREBUILT_WATCHDOG:-UNSET}" >> "#{log_file}"
+        echo "QUICKJS=${HELYX_PREBUILT_QUICKJS:-UNSET}" >> "#{log_file}"
         case "$1" in
           --version) echo "Mix 1.20.5 (compiled with Erlang/OTP 28)"; exit 0 ;;
           deps.loadpaths) exit 0 ;;
@@ -3470,6 +3486,7 @@ defmodule HelyxCLITest do
           {"otp/bin/erl", "#!/bin/sh\nexit 0\n"},
           {"otp/erts-16.4/bin/beam.smp", "#!/bin/sh\nexit 0\n"},
           {"bin/helyx_watchdog", "#!/bin/sh\nexit 0\n"},
+          {"bin/helyx_quickjs", "#!/bin/sh\nexit 0\n"},
           {"bin/esbuild", "#!/bin/sh\nexit 0\n"},
           {"mix_home/elixir/1-20-otp-28/rebar3", "#!/bin/sh\nexit 0\n"}
         ] do

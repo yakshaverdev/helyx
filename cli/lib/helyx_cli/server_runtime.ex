@@ -2,8 +2,9 @@ defmodule HelyxCLI.ServerRuntime do
   @moduledoc false
   # Resolves, downloads (with SHA-256 verification), caches, and exposes the
   # prebuilt relocatable Helyx Elixir/OTP toolchain (`otp` + `elixir` +
-  # pre-installed Hex/Rebar + native `esbuild` + `helyx_watchdog`) so `helyx dev`
-  # runs real `mix` with zero local Elixir, Erlang, or C compiler prerequisite.
+  # pre-installed Hex/Rebar + native `esbuild` + `helyx_watchdog` +
+  # `helyx_quickjs`) so `helyx dev` runs real `mix` with zero local Elixir,
+  # Erlang, or C compiler prerequisite.
 
   alias HelyxCLI.{Catalog, CodeBridge, ReleaseArchive}
 
@@ -19,6 +20,7 @@ defmodule HelyxCLI.ServerRuntime do
           erl: Path.t(),
           esbuild: Path.t(),
           watchdog: Path.t(),
+          quickjs: Path.t(),
           mix_home: Path.t(),
           tag: String.t() | :custom
         }
@@ -113,7 +115,8 @@ defmodule HelyxCLI.ServerRuntime do
       {"PATH", prepend_runtime_path(runtime, opts)},
       {"MIX_HOME", runtime.mix_home},
       {"HEX_HOME", resolve_hex_home(opts)},
-      {"HELYX_PREBUILT_WATCHDOG", runtime.watchdog}
+      {"HELYX_PREBUILT_WATCHDOG", runtime.watchdog},
+      {"HELYX_PREBUILT_QUICKJS", runtime.quickjs}
     ]
 
     %{mix: runtime.mix, env: env}
@@ -146,7 +149,7 @@ defmodule HelyxCLI.ServerRuntime do
       {:ok, build_resolved(expanded, :custom)}
     else
       {:error,
-       "Helyx runtime at #{expanded} is incomplete (expected elixir/bin/{elixir,mix}, otp/bin/erl, bin/helyx_watchdog, and mix_home)"}
+       "Helyx runtime at #{expanded} is incomplete (expected elixir/bin/{elixir,mix}, otp/bin/erl, bin/{helyx_watchdog,helyx_quickjs,esbuild}, and mix_home)"}
     end
   end
 
@@ -213,6 +216,7 @@ defmodule HelyxCLI.ServerRuntime do
       erl: Path.join([root, "otp", "bin", "erl"]),
       esbuild: Path.join([root, "bin", "esbuild"]),
       watchdog: Path.join([root, "bin", "helyx_watchdog"]),
+      quickjs: Path.join([root, "bin", "helyx_quickjs"]),
       mix_home: Path.join(root, "mix_home"),
       tag: tag
     }
@@ -223,13 +227,19 @@ defmodule HelyxCLI.ServerRuntime do
     ["elixir", "bin", "mix"],
     ["otp", "bin", "erl"],
     ["bin", "helyx_watchdog"],
+    ["bin", "helyx_quickjs"],
     ["bin", "esbuild"]
+  ]
+
+  @required_stamps [
+    ["bin", "helyx_watchdog.src.sha256"],
+    ["bin", "helyx_quickjs.src.sha256"]
   ]
 
   defp valid_runtime_dir?(root) do
     File.dir?(root) and
       Enum.all?(@required_executables, &ReleaseArchive.executable_file?(Path.join([root | &1]))) and
-      File.regular?(Path.join([root, "bin", "helyx_watchdog.src.sha256"])) and
+      Enum.all?(@required_stamps, &File.regular?(Path.join([root | &1]))) and
       has_matching_file?(root, "otp/erts-*/bin/beam.smp", &ReleaseArchive.executable_file?/1) and
       has_matching_file?(root, "mix_home/archives/hex-*/hex-*/ebin/hex.app", &File.regular?/1) and
       has_matching_file?(root, "mix_home/elixir/*/rebar3", &ReleaseArchive.executable_file?/1)
@@ -240,10 +250,9 @@ defmodule HelyxCLI.ServerRuntime do
       @required_executables,
       &ReleaseArchive.safe_entry_inside?(root, Path.join([root | &1]), :executable)
     ) and
-      ReleaseArchive.safe_entry_inside?(
-        root,
-        Path.join([root, "bin", "helyx_watchdog.src.sha256"]),
-        :regular
+      Enum.all?(
+        @required_stamps,
+        &ReleaseArchive.safe_entry_inside?(root, Path.join([root | &1]), :regular)
       ) and
       has_matching_file?(
         root,

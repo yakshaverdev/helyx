@@ -289,7 +289,7 @@ defmodule HelyxCLI.Dev do
   defp resolve_host_or_bundled_mix(project_dir, runtime_opts, opts) do
     case Toolchain.resolve_mix(project_dir, opts) do
       {:ok, resolved} ->
-        {:ok, maybe_attach_prebuilt_watchdog(resolved, runtime_opts, opts)}
+        {:ok, maybe_attach_prebuilt_native(resolved, runtime_opts, opts)}
 
       {:error, host_err} ->
         fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts)
@@ -297,26 +297,38 @@ defmodule HelyxCLI.Dev do
   end
 
   # When host `mix` is used on a machine without a C compiler, supply the bundled
-  # runtime's prebuilt `helyx_watchdog` so `helyx_plugins` still compiles with zero `cc`.
-  defp maybe_attach_prebuilt_watchdog(%{env: env} = resolved, runtime_opts, opts) do
+  # runtime's prebuilt native helpers (`helyx_watchdog`, `helyx_quickjs`) so
+  # `helyx_plugins` still compiles with zero `cc`.
+  defp maybe_attach_prebuilt_native(%{env: env} = resolved, runtime_opts, opts) do
     get_env = Keyword.get(opts, :get_env, &System.get_env/1)
 
-    has_watchdog? =
-      non_empty(env_value(env, "HELYX_PREBUILT_WATCHDOG") || get_env.("HELYX_PREBUILT_WATCHDOG")) !=
-        nil
+    missing_keys =
+      Enum.filter(["HELYX_PREBUILT_WATCHDOG", "HELYX_PREBUILT_QUICKJS"], fn key ->
+        non_empty(env_value(env, key) || get_env.(key)) == nil
+      end)
 
-    if has_watchdog? or c_compiler_available?(env, get_env, opts) do
+    if missing_keys == [] or c_compiler_available?(env, get_env, opts) do
       resolved
     else
-      case ServerRuntime.ensure_installed(runtime_opts) do
-        {:ok, runtime} ->
-          %{resolved | env: env ++ [{"HELYX_PREBUILT_WATCHDOG", runtime.watchdog}]}
-
-        {:error, _} ->
-          resolved
-      end
+      attach_runtime_prebuilt_native(resolved, missing_keys, runtime_opts)
     end
   end
+
+  defp attach_runtime_prebuilt_native(%{env: env} = resolved, missing_keys, runtime_opts) do
+    case ServerRuntime.ensure_installed(runtime_opts) do
+      {:ok, runtime} ->
+        %{resolved | env: env ++ Enum.map(missing_keys, &prebuilt_native_env(&1, runtime))}
+
+      {:error, _} ->
+        resolved
+    end
+  end
+
+  defp prebuilt_native_env("HELYX_PREBUILT_WATCHDOG", runtime),
+    do: {"HELYX_PREBUILT_WATCHDOG", runtime.watchdog}
+
+  defp prebuilt_native_env("HELYX_PREBUILT_QUICKJS", runtime),
+    do: {"HELYX_PREBUILT_QUICKJS", runtime.quickjs}
 
   defp c_compiler_available?(env, get_env, opts) do
     raw = non_empty(env_value(env, "CC") || get_env.("CC")) || "cc"
