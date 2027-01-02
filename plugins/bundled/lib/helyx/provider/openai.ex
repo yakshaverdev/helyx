@@ -259,14 +259,37 @@ defmodule Helyx.Provider.OpenAI do
   defp resolve_supports_images(endpoint, model, core, opts) do
     case Keyword.get(opts, :supports_images) do
       bool when is_boolean(bool) -> bool
-      _ -> model_supports_images(endpoint, model, core)
+      _ -> configured_or_endpoint_supports_images(endpoint, model, core)
     end
   end
 
-  defp model_supports_images(endpoint, model, core) do
-    case Helyx.ModelInfo.lookup_for(core, endpoint.id, endpoint.catalog, model) do
-      {:ok, %Helyx.ModelInfo{supports_images: bool}} when is_boolean(bool) -> bool
-      _ -> endpoint.supports_images
+  defp configured_or_endpoint_supports_images(endpoint, model, core) do
+    case explicit_model_supports_images(core, endpoint.id <> "/" <> model) do
+      bool when is_boolean(bool) ->
+        bool
+
+      nil ->
+        endpoint.supports_images and catalog_supports_images?(endpoint.catalog, model, core)
+    end
+  end
+
+  defp explicit_model_supports_images(core, ref) do
+    case Helyx.PluginConfig.get(core, :models, %{}) do
+      %{^ref => entry} when is_list(entry) ->
+        case Keyword.get(entry, :supports_images) do
+          bool when is_boolean(bool) -> bool
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp catalog_supports_images?(catalog, model, core) do
+    case Helyx.ModelInfo.Catalog.lookup(catalog, model, core) do
+      {:ok, %Helyx.ModelInfo{supports_images: false}} -> false
+      _ -> true
     end
   end
 

@@ -141,9 +141,16 @@ defmodule Helyx.Compaction.Summary do
   end
 
   defp serialize(%Message{role: :tool_result, content: content}) do
+    {parts, _budget} =
+      Enum.reduce(
+        content,
+        {[], %{text_left: @max_result_bytes, data_left: @max_result_bytes}},
+        &serialize_result_block/2
+      )
+
     rendered =
-      content
-      |> Enum.map(&serialize_result_block/1)
+      parts
+      |> Enum.reverse()
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
@@ -155,12 +162,29 @@ defmodule Helyx.Compaction.Summary do
     Enum.map_join(content, "\n", &block(label, &1))
   end
 
-  defp serialize_result_block(%Message.Text{text: text}),
-    do: Helyx.Text.cap(text, @max_result_bytes, :head)
+  defp serialize_result_block(%Message.Text{text: text}, {acc, %{text_left: left} = budget}) do
+    cond do
+      text == "" ->
+        {acc, budget}
 
-  defp serialize_result_block(%Message.Data{} = block), do: render_bounded_data(block)
+      left <= 0 ->
+        {acc, budget}
 
-  defp serialize_result_block(other), do: Message.Content.render_block(other)
+      byte_size(text) <= left ->
+        {[text | acc], %{budget | text_left: left - byte_size(text)}}
+
+      true ->
+        {[Helyx.Text.cap(text, left, :head) | acc], %{budget | text_left: 0}}
+    end
+  end
+
+  defp serialize_result_block(%Message.Data{} = block, {acc, %{data_left: left} = budget}) do
+    {rendered, used} = render_bounded_data(block, left)
+    {[rendered | acc], %{budget | data_left: max(0, left - used)}}
+  end
+
+  defp serialize_result_block(other, {acc, budget}),
+    do: {[Message.Content.render_block(other) | acc], budget}
 
   defp block(label, %Message.Text{text: text}), do: "#{label}: #{text}"
   defp block(_label, %Message.Thinking{thinking: text}), do: "[Assistant thinking]: #{text}"
@@ -168,24 +192,33 @@ defmodule Helyx.Compaction.Summary do
   defp block(_label, %Message.ToolCall{name: name, arguments: args}),
     do: "[Assistant tool call]: #{name} #{JSON.encode!(args)}"
 
-  defp block(label, %Message.Data{} = block), do: "#{label}: #{render_bounded_data(block)}"
+  defp block(label, %Message.Data{} = block) do
+    {rendered, _used} = render_bounded_data(block, @max_result_bytes)
+    "#{label}: #{rendered}"
+  end
 
   defp block(label, other), do: "#{label}: #{Message.Content.render_block(other)}"
 
-  defp render_bounded_data(%Message.Data{data: data, content_type: ct, id: id, revision: rev} = d) do
+  defp render_bounded_data(
+         %Message.Data{data: data, content_type: ct, id: id, revision: rev} = d,
+         limit
+       ) do
     rendered = Message.Content.render_block(d)
 
-    if byte_size(rendered) <= @max_result_bytes do
-      rendered
+    if byte_size(rendered) <= limit do
+      {rendered, byte_size(rendered)}
     else
       json_bytes = byte_size(JSON.encode!(data))
 
-      Message.Content.omission_notice(
-        "data",
-        ct,
-        [id: id, revision: rev],
-        "#{json_bytes} bytes exceeds compaction summary limit"
-      )
+      notice =
+        Message.Content.omission_notice(
+          "data",
+          ct,
+          [id: id, revision: rev],
+          "#{json_bytes} bytes exceeds compaction summary limit"
+        )
+
+      {notice, 0}
     end
   end
 

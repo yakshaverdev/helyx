@@ -18,6 +18,15 @@ defmodule Helyx.MultimodalPipelineTest do
     use Helyx.Provider.OpenAI, id: "test-openai", base_url: "http://localhost:11434/v1"
   end
 
+  defmodule TextOnlyGateway do
+    @moduledoc false
+    use Helyx.Provider.OpenAI,
+      id: "text-only-gw",
+      base_url: "http://localhost:11434/v1",
+      catalog: "openrouter",
+      supports_images: false
+  end
+
   defmodule RichSnapshotTool do
     @moduledoc false
     @behaviour Helyx.Tool
@@ -174,21 +183,18 @@ defmodule Helyx.MultimodalPipelineTest do
 
     wire = OpenAIMessages.encode(ctx, supports_images?: true, content_resolver: resolver)
 
-    # Repeated reference resolved only ONCE (first occurrence inlined; second occurrence stubbed).
+    # Repeated reference resolved only ONCE (newest occurrence inlined; earlier occurrence stubbed).
     assert :atomics.get(resolve_calls, 1) == 1
 
     # Contiguous tool batch keeps BOTH role: "tool" messages before the attached-image user message.
     roles = Enum.map(wire, & &1.role)
     assert roles == ["system", "user", "assistant", "tool", "tool", "user", "user"]
 
-    # First user message received the resolved diagram PNG as image_url.
+    # Earlier user message stubs the repeated ref; newest user message gets the resolved PNG + omissions.
     [_, first_user, _, tool_pub, tool_shot, tool_img_user, second_user] = wire
-    assert is_list(first_user.content)
-
-    assert Enum.any?(first_user.content, fn
-             %{type: "image_url", image_url: %{url: "data:image/png;base64," <> @png_b64}} -> true
-             _ -> false
-           end)
+    assert is_binary(first_user.content)
+    assert first_user.content =~ "blob://diagram-1"
+    assert first_user.content =~ "already included in conversation"
 
     # Mixed text + structuredContent preserves BOTH text and exact revision ID.
     assert tool_pub.tool_call_id == "call_pub"
@@ -205,18 +211,26 @@ defmodule Helyx.MultimodalPipelineTest do
              _ -> false
            end)
 
-    # Second user message stubs the repeated ref and emits explicit expired/revoked/too_large omissions.
-    assert is_binary(second_user.content)
-    assert second_user.content =~ "blob://diagram-1"
-    assert second_user.content =~ "already included earlier in conversation"
+    # Newest user message carries the resolved image_url and explicit expired/revoked/too_large omissions.
+    assert is_list(second_user.content)
 
-    assert second_user.content =~
+    assert Enum.any?(second_user.content, fn
+             %{type: "image_url", image_url: %{url: "data:image/png;base64," <> @png_b64}} -> true
+             _ -> false
+           end)
+
+    second_text =
+      second_user.content
+      |> Enum.filter(&(&1.type == "text"))
+      |> Enum.map_join("\n", & &1.text)
+
+    assert second_text =~
              "[omitted file_ref image/png (id=blob://old, revision=rev_exp): reference expired]"
 
-    assert second_user.content =~
+    assert second_text =~
              "[omitted file_ref application/pdf (id=blob://private, revision=rev_priv): access revoked]"
 
-    assert second_user.content =~
+    assert second_text =~
              "[omitted file_ref image/png (id=blob://huge, revision=rev_huge): payload exceeds limit]"
 
     # When endpoint has supports_images?: false, NO image_url is emitted and omissions are explicit.
@@ -260,8 +274,9 @@ defmodule Helyx.MultimodalPipelineTest do
       content: [%Text{text: String.duplicate("x", 100_000)}]
     }
 
-    # Compaction summary preserves revisions after >2000B prose and omits oversized Data cleanly.
-    long_prose = String.duplicate("p", 2_500)
+    # Compaction summary shares one 2,000 B prose budget across all text blocks in a tool result,
+    # preserves trailing revisions intact, and omits oversized Data without truncating JSON.
+    many_prose = List.duplicate(%Text{text: String.duplicate("p", 2_000)}, 31)
 
     big_data = %Data{
       data: %{"items" => List.duplicate("abcdef", 500)},
@@ -273,11 +288,11 @@ defmodule Helyx.MultimodalPipelineTest do
       Message.tool_result(
         call,
         {:ok,
-         [
-           %Text{text: long_prose},
-           %Data{data: %{"rev" => "rev_b"}, id: "doc_1", revision: "rev_b"},
-           big_data
-         ]}
+         many_prose ++
+           [
+             %Data{data: %{"rev" => "rev_b"}, id: "doc_1", revision: "rev_b"},
+             big_data
+           ]}
       )
       | id: "m3"
     }
@@ -292,6 +307,7 @@ defmodule Helyx.MultimodalPipelineTest do
       )
 
     prompt_text = Message.text(hd(plan.context.messages))
+    assert byte_size(prompt_text) < 8_000
     assert prompt_text =~ "art://1"
     assert prompt_text =~ "rev_a"
     assert prompt_text =~ ~s("rev":"rev_b")
@@ -560,6 +576,40 @@ defmodule Helyx.MultimodalPipelineTest do
     assert :atomics.get(calls, 1) == 1
     assert no_img_wire.content =~ "provider does not support image input"
 
+    # 17 distinct text FileRefs -> newest (#17) resolves; oldest (#1) gets limit exceeded.
+    small_resolver = fn
+      %FileRef{id: "blob://doc-" <> n}, _ctx -> {:ok, {:text, "content-#{n}"}}
+      %FileRef{id: "blob://newest-img"}, _ctx -> {:ok, {:image, "image/png", @png_b64}}
+    end
+
+    seventeen =
+      for i <- 1..17,
+          do: Message.user([%FileRef{id: "blob://doc-#{i}", content_type: "text/plain"}])
+
+    wire_17 =
+      OpenAIMessages.encode(%Context{messages: seventeen}, content_resolver: small_resolver)
+
+    assert hd(wire_17).content =~ "request reference resolution limit exceeded"
+    assert List.last(wire_17).content =~ "content-17"
+
+    # 8 older inline screenshots + 1 newest image FileRef -> newest FileRef wins image_url, oldest inline loses.
+    mixed_img_msgs =
+      Enum.take(pngs, 8)
+      |> Enum.map(&Message.user([&1]))
+      |> Kernel.++([Message.user([%FileRef{id: "blob://newest-img", content_type: "image/png"}])])
+
+    wire_mixed =
+      OpenAIMessages.encode(%Context{messages: mixed_img_msgs},
+        supports_images?: true,
+        content_resolver: small_resolver
+      )
+
+    assert is_binary(hd(wire_mixed).content)
+    assert hd(wire_mixed).content =~ "request image budget exceeded"
+    assert is_list(List.last(wire_mixed).content)
+    assert Enum.any?(List.last(wire_mixed).content, &(&1.type == "image_url"))
+
+    # 10 distinct 60 KiB text refs hit the 256 KiB resolved content budget; newest (#10) wins.
     txt_refs = for i <- 1..10, do: %FileRef{id: "blob://txt-#{i}", content_type: "text/plain"}
 
     [txt_wire] =
@@ -603,8 +653,10 @@ defmodule Helyx.MultimodalPipelineTest do
     start_supervised!(
       {Core,
        name: core,
-       plugins: [TestOpenAI],
-       plugin_config: %{models: %{"test-openai/text-only-model" => [supports_images: false]}}}
+       plugins: [TestOpenAI, TextOnlyGateway],
+       plugin_config: %{
+         models: %{"test-openai/text-only-model" => [supports_images: false]}
+       }}
     )
 
     ctx = %Context{
@@ -624,6 +676,16 @@ defmodule Helyx.MultimodalPipelineTest do
     [user_req] = req_json["messages"]
     assert is_binary(user_req["content"])
     assert user_req["content"] =~ "provider does not support image input"
+
+    # Explicit endpoint `supports_images: false` is NOT overridden by catalog image support.
+    assert {:ok, stream2} =
+             TextOnlyGateway.stream("openai/gpt-4o", ctx, core: core, session_id: "s2")
+
+    _ = Enum.to_list(stream2)
+    assert_receive {:model_cap_req, gw_json}, 5_000
+    [gw_user] = gw_json["messages"]
+    assert is_binary(gw_user["content"])
+    assert gw_user["content"] =~ "provider does not support image input"
   end
 
   test "MCPServer harness bridge encodes rich tool results (Text + Data + Image) over HTTP without crashing" do

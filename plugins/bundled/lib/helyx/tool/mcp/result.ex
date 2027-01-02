@@ -171,7 +171,15 @@ defmodule Helyx.Tool.MCP.Result do
         %FileRef{id: uri, content_type: mime, name: name, size: size}
 
       true ->
-        %Text{text: "[resource #{name || "?"}: #{uri}]"}
+        %Text{
+          text:
+            Content.omission_notice(
+              "file_ref",
+              mime,
+              [name: name],
+              "resource link exceeds metadata limits"
+            )
+        }
     end
   end
 

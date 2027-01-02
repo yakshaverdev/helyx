@@ -270,6 +270,20 @@ defmodule Helyx.Session.MultimodalContentTest do
           {[%Image{content_type: "image/png", data: "!!!not-base64!!!"}], :invalid_content},
           {[%FileRef{id: "https://u:p@host/f", content_type: "application/pdf"}],
            :invalid_content},
+          {[
+             %FileRef{
+               id: "//alice:TEST_SECRET@files.example/file.pdf",
+               content_type: "application/pdf"
+             }
+           ], :invalid_content},
+          {[%FileRef{id: "https://host/f?accessToken=abc", content_type: "application/pdf"}],
+           :invalid_content},
+          {[%FileRef{id: "https://host/f?auth_token=abc", content_type: "application/pdf"}],
+           :invalid_content},
+          {[%FileRef{id: "https://host/f?oauth_token=abc", content_type: "application/pdf"}],
+           :invalid_content},
+          {[%FileRef{id: "https://host/f#!access_token=abc", content_type: "application/pdf"}],
+           :invalid_content},
           {[%FileRef{id: "https://host/f?api-key=abc", content_type: "application/pdf"}],
            :invalid_content},
           {[%FileRef{id: "https://host/f?session_token=abc", content_type: "application/pdf"}],
@@ -300,22 +314,30 @@ defmodule Helyx.Session.MultimodalContentTest do
       assert {:error, ^expected} = Session.prompt(resumed, bad)
     end
 
-    # 5. Tool normalization bounds total text across multiple blocks, omits deep JSON & disguised SVG
+    # 5. Tool normalization bounds total text across multiple blocks, is strictly idempotent
+    #    without dropping block 32 (a valid Data revision), omits deep JSON & disguised SVG
     #    without discarding sibling text, and Background.end_message/2 renders rich blocks safely.
-    many_texts =
-      List.duplicate(%Text{text: String.duplicate("t", 10_000)}, 10) ++
-        [%Data{data: %{"rev" => "r1"}}]
+    thirty_two_blocks =
+      [
+        %Text{text: String.duplicate("a", 40_000)},
+        %Text{text: String.duplicate("b", 40_000)}
+      ] ++
+        for(i <- 1..29, do: %FileRef{id: "blob://r#{i}", content_type: "text/plain"}) ++
+        [%Data{data: %{"rev" => "r32"}, id: "d32", revision: "r32"}]
 
-    assert {:ok, norm_texts} = Content.normalize_tool_blocks(many_texts)
+    assert length(thirty_two_blocks) == 32
+    assert {:ok, norm_32} = Content.normalize_tool_blocks(thirty_two_blocks)
+    assert length(norm_32) <= Content.max_blocks()
 
     total_text_bytes =
-      norm_texts
+      norm_32
       |> Enum.filter(&match?(%Text{}, &1))
-      |> Enum.reject(&String.starts_with?(&1.text, "[omitted text:"))
       |> Enum.sum_by(&byte_size(&1.text))
 
     assert total_text_bytes <= Message.max_result_bytes()
-    assert Enum.any?(norm_texts, &match?(%Data{data: %{"rev" => "r1"}}, &1))
+    assert Enum.any?(norm_32, &match?(%Data{data: %{"rev" => "r32"}, revision: "r32"}, &1))
+    # Strict idempotency: normalizing again keeps block 32 and exact output unchanged.
+    assert {:ok, ^norm_32} = Content.normalize_tool_blocks(norm_32)
 
     deep = Enum.reduce(1..70, "leaf", fn _, acc -> [acc] end)
 

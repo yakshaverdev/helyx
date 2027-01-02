@@ -23,13 +23,15 @@ defmodule Helyx.Message.Content do
   @allowed_image_types ~w(image/png image/jpeg image/webp image/gif)
   @mime_regex ~r/\A[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}\z/
 
-  @sensitive_query_keys MapSet.new(~w(
-    token access_token id_token refresh_token session_token sas_token jwt bearer
-    key api_key apikey x_api_key secret client_secret private_key
-    password passwd pwd auth authorization credential sig signature
-    x_amz_signature x_amz_credential x_amz_security_token
-    x_goog_signature x_goog_credential
+  @sensitive_exact_keys MapSet.new(~w(
+    key pwd auth sig jwt bearer authorization credential credentials
   ))
+
+  @sensitive_key_suffixes ~w(
+    token secret password passwd apikey signature credential credentials
+  )
+
+  @text_cut_suffix "\n[… cut: result exceeded 65536 byte text limit]"
 
   @type user_block :: Text.t() | Data.t() | Image.t() | FileRef.t()
   @type result_block :: Text.t() | Data.t() | Image.t() | FileRef.t()
@@ -93,19 +95,18 @@ defmodule Helyx.Message.Content do
   @spec normalize_tool_blocks(term()) :: {:ok, [result_block()]} | :error
   def normalize_tool_blocks(blocks) when is_list(blocks) and blocks != [] do
     {kept, dropped_count} = split_excess_blocks(blocks)
-    init = %{text_bytes: 0, text_omitted?: false, data_bytes: 0, image_bytes: 0, images: 0}
+    init = %{data_bytes: 0, image_bytes: 0, images: 0}
 
     kept
     |> Enum.reduce_while({:ok, [], init}, &normalize_tool_block/2)
     |> case do
-      {:ok, acc, budget} ->
-        result =
+      {:ok, acc, _budget} ->
+        staged =
           acc
           |> Enum.reverse()
-          |> maybe_append_text_omission(budget.text_omitted?)
-          |> maybe_append_block_omission(dropped_count)
+          |> maybe_append_block_notice(dropped_count)
 
-        {:ok, result}
+        {:ok, apply_tool_text_budget(staged)}
 
       :error ->
         :error
@@ -290,6 +291,7 @@ defmodule Helyx.Message.Content do
 
   defp uri_like?(s) do
     String.contains?(s, "://") or
+      String.starts_with?(s, "//") or
       String.starts_with?(String.downcase(s), "mailto:") or
       (String.contains?(s, "?") and String.contains?(s, "=")) or
       (String.contains?(s, "#") and String.contains?(s, "="))
@@ -312,10 +314,12 @@ defmodule Helyx.Message.Content do
   defp sensitive_fragment?(""), do: false
 
   defp sensitive_fragment?(fragment) when is_binary(fragment) do
-    if sensitive_kv?(fragment) do
+    trimmed = String.trim_leading(fragment, "!")
+
+    if sensitive_kv?(trimmed) do
       true
     else
-      case String.split(fragment, "?", parts: 2) do
+      case String.split(trimmed, "?", parts: 2) do
         [_route, query] -> sensitive_kv?(query)
         _ -> false
       end
@@ -338,9 +342,11 @@ defmodule Helyx.Message.Content do
       |> hd()
       |> safe_decode_key()
       |> String.downcase()
-      |> String.replace("-", "_")
+      |> String.trim_leading("!")
+      |> String.replace(["-", "_"], "")
 
-    MapSet.member?(@sensitive_query_keys, key)
+    MapSet.member?(@sensitive_exact_keys, key) or
+      Enum.any?(@sensitive_key_suffixes, &String.ends_with?(key, &1))
   end
 
   defp safe_decode_key(key) do
@@ -447,28 +453,15 @@ defmodule Helyx.Message.Content do
     end
   end
 
-  defp maybe_append_text_omission(blocks, false), do: blocks
+  defp maybe_append_block_notice(staged, 0), do: staged
 
-  defp maybe_append_text_omission(blocks, true),
-    do:
-      blocks ++
-        [
-          %Text{
-            text: "[omitted text: result exceeded #{Message.max_result_bytes()} byte text limit]"
-          }
-        ]
-
-  defp maybe_append_block_omission(blocks, 0), do: blocks
-
-  defp maybe_append_block_omission(blocks, dropped_count),
-    do:
-      blocks ++
-        [
-          %Text{
-            text:
-              "[omitted #{dropped_count} content block(s): exceeded #{@max_blocks} block limit]"
-          }
-        ]
+  defp maybe_append_block_notice(staged, dropped_count) do
+    staged ++
+      [
+        {:notice,
+         "[omitted #{dropped_count} content block(s): exceeded #{@max_blocks} block limit]"}
+      ]
+  end
 
   defp validate_user_block(%Text{text: text}, {:ok, acc, budget}) when is_binary(text) do
     cond do
@@ -553,15 +546,14 @@ defmodule Helyx.Message.Content do
   defp opt_bytes(s) when is_binary(s), do: byte_size(s)
 
   defp normalize_tool_block(%Text{text: text}, {:ok, acc, budget}) when is_binary(text) do
-    remaining = Message.max_result_bytes() - budget.text_bytes
-    normalize_tool_text(text, remaining, acc, budget)
+    {:cont, {:ok, [{:text, Message.cut_result(text)} | acc], budget}}
   end
 
   defp normalize_tool_block(%Data{} = block, {:ok, acc, budget}) do
     case check_data(block, budget) do
       {:ok, checked, next, _bytes} -> {:cont, {:ok, [checked | acc], next}}
-      {:omitted, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
-      {:depth_exceeded, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
+      {:omitted, msg} -> {:cont, {:ok, [{:notice, msg} | acc], budget}}
+      {:depth_exceeded, msg} -> {:cont, {:ok, [{:notice, msg} | acc], budget}}
       {:error, _reason} -> {:halt, :error}
     end
   end
@@ -569,8 +561,8 @@ defmodule Helyx.Message.Content do
   defp normalize_tool_block(%Image{} = block, {:ok, acc, budget}) do
     case check_image(block, budget) do
       {:ok, checked, next} -> {:cont, {:ok, [checked | acc], next}}
-      {:omitted, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
-      {:bad_signature, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
+      {:omitted, msg} -> {:cont, {:ok, [{:notice, msg} | acc], budget}}
+      {:bad_signature, msg} -> {:cont, {:ok, [{:notice, msg} | acc], budget}}
       {:error, _reason} -> {:halt, :error}
     end
   end
@@ -578,33 +570,54 @@ defmodule Helyx.Message.Content do
   defp normalize_tool_block(%FileRef{} = block, {:ok, acc, budget}) do
     case check_file_ref(block) do
       {:ok, checked} -> {:cont, {:ok, [checked | acc], budget}}
-      {:credentials, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
+      {:credentials, msg} -> {:cont, {:ok, [{:notice, msg} | acc], budget}}
       {:error, _reason} -> {:halt, :error}
     end
   end
 
   defp normalize_tool_block(_other, _acc), do: {:halt, :error}
 
-  defp normalize_tool_text("", _remaining, acc, budget),
-    do: {:cont, {:ok, [%Text{text: ""} | acc], budget}}
+  # Reserve space for omission notices first so total text (prose + notices) stays
+  # strictly <= max_result_bytes, block count stays <= @max_blocks, and re-running
+  # normalize_tool_blocks/1 is strictly idempotent.
+  defp apply_tool_text_budget(staged) do
+    notice_bytes =
+      Enum.reduce(staged, 0, fn
+        {:notice, msg}, sum -> sum + byte_size(msg)
+        _other, sum -> sum
+      end)
 
-  defp normalize_tool_text(_text, remaining, acc, budget) when remaining <= 0,
-    do: {:cont, {:ok, acc, %{budget | text_omitted?: true}}}
+    remaining = max(0, Message.max_result_bytes() - notice_bytes)
 
-  defp normalize_tool_text(text, remaining, acc, budget) do
-    cut = Message.cut_result(text)
+    {blocks, _left} =
+      Enum.reduce(staged, {[], remaining}, &finalize_staged_block/2)
 
-    if byte_size(cut) <= remaining do
-      {:cont,
-       {:ok, [%Text{text: cut} | acc], %{budget | text_bytes: budget.text_bytes + byte_size(cut)}}}
+    Enum.reverse(blocks)
+  end
+
+  defp finalize_staged_block({:notice, msg}, {acc, left}),
+    do: {[%Text{text: msg} | acc], left}
+
+  defp finalize_staged_block({:text, ""}, {acc, left}),
+    do: {[%Text{text: ""} | acc], left}
+
+  defp finalize_staged_block({:text, _text}, {acc, left}) when left <= 0,
+    do: {acc, 0}
+
+  defp finalize_staged_block({:text, text}, {acc, left}) when byte_size(text) <= left,
+    do: {[%Text{text: text} | acc], left - byte_size(text)}
+
+  defp finalize_staged_block({:text, text}, {acc, left}) do
+    if left > byte_size(@text_cut_suffix) do
+      keep = left - byte_size(@text_cut_suffix)
+      head = text |> binary_part(0, keep) |> String.replace_invalid("")
+      {[%Text{text: head <> @text_cut_suffix} | acc], 0}
     else
-      head = cut |> binary_part(0, remaining) |> String.replace_invalid("")
-
-      {:cont,
-       {:ok, [%Text{text: head} | acc],
-        %{budget | text_bytes: Message.max_result_bytes(), text_omitted?: true}}}
+      {acc, 0}
     end
   end
+
+  defp finalize_staged_block(block, {acc, left}), do: {[block | acc], left}
 
   defp check_data(%Data{data: data, content_type: ct, id: id, revision: rev}, budget) do
     with true <- valid_mime?(ct),

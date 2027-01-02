@@ -221,7 +221,6 @@ export function parseToolCall(map: JsonObject): Extract<ContentBlock, { type: "t
 }
 
 const MAX_DATA_DEPTH = 64;
-const MAX_DATA_BYTES = 65_536;
 const MAX_IMAGE_B64_BYTES = Math.ceil(1_048_576 / 3) * 4;
 const MAX_META_BYTES = 256;
 const MAX_ALT_BYTES = 512;
@@ -268,7 +267,6 @@ export function parseBlock(value: unknown): ContentBlock {
     case "data": {
       const data = reqField(map, "data", "data block");
       checkJsonDepth(data, MAX_DATA_DEPTH, "data block");
-      if (utf8ByteLength(JSON.stringify(data)) > MAX_DATA_BYTES) broken("data block");
       const content_type = optional(map, "content_type") !== undefined
         ? checkBoundedString(reqString(map, "content_type", "data block"), MAX_META_BYTES, "data block")
         : "application/json";
