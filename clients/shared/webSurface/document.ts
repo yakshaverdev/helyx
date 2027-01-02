@@ -26,12 +26,6 @@ export function generateSurfaceToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Prevents inline `<script>` / `<style>` HTML tag breakout and HTML5 script-escaped states. */
-export function escapeInlineTag(content: string, tag: "script" | "style"): string {
-  const escapedClose = content.replace(new RegExp(`<\\/(${tag})`, "gi"), "<\\/$1");
-  return tag === "script" ? escapedClose.replace(/<!--/g, "<\\!--") : escapedClose;
-}
-
 function sanitizeTheme(theme: WebSurfaceTheme): WebSurfaceTheme {
   const tokens: Record<string, string> = {};
   for (const [name, value] of Object.entries(theme.tokens)) {
@@ -77,15 +71,21 @@ function buildBootstrapScript(
   channelToken: string,
   initialTheme: WebSurfaceTheme,
   transport: WebSurfaceTransport,
+  surfaceJs: string,
+  surfaceCss: string,
 ): string {
   const tokenJson = safeJsonEmbed(channelToken);
   const themeJson = safeJsonEmbed(initialTheme);
   const transportJson = safeJsonEmbed(transport);
+  const jsJson = safeJsonEmbed(surfaceJs);
+  const cssJson = safeJsonEmbed(surfaceCss);
 
   return `(function(){
   "use strict";
   var TOKEN = ${tokenJson};
   var TRANSPORT = ${transportJson};
+  var SURFACE_JS = ${jsJson};
+  var SURFACE_CSS = ${cssJson};
   var currentTheme = ${themeJson};
   var nextId = 1;
   var pending = new Map();
@@ -233,11 +233,32 @@ function buildBootstrapScript(
     configurable: false,
     writable: false
   });
+
+  if (SURFACE_CSS) {
+    var styleEl = document.createElement("style");
+    styleEl.textContent = SURFACE_CSS;
+    document.head.appendChild(styleEl);
+  }
+
+  var blob = new Blob([SURFACE_JS], { type: "text/javascript" });
+  var moduleUrl = URL.createObjectURL(blob);
+  var scriptEl = document.createElement("script");
+  scriptEl.type = "module";
+  scriptEl.src = moduleUrl;
+  scriptEl.onload = scriptEl.onerror = function() {
+    URL.revokeObjectURL(moduleUrl);
+  };
+  document.body.appendChild(scriptEl);
 })();`;
 }
 
 /**
  * Builds the isolated HTML document for a compiled Web Surface bundle.
+ *
+ * Surface JS and CSS are embedded strictly as JSON strings (`safeJsonEmbed`) and
+ * mounted via `<style>.textContent` + a `blob:` ES module URL so arbitrary valid
+ * JS/CSS (including `</script>`, `</style>`, `<!--`, and `/<!--/u` Unicode regexes)
+ * executes byte-for-byte identically with zero tag-escaping corruption.
  */
 export function buildWebSurfaceDocument({
   js,
@@ -254,9 +275,7 @@ export function buildWebSurfaceDocument({
 }): string {
   const cleanTheme = sanitizeTheme(theme);
   const vars = cssVarsFromTheme(cleanTheme);
-  const bootstrap = buildBootstrapScript(channelToken, cleanTheme, transport);
-  const safeCss = css ? escapeInlineTag(css, "style") : "";
-  const safeJs = escapeInlineTag(js, "script");
+  const bootstrap = buildBootstrapScript(channelToken, cleanTheme, transport, js, css ?? "");
 
   return [
     `<!doctype html><html data-theme="${cleanTheme.scheme}"><head><meta charset="utf-8">`,
@@ -264,10 +283,8 @@ export function buildWebSurfaceDocument({
     `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">`,
     `<style>:root { ${vars} color-scheme: ${cleanTheme.scheme}; }`,
     `html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; box-sizing: border-box; background: var(--stage, transparent); color: var(--ink, inherit); font-family: var(--sans, system-ui, -apple-system, sans-serif); font-size: 14px; }</style>`,
-    safeCss ? `<style>${safeCss}</style>` : "",
-    `<script>${bootstrap}</script>`,
     `</head><body><div id="root"></div>`,
-    `<script type="module">${safeJs}</script>`,
+    `<script>${bootstrap}</script>`,
     `</body></html>`,
   ].join("");
 }

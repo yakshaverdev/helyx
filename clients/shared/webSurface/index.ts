@@ -6,7 +6,6 @@ export {
 } from "./bridge";
 export {
   buildWebSurfaceDocument,
-  escapeInlineTag,
   generateSurfaceToken,
   WEB_SURFACE_CSP,
 } from "./document";

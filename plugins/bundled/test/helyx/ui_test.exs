@@ -1446,6 +1446,26 @@ defmodule Helyx.UITest do
                ext_opts
              )
 
+    # Pre-bound dynamic target generation that became stale is rejected cleanly with `unavailable`.
+    stale_spec = %{
+      module: SceneExt,
+      opts: [],
+      access: :credential,
+      params: %{},
+      slot?: false,
+      deadline: 5_000
+    }
+
+    stale_env = Map.put(ro_env, :surface_target, {:dynamic, make_ref(), stale_spec})
+
+    assert {:error, "unavailable", _} =
+             Extension.run(
+               "ui.surface_invoke",
+               %{"screen" => "scene", "op" => "scene.get", "params" => %{}},
+               stale_env,
+               ext_opts
+             )
+
     # 6. Safe mode unregisters product extensions (`unknown_op`) and refuses `ui.surface` (`unavailable`).
     assert :ok = ProductSupervisor.enter_safe_mode(sup_name)
 

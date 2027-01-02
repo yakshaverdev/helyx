@@ -360,7 +360,13 @@ defmodule Helyx.UI.Extension do
     static_ext = Map.get(env, :extensions, %{ops: %{}})
     authorize = Map.get(env, :authorize, fn _target, _params -> :ok end)
 
-    case Extension.resolve_op(%{core: core, extensions: static_ext}, target_op) do
+    resolved =
+      case Map.fetch(env, :surface_target) do
+        {:ok, prebound} -> prebound
+        :error -> Extension.resolve_op(%{core: core, extensions: static_ext}, target_op)
+      end
+
+    case resolved do
       nil ->
         {:error, "unknown_op", "unknown op #{target_op}"}
 

@@ -17,7 +17,6 @@ import { buildMvp, CUBE_EDGES, OCTA_EDGES } from "../../../../examples/web_surfa
 import {
   buildWebSurfaceDocument,
   createWebSurfaceHostController,
-  escapeInlineTag,
   SURFACE_MAX_IN_FLIGHT,
   WEB_SURFACE_CSP,
   type WebSurfaceHostMessage,
@@ -174,10 +173,18 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
     }
   });
 
-  it("enforces strict CSP and tag-breakout escaping on Web Surface docs while keeping chat HtmlBlock permanently unprivileged", () => {
+  it("enforces strict CSP and lossless JSON/Blob embedding on Web Surface docs while keeping chat HtmlBlock permanently unprivileged", () => {
+    const jsPayload = [
+      `const re = /<!--/u;`,
+      `const a = "</script><img src=x onerror=alert(1)>";`,
+      `const b = "<!-- x"; const c = "<script>";`,
+      `return re.test("<!--") && a.includes("</script>") && b === "<!-- x" && c === "<script>";`,
+    ].join("\n");
+    const cssPayload = `.x::after { content: "</style><script>alert(1)</script>"; }`;
+
     const doc = buildWebSurfaceDocument({
-      js: `console.log("</script><img src=x onerror=alert(1)>");`,
-      css: `.x::after { content: "</style><script>alert(1)</script>"; }`,
+      js: jsPayload,
+      css: cssPayload,
       theme: BASE_THEME,
       channelToken: "0123456789abcdef0123456789abcdef",
       transport: "postMessage",
@@ -187,17 +194,20 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
     expect(WEB_SURFACE_CSP).toContain("frame-src 'none'");
     expect(WEB_SURFACE_CSP).toContain("connect-src 'none'");
     expect(WEB_SURFACE_CSP).toContain("object-src 'none'");
-    expect(doc).toContain("<\\/script>");
-    expect(doc).toContain("<\\/style>");
-    expect(doc).not.toContain('"</script>');
-    expect(doc).not.toContain('"</style>');
+    expect(doc).toContain("URL.createObjectURL");
     expect(doc).toContain("Object.freeze(api)");
 
-    // HTML5 script-data escaped state (`<!--` followed by `<script>`) is neutralized cleanly and remains valid JS!
-    const commentPayload = `const a = "<!-- x"; const b = "<script>"; return a + "|" + b;`;
-    const escapedJs = escapeInlineTag(commentPayload, "script");
-    expect(escapedJs).not.toContain("<!--");
-    expect(new Function(escapedJs)()).toBe("<!-- x|<script>");
+    // Zero raw HTML tag breakouts or `<!--` in the document!
+    expect(doc).not.toContain('"</script>');
+    expect(doc).not.toContain('"</style>');
+    expect(doc).not.toContain("<!--");
+
+    // Embedded SURFACE_JS JSON literal decodes byte-for-byte back to exact valid JS (including `/<!--/u`).
+    const match = /var SURFACE_JS = ("(?:[^"\\]|\\.)*");/.exec(doc);
+    expect(match).not.toBeNull();
+    const decodedJs = JSON.parse(match![1]) as string;
+    expect(decodedJs).toBe(jsPayload);
+    expect(new Function(decodedJs)()).toBe(true);
 
     // Inline chat HtmlBlock remains completely unprivileged with zero window.helyx bridge!
     const chatDoc = frameDocument("<p>Hello chart</p>", { stage: "#fff" }, "light");
@@ -634,6 +644,50 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
     } finally {
       errSpy.mockRestore();
     }
+
+    // 3. `safe_boot: true` (from Rust `Reload Without Product` restart) starts App in Safe Mode
+    //    without calling `ui.screens` or `ui.render`, and does not re-trip after leaving Safe Mode!
+    const safeOps: string[] = [];
+    let emitSafeState: ((s: DesktopState) => void) | null = null;
+    const safeState: DesktopState = { ...state, safe_boot: true };
+    const safeBridge: ShellApi["bridge"] = {
+      ...base,
+      getSnapshot: async () => safeState,
+      onState: async (fn) => {
+        emitSafeState = fn;
+        fn(safeState);
+        return () => {
+          emitSafeState = null;
+        };
+      },
+      invoke: (async (op: string, params: Record<string, unknown> = {}) => {
+        safeOps.push(op);
+        return appBridge.invoke(op, params);
+      }) as ShellApi["bridge"]["invoke"],
+    };
+
+    await act(async () => {
+      root.render(<App bridge={safeBridge} widgets={widgets} />);
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("Resume full app");
+    });
+    expect(safeOps.filter((op) => op === "ui.screens" || op === "ui.render")).toHaveLength(0);
+
+    // Leaving Safe Mode restores normal discovery even if a subsequent state snapshot still carries `safe_boot: true`.
+    const resumeBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Resume full app"),
+    );
+    expect(resumeBtn).toBeDefined();
+    await act(async () => {
+      resumeBtn!.click();
+    });
+    await act(async () => {
+      emitSafeState?.(safeState);
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("App Widget OK");
+    });
   });
 
   it("propagates InvokeError codes cleanly on surface invoke failure", async () => {

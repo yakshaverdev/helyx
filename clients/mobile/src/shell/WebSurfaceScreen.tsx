@@ -101,6 +101,7 @@ export function MobileWebSurfaceScreen({
   const [error, setError] = useState<string | null>(null);
   const [surfaceError, setSurfaceError] = useState<string | null>(null);
   const [processCrash, setProcessCrash] = useState<string | null>(null);
+  const [mountNonce, setMountNonce] = useState(0);
   const [retryTick, setRetryTick] = useState(0);
 
   const webViewRef = useRef<WebViewHandle | null>(null);
@@ -219,17 +220,17 @@ export function MobileWebSurfaceScreen({
       transport: "reactNativeWebView",
     });
     return {
-      key: `${serverGen}:${epoch}:${activeBundle.rev}:${channelToken}`,
+      key: `${serverGen}:${epoch}:${activeBundle.rev}:${mountNonce}:${channelToken}`,
       rev: activeBundle.rev,
       channelToken,
       source: { html: doc, baseUrl: "about:blank" },
       ops: activeBundle.ops,
       topics: activeBundle.topics,
     };
-  }, [activeBundle, serverGen, epoch]);
+  }, [activeBundle, serverGen, epoch, mountNonce]);
 
   useEffect(() => {
-    if (!mountSpec) return;
+    if (!mountSpec || processCrash) return;
 
     const controller = createWebSurfaceHostController({
       screenId,
@@ -266,7 +267,15 @@ export function MobileWebSurfaceScreen({
         controllerRef.current = null;
       }
     };
-  }, [mountSpec, serverGen, epoch, screenId]);
+  }, [mountSpec, processCrash, serverGen, epoch, screenId]);
+
+  const handleProcessCrash = () => {
+    controllerRef.current?.dispose();
+    controllerRef.current = null;
+    loadedRef.current = null;
+    setBundle(null);
+    setProcessCrash(`Web surface "${title}" stopped unexpectedly.`);
+  };
 
   useEffect(() => {
     controllerRef.current?.updateTheme(theme);
@@ -305,6 +314,7 @@ export function MobileWebSurfaceScreen({
           kind="quiet"
           onPress={() => {
             setProcessCrash(null);
+            setMountNonce((n) => n + 1);
             setRetryTick((n) => n + 1);
           }}
         />
@@ -349,8 +359,8 @@ export function MobileWebSurfaceScreen({
         setSupportMultipleWindows={false}
         javaScriptCanOpenWindowsAutomatically={false}
         onShouldStartLoadWithRequest={(request: { url: string }) => frameMayLoad(request.url)}
-        onRenderProcessGone={() => setProcessCrash(`Web surface "${title}" stopped unexpectedly.`)}
-        onContentProcessDidTerminate={() => setProcessCrash(`Web surface "${title}" stopped unexpectedly.`)}
+        onRenderProcessGone={handleProcessCrash}
+        onContentProcessDidTerminate={handleProcessCrash}
         onMessage={(event: { nativeEvent?: { data?: string } }) => {
           const raw = event?.nativeEvent?.data;
           if (typeof raw !== "string") return;

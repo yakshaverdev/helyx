@@ -1031,4 +1031,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn safe_boot_marker_is_consumed_once() {
+        let dir = tmp("safe-boot-marker");
+        assert!(!take_safe_boot_marker(&dir));
+        write_safe_boot_marker(&dir).unwrap();
+        assert!(take_safe_boot_marker(&dir));
+        assert!(!take_safe_boot_marker(&dir));
+    }
 }

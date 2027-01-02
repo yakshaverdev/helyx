@@ -313,7 +313,7 @@ helyx dev
 
 Every Web Surface runs inside an isolated WebView with a frozen `window.helyx` object:
 
-- `helyx.invoke<T>(op, params?)` — calls an allowlisted product wire op through `ui.surface_invoke` (max 4 in-flight calls per connection enforced client-side and server-side; params bounded to 512 KiB JSON, 2,048 keys/list items, depth 16). Rejects with `{ code, message }` if the op is not declared in `meta/0`, fails server authorization, or the host disconnects/reloads.
+- `helyx.invoke<T>(op, params?)` — calls an allowlisted product wire op through `ui.surface_invoke` (max 4 in-flight calls per connection enforced client-side and server-side, 30 s client timeout, params bounded to 512 KiB JSON, 2,048 keys/list items, depth 16). Rejects with `{ code, message }` if the op is not declared in `meta/0`, fails server authorization, or the host disconnects/reloads; surfaces should retry transient `"busy"` responses.
 - `helyx.onChange(topic, handler)` — subscribes to an allowlisted `Helyx.Changes` topic from `meta/0` and returns an unsubscribe function.
 - `helyx.theme` / `helyx.onTheme(handler)` — current shell theme `scheme` (`"light"` | `"dark"`), semantic color `tokens`, and mobile `safeArea` insets (also exposed as `--<token>` and `--safe-*` CSS custom properties). Updates live without reloading the surface.
 - `helyx.openChat({ prompt?, newThread? })` — opens the shell's agent chat panel with a draft prompt (never auto-submits).

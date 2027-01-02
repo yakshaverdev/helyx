@@ -130,15 +130,25 @@ function mountKanban(): void {
     await refresh();
   }
 
+  let adding = false;
+
   async function addCard(): Promise<void> {
+    if (adding) return;
     const title = input.value.trim();
     if (!title) return;
-    const column = (colSelect.value as ColumnId) || "todo";
-    await window.helyx.invoke("kanban.create", { title, column });
-    input.value = "";
-    input.focus();
-    window.helyx.toast(`Added "${title}"`);
-    await refresh();
+    adding = true;
+    addBtn.disabled = true;
+    try {
+      const column = (colSelect.value as ColumnId) || "todo";
+      await window.helyx.invoke("kanban.create", { title, column });
+      input.value = "";
+      input.focus();
+      window.helyx.toast(`Added "${title}"`);
+      await refresh();
+    } finally {
+      adding = false;
+      addBtn.disabled = false;
+    }
   }
 
   addBtn.onclick = () => {
@@ -146,6 +156,7 @@ function mountKanban(): void {
   };
 
   input.onkeydown = (ev) => {
+    if (ev.isComposing || ev.repeat) return;
     if (ev.key === "Enter") {
       ev.preventDefault();
       void addCard();
