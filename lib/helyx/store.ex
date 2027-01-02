@@ -81,7 +81,8 @@ defmodule Helyx.Store do
       :compacted,
       :tools,
       resume_ids: %{},
-      activated: []
+      activated: [],
+      activated_order: []
     ]
 
     @type t :: %__MODULE__{
@@ -95,7 +96,8 @@ defmodule Helyx.Store do
             compacted: Helyx.Session.Totals.compaction() | nil,
             tools: [String.t()] | nil,
             resume_ids: %{String.t() => Transcript.label()},
-            activated: [String.t()]
+            activated: [String.t()],
+            activated_order: [String.t()]
           }
   end
 

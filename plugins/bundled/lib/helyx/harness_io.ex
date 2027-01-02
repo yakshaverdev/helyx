@@ -202,9 +202,18 @@ defmodule Helyx.HarnessIO do
   def compaction_failed(provider, text),
     do: {:error, %Helyx.ProviderError{provider: provider, kind: :compaction_failed, text: text}}
 
-  def split_prompt(messages) do
+  def split_prompt(messages, ephemeral \\ []) do
     {prompt, history} = messages |> Enum.reverse() |> Enum.split_while(&(&1.role == :user))
-    {Enum.reverse(prompt), Enum.reverse(history)}
+
+    # Prepend ephemeral reminders BEFORE the trailing user messages so harness
+    # CLIs (like Claude Code) still recognize slash commands in the last text block.
+    prompt =
+      case Helyx.Context.render_ephemeral(ephemeral) do
+        nil -> Enum.reverse(prompt)
+        text -> [Helyx.Message.user(text) | Enum.reverse(prompt)]
+      end
+
+    {prompt, Enum.reverse(history)}
   end
 
   def cap_replay(entries, total, encode) do

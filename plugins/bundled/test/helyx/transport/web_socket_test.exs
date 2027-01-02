@@ -731,14 +731,14 @@ defmodule Helyx.Transport.WebSocketTest do
              Helyx.Tool.RenderHTML.run(%{"html" => "<p>ok</p>", "title" => "Card"}, nil)
 
     built =
-      Helyx.ModelContext.Default.build(%{messages: [], system: "hi", tools: []},
+      Helyx.ModelContext.Default.build(%Helyx.Context{messages: [], system: ["hi"], tools: []},
         cwd: nil,
         home: dir,
         model: %Helyx.ModelRef{provider: "fake", model: "echo"},
         session_id: s1
       )
 
-    refute built.system =~ "Working directory:"
+    refute Helyx.Context.system_text(built) =~ "Working directory:"
 
     assert {:allow, _} =
              Helyx.Hook.Approval.decide(

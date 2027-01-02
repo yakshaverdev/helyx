@@ -49,7 +49,7 @@ defmodule Helyx.Session.Server.TurnInactivityTest do
     def id, do: "drip"
 
     @impl true
-    def stream(_model, %Helyx.Context{system: "SUMMARIZE"}, opts) do
+    def stream(_model, %Helyx.Context{system: ["SUMMARIZE"]}, opts) do
       send(:"drip_#{opts[:core]}", {:summary_stream, self()})
       {:ok, Stream.unfold(:open, &next_chunk/1)}
     end

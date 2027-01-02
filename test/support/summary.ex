@@ -28,7 +28,7 @@ defmodule Helyx.Test.SummaryProvider do
   def info(message, state), do: Helyx.Provider.Loop.info(message, state)
 
   @impl true
-  def stream(_model, %Helyx.Context{system: "SUMMARIZE", messages: [message]}, _opts) do
+  def stream(_model, %Helyx.Context{system: ["SUMMARIZE"], messages: [message]}, _opts) do
     case Helyx.Message.text(message) do
       "ok" -> {:ok, [{:text_delta, "the "}, {:text_delta, "summary"}, @done]}
       "max" -> {:ok, [{:text_delta, String.duplicate("x", 65_535) <> "y"}, @done]}
@@ -91,7 +91,7 @@ defmodule Helyx.Test.SummaryPlugin do
   defp mode(_trigger, _text, _kept?, _instructions), do: nil
 
   defp plan(user, mode) do
-    context = %Context{system: "SUMMARIZE", messages: [Message.user(mode)]}
+    context = %Context{system: ["SUMMARIZE"], messages: [Message.user(mode)]}
     {:summarize, %Helyx.Summary.Plan{context: context, first_kept_id: user.id, tokens_before: 42}}
   end
 

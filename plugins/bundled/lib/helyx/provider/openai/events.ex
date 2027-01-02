@@ -85,16 +85,16 @@ defmodule Helyx.Provider.OpenAI.Events do
   defp usage(%{} = usage, info) do
     prompt = field(usage, "prompt_tokens", 0)
     output = field(usage, "completion_tokens", 0)
-    details = field(usage, "prompt_tokens_details", %{})
-    cached = if is_map(details), do: field(details, "cached_tokens", 0)
 
-    if wire_tokens?(prompt) and wire_tokens?(output) and wire_tokens?(cached) and cached <= prompt do
+    with {:ok, cached, cache_write} <- prompt_cache_tokens(usage["prompt_tokens_details"]),
+         true <- valid_usage_counts?(prompt, output, cached, cache_write) do
       call =
         Helyx.ModelInfo.price(
           %Helyx.Usage{
-            input: prompt - cached,
+            input: prompt - cached - cache_write,
             output: output,
             cache_read: cached,
+            cache_write: cache_write,
             context_tokens: prompt + output
           },
           info
@@ -103,11 +103,23 @@ defmodule Helyx.Provider.OpenAI.Events do
       counted? = usage["prompt_tokens"] != nil and usage["completion_tokens"] != nil
       {:ok, if(counted?, do: call, else: Helyx.Usage.unpriced(call))}
     else
-      :error
+      _ -> :error
     end
   end
 
   defp usage(_usage, _info), do: :error
+
+  defp prompt_cache_tokens(nil), do: {:ok, 0, 0}
+
+  defp prompt_cache_tokens(%{} = details),
+    do: {:ok, field(details, "cached_tokens", 0), field(details, "cache_write_tokens", 0)}
+
+  defp prompt_cache_tokens(_invalid), do: :error
+
+  defp valid_usage_counts?(prompt, output, cached, cache_write) do
+    wire_tokens?(prompt) and wire_tokens?(output) and wire_tokens?(cached) and
+      wire_tokens?(cache_write) and cached + cache_write <= prompt
+  end
 
   defp string?(value), do: value == nil or is_binary(value)
 

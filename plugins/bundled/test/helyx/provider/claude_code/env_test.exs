@@ -63,7 +63,7 @@ defmodule Helyx.Provider.ClaudeCode.EnvTest do
 
     env = %{"HELYX_TEST_751" => @value, "HOME" => work, "CLAUDE_CONFIG_DIR" => work}
     state = harness(work, env: env, resume_id: stored(sid()))
-    ctx = %Helyx.Context{system: "A", messages: [Message.user("x")]}
+    ctx = %Helyx.Context{system: ["A"], messages: [Message.user("x")]}
     {_from, actions, state} = request(state, {:turn, "t1", ctx})
     {actions, state} = pump(ClaudeCode, state, actions, &ended?/1)
     closed(state)

@@ -269,7 +269,7 @@ defmodule Helyx.CoreProductPluginsTest do
   defmodule HealthyProductContext do
     @behaviour Helyx.ModelContext
     @impl true
-    def build(context, _opts), do: %{context | system: "healthy product context"}
+    def build(context, _opts), do: %{context | system: ["healthy product context"]}
   end
 
   defmodule PrefixUserTextProductContext do

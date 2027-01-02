@@ -19,6 +19,7 @@ defmodule Helyx.Store.Fold do
       summary: nil,
       compacted: nil,
       activated: [],
+      activated_order: [],
       count: 0,
       system_hash: :unset
     }
@@ -42,7 +43,8 @@ defmodule Helyx.Store.Fold do
            summary: acc.summary,
            compacted: acc.compacted,
            resume_ids: acc.resume_ids,
-           activated: acc.activated
+           activated: acc.activated,
+           activated_order: acc.activated_order
          }}
 
       {:error, _reason} = error ->
@@ -113,7 +115,13 @@ defmodule Helyx.Store.Fold do
   defp fold_entry("tools_change", %{"activated" => names}, acc) when is_list(names) do
     if length(names) <= ToolRegistry.max_activated() and Enum.all?(names, &Helyx.Tool.name?/1) and
          length(Enum.uniq(names)) == length(names),
-       do: {:ok, %{acc | activated: names}},
+       do:
+         {:ok,
+          %{
+            acc
+            | activated: names,
+              activated_order: ToolRegistry.sync_order(acc.activated_order, names)
+          }},
        else: {:error, {:invalid_entry, "a tools change entry is not valid"}}
   end
 

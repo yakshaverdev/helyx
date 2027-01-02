@@ -93,7 +93,7 @@ defmodule Helyx.Compaction.Summary do
 
         {:summarize,
          %Helyx.Summary.Plan{
-           context: %Context{system: @system, messages: [prompt]},
+           context: %Context{system: [@system], messages: [prompt]},
            first_kept_id: Enum.at(messages, cut).id,
            tokens_before: tokens
          }}
@@ -225,15 +225,22 @@ defmodule Helyx.Compaction.Summary do
   # With a summary present, stored message usages reflect pre-compaction context, so estimate from `sent`.
   defp estimate(context, sent, nil) do
     case Totals.of(context.messages) do
-      {_totals, nil} -> size(sent)
-      {_totals, %{tokens: tokens, bytes: bytes}} -> tokens + div(bytes, 4)
+      {_totals, nil} ->
+        size(sent)
+
+      {_totals, %{tokens: tokens, bytes: bytes}} ->
+        ephemeral_bytes = Enum.sum_by(sent.ephemeral, &byte_size/1)
+        tokens + div(bytes + ephemeral_bytes, 4)
     end
   end
 
   defp estimate(_context, sent, _summary), do: size(sent)
 
-  defp size(%Context{system: system, messages: messages}),
-    do: div(byte_size(system || "") + Enum.sum_by(messages, &Message.bytes/1), 4)
+  defp size(%Context{system: system, ephemeral: ephemeral, messages: messages}) do
+    system_bytes = Enum.sum_by(system, &byte_size/1)
+    ephemeral_bytes = Enum.sum_by(ephemeral, &byte_size/1)
+    div(system_bytes + ephemeral_bytes + Enum.sum_by(messages, &Message.bytes/1), 4)
+  end
 
   defp window(messages, %ModelRef{} = model, core) do
     ref = ModelRef.to_string(model)

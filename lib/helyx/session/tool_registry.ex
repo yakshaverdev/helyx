@@ -11,6 +11,7 @@ defmodule Helyx.Session.ToolRegistry do
             announced: %{},
             sources: [],
             activated: [],
+            activated_order: [],
             version: 0,
             fixed_version: 0,
             waiters: %{},
@@ -25,6 +26,7 @@ defmodule Helyx.Session.ToolRegistry do
           announced: %{module() => [String.t()]},
           sources: [module()],
           activated: [String.t()],
+          activated_order: [String.t()],
           version: non_neg_integer(),
           fixed_version: non_neg_integer(),
           waiters: %{reference() => {GenServer.from(), reference()}},
@@ -63,14 +65,27 @@ defmodule Helyx.Session.ToolRegistry do
     do: Map.new(registry.tools, fn {name, {tool, _concurrent?}} -> {name, tool} end)
 
   defp derive(registry) do
-    fixed = for {_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec
-    activated = MapSet.new(registry.activated)
+    fixed =
+      for({_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec)
+      |> Enum.sort_by(& &1.name)
 
-    entries =
+    source_entries =
       for {_key, %{entries: entries}} <- registry.groups,
           entry <- entries,
           not is_map_key(registry.fixed, entry.name),
-          entry.exposure == :direct or MapSet.member?(activated, entry.name),
+          do: entry
+
+    direct =
+      for(%{exposure: :direct} = entry <- source_entries, do: spec(entry))
+      |> Enum.sort_by(& &1.name)
+
+    deferred_by_name =
+      for %{exposure: :deferred} = entry <- source_entries, into: %{}, do: {entry.name, entry}
+
+    activated =
+      for name <- registry.activated_order,
+          entry = Map.get(deferred_by_name, name),
+          entry != nil,
           do: spec(entry)
 
     fixed_tools =
@@ -85,7 +100,8 @@ defmodule Helyx.Session.ToolRegistry do
           into: fixed_tools,
           do: {entry.name, {source, false}}
 
-    %{registry | specs: Enum.sort_by(fixed ++ entries, & &1.name), tools: tools}
+    # Keep fixed and direct specs in a stable prefix; append dynamically activated tools at the tail.
+    %{registry | specs: fixed ++ direct ++ activated, tools: tools}
   end
 
   def announce(%__MODULE__{} = registry, source, groups) do
@@ -166,7 +182,9 @@ defmodule Helyx.Session.ToolRegistry do
   # Re-cap activated list after group changes because spec byte sizes may have grown.
   defp changed(registry) do
     registry = %{registry | version: registry.version + 1}
-    derive(%{registry | activated: capped(registry, registry.activated)})
+    next_activated = capped(registry, registry.activated)
+    next_order = sync_order(registry.activated_order, next_activated)
+    derive(%{registry | activated: next_activated, activated_order: next_order})
   end
 
   defp others(registry, key),
@@ -254,14 +272,30 @@ defmodule Helyx.Session.ToolRegistry do
   end
 
   # Reverse batch so highest-ranked names sit at the tail and are evicted last.
+  # Keep wire presentation order (`activated_order`) separate from LRU eviction
+  # order (`activated`) so re-activating an already-loaded tool never reorders specs.
   def activate(%__MODULE__{} = registry, names) do
     deferred = Map.new(deferred(registry))
     batch = names |> Enum.uniq() |> Enum.filter(&is_map_key(deferred, &1))
     list = (registry.activated -- batch) ++ Enum.reverse(batch)
-    derive(%{registry | activated: capped(registry, list)})
+    next_activated = capped(registry, list)
+    next_order = sync_order(registry.activated_order, next_activated)
+    derive(%{registry | activated: next_activated, activated_order: next_order})
   end
 
-  def restore(%__MODULE__{} = registry, activated), do: derive(%{registry | activated: activated})
+  def restore(%__MODULE__{} = registry, activated, activated_order \\ nil) do
+    order = activated_order || activated
+    derive(%{registry | activated: activated, activated_order: order})
+  end
+
+  @doc false
+  def sync_order(prev_order, next_activated) do
+    kept_set = MapSet.new(next_activated)
+    retained = Enum.filter(prev_order, &MapSet.member?(kept_set, &1))
+    retained_set = MapSet.new(retained)
+    added = Enum.reject(next_activated, &MapSet.member?(retained_set, &1))
+    retained ++ added
+  end
 
   defp capped(registry, list) do
     deferred = Map.new(deferred(registry))

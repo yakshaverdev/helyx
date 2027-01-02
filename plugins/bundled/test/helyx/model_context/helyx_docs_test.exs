@@ -56,7 +56,8 @@ defmodule Helyx.ModelContext.HelyxDocsTest do
           model: %Helyx.ModelRef{provider: "fake", model: "m"},
           session_id: "s1"
         ] ++ opts
-      ).system
+      )
+      |> Helyx.Context.system_text()
 
     refute system =~ "Helyx docs"
     assert system =~ "## This session"

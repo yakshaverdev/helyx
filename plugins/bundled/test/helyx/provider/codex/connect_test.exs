@@ -35,7 +35,7 @@ defmodule Helyx.Provider.Codex.ConnectTest do
     {:ok, state} = connect(work)
     assert state.thread == nil
 
-    context = %Helyx.Context{system: "Be brief.", messages: [Message.user("go")]}
+    context = %Helyx.Context{system: ["Be brief."], messages: [Message.user("go")]}
     {turn, actions, state} = ask(state, {:turn, "t1", context})
     {actions, state} = pump(Codex, state, actions, &turn_ended?/1)
     assert {:reply, turn, :ok} in actions

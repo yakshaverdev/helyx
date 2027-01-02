@@ -45,8 +45,8 @@ defmodule Helyx.Provider.Fake do
     {:ok, deltas_to_stream(words(text))}
   end
 
-  def stream("system", %Helyx.Context{system: system}, _opts) do
-    {:ok, deltas_to_stream([system || "no system"])}
+  def stream("system", %Helyx.Context{} = context, _opts) do
+    {:ok, deltas_to_stream([Helyx.Context.system_text(context) || "no system"])}
   end
 
   def stream(model, _context, opts) do

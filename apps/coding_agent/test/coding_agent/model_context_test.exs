@@ -8,7 +8,7 @@ defmodule CodingAgent.ModelContextTest do
   defp system(dir, opts \\ []) do
     model = %Helyx.ModelRef{provider: "fake", model: "m1"}
     opts = [cwd: dir, home: dir, model: model, session_id: "s1"] ++ opts
-    ModelContext.build(%Helyx.Context{}, opts).system
+    Helyx.Context.system_text(ModelContext.build(%Helyx.Context{}, opts))
   end
 
   test "the coding agent registers its prompt and docs", %{tmp_dir: dir} do

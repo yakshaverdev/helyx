@@ -24,11 +24,22 @@ defmodule Helyx.ModelContext.Builder do
 
     base_prompt = Keyword.get(opts, :base_prompt, @base_prompt)
 
-    sections =
-      docs_section(opts) ++ [session_section(cwd, opts) | skills_section(context, cwd, home)]
+    # Order static workspace context first so multiple sessions in the same workspace
+    # share the cached prefix, followed by session-specific metadata as a separate block.
+    static_sections =
+      ([base_prompt | docs_section(opts)] ++
+         nearest_within_cap(files) ++ skills_section(context, cwd, home))
+      |> Enum.reject(&(is_nil(&1) or &1 == ""))
 
-    system = Enum.join([base_prompt | sections] ++ nearest_within_cap(files), "\n\n")
-    %{context | system: system, messages: carry_skills(context.messages, opts[:summary])}
+    static_block = Enum.join(static_sections, "\n\n")
+    session_block = session_section(cwd, opts)
+    system = Enum.reject([static_block, session_block], &(&1 == ""))
+
+    %{
+      context
+      | system: system,
+        messages: carry_skills(context.messages, opts[:summary])
+    }
   end
 
   def user_text(text, opts) do

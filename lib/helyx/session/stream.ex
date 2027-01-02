@@ -61,18 +61,22 @@ defmodule Helyx.Session.Stream do
 
   defp compacted(context, _messages, _trigger), do: checked_context(context, :compaction)
 
-  # Store JSON-encodes system so it must be valid UTF-8.
+  # Store JSON-encodes system text and providers send system/ephemeral verbatim, so every entry must be valid UTF-8.
   defp checked_context(
-         %Helyx.Context{system: system, messages: messages, tools: tools} = context,
+         %Helyx.Context{system: system, ephemeral: ephemeral, messages: messages, tools: tools} =
+           context,
          plugin
        )
-       when (is_nil(system) or is_binary(system)) and is_list(messages) and is_list(tools) do
-    if is_nil(system) or String.valid?(system),
+       when is_list(system) and is_list(ephemeral) and is_list(messages) and is_list(tools) do
+    if valid_text_list?(system) and valid_text_list?(ephemeral),
       do: {:ok, context},
       else: {:error, {:bad_context, plugin}}
   end
 
   defp checked_context(_other, plugin), do: {:error, {:bad_context, plugin}}
+
+  defp valid_text_list?(list),
+    do: Enum.all?(list, &(is_binary(&1) and &1 != "" and String.valid?(&1)))
 
   @doc """
   Checks one event from a provider. Returns `{:send, event}` for an event that

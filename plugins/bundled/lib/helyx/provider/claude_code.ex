@@ -179,8 +179,11 @@ defmodule Helyx.Provider.ClaudeCode do
   defp write_turn(%State{turn: %Turn{compact: :asked}, resume: nil, sent?: false} = state),
     do: {:ok, [{:event, state.turn.id, HarnessIO.no_history(id())}], %{state | turn: %Turn{}}}
 
-  defp write_turn(%State{turn: %Turn{phase: {:queued, messages, _, _}} = turn} = state) do
-    {prompt, history} = HarnessIO.split_prompt(messages)
+  defp write_turn(
+         %State{turn: %Turn{phase: {:queued, messages, _, _}, ephemeral: ephemeral} = turn} =
+           state
+       ) do
+    {prompt, history} = HarnessIO.split_prompt(messages, ephemeral)
     content = Enum.flat_map(prompt, &Replay.user_content/1)
     prompt_line = Replay.user_line(turn.uuid, content)
 

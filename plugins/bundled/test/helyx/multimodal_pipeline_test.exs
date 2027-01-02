@@ -162,7 +162,7 @@ defmodule Helyx.MultimodalPipelineTest do
       ])
     ]
 
-    ctx = %Context{system: "sys", messages: messages}
+    ctx = %Context{system: ["sys"], messages: messages}
 
     resolve_calls = :atomics.new(1, [])
 
@@ -297,7 +297,7 @@ defmodule Helyx.MultimodalPipelineTest do
       | id: "m3"
     }
 
-    ctx = %Context{system: "sys", messages: [m1, m2, m3_long, m4, m5]}
+    ctx = %Context{system: ["sys"], messages: [m1, m2, m3_long, m4, m5]}
 
     {:summarize, plan} =
       Compaction.Summary.compact(ctx,
@@ -522,7 +522,7 @@ defmodule Helyx.MultimodalPipelineTest do
     msgs =
       Enum.map(pngs, fn img -> Message.user([%Text{text: "one"}, %Text{text: "two"}, img]) end)
 
-    wire = OpenAIMessages.encode(%Context{system: nil, messages: msgs}, supports_images?: true)
+    wire = OpenAIMessages.encode(%Context{system: [], messages: msgs}, supports_images?: true)
     assert length(wire) == 10
 
     for {m, idx} <- Enum.with_index(wire, 1) do

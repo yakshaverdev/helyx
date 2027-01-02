@@ -16,10 +16,10 @@ defmodule Helyx.Session.ProviderProcessTest do
   @bad_contexts Enum.flat_map(
                   [
                     model_context: ~w(
-                      nil_build bad_build bad_system raw_system bad_messages_build
+                      nil_build bad_build bad_system raw_system bad_ephemeral raw_ephemeral empty_ephemeral bad_messages_build
                     ),
                     compaction: ~w(
-                      nil_compact bad_compact bad_system_compact raw_system_compact bad_messages
+                      nil_compact bad_compact bad_system_compact raw_system_compact raw_ephemeral_compact bad_messages
                     )
                   ],
                   fn {kind, prompts} -> Enum.map(prompts, &{&1, kind}) end
@@ -149,7 +149,7 @@ defmodule Helyx.Session.ProviderProcessTest do
 
   # Answers held turn request `from` like "echo": :ok, "echo:<sys>|<last>", done.
   defp echo(proc, from, {:turn, turn_id, context}) do
-    text = "echo:#{context.system}|#{last_text(context.messages)}"
+    text = "echo:#{Helyx.Context.system_text(context)}|#{last_text(context.messages)}"
     events = [{:event, turn_id, {:text_delta, text}}, {:event, turn_id, @done}]
     send(proc, {:batch, [{:reply, from, :ok} | events]})
   end
@@ -848,7 +848,7 @@ defmodule Helyx.Session.ProviderProcessTest do
       send(proc, {:batch, [{:need_context, "other"}]})
       send(proc, {:need_context, turn_id, "fresh"})
       assert_receive {:conn, :context, ^proc, {:context, ^turn_id, {:ok, context}}}
-      assert context.system == "prepared for #{turn_id}"
+      assert context.system == ["prepared for #{turn_id}"]
       assert [%Message{role: :user}, %Message{role: :assistant} = last] = context.messages
       assert Message.text(last) == "fresh"
       assert outcome(collect_until(:turn_end)) == :done
@@ -868,7 +868,7 @@ defmodule Helyx.Session.ProviderProcessTest do
       wait_until(fn -> last_text(state(pid).transcript) == "more" end)
       send(prepare_task(pid), :continue)
       assert_receive {:conn, :context, ^proc, {:context, ^turn_id, {:ok, context}}}
-      assert context.system == "prepared"
+      assert context.system == ["prepared"]
       assert last_text(context.messages) == "hold_prepare"
       assert outcome(collect_until(:turn_end)) == :done
     end

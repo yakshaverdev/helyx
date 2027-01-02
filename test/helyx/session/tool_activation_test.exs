@@ -93,7 +93,7 @@ defmodule Helyx.Session.ToolActivationTest do
     {session, src, _ref} = start(core)
     entries = Enum.map(~w(g__a g__b g__c g__d), &deferred/1) ++ [entry("g__direct")]
     assert :ok = put(src, "g", entries)
-    assert context_tools(session) == "g__direct,in_call"
+    assert context_tools(session) == "in_call,g__direct"
 
     {["g__b"], events} =
       in_call(session, fn -> Helyx.Tool.activate(["g__b", "nope", "g__direct", "in_call"]) end)
@@ -101,12 +101,16 @@ defmodule Helyx.Session.ToolActivationTest do
     [%{turn_id: turn_id}] = Enum.filter(events, &(&1.type == :turn_start))
     assert [event] = Enum.filter(events, &(&1.type == :tools_change))
     assert event.data == %{activated: ["g__b"]} and event.turn_id == turn_id
-    assert context_tools(session) == "g__b,g__direct,in_call"
 
-    # No change, no entry and no event; re-activating moves a name to its new rank.
+    # Activated deferred tools append after fixed and direct tools so activation preserves the tool prefix.
+    assert context_tools(session) == "in_call,g__direct,g__b"
+
+    # No change, no entry and no event; re-activating updates eviction rank without shifting wire order.
     assert {["g__b"], []} = activate(session, ["g__b", "nope"])
     assert {["g__c", "g__b", "g__a"], [_]} = activate(session, ~w(g__a g__b g__c))
+    assert context_tools(session) == "in_call,g__direct,g__b,g__c,g__a"
     assert {["g__c", "g__a", "g__d", "g__b"], [_]} = activate(session, ~w(g__b g__d))
+    assert context_tools(session) == "in_call,g__direct,g__b,g__c,g__a,g__d"
   end
 
   test "activation caps at 32 names and 65,536 spec bytes, evicting oldest", %{core: core} do
@@ -158,8 +162,12 @@ defmodule Helyx.Session.ToolActivationTest do
     assert :ok = put_deferred(src, small)
     assert {["r3", "r1", "r5", "r4", "r2"], _} = activate(session, ~w(r2 r4 r5 r1 r3))
 
+    # Re-activating `r1` promotes it in eviction order while preserving presentation order across resume.
+    assert {["r3", "r5", "r4", "r2", "r1"], _} = activate(session, ["r1"])
+    assert context_tools(session) == "in_call,r3,r1,r5,r4,r2"
+
     {resumed, src, snapshot, ref2} = restart(core, dir, session, ref)
-    assert snapshot.activated == ["r3", "r1", "r5", "r4", "r2"]
+    assert snapshot.activated == ["r3", "r5", "r4", "r2", "r1"]
     # Not registered yet: the names stay, and no provider call has them.
     assert context_tools(resumed) == "in_call"
 
@@ -167,10 +175,12 @@ defmodule Helyx.Session.ToolActivationTest do
     # the oldest leaves, with a tools_change of no turn, persisted on disk.
     assert :ok = put_deferred(src, small, 15_900)
     assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: nil, data: data}}
-    assert data == %{activated: ["r1", "r5", "r4", "r2"]}
-    assert context_tools(resumed) == "in_call,r1,r2,r4,r5"
-    {_resumed2, _src2, snapshot2, _ref3} = restart(core, dir, resumed, ref2)
-    assert snapshot2.activated == ["r1", "r5", "r4", "r2"]
+    assert data == %{activated: ["r5", "r4", "r2", "r1"]}
+    assert context_tools(resumed) == "in_call,r1,r5,r4,r2"
+    {resumed2, src2, snapshot2, _ref3} = restart(core, dir, resumed, ref2)
+    assert snapshot2.activated == ["r5", "r4", "r2", "r1"]
+    assert :ok = put_deferred(src2, small, 15_900)
+    assert context_tools(resumed2) == "in_call,r1,r5,r4,r2"
   end
 
   test "deferred/2 reports pending, timeout, wait, behind, and source-down", %{core: core} do

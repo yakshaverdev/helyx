@@ -19,10 +19,11 @@ defmodule Helyx.ModelContext.Product do
   static config and manifest only (never blocking on `ProductSupervisor.status/1`),
   and malformed or missing manifests degrade safely without raising.
 
-  When `ProductSupervisor` is in `:safe` mode, also injects a runtime status
-  section into `context.system` AND as an ephemeral (id-less) user message before
-  the trailing user prompt so harness providers that ignore `context.system`
-  observe safe-mode recovery instructions without persisting them to the transcript.
+  When `ProductSupervisor` is in `:safe` mode, places the runtime status section
+  into `context.ephemeral` (never mutating `context.system` or `context.messages`)
+  so both direct HTTP and harness providers observe safe-mode recovery
+  instructions without invalidating prompt caches or persisting them to the
+  transcript.
   """
 
   @behaviour Helyx.ModelContext
@@ -51,13 +52,18 @@ defmodule Helyx.ModelContext.Product do
         default_product_prompt(identity)
 
     combined_base =
-      [base_prompt, product_section, runtime_status]
+      [base_prompt, product_section]
       |> Enum.reject(&(is_nil(&1) or &1 == ""))
       |> Enum.join("\n\n")
 
     default_opts = Keyword.put(opts, :base_prompt, combined_base)
     built = Builder.build(context, default_opts)
-    %{built | messages: prepend_runtime_status(built.messages, runtime_status)}
+
+    if is_binary(runtime_status) and runtime_status != "" do
+      %{built | ephemeral: built.ephemeral ++ [runtime_status]}
+    else
+      built
+    end
   end
 
   @impl true
@@ -173,20 +179,6 @@ defmodule Helyx.ModelContext.Product do
       ],
       "\n"
     )
-  end
-
-  defp prepend_runtime_status(messages, nil), do: messages
-  defp prepend_runtime_status([], _status), do: []
-
-  defp prepend_runtime_status(messages, status) do
-    case Enum.reverse(messages) do
-      [%Helyx.Message{role: :user} | _] = reversed ->
-        {trailing_rev, before_rev} = Enum.split_while(reversed, &(&1.role == :user))
-        Enum.reverse(before_rev) ++ [Helyx.Message.user(status) | Enum.reverse(trailing_rev)]
-
-      _other ->
-        messages
-    end
   end
 
   defp product_config(opts) do
