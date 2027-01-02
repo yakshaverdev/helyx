@@ -65,11 +65,11 @@ defmodule Helyx.Provider.Codex do
 
   @impl true
   def request(
-        {:turn, id, %Helyx.Context{messages: messages}},
+        {:turn, id, %Helyx.Context{messages: messages, ephemeral: ephemeral}},
         from,
         %State{phase: :idle} = state
       ) do
-    {prompt, history} = HarnessIO.split_prompt(messages)
+    {prompt, history} = HarnessIO.split_prompt(messages, ephemeral)
     state = %{state | phase: {:opening, id, from, prompt, history}}
     actions(thread(state))
   end

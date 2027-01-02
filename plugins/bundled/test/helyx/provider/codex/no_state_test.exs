@@ -21,7 +21,7 @@ defmodule Helyx.Provider.Codex.NoStateTest do
   end
 
   defp run(state, messages, system) do
-    ctx = %Helyx.Context{system: system, messages: messages}
+    ctx = %Helyx.Context{system: List.wrap(system), messages: messages}
     {_from, actions, state} = ask(state, {:turn, "t1", ctx})
     {actions, state} = pump(Codex, state, actions, &turn_ended?/1)
     {events(actions), state}

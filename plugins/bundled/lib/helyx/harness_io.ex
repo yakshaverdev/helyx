@@ -202,9 +202,16 @@ defmodule Helyx.HarnessIO do
   def compaction_failed(provider, text),
     do: {:error, %Helyx.ProviderError{provider: provider, kind: :compaction_failed, text: text}}
 
-  def split_prompt(messages) do
+  def split_prompt(messages, ephemeral \\ []) do
     {prompt, history} = messages |> Enum.reverse() |> Enum.split_while(&(&1.role == :user))
-    {Enum.reverse(prompt), Enum.reverse(history)}
+
+    prompt =
+      case Helyx.Context.render_ephemeral(ephemeral) do
+        nil -> Enum.reverse(prompt)
+        text -> Enum.reverse(prompt) ++ [Helyx.Message.user(text)]
+      end
+
+    {prompt, Enum.reverse(history)}
   end
 
   def cap_replay(entries, total, encode) do

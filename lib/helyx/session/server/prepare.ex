@@ -119,7 +119,7 @@ defmodule Helyx.Session.Server.Prepare do
 
     case result do
       {:ok, context} ->
-        state = Records.system_prompt(state, context.system)
+        state = Records.system_prompt(state, Context.system_text(context))
 
         TurnLoop.submit(%{
           state
@@ -145,7 +145,7 @@ defmodule Helyx.Session.Server.Prepare do
     {result, state} =
       case result do
         {:ok, context} ->
-          {{:ok, context}, Records.system_prompt(state, context.system)}
+          {{:ok, context}, Records.system_prompt(state, Context.system_text(context))}
 
         {:product_failed, mod, kind, raw_reason} ->
           {state, safe_reason} = handle_product_failure(state, meta, mod, kind, raw_reason)

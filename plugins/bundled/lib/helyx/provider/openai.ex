@@ -36,13 +36,15 @@ defmodule Helyx.Provider.OpenAI do
       id: "openai",
       base_url: "https://api.openai.com/v1",
       key_env: "OPENAI_API_KEY",
-      catalog: "openai"
+      catalog: "openai",
+      prompt_cache: :auto
     ],
     [
       id: "openrouter",
       base_url: "https://openrouter.ai/api/v1",
       key_env: "OPENROUTER_API_KEY",
-      catalog: "openrouter"
+      catalog: "openrouter",
+      prompt_cache: :auto
     ]
   ]
 
@@ -211,13 +213,21 @@ defmodule Helyx.Provider.OpenAI do
   end
 
   defp request(endpoint, model, context, opts, key, req_options) do
+    encoded_body = Messages.canonical_json!(body(endpoint, model, context, opts))
+    custom_headers = headers(endpoint.headers, opts)
+
+    req_headers =
+      if Enum.any?(custom_headers, fn {name, _} -> String.downcase(name) == "content-type" end),
+        do: custom_headers,
+        else: [{"content-type", "application/json"} | custom_headers]
+
     Req.new(
       [
         base_url: endpoint.base_url,
         url: "/chat/completions",
-        headers: headers(endpoint.headers, opts),
+        headers: req_headers,
         user_agent: "helyx/#{Application.spec(:helyx, :vsn)}",
-        json: body(endpoint, model, context, opts),
+        body: encoded_body,
         into: :self,
         receive_timeout: @chunk_idle_ms,
         # Override Req defaults; `post/3` owns retries, redirects, and error responses.
@@ -239,11 +249,13 @@ defmodule Helyx.Provider.OpenAI do
   defp body(endpoint, model, context, opts) do
     core = Keyword.get(opts, :core)
     resolver = content_resolver(core, opts)
+    cache_mode = resolve_prompt_cache(endpoint, model)
 
     msg_opts = [
       supports_images?: resolve_supports_images(endpoint, model, core, opts),
       content_resolver: resolver,
-      resolver_ctx: %{core: core, session_id: opts[:session_id], cwd: opts[:cwd]}
+      resolver_ctx: %{core: core, session_id: opts[:session_id], cwd: opts[:cwd]},
+      cache_control?: cache_mode == :anthropic
     ]
 
     %{
@@ -252,9 +264,48 @@ defmodule Helyx.Provider.OpenAI do
       stream_options: %{include_usage: true},
       messages: Messages.encode(context, msg_opts)
     }
-    |> put_tools(context.tools)
+    |> put_tools(context.tools, cache_mode == :anthropic)
+    |> put_prompt_cache_key(cache_mode, opts[:session_id])
     |> put_limit(endpoint.max_tokens_field, opts[:max_output_tokens])
   end
+
+  defp resolve_prompt_cache(%Endpoint{prompt_cache: :auto} = endpoint, model) do
+    host = endpoint_host(endpoint.base_url)
+
+    cond do
+      endpoint.id == "openai" or host == "api.openai.com" ->
+        :openai
+
+      endpoint.id == "openrouter" or host == "openrouter.ai" ->
+        cond do
+          String.starts_with?(model, "anthropic/") -> :anthropic
+          String.starts_with?(model, "openai/") -> :openai
+          true -> :none
+        end
+
+      true ->
+        :none
+    end
+  end
+
+  defp resolve_prompt_cache(%Endpoint{prompt_cache: mode}, _model), do: mode
+
+  defp endpoint_host(url) do
+    case URI.new(url) do
+      {:ok, %URI{host: host}} when is_binary(host) -> String.downcase(host)
+      _ -> nil
+    end
+  end
+
+  # OpenAI enforces a 64-character maximum on `prompt_cache_key`.
+  @max_prompt_cache_key_chars 64
+
+  defp put_prompt_cache_key(body, :openai, session_id)
+       when is_binary(session_id) and session_id != "" do
+    Map.put(body, :prompt_cache_key, String.slice(session_id, 0, @max_prompt_cache_key_chars))
+  end
+
+  defp put_prompt_cache_key(body, _mode, _session_id), do: body
 
   defp resolve_supports_images(endpoint, model, core, opts) do
     case Keyword.get(opts, :supports_images) do
@@ -300,8 +351,20 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  defp put_tools(body, []), do: body
-  defp put_tools(body, tools), do: Map.put(body, :tools, Enum.map(tools, &tool/1))
+  defp put_tools(body, [], _cache_control?), do: body
+
+  defp put_tools(body, tools, cache_control?) do
+    encoded = Enum.map(tools, &tool/1)
+
+    encoded =
+      if cache_control? do
+        List.update_at(encoded, -1, &Map.put(&1, :cache_control, %{type: "ephemeral"}))
+      else
+        encoded
+      end
+
+    Map.put(body, :tools, encoded)
+  end
 
   defp put_limit(body, _field, nil), do: body
   defp put_limit(body, field, limit), do: Map.put(body, field, limit)

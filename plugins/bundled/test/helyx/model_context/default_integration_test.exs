@@ -20,9 +20,11 @@ defmodule Helyx.ModelContext.DefaultIntegrationTest do
     :ok = Session.prompt(session, "hello")
 
     text = Helyx.Message.text(List.last(messages(collect_until(:turn_end))))
-    assert text =~ "You are a helpful assistant. Work with the tools provided.\n\n## This session"
+    assert String.starts_with?(text, "You are a helpful assistant. Work with the tools provided.")
     refute text =~ "## Helyx docs"
-    assert text =~ "## #{Path.join(Path.expand(dir), "AGENTS.md")}\n\nrules for #{dir}"
+
+    assert text =~
+             "## #{Path.join(Path.expand(dir), "AGENTS.md")}\n\nrules for #{dir}\n\n## This session"
   end
 
   @tag :tmp_dir
@@ -41,7 +43,7 @@ defmodule Helyx.ModelContext.DefaultIntegrationTest do
     assert text =~ "Working directory: #{Path.expand(dir)}\n"
     assert text =~ "Model: fake/system\n"
     assert text =~ "Session id: #{session.id}\n"
-    assert text =~ "Session directory: #{sessions}\n"
+    assert String.ends_with?(text, "Session directory: #{sessions}")
 
     # A write failure turns persistence off: the session is not saved.
     :ok = Helyx.Store.execute(Helyx.Core.store(core), "PRAGMA query_only = ON")
@@ -50,6 +52,6 @@ defmodule Helyx.ModelContext.DefaultIntegrationTest do
     :ok = Session.prompt(session, "and again")
 
     text = Helyx.Message.text(List.last(messages(collect_until(:turn_end))))
-    assert text =~ "Session directory: not saved\n"
+    assert String.ends_with?(text, "Session directory: not saved")
   end
 end

@@ -16,7 +16,7 @@ defmodule Helyx.ModelContext.DefaultTest do
 
   defp system(home, cwd, opts \\ []) do
     opts = Keyword.merge([cwd: cwd, home: home, model: @model, session_id: "s1"], opts)
-    Default.build(%Helyx.Context{}, opts).system
+    Helyx.Context.system_text(Default.build(%Helyx.Context{}, opts))
   end
 
   defp write!(dir, rel, content) do
@@ -88,8 +88,12 @@ defmodule Helyx.ModelContext.DefaultTest do
     evicted = system(home, cwd)
     assert evicted =~ ~r/b rules.*c rules/s
     refute evicted =~ "a rules" or evicted =~ "global rules"
-    [base, _] = String.split(evicted, "\n\n## /", parts: 2)
-    assert byte_size(evicted) - byte_size(base) <= @max_total_bytes
+
+    [static_evicted, _session] =
+      Default.build(%Helyx.Context{}, cwd: cwd, home: home, model: @model, session_id: "s1").system
+
+    [base, _] = String.split(static_evicted, "\n\n## /", parts: 2)
+    assert byte_size(static_evicted) - byte_size(base) <= @max_total_bytes
 
     for {extra, kept_far?} <- [{0, true}, {1, false}] do
       sub = Path.join(dir, "cap_#{extra}")
@@ -100,12 +104,20 @@ defmodule Helyx.ModelContext.DefaultTest do
       assert far_bytes <= Helyx.Text.max_bytes()
       write!(sub, "AGENTS.md", "far " <> String.duplicate("x", far_bytes - 4))
       write!(sub, "near/AGENTS.md", near_content)
-      built = system(Path.join(sub, "home"), Path.join(sub, "near"))
-      assert built =~ "far x" == kept_far? and built =~ "é", "extra=#{extra}"
+
+      [static_built, _session] =
+        Default.build(%Helyx.Context{},
+          cwd: Path.join(sub, "near"),
+          home: Path.join(sub, "home"),
+          model: @model,
+          session_id: "s1"
+        ).system
+
+      assert static_built =~ "far x" == kept_far? and static_built =~ "é", "extra=#{extra}"
 
       if extra == 0 do
-        [prompt_base, _] = String.split(built, "\n\n## /", parts: 2)
-        assert byte_size(built) - byte_size(prompt_base) == @max_total_bytes
+        [prompt_base, _] = String.split(static_built, "\n\n## /", parts: 2)
+        assert byte_size(static_built) - byte_size(prompt_base) == @max_total_bytes
       end
     end
   end
@@ -165,9 +177,9 @@ defmodule Helyx.ModelContext.DefaultTest do
         assert full =~ line, line
       end
 
-      order = ~r/\ACustom prompt\n\n## Docs\n\nRead on request\..*## This session.*proj rules/s
+      order = ~r/\ACustom prompt\n\n## Docs\n\nRead on request\..*proj rules.*## This session/s
       assert full =~ order
-      [_, section] = Regex.run(~r/\n\n(## This session\n.*?)\n\n## \//s, full)
+      [_, section] = Regex.run(~r/\n\n(## This session\n.*)\z/s, full)
 
       assert section ==
                "## This session\n\nWorking directory: #{dir}\nModel: fake/m1\nSession id: s1\n" <>
@@ -175,11 +187,16 @@ defmodule Helyx.ModelContext.DefaultTest do
 
       no_rule = system(dir, dir, docs_root: root, docs_map: @topics)
       assert no_rule =~ "## Docs\n\nDocs root: #{root}\n"
-      assert no_rule =~ "- setup: README.md, docs/setup.md\n\n## This session"
+      assert no_rule =~ "- setup: README.md, docs/setup.md\n\n## "
 
       plain = system(home, dir)
-      prefix = "You are a helpful assistant. Work with the tools provided.\n\n## This session"
-      assert String.starts_with?(plain, prefix) and plain =~ "Session directory: not saved\n"
+
+      assert String.starts_with?(
+               plain,
+               "You are a helpful assistant. Work with the tools provided."
+             )
+
+      assert plain =~ "## This session" and plain =~ "Session directory: not saved"
 
       largest =
         byte_size(plain) + 4 * @max_value_bytes + Helyx.Skills.max_catalog_bytes() +
@@ -206,16 +223,38 @@ defmodule Helyx.ModelContext.DefaultTest do
 
       build_tools = fn tools ->
         opts = [cwd: cwd, home: home, model: @model, session_id: "s1"]
-        Default.build(%Helyx.Context{tools: tools}, opts).system
+        Default.build(%Helyx.Context{tools: tools}, opts)
       end
 
       skill_tool = %{name: "skill", description: "", parameters: %{}}
-      with_skill = build_tools.([skill_tool])
-      skill_re = ~r/## This session\n.*\n\n## Skills\n\n.*skill tool.*\n\n- probe: Probe./s
-      assert with_skill =~ skill_re and count(with_skill, "## Skills") == 1
-      refute build_tools.([%{name: "read", description: "", parameters: %{}}]) =~ "## Skills"
+      built_skill = build_tools.([skill_tool])
+      with_skill = Helyx.Context.system_text(built_skill)
+
+      # Static workspace sections (including Skills) precede per-session metadata as a separate block
+      # so multiple sessions in the same workspace share the cached prefix.
+      assert [static_block, session_block] = built_skill.system
+      assert static_block =~ "## Skills" and static_block =~ "- probe: Probe."
+      refute static_block =~ "## This session"
+      assert session_block =~ "## This session"
+      assert count(with_skill, "## Skills") == 1
+
+      built_other_session =
+        Default.build(%Helyx.Context{tools: [skill_tool]},
+          cwd: cwd,
+          home: home,
+          model: @model,
+          session_id: "s2"
+        )
+
+      assert hd(built_other_session.system) == static_block
+
+      refute Helyx.Context.system_text(
+               build_tools.([%{name: "read", description: "", parameters: %{}}])
+             ) =~
+               "## Skills"
+
       File.rm_rf!(Path.join(cwd, ".agents"))
-      refute build_tools.([skill_tool]) =~ "## Skills"
+      refute Helyx.Context.system_text(build_tools.([skill_tool])) =~ "## Skills"
     end
 
     test "sanitizes line breaks and invalid UTF-8 and caps values on whole UTF-8 characters",

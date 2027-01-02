@@ -106,7 +106,7 @@ defmodule Helyx.Session.ToolSourceTest do
     {session, src, ref} = start(core)
     assert :ok = put(src, "g", [entry("g__echo")])
     assert :sys.get_state(Session.pid(session)).registry.tools["g__echo"] == {Source, false}
-    assert turn_text(session) == "g__echo,upcase"
+    assert turn_text(session) == "upcase,g__echo"
     :ok = Session.set_model(session, "test/call.g__echo")
     assert turn_text(session) == "ran g__echo from #{inspect(src)}"
     stop(session, ref)
@@ -150,7 +150,7 @@ defmodule Helyx.Session.ToolSourceTest do
 
     assert :ok = put(src, "g", entries)
     text = notice()
-    kept = "g__at,g__desc_max,g__desc_multi,g__multi,g__ok,g__under,#{d.("n", 52)},upcase"
+    kept = "upcase,g__at,g__desc_max,g__desc_multi,g__multi,g__ok,g__under,#{d.("n", 52)}"
     assert turn_text(session) == kept
     assert text =~ "tool group g: 14 tools were left out"
     assert text =~ "g__desc: a description"
@@ -273,7 +273,7 @@ defmodule Helyx.Session.ToolSourceTest do
     assert :ok = put_tools(src, "g", {:ok, [entry("g__one")]})
     rejected = notice()
     assert byte_size(rejected) in 1_991..2_000 and String.valid?(rejected)
-    assert turn_text(session) == "g__one,upcase"
+    assert turn_text(session) == "upcase,g__one"
 
     # The cut at 2,000 bytes falls inside a 2-byte character, which goes.
     assert :ok = put_tools(src, "g", {:error, "a" <> String.duplicate("é", 1_500)})

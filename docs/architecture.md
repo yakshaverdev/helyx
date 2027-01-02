@@ -7,7 +7,7 @@
 Five plugin behaviours extend Core:
 - `Helyx.Provider` — direct HTTP API providers (`Helyx.Provider.OpenAI`) or long-lived harness subprocesses (`Helyx.Provider.ClaudeCode`, `Helyx.Provider.Codex`)
 - `Helyx.Tool` — tools callable by models (`read`, `edit`, `write`, `bash`, `find`, `grep`, `mcp`, `product`, etc.)
-- `Helyx.ModelContext` — builds system prompts and transforms user text (`/skill` expansion)
+- `Helyx.ModelContext` — builds `Helyx.Context` (`system` blocks ordered most static first, `ephemeral` per-turn reminders) and transforms user text (`/skill` expansion)
 - `Helyx.Compaction` — compacts long transcripts when approaching context limits
 - `Helyx.Hook` — lifecycle gates (`before_tool`, `after_tool`, `before_settle`)
 
@@ -26,6 +26,7 @@ Events (`Helyx.Event`) are plain data, not an interface.
 - **Fail-closed tool hooks:** A raising, timing-out, or invalid `before_tool` hook denies the tool call.
 - **Single-server live reload & safe mode:** `Helyx.ProductSupervisor` supervises product children separately from the bare server. `reload/1` compiles into a staging directory before touching running children, refuses `Helyx.*` namespaces, never hard-purges active sessions, and degrades to `:safe` mode on crash without dropping chat.
 - **Boundary validation:** Validate wire frames, model tool arguments, subprocess output, and user config at entry; trust inner code.
+- **Prompt-cache prefix stability:** `Helyx.Context` separates ordered `system` blocks (workspace-static first, session-specific last) from per-turn `ephemeral` reminders emitted after the conversation tail. `ToolRegistry` keeps fixed and direct tools ahead of appended activated tools; prefer `codemode` when an app exposes many dynamic tools so the tool schema prefix stays constant.
 
 ## Terms
 

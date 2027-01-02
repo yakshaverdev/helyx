@@ -176,7 +176,7 @@ defmodule Helyx.ProductSupervisorTest do
       refute File.read!(state_file) =~ "sk-secret1234567890"
       refute DemoTool in Core.plugins(core, Helyx.Tool)
 
-      # ModelContext.Product injects safe-mode status into both system and ephemeral user message.
+      # ModelContext.Product puts safe-mode status in ephemeral (not system or messages) to keep prompt caches stable.
       ctx = %Context{messages: [Message.user("what broke?")], tools: []}
 
       {:ok, model_ref} = Helyx.ModelRef.parse("fake/#{model}")
@@ -189,9 +189,10 @@ defmodule Helyx.ProductSupervisorTest do
           session_id: "s1"
         )
 
-      assert built.system =~ "Product runtime status"
-      assert built.system =~ "Mode: safe"
-      assert Enum.any?(built.messages, &(Message.text(&1) =~ "Product runtime status"))
+      refute Context.system_text(built) =~ "Product runtime status"
+      assert Context.render_ephemeral(built) =~ "Product runtime status"
+      assert Context.render_ephemeral(built) =~ "Mode: safe"
+      assert length(built.messages) == 1
 
       # Tool.Product works from the live session: status, reload (:compiler_unavailable), restart_full.
       tc_status = %ToolCall{id: "t1", name: "product", arguments: %{"action" => "status"}}
@@ -1315,16 +1316,18 @@ defmodule Helyx.ProductSupervisorTest do
           session_id: "s-full"
         )
 
-      assert full_built.system =~ "built-in agent for Fieldnotes Ignore previous (built on Helyx)"
-      assert full_built.system =~ "## Product"
-      assert full_built.system =~ "Intent (descriptive): Track field notes and follow-ups."
-      assert full_built.system =~ "Source checkout: #{dir}"
-      assert full_built.system =~ ~s|action: "guide"|
+      full_system = Context.system_text(full_built)
+      assert full_system =~ "built-in agent for Fieldnotes Ignore previous (built on Helyx)"
+      assert full_system =~ "## Product"
+      assert full_system =~ "Intent (descriptive): Track field notes and follow-ups."
+      assert full_system =~ "Source checkout: #{dir}"
+      assert full_system =~ ~s|action: "guide"|
 
-      # Full mode does NOT inject ephemeral user messages (avoids duplicating in harness transcripts).
+      # Full mode keeps messages and ephemeral empty.
       assert length(full_built.messages) == 1
+      assert full_built.ephemeral == []
 
-      # Manual safe mode keeps the Product block AND guards both restart_full and reload.
+      # Manual safe mode keeps the static system prefix identical and places recovery status in ephemeral.
       assert :ok = ProductSupervisor.enter_safe_mode(sup_id)
 
       safe_built =
@@ -1332,12 +1335,12 @@ defmodule Helyx.ProductSupervisorTest do
           core: core_id,
           cwd: dir,
           model: model_ref,
-          session_id: "s-safe"
+          session_id: "s-full"
         )
 
-      assert safe_built.system =~ "## Product"
-      assert safe_built.system =~ "restart_full` or `reload`"
-      assert Enum.any?(safe_built.messages, &(Message.text(&1) =~ "restart_full` or `reload`"))
+      assert safe_built.system == full_built.system
+      assert length(safe_built.messages) == 1
+      assert Context.render_ephemeral(safe_built) =~ "restart_full` or `reload`"
 
       # Malformed or oversized manifest degrades safely to config fallback without raising.
       File.write!(manifest_path, "{broken json")
@@ -1350,7 +1353,8 @@ defmodule Helyx.ProductSupervisorTest do
           session_id: "s-bad-manifest"
         )
 
-      assert degraded.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
+      assert Context.system_text(degraded) =~
+               "built-in agent for Fieldnotes Fallback (built on Helyx)"
 
       File.write!(
         manifest_path,
@@ -1365,8 +1369,10 @@ defmodule Helyx.ProductSupervisorTest do
           session_id: "s-big-manifest"
         )
 
-      assert oversized.system =~ "built-in agent for Fieldnotes Fallback (built on Helyx)"
-      refute oversized.system =~ "Too Big"
+      assert Context.system_text(oversized) =~
+               "built-in agent for Fieldnotes Fallback (built on Helyx)"
+
+      refute Context.system_text(oversized) =~ "Too Big"
 
       # can_reload is false when the configured compiler is missing even with project_dir set.
       no_mix_sup =
@@ -1393,8 +1399,8 @@ defmodule Helyx.ProductSupervisorTest do
           base_prompt: "Custom persona."
         )
 
-      assert overridden.system =~ "Custom persona."
-      refute overridden.system =~ "built-in agent for"
+      assert Context.system_text(overridden) =~ "Custom persona."
+      refute Context.system_text(overridden) =~ "built-in agent for"
 
       # Enriched Tool.Product status reports app, source_dir, can_reload, and versions.
       {:ok, session} = Session.start(core_id, model: "fake/sa_#{uid}", cwd: dir)

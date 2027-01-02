@@ -14,7 +14,7 @@ defmodule Helyx.Provider.ClaudeCode.NoStateTest do
   @flag "--no-session-persistence"
 
   defp drive(state, {sys, msgs}),
-    do: drive(state, {:turn, "t1", %Helyx.Context{system: sys, messages: msgs}})
+    do: drive(state, {:turn, "t1", %Helyx.Context{system: List.wrap(sys), messages: msgs}})
 
   defp drive(state, req) do
     {_from, actions, state} = request(state, req)

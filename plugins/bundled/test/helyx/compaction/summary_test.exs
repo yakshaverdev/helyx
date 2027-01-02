@@ -30,12 +30,17 @@ defmodule Helyx.Compaction.SummaryTest do
 
   defp compact(messages, trigger, opts \\ []) do
     opts = Keyword.merge([trigger: trigger, model: @model, instructions: ""], opts)
-    Summary.compact(%Context{system: "sys", messages: messages}, opts)
+    ephemeral = Keyword.get(opts, :ephemeral, [])
+    Summary.compact(%Context{system: ["sys"], ephemeral: ephemeral, messages: messages}, opts)
   end
 
   test "trigger gating handles nil, unknown window, and auto reserve threshold" do
     msgs = [user("u1", "one"), asst("a1", "two"), user("u2", "three")]
-    assert compact(msgs, nil) == %Context{system: "sys", messages: msgs}
+    assert compact(msgs, nil) == %Context{system: ["sys"], messages: msgs}
+
+    assert %Context{system: ["sys"], ephemeral: ["live reminder"]} =
+             compact(msgs, nil, summary: sum("a1"), ephemeral: ["live reminder"])
+
     assert [framed, "two", "three"] = texts(compact(msgs, nil, summary: sum("a1")))
     assert framed =~ "<summary>\nold\n</summary>"
 
@@ -98,7 +103,7 @@ defmodule Helyx.Compaction.SummaryTest do
     added = [user("u1", w10), asst("a1", "x", usage(1)), Message.user(w20), user("u2", "go on")]
     assert {:summarize, %Plan{first_kept_id: "u2"}} = compact(added, :manual)
     small = [user("u1", "hi"), asst("a1", "ok", usage(1))]
-    assert compact(small, :manual) == %Context{system: "sys", messages: small}
+    assert compact(small, :manual) == %Context{system: ["sys"], messages: small}
   end
 
   test "later summary preserves synthetic messages, updates summary, and scopes keep (#838)" do
@@ -127,7 +132,7 @@ defmodule Helyx.Compaction.SummaryTest do
     old = [user("u1", words(30_000)), asst("a1", "x", usage(1))]
     kept = [user("u2", "two"), asst("a2", "x", usage(2)), user("u3", "three")]
     sent = compact(old ++ kept, nil, summary: s)
-    assert compact(kept, :manual) == %Context{system: "sys", messages: kept}
+    assert compact(kept, :manual) == %Context{system: ["sys"], messages: kept}
     assert compact(old ++ kept, :manual, summary: s) == sent
     assert compact(old ++ kept, :auto, summary: s) == sent
 

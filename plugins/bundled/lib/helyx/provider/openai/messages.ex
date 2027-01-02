@@ -22,13 +22,128 @@ defmodule Helyx.Provider.OpenAI.Messages do
           | {:data, term()}
           | {:text, String.t()}
 
+  @ephemeral_cache %{type: "ephemeral"}
+
   @spec encode(Helyx.Context.t(), keyword()) :: [map()]
-  def encode(%Helyx.Context{system: system, messages: messages}, opts \\ []) do
-    system_message = if system, do: [%{role: "system", content: system}], else: []
+  def encode(
+        %Helyx.Context{system: system, ephemeral: ephemeral, messages: messages} = context,
+        opts \\ []
+      ) do
+    cache_control? = Keyword.get(opts, :cache_control?, false)
+    system_message = encode_system(context, system, cache_control?)
     parts_plan = plan_newest_first(messages, opts)
     encoded = encode_messages(Enum.with_index(messages), parts_plan, [])
-    system_message ++ encoded
+
+    encoded =
+      if cache_control?,
+        do: mark_last_conversation_message(encoded),
+        else: encoded
+
+    trailing =
+      case Helyx.Context.render_ephemeral(ephemeral) do
+        nil -> []
+        reminder -> [%{role: "user", content: reminder}]
+      end
+
+    system_message ++ encoded ++ trailing
   end
+
+  @doc false
+  # Encodes JSON with deterministically sorted object keys so tool schemas,
+  # replayed tool arguments, and request prefixes stay byte-identical across
+  # turns and VM restarts.
+  @spec canonical_json!(term()) :: String.t()
+  def canonical_json!(term) do
+    term
+    |> JSON.encode_to_iodata!(&canonical_encoder/2)
+    |> IO.iodata_to_binary()
+  end
+
+  defp canonical_encoder(map, encoder) when is_map(map) and not is_struct(map) do
+    pairs =
+      map
+      |> Enum.map(fn {k, v} -> {to_string(k), v} end)
+      |> Enum.sort_by(&elem(&1, 0))
+
+    entries =
+      Enum.map(pairs, fn {k, v} ->
+        [JSON.encode_to_iodata!(k), ?:, encoder.(v, encoder)]
+      end)
+
+    [?{, Enum.intersperse(entries, ?,), ?}]
+  end
+
+  defp canonical_encoder(other, encoder), do: JSON.protocol_encode(other, encoder)
+
+  defp encode_system(context, _system, false) do
+    case Helyx.Context.system_text(context) do
+      nil -> []
+      text -> [%{role: "system", content: text}]
+    end
+  end
+
+  defp encode_system(_context, system, true) do
+    case Enum.reject(system, &(&1 == "")) do
+      [] -> []
+      blocks -> [%{role: "system", content: system_parts(blocks)}]
+    end
+  end
+
+  defp system_parts([single]),
+    do: [%{type: "text", text: single, cache_control: @ephemeral_cache}]
+
+  defp system_parts(many) do
+    last_idx = length(many) - 1
+
+    many
+    |> Enum.with_index()
+    |> Enum.map(fn {text, idx} ->
+      base = %{type: "text", text: text}
+
+      if idx == 0 or idx == last_idx,
+        do: Map.put(base, :cache_control, @ephemeral_cache),
+        else: base
+    end)
+  end
+
+  defp mark_last_conversation_message(messages) do
+    messages
+    |> Enum.reverse()
+    |> mark_first_cacheable([])
+  end
+
+  defp mark_first_cacheable([], acc), do: acc
+
+  defp mark_first_cacheable([msg | rest], acc) do
+    case attach_cache_control(msg) do
+      {:ok, marked} -> Enum.reverse(rest, [marked | acc])
+      :skip -> mark_first_cacheable(rest, [msg | acc])
+    end
+  end
+
+  defp attach_cache_control(%{role: role, content: text} = msg)
+       when role in ["user", "assistant", "tool"] and is_binary(text) and text != "" do
+    {:ok, %{msg | content: [%{type: "text", text: text, cache_control: @ephemeral_cache}]}}
+  end
+
+  defp attach_cache_control(%{role: role, content: parts} = msg)
+       when role in ["user", "assistant", "tool"] and is_list(parts) do
+    case mark_last_text_part(Enum.reverse(parts), []) do
+      {:ok, marked_parts} -> {:ok, %{msg | content: marked_parts}}
+      :skip -> :skip
+    end
+  end
+
+  defp attach_cache_control(_msg), do: :skip
+
+  defp mark_last_text_part([], _acc), do: :skip
+
+  defp mark_last_text_part([%{type: "text", text: text} = part | rest], acc)
+       when is_binary(text) and text != "" do
+    {:ok, Enum.reverse(rest, [Map.put(part, :cache_control, @ephemeral_cache) | acc])}
+  end
+
+  defp mark_last_text_part([part | rest], acc), do: mark_last_text_part(rest, [part | acc])
 
   # Unified newest-first pass over all `%Image{}` and `%FileRef{}` blocks.
   defp plan_newest_first(messages, opts) do
@@ -452,7 +567,7 @@ defmodule Helyx.Provider.OpenAI.Messages do
     %{
       id: call.id,
       type: "function",
-      function: %{name: call.name, arguments: JSON.encode!(call.arguments)}
+      function: %{name: call.name, arguments: canonical_json!(call.arguments)}
     }
   end
 end

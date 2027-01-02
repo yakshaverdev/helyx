@@ -3,7 +3,10 @@ defmodule Helyx.ModelContext do
   Builds the context a provider sees on one call.
 
   The session passes a base `Helyx.Context` containing the transcript and tools
-  to `build/2`, which returns the context to send. `opts` carries `:core`,
+  to `build/2`, which returns the context to send. Place stable instructions in
+  `context.system` (ordered most static first, session-specific last) and
+  per-turn dynamic state (runtime mode notices, live workspace reminders) in
+  `context.ephemeral` so prompt caches stay intact across turns. `opts` carries `:core`,
   `:session_id`, `:turn_id`, `:cwd`, `:model` (the turn's `Helyx.ModelRef`),
   `:session_dir` (the session's storage folder under Core's `:sessions_dir`, or
   `nil` when unsaved), `:summary` (the stored `Helyx.Summary` or `nil`), and

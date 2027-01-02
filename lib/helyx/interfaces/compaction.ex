@@ -11,8 +11,9 @@ defmodule Helyx.Compaction do
   (monotonic ms at which the prepare Task is killed, sharing the 10,000 ms
   budget with `Helyx.ModelContext.build/2`).
 
-  Returns the context to send, `{:summarize, %Helyx.Summary.Plan{}}` to run a
-  summary call and rebuild, or `{:error, text}` to fail the build.
+  Returns the context to send (preserving `system` and `ephemeral`),
+  `{:summarize, %Helyx.Summary.Plan{}}` to run a summary call and rebuild, or
+  `{:error, text}` to fail the build.
   """
 
   @callback compact(context :: Helyx.Context.t(), opts :: keyword()) ::

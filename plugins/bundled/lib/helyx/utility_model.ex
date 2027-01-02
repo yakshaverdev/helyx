@@ -38,7 +38,10 @@ defmodule Helyx.UtilityModel do
          {:ok, provider} <- Helyx.Provider.find(core, ref.provider),
          true <-
            Helyx.Provider.Loop.loop?(provider) || {:error, {:unsupported_provider, ref.provider}} do
-      context = %Helyx.Context{system: opts[:system], messages: [Message.user(prompt)]}
+      context = %Helyx.Context{
+        system: system_blocks(opts[:system]),
+        messages: [Message.user(prompt)]
+      }
 
       stream_opts = [
         core: core,
@@ -61,6 +64,11 @@ defmodule Helyx.UtilityModel do
       end
     end
   end
+
+  defp system_blocks(nil), do: []
+  defp system_blocks(""), do: []
+  defp system_blocks(text) when is_binary(text), do: [text]
+  defp system_blocks(list) when is_list(list), do: Enum.reject(list, &(&1 == ""))
 
   # A stream that ends with no `:done` or `:error` fails, as in `Helyx.Provider.Loop`.
   defp call(provider, model, context, opts) do

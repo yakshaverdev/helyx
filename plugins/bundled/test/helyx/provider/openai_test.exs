@@ -263,7 +263,7 @@ defmodule Helyx.Provider.OpenAITest do
       "[DONE]"
     ])
 
-    context = %Context{system: "Be brief.", messages: [Message.user("hi")]}
+    context = %Context{system: ["Be brief."], messages: [Message.user("hi")]}
     assert {:ok, stream} = Gateway.stream("kimi-k2", context, session_id: "s123", turn_id: "t1")
     usage = %Usage{input: 12, output: 3, context_tokens: 15}
 
@@ -802,5 +802,225 @@ defmodule Helyx.Provider.OpenAITest do
              name: "bash",
              arguments: %{"command" => "echo ********"}
            }
+  end
+
+  test "prompt caching preserves stable prefixes across ephemeral changes, stamps cache_control/prompt_cache_key, sorts JSON keys, and parses cache_write_tokens" do
+    System.put_env("OPENAI_API_KEY", "sk-openai-test")
+    System.put_env("OPENROUTER_API_KEY", "sk-openrouter-test")
+
+    on_exit(fn ->
+      System.delete_env("OPENAI_API_KEY")
+      System.delete_env("OPENROUTER_API_KEY")
+    end)
+
+    test = self()
+
+    plug(fn conn ->
+      {:ok, raw, conn} = Conn.read_body(conn)
+      send(test, {:raw_request, raw, JSON.decode!(raw)})
+      reply(conn, [delta(%{content: "ok"}, "stop"), "[DONE]"])
+    end)
+
+    tool_a = %{
+      name: "alpha",
+      description: "First tool.",
+      parameters: %{
+        "type" => "object",
+        "properties" => %{"z" => %{"type" => "string"}, "a" => %{"type" => "integer"}}
+      }
+    }
+
+    tool_b = %{name: "beta", description: "Second tool.", parameters: %{"type" => "object"}}
+    u1 = Message.user("first question")
+    tc = %ToolCall{id: "c1", name: "alpha", arguments: Map.new(1..40, &{"k#{&1}", &1})}
+    a1 = %Message{role: :assistant, content: [tc]}
+    t1 = Message.tool_result(tc, {:ok, "tool output"})
+
+    # 1. OpenAI auto mode: sends prompt_cache_key (clamped to 64 chars) and keeps prefix identical across ephemeral changes.
+    long_sid = String.duplicate("s", 80)
+
+    ctx1 = %Context{
+      system: ["Workspace rules", "Session s1"],
+      messages: [u1],
+      ephemeral: ["Clock: 10:00"],
+      tools: [tool_a, tool_b]
+    }
+
+    ctx2 = %Context{
+      system: ["Workspace rules", "Session s1"],
+      messages: [u1, a1, t1],
+      ephemeral: ["Clock: 10:01"],
+      tools: [tool_a, tool_b]
+    }
+
+    assert {:ok, s1} =
+             OpenAI.stream("gpt-5", ctx1,
+               provider_id: "openai",
+               session_id: long_sid,
+               turn_id: "t1"
+             )
+
+    assert Enum.to_list(s1) != []
+    assert_received {:raw_request, raw1, body1}
+
+    assert {:ok, s2} =
+             OpenAI.stream("gpt-5", ctx2,
+               provider_id: "openai",
+               session_id: long_sid,
+               turn_id: "t2"
+             )
+
+    assert Enum.to_list(s2) != []
+    assert_received {:raw_request, _raw2, body2}
+
+    assert body1["prompt_cache_key"] == String.duplicate("s", 64)
+    assert body1["tools"] == body2["tools"]
+    assert Enum.take(body1["messages"], 2) == Enum.take(body2["messages"], 2)
+
+    assert List.last(body1["messages"]) == %{
+             "role" => "user",
+             "content" => "<system-reminder>\nClock: 10:00\n</system-reminder>"
+           }
+
+    assert List.last(body2["messages"]) == %{
+             "role" => "user",
+             "content" => "<system-reminder>\nClock: 10:01\n</system-reminder>"
+           }
+
+    # Canonical JSON sorts keys deterministically (including nested tool parameters and 40-key tool_call arguments).
+    assert raw1 =~ ~s("properties":{"a":{"type":"integer"},"z":{"type":"string"}})
+
+    assert Enum.at(body2["messages"], 2)["tool_calls"]
+           |> hd()
+           |> get_in(["function", "arguments"])
+           |> String.starts_with?(~s({"k1":1,"k10":10,))
+
+    # 2. OpenRouter Anthropic auto mode: stamps <= 4 cache_control breakpoints (last tool, system[0], system[last], last stable msg before ephemeral).
+    ctx_or = %Context{
+      system: ["Workspace rules", "Middle block", "Session s1"],
+      messages: [u1, a1, t1],
+      ephemeral: ["Mode: safe"],
+      tools: [tool_a, tool_b]
+    }
+
+    assert {:ok, s_or} =
+             OpenAI.stream("anthropic/claude-sonnet-4", ctx_or,
+               provider_id: "openrouter",
+               session_id: "sess-or",
+               turn_id: "t1"
+             )
+
+    assert Enum.to_list(s_or) != []
+    assert_received {:raw_request, _raw_or, body_or}
+
+    refute Map.has_key?(body_or, "prompt_cache_key")
+    [wire_a, wire_b] = body_or["tools"]
+    refute Map.has_key?(wire_a, "cache_control")
+    assert wire_b["cache_control"] == %{"type" => "ephemeral"}
+
+    [sys_msg, _, _, tool_msg, eph_msg] = body_or["messages"]
+
+    assert sys_msg["content"] == [
+             %{
+               "type" => "text",
+               "text" => "Workspace rules",
+               "cache_control" => %{"type" => "ephemeral"}
+             },
+             %{"type" => "text", "text" => "Middle block"},
+             %{
+               "type" => "text",
+               "text" => "Session s1",
+               "cache_control" => %{"type" => "ephemeral"}
+             }
+           ]
+
+    # Last stable message is role: "tool" — cache_control lives inside its content array, NEVER at top level.
+    refute Map.has_key?(tool_msg, "cache_control")
+
+    assert tool_msg["content"] == [
+             %{
+               "type" => "text",
+               "text" => "tool output",
+               "cache_control" => %{"type" => "ephemeral"}
+             }
+           ]
+
+    # Trailing ephemeral reminder is never marked as a cache breakpoint.
+    assert eph_msg == %{
+             "role" => "user",
+             "content" => "<system-reminder>\nMode: safe\n</system-reminder>"
+           }
+
+    # 3. Non-Anthropic OpenRouter models and custom local endpoints do not receive cache_control.
+    assert {:ok, s_or_oai} =
+             OpenAI.stream("openai/gpt-5", ctx1,
+               provider_id: "openrouter",
+               session_id: "sess-oai",
+               turn_id: "t1"
+             )
+
+    assert Enum.to_list(s_or_oai) != []
+    assert_received {:raw_request, _, body_or_oai}
+    assert body_or_oai["prompt_cache_key"] == "sess-oai"
+    assert is_binary(hd(body_or_oai["messages"])["content"])
+
+    assert {:ok, s_local} = Local.stream("llama", ctx1, session_id: "sess-loc", turn_id: "t1")
+    assert Enum.to_list(s_local) != []
+    assert_received {:raw_request, _, body_local}
+    refute Map.has_key?(body_local, "prompt_cache_key")
+    assert is_binary(hd(body_local["messages"])["content"])
+
+    # 4. OpenAI.Events parses prompt_tokens_details.cache_write_tokens inclusively and rejects overflow.
+    assert [{:done, %{usage: usage}}] =
+             sse_events([
+               delta(%{}, "stop"),
+               %{
+                 choices: [],
+                 usage: %{
+                   prompt_tokens: 1_000,
+                   completion_tokens: 50,
+                   prompt_tokens_details: %{cached_tokens: 600, cache_write_tokens: 200}
+                 }
+               },
+               "[DONE]"
+             ])
+
+    assert usage == %Usage{
+             input: 200,
+             output: 50,
+             cache_read: 600,
+             cache_write: 200,
+             context_tokens: 1_050
+           }
+
+    assert [{:error, {:bad_chunk, ""}}] =
+             sse_events([
+               delta(%{}, "stop"),
+               %{
+                 choices: [],
+                 usage: %{
+                   prompt_tokens: 500,
+                   completion_tokens: 10,
+                   prompt_tokens_details: %{cached_tokens: 300, cache_write_tokens: 300}
+                 }
+               },
+               "[DONE]"
+             ])
+
+    # 5. HarnessIO.split_prompt appends ephemeral reminders to the current turn's prompt, not history.
+    {prompt, history} =
+      Helyx.HarnessIO.split_prompt([u1, a1, Message.user("next")], ["Mode: safe"])
+
+    assert Enum.map(history, & &1.role) == [:user, :assistant]
+
+    assert Enum.map(prompt, &Message.text/1) == [
+             "next",
+             "<system-reminder>\nMode: safe\n</system-reminder>"
+           ]
+
+    # 6. Endpoint rejects invalid :prompt_cache modes.
+    assert_raise ArgumentError, fn ->
+      Endpoint.new!(id: "x", base_url: "https://example.com/v1", prompt_cache: :invalid)
+    end
   end
 end

@@ -95,7 +95,7 @@ defmodule Helyx.Provider.OpenAI.TelemetryTest do
 
   test "200 emits duration, exact seven-key metadata, and never leaks prompt content" do
     marker = "marker-#{System.unique_integer([:positive])}"
-    ctx = %Helyx.Context{system: marker, messages: [Helyx.Message.user(marker)]}
+    ctx = %Helyx.Context{system: [marker], messages: [Helyx.Message.user(marker)]}
 
     {events, [{%{duration: duration}, metadata}]} =
       run_stream([ok()], model: "kimi-k2", context: ctx)

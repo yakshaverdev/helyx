@@ -1,13 +1,18 @@
 defmodule Helyx.Provider.ClaudeCode.Turn do
   @moduledoc false
-  defstruct [:id, :uuid, :interrupt, phase: :idle, steers: %{}, compact: nil]
+  defstruct [:id, :uuid, :interrupt, phase: :idle, steers: %{}, compact: nil, ephemeral: []]
 
   alias Helyx.{Message, ProviderError}
   alias Helyx.Provider.ClaudeCode
   alias Helyx.Provider.ClaudeCode.Meter
 
-  def new(:turn, id, uuid, %Helyx.Context{messages: messages}),
-    do: %__MODULE__{id: id, uuid: uuid, phase: {:queued, messages, [], false}}
+  def new(:turn, id, uuid, %Helyx.Context{messages: messages, ephemeral: ephemeral}),
+    do: %__MODULE__{
+      id: id,
+      uuid: uuid,
+      phase: {:queued, messages, [], false},
+      ephemeral: ephemeral
+    }
 
   def new(:compact, id, uuid, text) do
     line = String.trim_trailing("/compact " <> text)

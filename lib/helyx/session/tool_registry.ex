@@ -63,14 +63,27 @@ defmodule Helyx.Session.ToolRegistry do
     do: Map.new(registry.tools, fn {name, {tool, _concurrent?}} -> {name, tool} end)
 
   defp derive(registry) do
-    fixed = for {_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec
-    activated = MapSet.new(registry.activated)
+    fixed =
+      for({_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec)
+      |> Enum.sort_by(& &1.name)
 
-    entries =
+    source_entries =
       for {_key, %{entries: entries}} <- registry.groups,
           entry <- entries,
           not is_map_key(registry.fixed, entry.name),
-          entry.exposure == :direct or MapSet.member?(activated, entry.name),
+          do: entry
+
+    direct =
+      for(%{exposure: :direct} = entry <- source_entries, do: spec(entry))
+      |> Enum.sort_by(& &1.name)
+
+    deferred_by_name =
+      for %{exposure: :deferred} = entry <- source_entries, into: %{}, do: {entry.name, entry}
+
+    activated =
+      for name <- registry.activated,
+          entry = Map.get(deferred_by_name, name),
+          entry != nil,
           do: spec(entry)
 
     fixed_tools =
@@ -85,7 +98,8 @@ defmodule Helyx.Session.ToolRegistry do
           into: fixed_tools,
           do: {entry.name, {source, false}}
 
-    %{registry | specs: Enum.sort_by(fixed ++ entries, & &1.name), tools: tools}
+    # Keep fixed and direct specs in a stable prefix; append dynamically activated tools at the tail.
+    %{registry | specs: fixed ++ direct ++ activated, tools: tools}
   end
 
   def announce(%__MODULE__{} = registry, source, groups) do

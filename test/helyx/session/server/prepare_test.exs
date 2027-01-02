@@ -35,7 +35,7 @@ defmodule Helyx.Session.Server.PrepareTest do
           :ok
       end
 
-      %{context | system: "built"}
+      %{context | system: ["built"]}
     end
   end
 

@@ -249,8 +249,12 @@ defmodule Helyx.HarnessIO.ACP do
     {:ok, [{:reply, from, :ok}, {:event, id, {:error, reason}}], state}
   end
 
-  def request({:turn, id, %Helyx.Context{messages: messages}}, from, %State{phase: :idle} = state) do
-    {prompt, history} = HarnessIO.split_prompt(messages)
+  def request(
+        {:turn, id, %Helyx.Context{messages: messages, ephemeral: ephemeral}},
+        from,
+        %State{phase: :idle} = state
+      ) do
+    {prompt, history} = HarnessIO.split_prompt(messages, ephemeral)
 
     blocks =
       for %Message{content: content} <- prompt,

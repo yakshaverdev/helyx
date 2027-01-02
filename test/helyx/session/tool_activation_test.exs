@@ -93,7 +93,7 @@ defmodule Helyx.Session.ToolActivationTest do
     {session, src, _ref} = start(core)
     entries = Enum.map(~w(g__a g__b g__c g__d), &deferred/1) ++ [entry("g__direct")]
     assert :ok = put(src, "g", entries)
-    assert context_tools(session) == "g__direct,in_call"
+    assert context_tools(session) == "in_call,g__direct"
 
     {["g__b"], events} =
       in_call(session, fn -> Helyx.Tool.activate(["g__b", "nope", "g__direct", "in_call"]) end)
@@ -101,11 +101,14 @@ defmodule Helyx.Session.ToolActivationTest do
     [%{turn_id: turn_id}] = Enum.filter(events, &(&1.type == :turn_start))
     assert [event] = Enum.filter(events, &(&1.type == :tools_change))
     assert event.data == %{activated: ["g__b"]} and event.turn_id == turn_id
-    assert context_tools(session) == "g__b,g__direct,in_call"
+
+    # Activated deferred tools append after fixed and direct tools so activation preserves the tool prefix.
+    assert context_tools(session) == "in_call,g__direct,g__b"
 
     # No change, no entry and no event; re-activating moves a name to its new rank.
     assert {["g__b"], []} = activate(session, ["g__b", "nope"])
     assert {["g__c", "g__b", "g__a"], [_]} = activate(session, ~w(g__a g__b g__c))
+    assert context_tools(session) == "in_call,g__direct,g__c,g__b,g__a"
     assert {["g__c", "g__a", "g__d", "g__b"], [_]} = activate(session, ~w(g__b g__d))
   end
 
@@ -168,7 +171,7 @@ defmodule Helyx.Session.ToolActivationTest do
     assert :ok = put_deferred(src, small, 15_900)
     assert_receive {:helyx_event, %Helyx.Event{type: :tools_change, turn_id: nil, data: data}}
     assert data == %{activated: ["r1", "r5", "r4", "r2"]}
-    assert context_tools(resumed) == "in_call,r1,r2,r4,r5"
+    assert context_tools(resumed) == "in_call,r1,r5,r4,r2"
     {_resumed2, _src2, snapshot2, _ref3} = restart(core, dir, resumed, ref2)
     assert snapshot2.activated == ["r1", "r5", "r4", "r2"]
   end

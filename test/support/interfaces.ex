@@ -41,7 +41,7 @@ defmodule Helyx.Test.ModelContext do
   @behaviour Helyx.ModelContext
 
   @impl true
-  def build(context, opts), do: %{context | system: "built for #{opts[:cwd]}"}
+  def build(context, opts), do: %{context | system: ["built for #{opts[:cwd]}"]}
 end
 
 defmodule Helyx.Test.UserText do
@@ -68,7 +68,8 @@ defmodule Helyx.Test.Compaction do
   @behaviour Helyx.Compaction
 
   @impl true
-  def compact(context, _opts), do: %{context | system: "#{context.system}, compacted"}
+  def compact(context, _opts),
+    do: %{context | system: ["#{Helyx.Context.system_text(context)}, compacted"]}
 end
 
 defmodule Helyx.Test.NoInterface do
@@ -338,8 +339,8 @@ defmodule Helyx.Test.Provider do
     {:ok, [{:text_delta, Enum.map_join(tools, ",", & &1.name)}, @done]}
   end
 
-  def stream("system", %Helyx.Context{system: system}, _opts) do
-    {:ok, [{:text_delta, system || "no system"}, @done]}
+  def stream("system", %Helyx.Context{} = context, _opts) do
+    {:ok, [{:text_delta, Helyx.Context.system_text(context) || "no system"}, @done]}
   end
 
   def stream("throw", _context, _opts), do: {:ok, Stream.map([1], fn _ -> throw(:boom) end)}
@@ -1034,7 +1035,9 @@ defmodule Helyx.Test.Connected do
     do: [{:reply, from, :ok}, {:event, id, {:text_delta, "so far"}}]
 
   defp answer(_model, {:turn, id, context}, from) do
-    text = "echo:#{context.system}|#{Helyx.Message.text(List.last(context.messages))}"
+    text =
+      "echo:#{Helyx.Context.system_text(context)}|#{Helyx.Message.text(List.last(context.messages))}"
+
     [{:reply, from, :ok}, {:event, id, {:text_delta, text}}, {:event, id, @done}]
   end
 
@@ -1124,9 +1127,12 @@ defmodule Helyx.Test.PrepareContext do
   @impl true
   def build(context, opts) do
     case context.messages |> List.last() |> Helyx.Message.text() do
-      "fresh" -> %{context | system: "prepared for #{opts[:turn_id]}"}
-      "raw_system" -> %{context | system: <<255>>}
-      "hold_prepare" -> receive(do: (:continue -> %{context | system: "prepared"}))
+      "fresh" -> %{context | system: ["prepared for #{opts[:turn_id]}"]}
+      "raw_system" -> %{context | system: [<<255>>]}
+      "raw_ephemeral" -> %{context | ephemeral: [<<255>>]}
+      "bad_ephemeral" -> %{context | ephemeral: :nope}
+      "empty_ephemeral" -> %{context | ephemeral: [""]}
+      "hold_prepare" -> receive(do: (:continue -> %{context | system: ["prepared"]}))
       "block_prepare" -> block(opts)
       text -> build_text(text, context)
     end
@@ -1139,7 +1145,7 @@ defmodule Helyx.Test.PrepareContext do
       "bad_build" -> Map.from_struct(context)
       "bad_system" -> %{context | system: :prepared}
       "bad_messages_build" -> %{context | messages: nil}
-      _ -> %{context | system: "prepared"}
+      _ -> %{context | system: ["prepared"]}
     end
   end
 
@@ -1172,7 +1178,8 @@ defmodule Helyx.Test.PrepareCompaction do
   end
 
   defp system("bad_system_compact", context), do: %{context | system: :compacted}
-  defp system("raw_system_compact", context), do: %{context | system: <<255>>}
+  defp system("raw_system_compact", context), do: %{context | system: [<<255>>]}
+  defp system("raw_ephemeral_compact", context), do: %{context | ephemeral: [<<255>>]}
   defp system(_text, context), do: context
 end
 
@@ -1196,14 +1203,14 @@ defmodule Helyx.Test.PromptContext do
     :ok = Helyx.Store.execute(Helyx.Core.store(opts[:core]), "PRAGMA query_only = ON")
   end
 
-  defp system("prompt:" <> text), do: text
+  defp system("prompt:" <> text), do: [text]
 
   defp system("bytes:" <> n),
-    do: String.duplicate("x", String.to_integer(n) - 2) <> "é"
+    do: [String.duplicate("x", String.to_integer(n) - 2) <> "é"]
 
-  defp system("nil"), do: nil
-  defp system("raw"), do: <<255>>
-  defp system(_text), do: "same"
+  defp system("nil"), do: []
+  defp system("raw"), do: [<<255>>]
+  defp system(_text), do: ["same"]
 end
 
 defmodule Helyx.Test.Source do
