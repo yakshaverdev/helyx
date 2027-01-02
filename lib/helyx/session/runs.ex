@@ -6,10 +6,11 @@ defmodule Helyx.Session.Runs do
   # `Helyx.Session.Server`.
 
   alias Helyx.Message.ToolCall
-  alias Helyx.Session.{ApprovalChains, Background, Progress, ToolRegistry, Turn}
+  alias Helyx.Session.{ApprovalChains, Background, Progress, Suspension, ToolRegistry, Turn}
   alias Helyx.Session.Runs.{Chain, Nested}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, IdleStop, Records, Settle, Sources}
-  alias Helyx.Session.Server.{State, Steering, Summary, ToolRuns, TurnInactivity, TurnLoop, Wait}
+  alias Helyx.Session.Server.{State, Steering, Summary, Suspended, ToolRuns, TurnInactivity}
+  alias Helyx.Session.Server.{TurnLoop, Wait}
 
   @release_ms 20_000
   @stop_yield_slack_ms 2_000
@@ -200,6 +201,14 @@ defmodule Helyx.Session.Runs do
     end)
   end
 
+  @spec has_turn_tasks?(t(), String.t()) :: boolean()
+  def has_turn_tasks?(%__MODULE__{tasks: tasks}, turn_id) do
+    Enum.any?(tasks, fn
+      {_ref, %Entry{turn_id: ^turn_id, kind: kind}} -> not match?({:run, _}, kind)
+      _other -> false
+    end)
+  end
+
   @spec releasing_turn?(t(), String.t(), :foreground | :all) :: boolean()
   def releasing_turn?(%__MODULE__{} = runs, turn_id, :all) do
     Enum.any?(all_jobs(runs), fn %Job{turn_id: id} -> id == turn_id end)
@@ -370,6 +379,133 @@ defmodule Helyx.Session.Runs do
     }
 
     Records.tool_execution(state, entry)
+  end
+
+  @doc false
+  def run_resumed_tool(
+        %State{phase: %Flow.Suspended{turn: %Turn{} = turn}} = state,
+        %Suspension{} = susp,
+        %Suspension.Item{} = item,
+        delivery,
+        snapshot
+      ) do
+    if state.runs.unconfirmed != [] do
+      deliver_tool_result(state, susp.turn_id, item.call_id, checked({:error, refusal()}))
+    else
+      spawn_resumed_tool(state, turn, susp, item, delivery, snapshot)
+    end
+  end
+
+  defp spawn_resumed_tool(state, turn, susp, item, delivery, snapshot) do
+    tool =
+      case lookup_tool(state, item.tool) do
+        {:ok, mod} -> mod
+        :error -> nil
+      end
+
+    call = %ToolCall{id: item.call_id, name: item.tool, arguments: item.arguments}
+
+    context =
+      Map.merge(State.tool_context(state, turn), %{
+        core: state.core,
+        plugin_generation: snapshot.generation,
+        tool_md5: tool && tool_md5(tool),
+        tools: live_tool_names(state),
+        source: tool && source_pid(state.runs, tool),
+        tool: item.tool,
+        call_id: item.call_id,
+        execution_id: item.execution_id,
+        turn_id: susp.turn_id,
+        message_id: item.message_id
+      })
+
+    execution = %{
+      execution_id: item.execution_id,
+      message_id: item.message_id,
+      position: item.position,
+      persist?: false,
+      unmapped?: false
+    }
+
+    {progress_token, progress_ctx, state} =
+      Progress.register(state, susp.turn_id, item.call_id, nil, item.tool,
+        execution_id: item.execution_id
+      )
+
+    fun =
+      resume_suspended_fun(item, delivery, tool, call, state.cwd, susp.turn_id, snapshot.hooks)
+
+    {_task, state} =
+      spawn_task(
+        state,
+        {:call, item.call_id},
+        susp.turn_id,
+        tool,
+        fn ->
+          Process.put(:helyx_call, context)
+          Process.put(:helyx_progress, progress_ctx)
+          fun.()
+        end,
+        progress_token,
+        execution
+      )
+
+    state
+  end
+
+  defp resume_suspended_fun(
+         %Suspension.Item{kind: :tool, token: token, hook_answers: answers},
+         delivery,
+         tool,
+         call,
+         cwd,
+         turn_id,
+         hooks
+       ) do
+    before_hooks = Map.get(hooks, :before_tool, [])
+
+    case check_required_hooks(before_hooks, Map.keys(answers)) do
+      :ok ->
+        fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks, answers) end
+
+      {:error, _reason} = err ->
+        fn -> err end
+    end
+  end
+
+  defp resume_suspended_fun(
+         %Suspension.Item{kind: :approval_ask, hook: hook_name, hook_answers: answers},
+         {:answer, answer},
+         tool,
+         call,
+         cwd,
+         turn_id,
+         hooks
+       ) do
+    before_hooks = Map.get(hooks, :before_tool, [])
+
+    case check_required_hooks(before_hooks, [hook_name | Map.keys(answers)]) do
+      :ok ->
+        next_answers = Map.put(answers, hook_name, answer)
+        fn -> Chain.resume_approval(tool, call, cwd, turn_id, hooks, next_answers) end
+
+      {:error, _reason} = err ->
+        fn -> err end
+    end
+  end
+
+  defp check_required_hooks(_before_hooks, []), do: :ok
+
+  defp check_required_hooks(before_hooks, required_names) do
+    present = MapSet.new(before_hooks, fn {mod, _ms} -> Atom.to_string(mod) end)
+
+    case required_names
+         |> Enum.uniq()
+         |> Enum.sort()
+         |> Enum.find(&(not MapSet.member?(present, &1))) do
+      nil -> :ok
+      missing -> {:error, "approval hook #{missing} is no longer available"}
+    end
   end
 
   @spec start_nested(
@@ -1107,7 +1243,16 @@ defmodule Helyx.Session.Runs do
        do: deliver_tool_result(state, turn_id, call_id, checked(result))
 
   defp deliver_entry_outcome(state, %Entry{kind: {:run, id}}, result) do
-    message = Background.end_message(id, checked(result))
+    normalized =
+      case checked(result) do
+        {kind, _spec} when kind in [:suspend_tool, :suspend_hook] ->
+          {:error, "durable suspension is not supported in background tool runs"}
+
+        other ->
+          other
+      end
+
+    message = Background.end_message(id, normalized)
     state |> Steering.push_end(message) |> TurnLoop.settle()
   end
 
@@ -1116,6 +1261,28 @@ defmodule Helyx.Session.Runs do
 
   defp deliver_entry_outcome(state, %Entry{kind: {:approval, call_id}, turn_id: turn_id}, result),
     do: deliver_approval(state, turn_id, call_id, decision(result))
+
+  defp deliver_tool_result(
+         %State{
+           phase: %Flow.Suspended{
+             turn: %Turn{id: turn_id, tool_queue: %{running: running}}
+           }
+         } = state,
+         turn_id,
+         call_id,
+         result
+       )
+       when is_map_key(running, call_id),
+       do: Suspended.call_done(state, call_id, result)
+
+  defp deliver_tool_result(
+         %State{phase: %{turn: %Turn{id: turn_id, tool_queue: %{running: running}}}} = state,
+         turn_id,
+         call_id,
+         {kind, _spec} = suspended
+       )
+       when is_map_key(running, call_id) and kind in [:suspend_tool, :suspend_hook],
+       do: state |> TurnInactivity.touch() |> Suspended.park_call(call_id, suspended)
 
   defp deliver_tool_result(
          %State{phase: %{turn: %Turn{id: turn_id, tool_queue: %{running: running}}}} = state,
@@ -1373,6 +1540,9 @@ defmodule Helyx.Session.Runs do
     Helyx.Reason.log("approval chain crashed", reason)
     decision({:deny, "the approval chain crashed: " <> Helyx.Reason.text(reason)})
   end
+
+  defp checked({:suspend_tool, _} = s), do: s
+  defp checked({:suspend_hook, _} = s), do: s
 
   defp checked({:exit, reason}) do
     Helyx.Reason.log("tool crashed", reason)

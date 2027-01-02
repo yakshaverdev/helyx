@@ -14,6 +14,7 @@ defmodule Helyx.Event do
     * `:message_end` – `%{message: Helyx.Message.t()}`, with `error: String.t() | :aborted` on a failed or aborted turn
     * `:tool_execution_update` – `%{call_id: String.t(), tool: String.t()}` with optional `execution_id: String.t()`, `parent_call_id: String.t()`, `parent_execution_id: String.t()`, `text: String.t()`, and `ui_blocks: [Helyx.UIBlock.t()]`; ephemeral, never persisted or sent to the model
     * `:tool_execution_end` – `%{message: Helyx.Message.t()}`, the tool result message (carries `execution_id`)
+    * `:turn_suspended` – `%{reason: :tool | :ask, count: pos_integer(), calls: [map()]}` when a turn durably suspends mid-turn awaiting external results or durable asks (never includes secret delivery tokens)
     * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t()}`; once per turn
     * `:queue_update` – `%{steers: _, follow_ups: _, running: _, held: _, waiting: _}` counts;
       between turns it follows the drain, reflecting the next turn's queue
@@ -37,6 +38,7 @@ defmodule Helyx.Event do
 
   @type type ::
           :turn_start
+          | :turn_suspended
           | :turn_end
           | :message_start
           | :message_update
@@ -56,6 +58,7 @@ defmodule Helyx.Event do
 
   @types [
     :turn_start,
+    :turn_suspended,
     :turn_end,
     :message_start,
     :message_update,

@@ -3,8 +3,8 @@ defmodule Helyx.Session.Server.Calls do
 
   alias Helyx.{Message, ModelRef}
   alias Helyx.Session.{History, Input, Runs, ToolRegistry, Turn}
-  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, IdleStop, Records}
-  alias Helyx.Session.Server.{Sources, State, TurnLoop}
+  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Records}
+  alias Helyx.Session.Server.{Sources, State, Suspended, TurnLoop}
 
   require Logger
 
@@ -56,6 +56,16 @@ defmodule Helyx.Session.Server.Calls do
     {:reply, reply, IdleStop.arm(state)}
   end
 
+  def handle({:deliver_result, token, result}, _from, %State{} = state) do
+    {reply, state} = Suspended.deliver_result(state, token, result)
+    {:reply, reply, IdleStop.arm(state)}
+  end
+
+  def handle({:suspension_executing, call_id}, {pid, _tag}, %State{} = state) do
+    {reply, state} = Suspended.mark_executing(state, call_id, pid)
+    {:reply, reply, state}
+  end
+
   def handle({:history, instance_id, _before, _limit}, _from, %State{instance_id: id} = state)
       when instance_id != id,
       do: {:reply, {:error, :instance_changed}, state}
@@ -76,6 +86,13 @@ defmodule Helyx.Session.Server.Calls do
       error -> {:reply, error, state}
     end
   end
+
+  def handle(
+        {:set_mode, _modes},
+        _from,
+        %State{phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{}}}} = state
+      ),
+      do: {:reply, {:error, :stopping}, state}
 
   def handle({:set_mode, modes}, _from, %State{} = state) do
     state = %{state | init: Map.merge(state.init, modes)}
@@ -158,11 +175,21 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
+  def handle(:prepare_stop, from, %State{phase: %Flow.Suspended{}} = state),
+    do: {:noreply, Suspended.prepare_stop(state, from)}
+
+  def handle(:prepare_stop, from, %State{} = state),
+    do: {:noreply, TurnLoop.prepare_stop(state, from)}
+
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
+
+  defp narrow_active_turn_modes(%State{phase: %Flow.Suspended{}} = state),
+    do: Suspended.narrow_modes(state)
 
   defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
     strictest = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
-    %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}
+    state = %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}
+    if turn.parked != [], do: Suspended.persist_live_modes(state), else: state
   end
 
   defp narrow_active_turn_modes(state), do: state

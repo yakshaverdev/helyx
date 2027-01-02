@@ -8,7 +8,7 @@ defmodule Helyx.Session.Server.TurnLoop do
   alias Helyx.Session.{Id, Input, Queue, Turn}
   alias Helyx.Session.Server.{Compaction, Connect, IdleStop, Prepare, Records, Settle, State}
   alias Helyx.Session.Server.Flow
-  alias Helyx.Session.Server.Flow.{Idle, Live, Preparing, Provider, Sending, Waiting}
+  alias Helyx.Session.Server.Flow.{Idle, Live, Preparing, Provider, Sending, Suspended, Waiting}
   alias Helyx.Session.Server.{Steering, Summary, TurnInactivity, Wait}
 
   # Queue new client inputs during Waiting so a turn cannot start while releases finish.
@@ -30,6 +30,17 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   defp admit_checked(_op, user, _at_most, %State{phase: %Idle{}} = state),
     do: {:ok, begin_turn(state, [user])}
+
+  defp admit_checked(_op, _user, _at_most, %State{phase: %Suspended{}} = state),
+    do: {{:error, :turn_suspended}, state}
+
+  defp admit_checked(
+         _op,
+         _user,
+         _at_most,
+         %State{phase: %Waiting{wait: %Wait{suspended: %Suspended{}}}} = state
+       ),
+       do: {{:error, :turn_suspended}, state}
 
   defp admit_checked(:prompt, _user, _at_most, %State{phase: %{turn: %Turn{}}} = state),
     do: {{:error, :turn_running}, state}
@@ -128,6 +139,10 @@ defmodule Helyx.Session.Server.TurnLoop do
   def handle({:stream_event, _id, :turn_start}, state), do: state
   def handle({:stream_end, _turn_id, _terminal}, state), do: state
   def handle({:provider_ready, _pid}, state), do: state
+
+  def handle({:provider_down, _pid, _reason}, %State{phase: %Suspended{}} = state),
+    do: IdleStop.arm(state)
+
   def handle({:provider_down, _pid, _reason}, state), do: state
   def handle({_ref, {:prepared, _result}}, state), do: state
   def handle({:need_context, _turn_id}, state), do: state
@@ -186,6 +201,12 @@ defmodule Helyx.Session.Server.TurnLoop do
 
     phase = %Live{turn: Turn.open(turn, length(state.transcript)), provider: provider}
     Steering.open(emit(%{state | phase: phase}, :turn_start, %{origin: :provider}))
+  end
+
+  @doc false
+  def resume_suspended(%State{} = state, %Turn{} = turn) do
+    phase = %Preparing{turn: turn, provider: :none}
+    call_provider(%{state | phase: phase})
   end
 
   defp open_turn(%State{phase: %Idle{provider: provider}} = state, turn, data) do
@@ -259,11 +280,33 @@ defmodule Helyx.Session.Server.TurnLoop do
     state
   end
 
+  def abort(%State{phase: %Suspended{}} = state, from),
+    do: Helyx.Session.Server.Suspended.abort(state, from)
+
+  def abort(%State{phase: %Waiting{wait: %Wait{suspended: %Suspended{}}}} = state, from) do
+    GenServer.reply(from, {:error, :stopping})
+    state
+  end
+
   def abort(%State{phase: %Waiting{}} = state, from), do: progress(Wait.abort(state, from))
 
   def abort(%State{phase: %{turn: %Turn{}}} = state, from) do
     state = Wait.finish(state, :aborted)
     progress(put_in(state.phase.wait.callers, [from]))
+  end
+
+  def prepare_stop(%State{phase: %Idle{}} = state, from) do
+    state = Steering.abort(state)
+    GenServer.reply(from, :ok)
+    state
+  end
+
+  def prepare_stop(%State{phase: %Waiting{}} = state, from),
+    do: progress(Wait.prepare_stop(state, from))
+
+  def prepare_stop(%State{phase: %{turn: %Turn{}}} = state, from) do
+    state = Wait.finish(state, :aborted)
+    progress(put_in(state.phase.wait.stop_callers, [from]))
   end
 
   def progress(%State{phase: %Waiting{provider: %Provider{status: :dying}}} = state), do: state
@@ -280,10 +323,24 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   def progress(
         %State{
+          phase: %Waiting{
+            wait:
+              %Wait{cleanup: nil, reply: nil, settle: nil, suspended: %Suspended{} = susp} = wait
+          }
+        } = state
+      ) do
+    Enum.each(wait.callers, &GenServer.reply(&1, wait.reply_value))
+    Enum.each(wait.stop_callers, &GenServer.reply(&1, :ok))
+    %{state | phase: susp}
+  end
+
+  def progress(
+        %State{
           phase: %Waiting{wait: %Wait{cleanup: nil, reply: nil, settle: nil} = wait} = phase
         } = state
       ) do
-    Enum.each(wait.callers, &GenServer.reply(&1, :ok))
+    Enum.each(wait.callers, &GenServer.reply(&1, wait.reply_value))
+    Enum.each(wait.stop_callers, &GenServer.reply(&1, :ok))
     settle(%{state | phase: %Idle{provider: phase.provider}})
   end
 
@@ -393,7 +450,11 @@ defmodule Helyx.Session.Server.Connect do
              turn.model.provider
            ) do
       turn = %{turn | provider: info.module}
-      state = %{state | provider: info.module, phase: %{phase | turn: turn}}
+
+      state_provider =
+        if turn.model.provider == state.model.provider, do: info.module, else: state.provider
+
+      state = %{state | provider: state_provider, phase: %{phase | turn: turn}}
       connect_or_reuse(state, mode)
     else
       {:error, reason} ->
@@ -500,6 +561,19 @@ defmodule Helyx.Session.Server.Compaction do
 
   def admit(_text, %State{pending_compact: compact} = state) when compact != nil,
     do: {{:error, :turn_running}, state}
+
+  def admit(_text, %State{phase: %Helyx.Session.Server.Flow.Suspended{}} = state),
+    do: {{:error, :turn_suspended}, state}
+
+  def admit(
+        _text,
+        %State{
+          phase: %Waiting{
+            wait: %Wait{suspended: %Helyx.Session.Server.Flow.Suspended{}}
+          }
+        } = state
+      ),
+      do: {{:error, :turn_suspended}, state}
 
   def admit(text, %State{phase: %Idle{}} = state),
     do: {:ok, TurnLoop.settle(%{state | pending_compact: text})}

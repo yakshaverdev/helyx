@@ -336,6 +336,8 @@ export function applyEvent(state: SessionFoldState, event: WireEvent): SessionFo
   switch (data.type) {
     case "turn_start":
       return { ...base, running: true };
+    case "turn_suspended":
+      return { ...base, running: true, partial: null };
     case "message_start":
       return data.message.role === "assistant" ? { ...base, partial: data.message } : base;
     case "message_update":

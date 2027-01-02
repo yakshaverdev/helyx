@@ -4,7 +4,7 @@ defmodule Helyx.Store do
 
   When `Helyx.Core` starts with `:sessions_dir`, it supervises one `Helyx.Store`
   process that opens `<sessions_dir>/helyx.db` in WAL mode (`_helyx_meta`
-  component `"core"`, version `3`).
+  component `"core"`, version `4`).
   Offline readers can read the same database concurrently via `with_db/2`.
 
   `sessions.cwd` is nullable for sessions without a filesystem working
@@ -20,6 +20,7 @@ defmodule Helyx.Store do
   alias Helyx.Session.{Id, Input, Transcript}
   alias Helyx.Sessions.Summary
   alias Helyx.Store.{Codec, Fold, Sqlite}
+  alias Helyx.Store.Suspension, as: StoreSuspension
 
   @default_search_limit 20
   @max_search_limit 100
@@ -97,7 +98,8 @@ defmodule Helyx.Store do
       resume_ids: %{},
       activated: [],
       activated_order: [],
-      tool_executions: []
+      tool_executions: [],
+      suspension: nil
     ]
 
     @type t :: %__MODULE__{
@@ -113,7 +115,8 @@ defmodule Helyx.Store do
             resume_ids: %{String.t() => Transcript.label()},
             activated: [String.t()],
             activated_order: [String.t()],
-            tool_executions: [tool_execution()]
+            tool_executions: [tool_execution()],
+            suspension: Helyx.Session.Suspension.t() | nil
           }
   end
 
@@ -313,6 +316,100 @@ defmodule Helyx.Store do
   def append_tool_execution(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "tool_execution", entry)
 
+  @doc false
+  @spec park_suspended_call(t(), Helyx.Session.Suspension.t(), Helyx.Session.Suspension.Item.t()) ::
+          {:ok, t()} | {:error, term()}
+  def park_suspended_call(%__MODULE__{} = handle, susp, item) do
+    header = StoreSuspension.encode_header(susp)
+    call = StoreSuspension.encode_call(item)
+
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:suspension_park, handle.session_id, header, call},
+             :infinity
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec replace_suspended_call(t(), Helyx.Session.Suspension.Item.t()) ::
+          {:ok, t()} | {:error, term()}
+  def replace_suspended_call(%__MODULE__{} = handle, item) do
+    call = StoreSuspension.encode_call(item)
+
+    with :ok <-
+           GenServer.call(handle.store, {:suspension_replace, handle.session_id, call}, :infinity),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec accept_suspended_call(t(), String.t(), Helyx.Session.Suspension.Item.delivery()) ::
+          {:ok, t()} | {:error, term()}
+  def accept_suspended_call(%__MODULE__{} = handle, call_id, delivery) do
+    accepted_json = StoreSuspension.encode_delivery_json(delivery)
+
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:suspension_accept, handle.session_id, call_id, accepted_json},
+             :infinity
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec update_suspended_modes(t(), map()) :: {:ok, t()} | {:error, term()}
+  def update_suspended_modes(%__MODULE__{} = handle, modes) do
+    modes_json = StoreSuspension.encode_modes_json(modes)
+
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:suspension_modes, handle.session_id, modes_json},
+             :infinity
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec mark_suspended_executing(t(), String.t()) :: {:ok, t()} | {:error, term()}
+  def mark_suspended_executing(%__MODULE__{} = handle, call_id) do
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:suspension_executing, handle.session_id, call_id},
+             :infinity
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec complete_suspended_calls(t(), [Message.t()], [String.t()], boolean(), boolean()) ::
+          {:ok, t()} | {:error, term()}
+  def complete_suspended_calls(
+        %__MODULE__{} = handle,
+        messages,
+        call_ids,
+        clear_suspension?,
+        any_delivered?
+      ) do
+    payloads = StoreSuspension.encode_messages_json(messages)
+
+    req =
+      {:suspension_complete, handle.session_id, payloads, call_ids, clear_suspension?,
+       any_delivered?}
+
+    with :ok <- GenServer.call(handle.store, req, :infinity), do: {:ok, handle}
+  end
+
+  @doc false
+  @spec clear_suspension(t()) :: {:ok, t()} | {:error, term()}
+  def clear_suspension(%__MODULE__{} = handle) do
+    with :ok <- GenServer.call(handle.store, {:suspension_clear, handle.session_id}, :infinity),
+         do: {:ok, handle}
+  end
+
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`
   struct. When `cwd` is not `:any`, verifies that the stored session matches `cwd`.
@@ -446,6 +543,43 @@ defmodule Helyx.Store do
   def handle_call({:append_entry, session_id, type, payload, meta, opts}, _from, state) do
     {:reply, do_append_entry(state.db, state.stmts, session_id, type, payload, meta, opts), state}
   end
+
+  def handle_call({:suspension_park, session_id, susp, item}, _from, state),
+    do: {:reply, StoreSuspension.park(state.db, session_id, susp, item), state}
+
+  def handle_call({:suspension_replace, session_id, item}, _from, state),
+    do: {:reply, StoreSuspension.replace_call(state.db, session_id, item), state}
+
+  def handle_call({:suspension_accept, session_id, call_id, delivery}, _from, state),
+    do: {:reply, StoreSuspension.accept_call(state.db, session_id, call_id, delivery), state}
+
+  def handle_call({:suspension_modes, session_id, modes}, _from, state),
+    do: {:reply, StoreSuspension.update_modes(state.db, session_id, modes), state}
+
+  def handle_call({:suspension_executing, session_id, call_id}, _from, state),
+    do: {:reply, StoreSuspension.mark_executing(state.db, session_id, call_id), state}
+
+  def handle_call(
+        {:suspension_complete, session_id, messages, call_ids, clear?, any_del?},
+        _from,
+        state
+      ) do
+    reply =
+      StoreSuspension.complete_calls(
+        state.db,
+        state.stmts,
+        session_id,
+        messages,
+        call_ids,
+        clear?,
+        any_del?
+      )
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:suspension_clear, session_id}, _from, state),
+    do: {:reply, StoreSuspension.clear(state.db, session_id), state}
 
   def handle_call({:db_transaction, deadline, fun}, _from, state) do
     {:reply, DB.run_writer_transaction(state.db, deadline, fun), state}
@@ -1039,12 +1173,14 @@ defmodule Helyx.Store do
     end
   end
 
-  # Read metadata and entries in a single DEFERRED snapshot so concurrent writes
-  # never yield mismatched metadata and entries.
+  # Read metadata, entries, and active suspension in a single DEFERRED snapshot so
+  # concurrent writes never yield mismatched state.
   defp do_load_session(db, store, dir, id, cwd) do
-    with {:ok, {meta, checked_cwd, rows}} <-
-           DB.read_transaction(db, &load_session_rows(&1, id, cwd)) do
-      Fold.rows(rows, meta, store, dir, checked_cwd)
+    with {:ok, {meta, checked_cwd, rows, susp_data}} <-
+           DB.read_transaction(db, &load_session_rows(&1, id, cwd)),
+         {:ok, %Resumed{} = resumed} <- Fold.rows(rows, meta, store, dir, checked_cwd),
+         {:ok, suspension} <- StoreSuspension.decode(susp_data, resumed.messages) do
+      {:ok, %{resumed | suspension: suspension}}
     end
   end
 
@@ -1056,8 +1192,9 @@ defmodule Helyx.Store do
              db,
              "SELECT type, payload FROM session_entries WHERE session_id = ?1 ORDER BY seq ASC",
              [id]
-           ) do
-      {:ok, {meta, checked_cwd, rows}}
+           ),
+         {:ok, susp_data} <- StoreSuspension.load_rows(db, id) do
+      {:ok, {meta, checked_cwd, rows, susp_data}}
     end
   end
 

@@ -58,8 +58,20 @@ defmodule Helyx.Session.Server.Flow do
     @type t :: %__MODULE__{}
   end
 
+  defmodule Suspended do
+    @moduledoc false
+    @enforce_keys [:suspension, :turn]
+    defstruct [:suspension, :turn, provider: :none]
+
+    @type t :: %__MODULE__{
+            suspension: Helyx.Session.Suspension.t(),
+            turn: Helyx.Session.Turn.t(),
+            provider: :none
+          }
+  end
+
   @type provider :: :none | Provider.t()
-  @type t :: Idle.t() | Preparing.t() | Sending.t() | Live.t() | Waiting.t()
+  @type t :: Idle.t() | Preparing.t() | Sending.t() | Live.t() | Waiting.t() | Suspended.t()
 
   defguard is_turn(phase)
            when is_struct(phase, Preparing) or is_struct(phase, Sending) or

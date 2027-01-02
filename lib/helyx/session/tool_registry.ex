@@ -64,6 +64,28 @@ defmodule Helyx.Session.ToolRegistry do
   def modules(%__MODULE__{} = registry),
     do: Map.new(registry.tools, fn {name, {tool, _concurrent?}} -> {name, tool} end)
 
+  @doc false
+  @spec sources_pending?(t(), %{pid() => module()}) :: boolean()
+  def sources_pending?(%__MODULE__{announced: announced, groups: groups}, sources)
+      when is_map(sources) do
+    Enum.any?(sources, fn {_pid, plugin} -> source_pending?(plugin, announced, groups) end)
+  end
+
+  defp source_pending?(plugin, announced, groups) do
+    case Map.fetch(announced, plugin) do
+      :error -> true
+      {:ok, group_names} -> Enum.any?(group_names, &group_pending?(groups, plugin, &1))
+    end
+  end
+
+  defp group_pending?(groups, plugin, group) do
+    case Map.fetch(groups, {plugin, group}) do
+      :error -> true
+      {:ok, %{state: :starting}} -> true
+      {:ok, _ready_or_error} -> false
+    end
+  end
+
   defp derive(registry) do
     fixed =
       for({_name, {_tool, spec, _concurrent?}} <- registry.fixed, do: spec)

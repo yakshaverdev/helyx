@@ -32,6 +32,7 @@ defmodule Helyx.Session.ProviderRequest do
   """
   @spec kind(t()) :: atom()
   def kind({:tool_result, _turn_id, _id, _exec_id, _value}), do: :tool_result
+  def kind({:tool_suspended, _turn_id, _id}), do: :tool_suspended
 
   def kind({kind, _turn_id, _id, _value}) when kind in [:steer, :approval],
     do: kind

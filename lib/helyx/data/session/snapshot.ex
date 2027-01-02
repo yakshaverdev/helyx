@@ -56,9 +56,10 @@ defmodule Helyx.Session.Snapshot do
         }
 
   @type turn :: %{
-          id: String.t(),
-          partial: Helyx.Message.t() | nil,
-          elapsed_ms: non_neg_integer()
+          required(:id) => String.t(),
+          required(:partial) => Helyx.Message.t() | nil,
+          required(:elapsed_ms) => non_neg_integer(),
+          optional(:suspended) => boolean()
         }
 
   @type t :: %__MODULE__{

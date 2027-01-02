@@ -9,7 +9,7 @@ defmodule Helyx.Session.Server.Wait do
   alias Helyx.Session.{ProviderRequest, Runs, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, Records, Settle, State, Steering}
   alias Helyx.Session.Server.Flow.Provider
-  alias Helyx.Session.Server.{Summary, ToolRuns, TurnInactivity}
+  alias Helyx.Session.Server.{Summary, Suspended, ToolRuns, TurnInactivity}
 
   defstruct [
     :cleanup,
@@ -17,7 +17,10 @@ defmodule Helyx.Session.Server.Wait do
     :turn,
     :running,
     :settle,
-    callers: []
+    :suspended,
+    callers: [],
+    stop_callers: [],
+    reply_value: :ok
   ]
 
   @type cleanup :: %{
@@ -38,7 +41,10 @@ defmodule Helyx.Session.Server.Wait do
             }
             | nil,
           settle: {:due, Helyx.Hook.settle(), map()} | :revoke | reference() | nil,
-          callers: [GenServer.from()]
+          suspended: Flow.Suspended.t() | nil,
+          callers: [GenServer.from()],
+          stop_callers: [GenServer.from()],
+          reply_value: :ok | {:error, term()}
         }
 
   @spec finish(
@@ -57,35 +63,59 @@ defmodule Helyx.Session.Server.Wait do
     TurnInactivity.cancel(turn)
     outcome = with {:error, reason} <- outcome, do: {:error, error_text(reason)}
     kill_prepare(turn)
-    state = state |> Asks.finish() |> Summary.stop() |> Records.finish(outcome)
-    done? = match?({:done, _stop, _usage}, outcome)
-    state = Steering.end_turn(state, turn.id, done?)
 
-    state =
-      if match?(%Provider{status: :up}, provider),
-        do: state |> Approvals.end_turn(turn) |> ToolRuns.end_turn(turn),
-        else: state
+    {state, effective_outcome, reply_value} =
+      state
+      |> Asks.finish()
+      |> Summary.stop()
+      |> cancel_parked(turn, outcome)
+
+    state = Records.finish(state, effective_outcome)
+    done? = match?({:done, _stop, _usage}, effective_outcome)
+    state = Steering.end_turn(state, turn.id, done?) |> maybe_end_provider(turn, provider)
 
     running? = turn.tool_queue.running != %{}
-    data = end_data(outcome)
+    data = end_data(effective_outcome)
     chains? = turn.approval_chains.running != %{}
     wait = if outcome == :aborted, do: interrupt(state, phase, provider), else: %__MODULE__{}
 
     {cleanup, revoked_ids, state} = end_runs(state, turn.id, done?, running? or chains?)
+    {running, state} = maybe_emit_turn_end(state, turn, data, running?, cleanup)
 
-    {running, state} =
-      if running? and cleanup != nil do
-        {%{data: data, started_ms: turn.started_ms}, state}
-      else
-        {nil, emit(state, turn.id, :turn_end, data)}
-      end
+    wait = %{
+      wait
+      | cleanup: cleanup,
+        turn: turn.id,
+        running: running,
+        reply_value: reply_value
+    }
 
-    wait = %{wait | cleanup: cleanup, turn: turn.id, running: running}
     state = %{state | phase: %Flow.Waiting{wait: wait, provider: provider}}
     state = if revoked_ids == [], do: state, else: Steering.revoked(state, revoked_ids)
 
-    Settle.finish(state, turn, outcome)
+    Settle.finish(state, turn, effective_outcome)
   end
+
+  defp cancel_parked(state, %Turn{parked: []}, outcome), do: {state, outcome, :ok}
+
+  defp cancel_parked(state, %Turn{} = turn, outcome) do
+    state = Suspended.cancel_turn_parked(state, turn)
+
+    if state.save == :stopped,
+      do: {state, {:error, Runs.persistence_refusal()}, {:error, :persistence_failed}},
+      else: {state, outcome, :ok}
+  end
+
+  defp maybe_end_provider(state, turn, %Provider{status: :up}),
+    do: state |> Approvals.end_turn(turn) |> ToolRuns.end_turn(turn)
+
+  defp maybe_end_provider(state, _turn, _provider), do: state
+
+  defp maybe_emit_turn_end(state, turn, data, true, cleanup) when cleanup != nil,
+    do: {%{data: data, started_ms: turn.started_ms}, state}
+
+  defp maybe_emit_turn_end(state, turn, data, _running?, _cleanup),
+    do: {nil, emit(state, turn.id, :turn_end, data)}
 
   defp end_runs(state, turn_id, false, _busy?) do
     {ids, releasing?, state} = Runs.revoke(state, turn_id)
@@ -121,6 +151,9 @@ defmodule Helyx.Session.Server.Wait do
 
   # Keep turn visible in snapshots while turn_end waits for release cleanup.
   @spec snapshot_turn(:idle | t()) :: Helyx.Session.Snapshot.turn() | nil
+  def snapshot_turn(%__MODULE__{suspended: %Flow.Suspended{suspension: susp}}),
+    do: %{id: susp.turn_id, suspended: true, partial: nil, elapsed_ms: 0}
+
   def snapshot_turn(%__MODULE__{turn: id, running: %{started_ms: started}}),
     do: %{id: id, partial: nil, elapsed_ms: Turn.elapsed_ms(started)}
 
@@ -182,6 +215,15 @@ defmodule Helyx.Session.Server.Wait do
   @spec abort(State.t(), GenServer.from()) :: State.t()
   def abort(%State{phase: %Flow.Waiting{wait: wait} = phase} = state, from) do
     wait = %{wait | callers: [from | wait.callers]}
+
+    %{state | pending_compact: nil, phase: %{phase | wait: wait}}
+    |> Steering.abort()
+    |> Settle.abort()
+  end
+
+  @spec prepare_stop(State.t(), GenServer.from()) :: State.t()
+  def prepare_stop(%State{phase: %Flow.Waiting{wait: wait} = phase} = state, from) do
+    wait = %{wait | stop_callers: [from | wait.stop_callers]}
 
     %{state | pending_compact: nil, phase: %{phase | wait: wait}}
     |> Steering.abort()

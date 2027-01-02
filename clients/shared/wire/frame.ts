@@ -436,10 +436,13 @@ export function parseSnapshot(value: unknown): WireSnapshot {
       if (msg.role !== "assistant") broken("snapshot partial");
       partial = msg;
     }
+    const suspended = optional(t, "suspended");
+    if (suspended !== undefined && typeof suspended !== "boolean") broken("snapshot turn suspended");
     turn = {
       id: reqString(t, "id", "snapshot turn"),
       partial,
       elapsed_ms: reqInt(t, "elapsed_ms", "snapshot turn"),
+      ...(suspended !== undefined ? { suspended } : {}),
     };
   }
 
@@ -545,6 +548,12 @@ function parseEventData(kind: string, data: JsonObject): EventData | null {
     case "turn_start":
       optOneOf(data, "origin", ["provider", "compaction"] as const, "turn_start origin");
       return { type: "turn_start" };
+    case "turn_suspended": {
+      const reason = reqOneOf(data, "reason", ["tool", "ask"] as const, "turn_suspended reason");
+      const count = reqInt(data, "count", "turn_suspended count");
+      if (count < 1) broken("turn_suspended count");
+      return { type: "turn_suspended", reason, count };
+    }
     case "message_start":
       return { type: "message_start", message: parseMessage(reqField(data, "message", "message_start")) };
     case "message_update":

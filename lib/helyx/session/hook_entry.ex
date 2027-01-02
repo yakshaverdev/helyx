@@ -6,6 +6,8 @@ defmodule Helyx.Session.HookEntry do
   defp answer({:answer, :allow}), do: {"allow", nil}
   defp answer({:answer, {:allow, reason}}), do: {"allow", cut_text(reason)}
   defp answer({:answer, {:deny, reason}}), do: {"deny", cut_text(reason)}
+  defp answer({:answer, {:suspend, _request}}), do: {"suspend", nil}
+  defp answer({:answer, {:suspend, _request, _opts}}), do: {"suspend", nil}
   defp answer({:answer, {:replace, _result}}), do: {"replace", nil}
   defp answer({:answer, {:continue, _text}}), do: {"continue", nil}
   defp answer({:failed, how}), do: {"failed", cut_text(how)}

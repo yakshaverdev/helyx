@@ -332,8 +332,53 @@ defmodule Helyx.Sessions do
     end
   end
 
+  @doc """
+  Delivers an external tool result to a durably suspended tool call by `token`,
+  reloading the session from `:sessions_dir` if it was unloaded by `IdleStop`
+  or a restart.
+  """
+  @spec deliver_result(Helyx.Core.name(), String.t(), String.t(), term(), keyword()) ::
+          :ok | {:error, term()}
+  def deliver_result(core, session_id, token, result, opts \\ [])
+      when is_binary(session_id) and is_binary(token) and is_list(opts) do
+    with {:ok, normalized} <- Helyx.Session.Suspension.validate_delivery_result(result) do
+      with_live_or_resumed(core, session_id, opts, &Session.deliver_result(&1, token, normalized))
+    end
+  end
+
+  @doc """
+  Answers a durable or live ask on `session_id`, reloading the session from
+  `:sessions_dir` if it was unloaded while suspended.
+  """
+  @spec answer(Helyx.Core.name(), String.t(), String.t(), map(), keyword()) ::
+          :ok | {:error, term()}
+  def answer(core, session_id, ask_id, answer, opts \\ [])
+      when is_binary(session_id) and is_binary(ask_id) and is_map(answer) and is_list(opts) do
+    with :ok <- Session.check_answer(answer) do
+      with_live_or_resumed(core, session_id, opts, &Session.answer(&1, ask_id, answer))
+    end
+  end
+
+  defp with_live_or_resumed(core, session_id, [], fun) do
+    case fun.(%Session{id: session_id, core: core}) do
+      {:error, :session_not_found} ->
+        with {:ok, session, _origin} <- resume(core, id: session_id) do
+          fun.(session)
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp with_live_or_resumed(core, session_id, opts, fun) do
+    with {:ok, session, _origin} <- resume(core, Keyword.merge(opts, id: session_id)) do
+      fun.(session)
+    end
+  end
+
   defp stop_pid(pid) do
-    :ok = GenServer.call(pid, :abort, :infinity)
+    :ok = GenServer.call(pid, :prepare_stop, :infinity)
     GenServer.call(pid, :stop, :infinity)
   catch
     :exit, {_reason, {GenServer, :call, _args}} -> {:error, {:not_released, :unknown}}

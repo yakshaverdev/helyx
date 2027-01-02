@@ -3,8 +3,8 @@ defmodule Helyx.Session.Server.Asks do
 
   import Helyx.Session.Server.Events, only: [emit: 3]
 
-  alias Helyx.Session.{Id, Runs, Transcript, Turn}
-  alias Helyx.Session.Server.State
+  alias Helyx.Session.{Id, Runs, Suspension, Transcript, Turn}
+  alias Helyx.Session.Server.{Flow, State, Suspended}
 
   defp caller?(
          %State{phase: %{turn: %Turn{} = turn}, runs: runs} = state,
@@ -93,9 +93,24 @@ defmodule Helyx.Session.Server.Asks do
         {:ok, state |> put_asks(rest) |> emit(:ask_end, %{ask_id: ask_id, outcome: :answered})}
 
       nil ->
-        {{:error, :not_waiting}, state}
+        answer_suspended(state, ask_id, answer)
     end
   end
+
+  defp answer_suspended(%State{phase: %Flow.Suspended{}} = state, ask_id, answer),
+    do: Suspended.answer(state, ask_id, answer)
+
+  defp answer_suspended(
+         %State{phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{}}}} = state,
+         _ask_id,
+         _answer
+       ),
+       do: {{:error, :stopping}, state}
+
+  defp answer_suspended(%State{phase: %{turn: %Turn{parked: [_ | _]}}} = state, ask_id, answer),
+    do: Suspended.answer(state, ask_id, answer)
+
+  defp answer_suspended(state, _ask_id, _answer), do: {{:error, :not_waiting}, state}
 
   def call_end(state, call_id) do
     {ended, rest} =
@@ -115,6 +130,18 @@ defmodule Helyx.Session.Server.Asks do
   def finish(state) do
     open = asks(state)
     state |> put_asks([]) |> end_asks(open)
+  end
+
+  def snapshot(%State{phase: %Flow.Suspended{suspension: susp}} = state),
+    do: Enum.map(asks(state), &elem(&1, 2)) ++ Suspension.asks(susp)
+
+  def snapshot(%State{
+        phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{suspension: susp}}}
+      }),
+      do: Suspension.asks(susp)
+
+  def snapshot(%State{phase: %{turn: %Turn{parked: parked}}} = state) when parked != [] do
+    Enum.map(asks(state), &elem(&1, 2)) ++ Suspension.waiting_asks(parked)
   end
 
   def snapshot(state), do: Enum.map(asks(state), &elem(&1, 2))

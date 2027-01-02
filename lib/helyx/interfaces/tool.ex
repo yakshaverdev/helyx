@@ -37,9 +37,40 @@ defmodule Helyx.Tool do
   credential-bearing `FileRef` blocks into explicit omission notices without
   truncating JSON.
   """
-  @callback run(arguments :: map(), cwd :: String.t() | nil) ::
-              {:ok | :error, String.t() | [Helyx.Message.content_block()]}
-              | {:ok | :error, String.t() | [Helyx.Message.content_block()], [Helyx.UIBlock.t()]}
+  @type suspend_opt :: {:ttl_ms, pos_integer()} | {:ask, map()}
+  @type run_result ::
+          {:ok | :error, String.t() | [Helyx.Message.content_block()]}
+          | {:ok | :error, String.t() | [Helyx.Message.content_block()], [Helyx.UIBlock.t()]}
+          | {:suspend, token :: String.t(), metadata :: map()}
+          | {:suspend, token :: String.t(), metadata :: map(), [suspend_opt()]}
+
+  @callback run(arguments :: map(), cwd :: String.t() | nil) :: run_result()
+
+  @doc """
+  Optional. Called when a durably suspended tool call receives an external
+  result (`Helyx.Session.deliver_result/3`) or durable ask answer
+  (`Helyx.Session.answer/3`), including after `IdleStop` unload or server
+  restart. Runs with `context/0` restored to the original `execution_id`,
+  `turn_id`, `message_id`, and `call_id`. May return a final result or suspend
+  again (every suspension token must be unique across the entire session,
+  including when the same call suspends again).
+
+  Because an accepted delivery is durably persisted before completion,
+  `resume/3` may run again after a crash or restart before its result commits,
+  so any external effect in `resume/3` must be idempotent (keyed on
+  `context/0`'s durable `execution_id`). When omitted, delivered results are
+  recorded directly and ask answers are JSON-encoded as `{:ok, json}`.
+  """
+  @callback resume(
+              token :: String.t(),
+              delivery ::
+                {:result,
+                 {:ok | :error, String.t() | [Helyx.Message.content_block()]}
+                 | {:ok | :error, String.t() | [Helyx.Message.content_block()],
+                    [Helyx.UIBlock.t()]}}
+                | {:answer, map()},
+              cwd :: String.t() | nil
+            ) :: run_result()
 
   @doc """
   Optional. Runs once per session start or resume, in the caller, before
@@ -90,7 +121,8 @@ defmodule Helyx.Tool do
                       parameters: 0,
                       output_schema: 0,
                       source: 1,
-                      check: 0
+                      check: 0,
+                      resume: 3
   @optional_callbacks concurrent?: 0, release: 3
 
   @doc """

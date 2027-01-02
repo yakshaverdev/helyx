@@ -36,6 +36,7 @@ defmodule Helyx.Session do
           | :invalid_mode
           | :mode_exceeded
           | :queue_full
+          | :turn_suspended
           | :session_not_found
           | :product_context_failed
 
@@ -386,7 +387,9 @@ defmodule Helyx.Session do
   `{:error, :not_waiting}`.
   """
   @spec answer(t(), String.t(), map()) ::
-          :ok | {:error, :invalid_answer | :not_waiting | :session_not_found}
+          :ok
+          | {:error,
+             :invalid_answer | :not_waiting | :stopping | :persistence_failed | :session_not_found}
   def answer(%__MODULE__{} = session, ask_id, answer) when is_binary(ask_id) do
     with :ok <- check_answer(answer),
          do: call(session, {:answer, ask_id, answer})
@@ -632,9 +635,9 @@ defmodule Helyx.Session do
   turn (a running native harness keeps its launch modes until idle — call
   `abort/1` to stop it immediately). When idle, a provider whose launch modes
   differ closes so the next turn starts anew.
-  Errors: `{:error, :invalid_mode}` and `{:error, :session_not_found}`.
+  Errors: `{:error, :invalid_mode}`, `{:error, :stopping}`, and `{:error, :session_not_found}`.
   """
-  @spec set_mode(t(), keyword()) :: :ok | {:error, :invalid_mode | :session_not_found}
+  @spec set_mode(t(), keyword()) :: :ok | {:error, :invalid_mode | :stopping | :session_not_found}
   def set_mode(%__MODULE__{} = session, opts) when is_list(opts) do
     with {:ok, modes} <- mode_changes(opts), do: call(session, {:set_mode, modes})
   end
@@ -652,13 +655,35 @@ defmodule Helyx.Session do
   end
 
   @doc """
+  Delivers an external tool result to a durably suspended tool call identified
+  by `token`. The result must be `{:ok | :error, content}` or a 3-tuple with
+  checked UI blocks (same contract as `Helyx.Tool.run/2`). When all parked
+  items of the suspended turn are resolved, the original turn resumes cleanly.
+  """
+  @spec deliver_result(t(), String.t(), term()) ::
+          :ok
+          | {:error,
+             :not_suspended
+             | :stopping
+             | :unknown_token
+             | :expired
+             | :invalid_result
+             | :persistence_failed
+             | :session_not_found}
+  def deliver_result(%__MODULE__{} = session, token, result) when is_binary(token) do
+    with {:ok, normalized} <- Helyx.Session.Suspension.validate_delivery_result(result) do
+      call(session, {:deliver_result, token, normalized})
+    end
+  end
+
+  @doc """
   Aborts the turn, or the wait after it. A running turn ends at once as
   `:aborted`, each open tool call gets an `aborted` error result, and queued
   texts go back in a `:queue_dropped` event before `turn_end`; the call waits
   until the end of the wait. An unconfirmed resource release returns `:ok` and
   gives a `:notice`.
   """
-  @spec abort(t()) :: :ok | {:error, :session_not_found}
+  @spec abort(t()) :: :ok | {:error, :session_not_found | :persistence_failed | :stopping}
   def abort(%__MODULE__{} = session), do: call(session, :abort, :infinity)
 
   defp call(session, request, timeout \\ @call_timeout_ms),

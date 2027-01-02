@@ -4,8 +4,8 @@ defmodule Helyx.Session.Server do
   alias Helyx.Session.{Progress, Runs, Turn}
   alias Helyx.Session.Server.{Approvals, Calls, Events, Feed, Flow, IdleStop, Open, Records}
   alias Helyx.Session.Server.Flow.Provider
-  alias Helyx.Session.Server.{Sources, State, Steering, Stop, Summary, ToolRuns, TurnInactivity}
-  alias Helyx.Session.Server.{TurnLoop, Wait}
+  alias Helyx.Session.Server.{Sources, State, Steering, Stop, Summary, Suspended, ToolRuns}
+  alias Helyx.Session.Server.{TurnInactivity, TurnLoop, Wait}
 
   use GenServer, restart: :temporary, shutdown: Stop.shutdown_ms()
 
@@ -158,6 +158,19 @@ defmodule Helyx.Session.Server do
   defp info({:timeout, ref, :idle_stop}, %State{idle_stop: ref} = state),
     do: IdleStop.fired(state)
 
+  defp info({:timeout, ref, :suspension_expiry}, %State{phase: %Flow.Suspended{}} = state),
+    do: {:noreply, Suspended.expired_timeout(state, ref)}
+
+  defp info({:timeout, _ref, :suspension_expiry}, state), do: {:noreply, state}
+
+  defp info(
+         {:timeout, ref, :suspension_sources_timeout},
+         %State{phase: %Flow.Suspended{}} = state
+       ),
+       do: {:noreply, Suspended.sources_timeout(state, ref)}
+
+  defp info({:timeout, _ref, :suspension_sources_timeout}, state), do: {:noreply, state}
+
   defp info(
          {:timeout, ref, :turn_inactivity},
          %State{phase: %{turn: %Turn{inactivity: ref}}} = state
@@ -239,6 +252,8 @@ defmodule Helyx.Session.Server do
 
   defp event(state, {:mcp_call_open, call_id}),
     do: Helyx.Session.Server.Executions.mark_mcp_call_open(state, call_id)
+
+  defp event(state, :suspended), do: Suspended.enter(state)
 
   defp event(state, {:user_message, steer_id}), do: Steering.take(state, steer_id)
 

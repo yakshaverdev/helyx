@@ -673,4 +673,60 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
       }
     }
   });
+
+  it("parses turn_suspended events and snapshot turn.suspended", () => {
+    const evFrame = {
+      type: "event",
+      sub: "0",
+      event: {
+        type: "turn_suspended",
+        session_id: "s1",
+        instance_id: "i1",
+        turn_id: "t1",
+        seq: 1,
+        data: {
+          reason: "tool",
+          count: 1,
+          calls: [{ call_id: "c1", tool: "deploy", execution_id: "m1:0", kind: "tool" }],
+        },
+      },
+    };
+    const parsed = parseServerFrame(evFrame, () => null);
+    expect(parsed.type).toBe("event");
+    if (parsed.type === "event") {
+      expect(parsed.event.data).toEqual({ type: "turn_suspended", reason: "tool", count: 1 });
+    }
+
+    const subRes = parseServerFrame(
+      {
+        type: "res",
+        id: "r1",
+        ok: true,
+        result: {
+          sub: "0",
+          snapshot: {
+            instance_id: "i1",
+            seq: 2,
+            messages: [],
+            older: 0,
+            turn: { id: "t1", partial: null, elapsed_ms: 0, suspended: true },
+            model: "openai/gpt-5",
+            queue: { steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0 },
+            persisting: true,
+            usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: null, unknown: false, list: false },
+            context: null,
+            asks: [],
+            activated: [],
+          },
+        },
+      },
+      () => ({ kind: "known", op: "subscribe" }),
+    );
+    expect(subRes.type).toBe("res");
+    if (subRes.type === "res" && subRes.ok && subRes.reply.kind === "subscribe" && subRes.reply.subscribed.kind === "snapshot") {
+      expect(subRes.reply.subscribed.snapshot.turn?.suspended).toBe(true);
+    } else {
+      throw new Error("expected subscribe snapshot reply");
+    }
+  });
 });

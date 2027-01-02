@@ -2,13 +2,15 @@ defmodule Helyx.Session.Runs.Chain do
   @moduledoc false
 
   alias Helyx.Message.{Content, ToolCall}
-  alias Helyx.Session.HookEntry
+  alias Helyx.Session.{HookEntry, Suspension}
 
   @type tool_content :: String.t() | [Helyx.Message.content_block()]
+  @type suspend_return :: {:suspend_tool, map()} | {:suspend_hook, map()}
 
   @spec run(module(), ToolCall.t(), String.t() | nil, String.t(), map()) ::
           {:ok | :error, tool_content()}
           | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
+          | suspend_return()
   def run(tool, %ToolCall{} = call, cwd, _turn_id, hooks)
       when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool) do
     case check_call_fresh(tool) do
@@ -30,14 +32,133 @@ defmodule Helyx.Session.Runs.Chain do
   def run_nested(tool, %ToolCall{} = call, cwd, _turn_id, hooks, _parent_call_id)
       when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool) do
     case check_call_fresh(tool) do
-      :ok -> run_tool(tool, call, cwd)
+      :ok -> reject_nested_suspend(run_tool(tool, call, cwd))
       {:error, _} = stale -> stale
     end
   end
 
   def run_nested(tool, %ToolCall{} = call, cwd, turn_id, hooks, parent_call_id) do
-    run_chain(tool, call, cwd, turn_id, hooks, parent_call_id)
+    reject_nested_suspend(run_chain(tool, call, cwd, turn_id, hooks, parent_call_id))
   end
+
+  @doc "Resumes a durably parked tool call with a delivered result or ask answer."
+  @spec resume_tool(
+          module() | nil,
+          ToolCall.t(),
+          String.t(),
+          term(),
+          String.t() | nil,
+          String.t(),
+          map(),
+          %{String.t() => map()}
+        ) ::
+          {:ok | :error, tool_content()}
+          | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
+          | suspend_return()
+  def resume_tool(
+        tool,
+        %ToolCall{} = call,
+        token,
+        delivery,
+        cwd,
+        turn_id,
+        hooks,
+        hook_answers \\ %{}
+      ) do
+    input = input(call, cwd, turn_id, nil, nil)
+    Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
+
+    with :ok <- check_tool_available(tool, call.name),
+         :ok <- check_call_fresh(tool),
+         {:ok, result} <-
+           execute_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers) do
+      case result do
+        {:suspend_tool, spec} ->
+          {:suspend_tool, Map.put(spec, :hook_answers, hook_answers)}
+
+        other ->
+          after_tool(other)
+      end
+    else
+      {:denied, text} -> {:error, text}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp execute_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers) do
+    cond do
+      function_exported?(tool, :resume, 3) ->
+        run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers)
+
+      match?({:result, _}, delivery) ->
+        {:ok, elem(delivery, 1)}
+
+      match?({:answer, _}, delivery) ->
+        {:ok, {:ok, JSON.encode!(elem(delivery, 1))}}
+    end
+  end
+
+  defp run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers) do
+    case before(Map.get(hooks, :before_tool, []), input, :first, false, hook_answers) do
+      {:ok, _decided?} ->
+        with :ok <- check_call_fresh(tool) do
+          {:ok, run_tool_resume(tool, call, token, delivery, cwd)}
+        end
+
+      {:suspend_hook, %{hook: mod}} ->
+        {:denied, "hook #{inspect(mod)} cannot suspend during tool resume"}
+
+      {:denied, _} = denied ->
+        denied
+    end
+  end
+
+  @doc "Re-runs the `before_tool` chain with persisted hook answers, then runs the tool."
+  @spec resume_approval(
+          module() | nil,
+          ToolCall.t(),
+          String.t() | nil,
+          String.t(),
+          map(),
+          %{String.t() => map()}
+        ) ::
+          {:ok | :error, tool_content()}
+          | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
+          | suspend_return()
+  def resume_approval(tool, %ToolCall{} = call, cwd, turn_id, hooks, hook_answers \\ %{}) do
+    input = input(call, cwd, turn_id, nil, nil)
+    Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
+    before_hooks = Map.get(hooks, :before_tool, [])
+
+    with {:ok, _decided?} <- before(before_hooks, input, :first, false, hook_answers),
+         :ok <- check_tool_available(tool, call.name),
+         :ok <- check_call_fresh(tool),
+         :ok <- mark_executing(call.id) do
+      case run_tool(tool, call, cwd) do
+        {:suspend_tool, spec} ->
+          {:suspend_tool, Map.put(spec, :hook_answers, hook_answers)}
+
+        result ->
+          after_tool(result)
+      end
+    else
+      {:denied, text} -> {:error, text}
+      {:suspend_hook, _spec} = suspended -> suspended
+      {:error, _} = err -> err
+    end
+  end
+
+  defp mark_executing(call_id) do
+    GenServer.call(Process.get(:helyx_session), {:suspension_executing, call_id}, :infinity)
+  end
+
+  defp reject_nested_suspend({kind, _}) when kind in [:suspend_tool, :suspend_hook],
+    do: {:error, "durable suspension is not supported in nested tool calls"}
+
+  defp reject_nested_suspend(other), do: other
+
+  defp check_tool_available(nil, name), do: {:error, "tool #{name} is no longer available"}
+  defp check_tool_available(_tool, _name), do: :ok
 
   defp run_chain(tool, %ToolCall{} = call, cwd, turn_id, hooks, parent_call_id) do
     input = input(call, cwd, turn_id, nil, parent_call_id)
@@ -45,7 +166,10 @@ defmodule Helyx.Session.Runs.Chain do
 
     with {:ok, _decided?} <- before(Map.get(hooks, :before_tool, []), input, :first, false),
          :ok <- check_call_fresh(tool) do
-      after_tool(run_tool(tool, call, cwd))
+      case run_tool(tool, call, cwd) do
+        {:suspend_tool, _} = suspended -> suspended
+        result -> after_tool(result)
+      end
     end
   end
 
@@ -62,9 +186,17 @@ defmodule Helyx.Session.Runs.Chain do
          :ok <- check_call_fresh(nil) do
       :allow
     else
-      {:ok, false} -> {:deny, "no before_tool hook decided the call of the provider's own tools"}
-      {:denied, text} -> {:deny, text}
-      {:error, text} -> {:deny, text}
+      {:ok, false} ->
+        {:deny, "no before_tool hook decided the call of the provider's own tools"}
+
+      {:suspend_hook, _} ->
+        {:deny, "durable suspension is not supported for provider-owned tool approvals"}
+
+      {:denied, text} ->
+        {:deny, text}
+
+      {:error, text} ->
+        {:deny, text}
     end
   end
 
@@ -143,6 +275,23 @@ defmodule Helyx.Session.Runs.Chain do
       {:error, Helyx.Reason.text(caught)}
   end
 
+  defp run_tool_resume(tool, %ToolCall{} = call, token, delivery, cwd) do
+    check_tool_return(call, tool.resume(token, delivery, cwd))
+  catch
+    kind, reason ->
+      caught = caught(kind, reason, __STACKTRACE__)
+      Helyx.Reason.log("tool #{call.name} resume failed", caught)
+      {:error, Helyx.Reason.text(caught)}
+  end
+
+  defp check_tool_return(call, {:suspend, token, metadata}) do
+    check_tool_suspend(call, token, metadata, [], {:suspend, token, metadata})
+  end
+
+  defp check_tool_return(call, {:suspend, token, metadata, opts}) when is_list(opts) do
+    check_tool_suspend(call, token, metadata, opts, {:suspend, token, metadata, opts})
+  end
+
   defp check_tool_return(_call, {status, text} = result)
        when status in [:ok, :error] and is_binary(text),
        do: result
@@ -164,6 +313,13 @@ defmodule Helyx.Session.Runs.Chain do
   end
 
   defp check_tool_return(call, other), do: outside(call, other)
+
+  defp check_tool_suspend(call, token, metadata, opts, raw) do
+    case Suspension.validate_tool_suspend(token, metadata, opts) do
+      {:ok, spec} -> {:suspend_tool, spec}
+      :error -> outside(call, raw)
+    end
+  end
 
   defp check_tool_blocks(call, status, blocks, _ui_blocks) do
     case Content.normalize_tool_blocks(blocks) do
@@ -204,18 +360,29 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  defp before([], _input, _record, decided?), do: {:ok, decided?}
+  defp before(hooks, input, record, decided?, hook_answers \\ %{})
+  defp before([], _input, _record, decided?, _hook_answers), do: {:ok, decided?}
 
-  defp before([{module, ms} | rest], input, record, decided?) do
-    case step(module, ms, :before_tool, input, record) do
+  defp before([{module, ms} | rest], input, record, decided?, hook_answers) do
+    hook_input = Map.put(input, :answer, Map.get(hook_answers, Atom.to_string(module)))
+
+    case step(module, ms, :before_tool, hook_input, record) do
       {:answer, :allow} ->
-        before(rest, input, nil, true)
+        before(rest, input, nil, true, hook_answers)
 
       {:answer, {:allow, _reason}} ->
-        before(rest, input, nil, true)
+        before(rest, input, nil, true, hook_answers)
 
       {:answer, :pass} ->
-        before(rest, input, record, decided?)
+        before(rest, input, record, decided?, hook_answers)
+
+      {:answer, {:suspend, request}} ->
+        {:suspend_hook,
+         %{hook: module, request: request, ttl_ms: nil, hook_answers: hook_answers}}
+
+      {:answer, {:suspend, request, opts}} ->
+        {:suspend_hook,
+         %{hook: module, request: request, ttl_ms: opts[:ttl_ms], hook_answers: hook_answers}}
 
       {:answer, {:deny, reason}} ->
         {:denied, "the hook #{inspect(module)} denied the call: " <> reason}
@@ -280,6 +447,13 @@ defmodule Helyx.Session.Runs.Chain do
   defp answer?(:before_tool, {:allow, reason}), do: text?(reason)
   defp answer?(:before_tool, :pass), do: true
   defp answer?(:before_tool, {:deny, reason}), do: text?(reason)
+
+  defp answer?(:before_tool, {:suspend, request}),
+    do: Suspension.validate_hook_suspend(request) != :error
+
+  defp answer?(:before_tool, {:suspend, request, opts}),
+    do: Suspension.validate_hook_suspend(request, opts) != :error
+
   defp answer?(:after_tool, :keep), do: true
 
   defp answer?(:after_tool, {:replace, {status, text}}) when status in [:ok, :error],
