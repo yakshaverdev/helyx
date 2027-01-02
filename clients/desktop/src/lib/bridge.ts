@@ -275,7 +275,14 @@ function mapUiBlock(raw: JsonObject): UiBlock {
 function mapWireMessage(m: WireMessage): Message {
   const content: ContentBlock[] = [];
   for (const b of m.content) {
-    if (b.type === "text" || b.type === "thinking" || b.type === "tool_call") {
+    if (
+      b.type === "text" ||
+      b.type === "thinking" ||
+      b.type === "tool_call" ||
+      b.type === "data" ||
+      b.type === "image" ||
+      b.type === "file_ref"
+    ) {
       content.push(b);
     } else {
       content.push({ type: "text", text: `[${b.kind}]` });

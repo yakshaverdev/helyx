@@ -119,11 +119,15 @@ defmodule Helyx.ModelInfo.Catalog do
     %Helyx.ModelInfo{
       context_window: window(entry["limit"]),
       prices: prices(entry["cost"]),
-      name: name(entry["name"])
+      name: name(entry["name"]),
+      supports_images: supports_images(entry["modalities"])
     }
   end
 
   defp entry(_entry), do: %Helyx.ModelInfo{}
+
+  defp supports_images(%{"input" => inputs}) when is_list(inputs), do: "image" in inputs
+  defp supports_images(_modalities), do: nil
 
   # The display name of models.dev; a cache written before names were kept has none.
   defp name(name) when is_binary(name) and byte_size(name) <= @max_name_bytes do
@@ -170,8 +174,13 @@ defmodule Helyx.ModelInfo.Catalog do
     %{"limit" => entry.context_window && %{"context" => entry.context_window}}
     |> Map.put("cost", entry.prices && json_prices(entry.prices))
     |> Map.put("name", entry.name)
+    |> Map.put("modalities", json_modalities(entry.supports_images))
     |> Map.reject(fn {_key, value} -> value == nil end)
   end
+
+  defp json_modalities(nil), do: nil
+  defp json_modalities(true), do: %{"input" => ["text", "image"]}
+  defp json_modalities(false), do: %{"input" => ["text"]}
 
   defp json_prices(prices) do
     {tiers, set} = Map.pop(prices, :tiers)

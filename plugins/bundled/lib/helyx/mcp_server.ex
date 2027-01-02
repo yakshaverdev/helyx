@@ -232,18 +232,32 @@ defmodule Helyx.MCPServer do
     ref = Process.monitor(pid)
     send(pid, {:mcp_call, self(), ref, name, arguments})
 
-    {status, text} =
+    {status, content} =
       receive do
-        {^ref, {status, text}} ->
+        {^ref, {status, content}} ->
           Process.demonitor(ref, [:flush])
-          {status, text}
+          {status, content}
 
         {:DOWN, ^ref, :process, _pid, _reason} ->
           {:error, "the harness session ended"}
       end
 
-    %{content: [%{type: "text", text: text}], isError: status == :error}
+    %{content: encode_mcp_content(content), isError: status == :error}
   end
+
+  defp encode_mcp_content(text) when is_binary(text), do: [%{type: "text", text: text}]
+
+  defp encode_mcp_content(blocks) when is_list(blocks) do
+    Enum.map(blocks, &encode_mcp_block/1)
+  end
+
+  defp encode_mcp_block(%Helyx.Message.Text{text: text}), do: %{type: "text", text: text}
+
+  defp encode_mcp_block(%Helyx.Message.Image{content_type: ct, data: b64}),
+    do: %{type: "image", data: b64, mimeType: ct}
+
+  defp encode_mcp_block(block),
+    do: %{type: "text", text: Helyx.Message.Content.render_block(block)}
 
   defp respond(conn, body) do
     conn
@@ -272,7 +286,8 @@ defmodule Helyx.MCPServer do
   end
 
   @doc "Gives the result of the session for `call_id` to its caller, if it waits."
-  @spec result(map(), String.t(), {:ok | :error, String.t()}) :: map()
+  @spec result(map(), String.t(), {:ok | :error, String.t() | [Helyx.Message.content_block()]}) ::
+          map()
   def result(calls, call_id, result) do
     case Map.pop(calls, call_id) do
       {nil, calls} ->

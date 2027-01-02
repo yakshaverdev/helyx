@@ -16,10 +16,32 @@ export type TranscriptRow =
   | { kind: "tools"; id: string; calls: ToolCall[] }
   | { kind: "blocks"; id: string; blocks: UiBlock[] };
 
+function blockText(b: ContentBlock): string | null {
+  switch (b.type) {
+    case "text":
+      return b.text;
+    case "data": {
+      const meta = [b.id ? `id=${b.id}` : "", b.revision ? `revision=${b.revision}` : ""].filter(Boolean).join(", ");
+      return `[data ${b.content_type}${meta ? ` (${meta})` : ""}]\n${JSON.stringify(b.data)}`;
+    }
+    case "image": {
+      const size = b.size !== undefined ? `, ${b.size} bytes` : "";
+      const alt = b.alt ? ` — ${b.alt}` : "";
+      return `[image ${b.content_type}${size}${alt}]`;
+    }
+    case "file_ref": {
+      const parts = [b.content_type, b.name ? `name=${b.name}` : "", b.revision ? `revision=${b.revision}` : ""].filter(Boolean).join(", ");
+      return `[file ${b.id} (${parts})]`;
+    }
+    default:
+      return null;
+  }
+}
+
 const textOf = (blocks: ContentBlock[]) =>
   blocks
-    .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
-    .map((b) => b.text)
+    .map(blockText)
+    .filter((s): s is string => s !== null && s.length > 0)
     .join("\n");
 
 /**
@@ -60,9 +82,12 @@ export function transcriptRows(messages: Message[], waitingCalls: ReadonlySet<st
         group.calls.push(call);
       } else if (block.type === "thinking") {
         if (block.thinking.trim()) rows.push({ kind: "thinking", id, text: block.thinking });
-      } else if (block.text.trim()) {
-        group = null;
-        rows.push({ kind: "text", id, text: block.text });
+      } else {
+        const rendered = blockText(block);
+        if (rendered && rendered.trim()) {
+          group = null;
+          rows.push({ kind: "text", id, text: rendered });
+        }
       }
     });
   }

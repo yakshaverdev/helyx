@@ -8,7 +8,8 @@ defmodule Helyx.Provider.OpenAI.Endpoint do
     key_env: nil,
     headers: [],
     catalog: nil,
-    max_tokens_field: :max_completion_tokens
+    max_tokens_field: :max_completion_tokens,
+    supports_images: true
   ]
 
   @type t :: %__MODULE__{
@@ -17,7 +18,8 @@ defmodule Helyx.Provider.OpenAI.Endpoint do
           key_env: String.t() | nil,
           headers: [{String.t(), String.t() | :session_id}],
           catalog: String.t() | nil,
-          max_tokens_field: :max_completion_tokens | :max_tokens
+          max_tokens_field: :max_completion_tokens | :max_tokens,
+          supports_images: boolean()
         }
 
   @max_headers 16
@@ -53,6 +55,7 @@ defmodule Helyx.Provider.OpenAI.Endpoint do
 
   defp valid?(:catalog, id), do: id in [nil | Helyx.ModelInfo.Catalog.ids()]
   defp valid?(:max_tokens_field, field), do: field in [:max_completion_tokens, :max_tokens]
+  defp valid?(:supports_images, value), do: is_boolean(value)
 
   defp valid?(:headers, headers),
     do: is_list(headers) and length(headers) <= @max_headers and Enum.all?(headers, &header?/1)

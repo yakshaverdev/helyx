@@ -37,6 +37,61 @@ defmodule Helyx.Message do
     @type t :: %__MODULE__{id: String.t(), name: String.t(), arguments: map()}
   end
 
+  defmodule Data do
+    @moduledoc """
+    A bounded structured JSON data block with optional stable identity and
+    revision. Never silently truncated; oversized payloads become explicit
+    omission notices.
+    """
+    @enforce_keys [:data]
+    defstruct [:data, :id, :revision, content_type: "application/json"]
+
+    @type t :: %__MODULE__{
+            data: term(),
+            content_type: String.t(),
+            id: String.t() | nil,
+            revision: String.t() | nil
+          }
+  end
+
+  defmodule Image do
+    @moduledoc """
+    A bounded inline raster image block (`image/png`, `image/jpeg`,
+    `image/webp`, `image/gif`) carrying base64-encoded bytes, decoded byte
+    size, and optional identity, revision, and alt text.
+    """
+    @enforce_keys [:content_type, :data]
+    defstruct [:content_type, :data, :size, :id, :revision, :alt]
+
+    @type t :: %__MODULE__{
+            content_type: String.t(),
+            data: String.t(),
+            size: pos_integer() | nil,
+            id: String.t() | nil,
+            revision: String.t() | nil,
+            alt: String.t() | nil
+          }
+  end
+
+  defmodule FileRef do
+    @moduledoc """
+    A portable reference to an external file, blob, or artifact with content
+    type, optional byte size, stable identity, revision, and display name.
+    Carries no inline binary payload so repeated references do not bloat the
+    transcript or event stream.
+    """
+    @enforce_keys [:id, :content_type]
+    defstruct [:id, :content_type, :size, :revision, :name]
+
+    @type t :: %__MODULE__{
+            id: String.t(),
+            content_type: String.t(),
+            size: non_neg_integer() | nil,
+            revision: String.t() | nil,
+            name: String.t() | nil
+          }
+  end
+
   @enforce_keys [:role, :content]
   defstruct [
     :role,
@@ -52,7 +107,8 @@ defmodule Helyx.Message do
     ui_blocks: []
   ]
 
-  @type block :: Text.t() | Thinking.t() | ToolCall.t()
+  @type content_block :: Text.t() | Data.t() | Image.t() | FileRef.t()
+  @type block :: content_block() | Thinking.t() | ToolCall.t()
   @type role :: :user | :assistant | :tool_result
   @typedoc "Who made a user message (`origin?/1`)."
   @type origin :: %{
@@ -76,23 +132,28 @@ defmodule Helyx.Message do
           ui_blocks: [Helyx.UIBlock.t()]
         }
 
-  @doc "Builds a user message with one text block."
-  @spec user(String.t()) :: t()
+  @doc "Builds a user message from a text string or a non-empty list of content blocks."
+  @spec user(String.t() | [content_block()]) :: t()
   def user(text) when is_binary(text), do: %__MODULE__{role: :user, content: [%Text{text: text}]}
 
+  def user([_ | _] = blocks), do: %__MODULE__{role: :user, content: blocks}
+
   @doc "Builds a user message of the session with a new id and `origin`."
-  @spec user(String.t(), origin()) :: t()
-  def user(text, origin),
-    do: %{user(text) | id: Helyx.Session.Id.new(), origin: origin}
+  @spec user(String.t() | [content_block()], origin()) :: t()
+  def user(content, origin),
+    do: %{user(content) | id: Helyx.Session.Id.new(), origin: origin}
 
   @doc """
-  Builds the tool result message for a call from `{:ok, text}` or
-  `{:error, text}`. The text is valid UTF-8 of at most `max_result_bytes/0`
+  Builds the tool result message for a call from `{:ok | :error, text}` or
+  `{:ok | :error, blocks}`. Text is valid UTF-8 of at most `max_result_bytes/0`
   bytes (`cut_result/1`).
   """
-  @spec tool_result(ToolCall.t(), {:ok, String.t()} | {:error, String.t()}) :: t()
-  def tool_result(%ToolCall{} = call, {:ok, text}), do: tool_result(call, text, false)
-  def tool_result(%ToolCall{} = call, {:error, text}), do: tool_result(call, text, true)
+  @spec tool_result(
+          ToolCall.t(),
+          {:ok | :error, String.t() | [content_block()]}
+        ) :: t()
+  def tool_result(%ToolCall{} = call, {:ok, content}), do: tool_result(call, content, false)
+  def tool_result(%ToolCall{} = call, {:error, content}), do: tool_result(call, content, true)
 
   defp tool_result(%ToolCall{id: id, name: name}, text, is_error) when is_binary(text) do
     %__MODULE__{
@@ -101,6 +162,16 @@ defmodule Helyx.Message do
       tool_name: name,
       is_error: is_error,
       content: [%Text{text: text}]
+    }
+  end
+
+  defp tool_result(%ToolCall{id: id, name: name}, [_ | _] = blocks, is_error) do
+    %__MODULE__{
+      role: :tool_result,
+      tool_call_id: id,
+      tool_name: name,
+      is_error: is_error,
+      content: blocks
     }
   end
 
@@ -242,15 +313,35 @@ defmodule Helyx.Message do
   end
 
   @doc """
-  The bytes of the text, the thinking, and the name and JSON arguments of
-  the tool calls of `message`. The context estimate counts this way.
+  Renders all content blocks of a message into plain text, preserving lossless
+  JSON for `Data` blocks and explicit notices for `Image` and `FileRef` blocks.
+  """
+  @spec render_text(t()) :: String.t()
+  def render_text(%__MODULE__{content: content}), do: Helyx.Message.Content.render_blocks(content)
+
+  @doc """
+  The context-estimate byte weight of a message's content blocks. Inline images
+  contribute a fixed token-equivalent weight (4 KiB) so raw base64 bytes do not
+  falsely trigger compaction while wire and store bounds still cap raw payload.
   """
   @spec bytes(t()) :: non_neg_integer()
   def bytes(%__MODULE__{content: content}), do: Enum.sum_by(content, &block_bytes/1)
+
+  @image_context_bytes 4_096
 
   defp block_bytes(%Text{text: text}), do: byte_size(text)
   defp block_bytes(%Thinking{thinking: thinking}), do: byte_size(thinking)
 
   defp block_bytes(%ToolCall{name: name, arguments: arguments}),
     do: byte_size(name) + byte_size(JSON.encode!(arguments))
+
+  defp block_bytes(%Data{data: data, content_type: ct, id: id, revision: rev}) do
+    byte_size(ct) + byte_size(id || "") + byte_size(rev || "") + byte_size(JSON.encode!(data))
+  end
+
+  defp block_bytes(%Image{}), do: @image_context_bytes
+
+  defp block_bytes(%FileRef{id: id, content_type: ct, revision: rev, name: name}) do
+    byte_size(id) + byte_size(ct) + byte_size(rev || "") + byte_size(name || "")
+  end
 end

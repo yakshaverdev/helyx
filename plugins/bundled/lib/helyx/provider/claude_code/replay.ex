@@ -68,14 +68,17 @@ defmodule Helyx.Provider.ClaudeCode.Replay do
       %{
         type: "tool_result",
         tool_use_id: HarnessIO.wire_id(message.tool_call_id),
-        content: Message.text(message),
+        content: Message.render_text(message),
         is_error: message.is_error
       }
     ]
   end
 
   def user_content(%Message{content: blocks}) do
-    for %Message.Text{text: text} <- blocks, text != "", do: %{type: "text", text: text}
+    for block <- blocks,
+        text = Message.Content.render_block(block),
+        text != "",
+        do: %{type: "text", text: text}
   end
 
   def line(map), do: [JSON.encode!(map), "\n"]

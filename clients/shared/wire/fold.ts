@@ -96,6 +96,18 @@ export function messageBytes(message: WireMessage): number {
     } else if (block.type === "tool_call") {
       total = saturatingAdd(total, utf8ByteLength(block.name));
       total = saturatingAdd(total, utf8ByteLength(JSON.stringify(block.arguments)));
+    } else if (block.type === "data") {
+      total = saturatingAdd(total, utf8ByteLength(block.content_type));
+      if (block.id) total = saturatingAdd(total, utf8ByteLength(block.id));
+      if (block.revision) total = saturatingAdd(total, utf8ByteLength(block.revision));
+      total = saturatingAdd(total, utf8ByteLength(JSON.stringify(block.data)));
+    } else if (block.type === "image") {
+      total = saturatingAdd(total, 4096);
+    } else if (block.type === "file_ref") {
+      total = saturatingAdd(total, utf8ByteLength(block.id));
+      total = saturatingAdd(total, utf8ByteLength(block.content_type));
+      if (block.revision) total = saturatingAdd(total, utf8ByteLength(block.revision));
+      if (block.name) total = saturatingAdd(total, utf8ByteLength(block.name));
     }
   }
   return total;

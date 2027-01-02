@@ -69,7 +69,10 @@ export interface Thread {
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
-  | { type: "tool_call"; id: string; name: string; arguments: Record<string, unknown> };
+  | { type: "tool_call"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "data"; content_type: string; data: unknown; id?: string; revision?: string }
+  | { type: "image"; content_type: string; data: string; size?: number; id?: string; revision?: string; alt?: string }
+  | { type: "file_ref"; id: string; content_type: string; size?: number; revision?: string; name?: string };
 
 export interface FormChoice {
   label: string;

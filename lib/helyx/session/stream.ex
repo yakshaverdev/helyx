@@ -158,6 +158,14 @@ defmodule Helyx.Session.Stream do
        when is_binary(id) and status in [:ok, :error] and is_binary(text),
        do: {:ok, {:tool_result, id, {status, Message.cut_result(text)}}}
 
+  defp provider_event({:tool_result, id, {status, blocks}} = event)
+       when is_binary(id) and status in [:ok, :error] and is_list(blocks) do
+    case Message.Content.normalize_tool_blocks(blocks) do
+      {:ok, normalized} -> {:ok, {:tool_result, id, {status, normalized}}}
+      :error -> malformed(event)
+    end
+  end
+
   defp provider_event({:resume_id, id, cut} = event) when is_integer(cut) and cut >= 0 do
     if Message.resume_id?(id), do: {:ok, event}, else: malformed(event)
   end

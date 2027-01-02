@@ -11,7 +11,8 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   @prompt_params %{
     "session" => {:required, :session},
-    "text" => {:required, :string},
+    "text" => {:optional, :string},
+    "content" => {:optional, :content},
     "origin" => {:optional, :origin}
   }
 
@@ -321,10 +322,40 @@ defmodule Helyx.Transport.WebSocket.Ops do
   def check(core, op, params) when op in ~w(sessions.live resume compact answer),
     do: check_special(core, op, params)
 
+  def check(core, op, params) when op in ~w(prompt steer follow_up) do
+    with {:ok, spec} <- params_spec(op),
+         {:ok, values} <- typed(core, spec, params),
+         {:ok, payload} <- prompt_payload(values) do
+      {:ok, call(core, op, Map.put(values, "payload", payload))}
+    end
+  end
+
   def check(core, op, params) do
     with {:ok, spec} <- params_spec(op),
          {:ok, values} <- typed(core, spec, params) do
       {:ok, call(core, op, values)}
+    end
+  end
+
+  defp prompt_payload(%{"content" => {:deferred_error, _} = err}), do: {:ok, err}
+
+  defp prompt_payload(%{"text" => text, "content" => content}) when is_list(content) do
+    blocks = if text == "", do: content, else: [%Helyx.Message.Text{text: text} | content]
+    validate_prompt_blocks(blocks)
+  end
+
+  defp prompt_payload(%{"content" => content}) when is_list(content),
+    do: validate_prompt_blocks(content)
+
+  defp prompt_payload(%{"text" => text}) when is_binary(text), do: {:ok, text}
+  defp prompt_payload(_values), do: :bad_params
+
+  defp validate_prompt_blocks(blocks) do
+    case Helyx.Message.Content.validate_user_blocks(blocks) do
+      {:ok, valid} -> {:ok, valid}
+      {:error, :text_too_large} -> {:ok, {:deferred_error, :text_too_large}}
+      {:error, :invalid_utf8} -> {:ok, {:deferred_error, :invalid_utf8}}
+      {:error, :invalid_content} -> :bad_params
     end
   end
 
@@ -412,15 +443,18 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp call(core, "commands.list", values), do: fn -> commands_list(core, values) end
 
+  defp call(_core, op, %{"payload" => {:deferred_error, reason}})
+       when op in ~w(prompt steer follow_up),
+       do: fn -> {:error, reason} end
+
   defp call(core, op, values) when op in ~w(prompt steer follow_up) do
     fn ->
       session = values["session"]
+      payload = values["payload"]
 
       Helyx.Send.text(
         session,
-        fn current ->
-          Session.send_text(current, String.to_existing_atom(op), values["text"], origin(values))
-        end,
+        &send_session_payload(&1, String.to_existing_atom(op), payload, origin(values)),
         fn -> plain_load(core, op, session) end
       )
     end
@@ -522,6 +556,15 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp cast(_core, :int, value) when is_integer(value), do: {:ok, value}
   defp cast(_core, :bool, value) when is_boolean(value), do: {:ok, value}
   defp cast(_core, :object, value) when is_map(value), do: {:ok, value}
+
+  defp cast(_core, :content, list) when is_list(list) and list != [] do
+    case Helyx.Message.Content.decode_user_blocks(list) do
+      {:ok, blocks} -> {:ok, blocks}
+      {:error, :text_too_large} -> {:ok, {:deferred_error, :text_too_large}}
+      {:error, :invalid_utf8} -> {:ok, {:deferred_error, :invalid_utf8}}
+      {:error, :invalid_content} -> :bad_params
+    end
+  end
 
   defp cast(_core, :name, name) when is_binary(name) and byte_size(name) in 1..@max_name_bytes do
     if name =~ ~r/\A[A-Za-z0-9_.-]+\z/, do: {:ok, name}, else: :bad_params
@@ -755,4 +798,11 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp fact(op, key), do: Keyword.get(facts(op), key, false)
   defp facts(op), do: Map.get(@ops, op, [])
+
+  defp send_session_payload(session, op, payload, origin) do
+    case Session.send_text(session, op, payload, origin) do
+      {:error, :invalid_content} -> :bad_params
+      other -> other
+    end
+  end
 end

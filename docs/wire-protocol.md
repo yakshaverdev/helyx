@@ -112,7 +112,9 @@ params.subscribe       = {session: string, tail?: int,
 params.unsubscribe     = {sub: string}
 params.history         = {session: string, instance_id: string,
                           before: string, limit?: int}
-params.prompt          = {session: string, text: string, origin?: product_origin}
+# at least one of text or non-empty content is required
+params.prompt          = {session: string, text?: string, content?: [user_block],
+                          origin?: product_origin}
 params.steer           = params.prompt
 params.follow_up       = params.prompt
 params.abort           = {session: string}
@@ -271,8 +273,14 @@ message = {id: string, role: "user" | "assistant" | "tool_result",
            content: [block], origin?: origin, model?: string,
            stop_reason?: stop_reason, tool_call_id?: string, tool_name?: string,
            is_error?: bool, usage?: usage, ui_blocks?: [ui_block]}
-block     = {type: "text", text: string} | {type: "thinking", thinking: string}
-          | tool_call
+block     = user_block | {type: "thinking", thinking: string} | tool_call
+user_block = {type: "text", text: string}
+           | {type: "data", content_type?: string, data: json,
+              id?: string, revision?: string}
+           | {type: "image", content_type: string, data: string, size?: int,
+              id?: string, revision?: string, alt?: string}
+           | {type: "file_ref", id: string, content_type: string, size?: int,
+              revision?: string, name?: string}
 tool_call = {type: "tool_call", id: string, name: string, arguments: object}
 origin    = {kind: "user" | "background" | "product" | "hook",
              id: string | null}
@@ -300,6 +308,15 @@ O6 the records.subscribe res comes before every record, records, and
    records.unsubscribe res, and records_end is the last frame of the feed.
 ```
 <!-- wire-schema:end -->
+
+### Content block limits
+
+`prompt`, `steer`, and `follow_up` accept `"text"`, `"content"` (a non-empty list of `user_block` items), or both, subject to these bounds:
+
+- **Per message:** at most 32 blocks; combined user payload (`text` + encoded `data` + base64 `image` + metadata) at most 4 MiB (`4_194_304` bytes).
+- **`data`:** at most 64 KiB JSON-encoded per block, 128 KiB total per message, max JSON nesting depth 64. Use strings for large IDs and revisions so JavaScript clients preserve them losslessly.
+- **`image`:** `image/png`, `image/jpeg`, `image/webp`, or `image/gif` only (decoded bytes must match the declared raster header); at most 1 MiB decoded per image, 4 images and 2 MiB decoded total per message.
+- **`file_ref`:** metadata (`id`, `content_type`, `revision`, `name`) at most 256 bytes each; `alt` on `image` at most 512 bytes; URIs containing userinfo, sensitive query/fragment credentials, or malformed URI syntax are rejected.
 
 ### Optional extensions
 

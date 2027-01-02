@@ -112,7 +112,8 @@ defmodule Helyx.Provider.Codex.Turn do
   defp start_turn(state, id, from, prompt) do
     input =
       for %Message{content: blocks} <- prompt,
-          %Message.Text{text: text} <- blocks,
+          block <- blocks,
+          text = Message.Content.render_block(block),
           text != "",
           do: %{type: "text", text: text}
 

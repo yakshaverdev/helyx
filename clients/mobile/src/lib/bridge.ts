@@ -421,6 +421,33 @@ function mapMessage(m: WireMessage): Message {
         return { type: "thinking", text: b.thinking };
       case "tool_call":
         return { type: "toolCall", id: b.id, name: b.name, arguments: cachedToolArgs(b.arguments) };
+      case "data":
+        return {
+          type: "data",
+          contentType: b.content_type,
+          data: b.data,
+          id: b.id ?? null,
+          revision: b.revision ?? null,
+        };
+      case "image":
+        return {
+          type: "image",
+          contentType: b.content_type,
+          data: b.data,
+          size: b.size ?? null,
+          id: b.id ?? null,
+          revision: b.revision ?? null,
+          alt: b.alt ?? null,
+        };
+      case "file_ref":
+        return {
+          type: "fileRef",
+          id: b.id,
+          contentType: b.content_type,
+          size: b.size ?? null,
+          revision: b.revision ?? null,
+          name: b.name ?? null,
+        };
       case "unknown":
         return { type: "unknown", kind: b.kind };
     }

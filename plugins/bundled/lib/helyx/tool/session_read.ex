@@ -142,7 +142,7 @@ defmodule Helyx.Tool.SessionRead do
       else: {[Helyx.Text.cap(part, room, :tail) | acc], true}
   end
 
-  defp part(%Message{role: :user} = m), do: "user: " <> Message.text(m)
+  defp part(%Message{role: :user} = m), do: "user: " <> Message.render_text(m)
 
   defp part(%Message{role: :assistant, content: content} = m) do
     calls = for %Message.ToolCall{name: name} <- content, do: " [tool call: #{name}]"
@@ -150,5 +150,5 @@ defmodule Helyx.Tool.SessionRead do
   end
 
   defp part(%Message{role: :tool_result} = m),
-    do: "tool result (#{m.tool_name}): " <> Message.text(m)
+    do: "tool result (#{m.tool_name}): " <> Message.render_text(m)
 end

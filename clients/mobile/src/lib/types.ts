@@ -285,6 +285,24 @@ export type Block =
   | { type: "text"; text: string }
   | { type: "thinking"; text: string }
   | { type: "toolCall"; id: string; name: string; arguments: string }
+  | { type: "data"; contentType: string; data: unknown; id: string | null; revision: string | null }
+  | {
+      type: "image";
+      contentType: string;
+      data: string;
+      size: number | null;
+      id: string | null;
+      revision: string | null;
+      alt: string | null;
+    }
+  | {
+      type: "fileRef";
+      id: string;
+      contentType: string;
+      size: number | null;
+      revision: string | null;
+      name: string | null;
+    }
   | { type: "unknown"; kind: string };
 
 /** A snapshot before the first change of the network layer. */

@@ -254,7 +254,8 @@ defmodule Helyx.HarnessIO.ACP do
 
     blocks =
       for %Message{content: content} <- prompt,
-          %Message.Text{text: text} <- content,
+          block <- content,
+          text = Message.Content.render_block(block),
           text != "",
           do: %{type: "text", text: text}
 

@@ -69,8 +69,11 @@ defmodule Helyx.Store.Codec do
           "a message has #{length(content)} content blocks, over the limit of #{@max_message_blocks}"
   end
 
-  defp decode_content(content, role),
-    do: Enum.map(content, &(&1 |> decode_block() |> cut_text(role)))
+  defp decode_content(content, role) do
+    blocks = Enum.map(content, &(&1 |> decode_block() |> cut_text(role)))
+    :ok = Message.Content.check_stored_aggregates!(blocks)
+    blocks
+  end
 
   defp cut_text(%Message.Text{text: text}, :tool_result),
     do: %Message.Text{text: Message.cut_result(text)}
@@ -142,5 +145,12 @@ defmodule Helyx.Store.Codec do
   defp decode_block(%{"type" => "tool_call", "id" => id, "name" => name, "arguments" => args})
        when is_binary(id) and is_binary(name) and is_map(args) do
     %Message.ToolCall{id: id, name: name, arguments: args}
+  end
+
+  defp decode_block(%{"type" => type} = raw) when type in ["data", "image", "file_ref"] do
+    case Message.Content.decode_user_block(raw) do
+      {:ok, block} -> block
+      {:error, reason} -> raise ArgumentError, "invalid stored #{type} block: #{inspect(reason)}"
+    end
   end
 end

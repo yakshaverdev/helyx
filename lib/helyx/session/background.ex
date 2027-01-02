@@ -50,9 +50,17 @@ defmodule Helyx.Session.Background do
   @spec start(String.t(), String.t()) :: String.t()
   def start(id, text), do: wrap(id, "started", binary_slice(text, 0, @max_start_bytes))
 
-  @spec end_message(String.t(), {:ok | :error, String.t()} | {:ok | :error, String.t(), list()}) ::
+  @spec end_message(
+          String.t(),
+          {:ok | :error, String.t() | [Message.content_block()]}
+          | {:ok | :error, String.t() | [Message.content_block()], list()}
+        ) ::
           Message.t()
-  def end_message(id, {status, text, _ui_blocks}), do: end_message(id, {status, text})
+  def end_message(id, {status, content, _ui_blocks}), do: end_message(id, {status, content})
+
+  def end_message(id, {status, blocks}) when is_list(blocks),
+    do: end_message(id, {status, Message.Content.render_blocks(blocks)})
+
   def end_message(id, {:ok, text}), do: message(id, wrap(id, "done", text))
   def end_message(id, {:error, text}), do: message(id, wrap(id, "error", text))
 
