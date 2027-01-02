@@ -23,6 +23,7 @@ defmodule Helyx.Store.Fold do
       tool_executions: %{},
       tool_execution_order: [],
       suspension: nil,
+      accepted_deliveries: %{},
       used_suspension_tokens: MapSet.new(),
       count: 0,
       system_hash: :unset
@@ -32,7 +33,8 @@ defmodule Helyx.Store.Fold do
       {:ok, acc} ->
         messages = Enum.reverse(acc.messages)
 
-        with {:ok, suspension} <- finalize_suspension(acc.suspension, messages) do
+        with {:ok, suspension} <-
+               finalize_suspension(acc.suspension, acc.accepted_deliveries, messages) do
           tool_executions = collect_tool_executions(acc)
 
           {:ok,
@@ -218,8 +220,11 @@ defmodule Helyx.Store.Fold do
 
         {:ok, %{acc | suspension: susp, used_suspension_tokens: tokens}}
 
+      {:ok, {:accepted, turn_id, call_id, delivery}} ->
+        {:ok, apply_accepted_fold(acc, turn_id, call_id, delivery)}
+
       {:ok, :cleared} ->
-        {:ok, %{acc | suspension: nil}}
+        {:ok, %{acc | suspension: nil, accepted_deliveries: %{}}}
 
       {:error, _reason} = error ->
         error
@@ -309,11 +314,26 @@ defmodule Helyx.Store.Fold do
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}
 
-  defp finalize_suspension(nil, _messages), do: {:ok, nil}
+  defp finalize_suspension(nil, _deliveries, _messages), do: {:ok, nil}
 
-  defp finalize_suspension(%Suspension{} = susp, messages) do
+  defp finalize_suspension(%Suspension{} = susp, deliveries, messages) do
     susp = Suspension.drop_answered(susp, messages)
-    Suspension.hydrate_arguments(susp, messages)
+
+    with {:ok, attached} <- Suspension.attach_accepted(susp, deliveries) do
+      Suspension.hydrate_arguments(attached, messages)
+    end
+  end
+
+  defp apply_accepted_fold(acc, turn_id, call_id, delivery) do
+    deliveries = Map.put(acc.accepted_deliveries, call_id, delivery)
+
+    susp =
+      case acc.suspension do
+        %Suspension{turn_id: ^turn_id} = s -> Suspension.apply_accepted(s, call_id, delivery)
+        other -> other
+      end
+
+    %{acc | suspension: susp, accepted_deliveries: deliveries}
   end
 
   defp collect_tool_executions(acc) do

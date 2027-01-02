@@ -52,8 +52,14 @@ defmodule Helyx.Tool do
   (`Helyx.Session.answer/3`), including after `IdleStop` unload or server
   restart. Runs with `context/0` restored to the original `execution_id`,
   `turn_id`, `message_id`, and `call_id`. May return a final result or suspend
-  again. When omitted, delivered results are recorded directly and ask answers
-  are JSON-encoded as `{:ok, json}`.
+  again (every suspension token must be unique across the entire session,
+  including when the same call suspends again).
+
+  Because an accepted delivery is durably persisted before completion,
+  `resume/3` may run again after a crash or restart before its result commits,
+  so any external effect in `resume/3` must be idempotent (keyed on
+  `context/0`'s durable `execution_id`). When omitted, delivered results are
+  recorded directly and ask answers are JSON-encoded as `{:ok, json}`.
   """
   @callback resume(
               token :: String.t(),

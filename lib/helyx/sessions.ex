@@ -359,15 +359,21 @@ defmodule Helyx.Sessions do
     end
   end
 
-  defp with_live_or_resumed(core, session_id, opts, fun) do
+  defp with_live_or_resumed(core, session_id, [], fun) do
     case fun.(%Session{id: session_id, core: core}) do
       {:error, :session_not_found} ->
-        with {:ok, session, _origin} <- resume(core, Keyword.merge(opts, id: session_id)) do
+        with {:ok, session, _origin} <- resume(core, id: session_id) do
           fun.(session)
         end
 
       other ->
         other
+    end
+  end
+
+  defp with_live_or_resumed(core, session_id, opts, fun) do
+    with {:ok, session, _origin} <- resume(core, Keyword.merge(opts, id: session_id)) do
+      fun.(session)
     end
   end
 

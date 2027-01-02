@@ -17,7 +17,8 @@ defmodule Helyx.Session.Server.Wait do
     :turn,
     :running,
     :settle,
-    callers: []
+    callers: [],
+    reply_value: :ok
   ]
 
   @type cleanup :: %{
@@ -38,7 +39,8 @@ defmodule Helyx.Session.Server.Wait do
             }
             | nil,
           settle: {:due, Helyx.Hook.settle(), map()} | :revoke | reference() | nil,
-          callers: [GenServer.from()]
+          callers: [GenServer.from()],
+          reply_value: :ok | {:error, term()}
         }
 
   @spec finish(

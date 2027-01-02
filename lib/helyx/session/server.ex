@@ -164,6 +164,14 @@ defmodule Helyx.Session.Server do
   defp info({:timeout, _ref, :suspension_expiry}, state), do: {:noreply, state}
 
   defp info(
+         {:timeout, ref, :suspension_sources_timeout},
+         %State{phase: %Flow.Suspended{}} = state
+       ),
+       do: {:noreply, Suspended.sources_timeout(state, ref)}
+
+  defp info({:timeout, _ref, :suspension_sources_timeout}, state), do: {:noreply, state}
+
+  defp info(
          {:timeout, ref, :turn_inactivity},
          %State{phase: %{turn: %Turn{inactivity: ref}}} = state
        ),

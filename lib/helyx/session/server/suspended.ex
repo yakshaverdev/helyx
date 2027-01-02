@@ -20,6 +20,7 @@ defmodule Helyx.Session.Server.Suspended do
 
   @expired_tool_error "suspended tool call expired"
   @expired_turn_error "suspended turn expired"
+  @sources_wait_ms 5_000
 
   @doc "Builds the real `%Turn{}` backing `%Flow.Suspended{}` so `ToolQueue` and full tool APIs work."
   @spec build_turn(State.t(), Suspension.t()) :: Turn.t()
@@ -43,13 +44,14 @@ defmodule Helyx.Session.Server.Suspended do
   end
 
   @doc """
-  Called right after `Open` loads a session: resolves crashed `:executing` items
-  as interrupted, handles offline TTL expiries, and replays durably accepted
-  deliveries/answers (or resumes immediately when all items are already done).
+  Called right after `Open` loads a session: persists any mode narrowing from
+  resume options, resolves crashed `:executing` items as interrupted, handles
+  offline TTL expiries, and replays durably accepted deliveries/answers.
   """
   @spec on_open(State.t()) :: State.t()
   def on_open(%State{phase: %Suspended{suspension: %Suspension{}}} = state) do
     state
+    |> narrow_modes()
     |> resolve_crashed_executing()
     |> check_expiry(:on_open)
     |> finish_or_replay_on_open()
@@ -81,32 +83,29 @@ defmodule Helyx.Session.Server.Suspended do
     end
   end
 
+  @doc "Persists narrowed turn modes while a live turn already has parked items."
+  @spec persist_live_modes(State.t()) :: State.t()
+  def persist_live_modes(%State{phase: %{turn: %Turn{parked: [_ | _] = parked} = turn}} = state) do
+    susp = live_suspension(state, turn, parked)
+    persist_status(state, susp, :suspended)
+  end
+
+  def persist_live_modes(state), do: state
+
   @doc "Transitions from `%Flow.Live{}` into `%Flow.Suspended{}` after sibling results flushed."
   @spec enter(State.t()) :: State.t()
   def enter(%State{phase: %{turn: %Turn{parked: [_ | _] = parked} = turn} = phase} = state) do
     TurnInactivity.cancel(turn)
     state = state |> Steering.suspend() |> close_provider_for_suspend(phase.provider)
 
-    msg_id = hd(parked).message_id
-    modes = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
-    any_delivered = Enum.any?(parked, &(&1.stage != :waiting))
-
-    susp = %Suspension{
-      turn_id: turn.id,
-      message_id: msg_id,
-      model: turn.model,
-      modes: modes,
-      start: turn.start || 0,
-      items: parked,
-      any_delivered: any_delivered
-    }
-
+    susp = live_suspension(state, turn, parked)
+    state = if susp.modes != turn.modes, do: persist_status(state, susp, :suspended), else: state
     susp_turn = build_turn(state, susp)
     state = %{state | phase: %Suspended{suspension: susp, turn: susp_turn}}
     state = emit(state, turn.id, :turn_suspended, Suspension.event_data(parked))
 
     state
-    |> enqueue_accepted_items()
+    |> enqueue_accepted_items(:force)
     |> arm_timer()
     |> IdleStop.arm()
   end
@@ -118,15 +117,7 @@ defmodule Helyx.Session.Server.Suspended do
   def cancel_turn_parked(state, %Turn{parked: []}), do: state
 
   def cancel_turn_parked(state, %Turn{parked: parked} = turn) do
-    susp = %Suspension{
-      turn_id: turn.id,
-      message_id: hd(parked).message_id,
-      model: turn.model,
-      modes: turn.tool_modes || turn.modes,
-      start: turn.start || 0,
-      items: parked
-    }
-
+    susp = live_suspension(state, turn, parked)
     state = persist_status(state, susp, :cancelled)
 
     Enum.reduce(parked, state, fn
@@ -138,7 +129,7 @@ defmodule Helyx.Session.Server.Suspended do
     end)
   end
 
-  @doc "Narrows and durably persists modes when `set_mode/2` tightens permissions while suspended."
+  @doc "Narrows and durably persists modes when `set_mode/2` or `resume/2` tightens permissions."
   @spec narrow_modes(State.t()) :: State.t()
   def narrow_modes(
         %State{phase: %Suspended{suspension: %Suspension{} = susp, turn: %Turn{} = turn}} = state
@@ -156,6 +147,8 @@ defmodule Helyx.Session.Server.Suspended do
       |> persist_status(susp, :suspended)
     end
   end
+
+  def narrow_modes(state), do: state
 
   @doc "Marks an approved tool item as `:executing` right before invoking `tool.run/2`."
   @spec mark_executing(State.t(), String.t(), pid()) ::
@@ -190,6 +183,30 @@ defmodule Helyx.Session.Server.Suspended do
         {{:error, "tool call is no longer suspended"}, state}
     end
   end
+
+  @doc "Called when dynamic tool sources register tools or exit so deferred accepted replays proceed."
+  @spec sources_updated(State.t()) :: State.t()
+  def sources_updated(%State{phase: %Suspended{suspension: %Suspension{}}} = state) do
+    mode = if map_size(state.sources) == 0, do: :force, else: :defer_sources
+    state |> enqueue_accepted_items(mode) |> IdleStop.arm()
+  end
+
+  def sources_updated(state), do: state
+
+  @doc "Fallback timer firing when a dynamic tool source did not register a deferred tool in time."
+  @spec sources_timeout(State.t(), reference()) :: State.t()
+  def sources_timeout(
+        %State{phase: %Suspended{suspension: %Suspension{sources_timer: ref} = susp, turn: turn}} =
+          state,
+        ref
+      ) do
+    state
+    |> put_phase(%{susp | sources_timer: nil}, turn)
+    |> enqueue_accepted_items(:force)
+    |> IdleStop.arm()
+  end
+
+  def sources_timeout(state, _ref), do: state
 
   @doc "Delivers an external tool result for a parked tool call by `token` (while Live or Suspended)."
   @spec deliver_result(State.t(), String.t(), term()) ::
@@ -279,11 +296,20 @@ defmodule Helyx.Session.Server.Suspended do
         %Item{} = item -> apply_resolution(state, item, result)
       end
 
-    state = run_queued_effects(state, effects, snapshot)
-    maybe_finish_suspension(state)
+    state
+    |> continue_after_call(effects, snapshot)
+    |> maybe_finish_suspension()
   end
 
   def call_done(state, _call_id, _result), do: state
+
+  defp continue_after_call(%State{phase: %Suspended{}} = state, effects, snapshot) do
+    state
+    |> run_queued_effects(effects, snapshot)
+    |> enqueue_accepted_items(:force)
+  end
+
+  defp continue_after_call(state, _effects, _snapshot), do: state
 
   @doc "Handles TTL expiry timer firing."
   @spec expired_timeout(State.t(), reference()) :: State.t()
@@ -305,7 +331,7 @@ defmodule Helyx.Session.Server.Suspended do
         %State{phase: %Suspended{suspension: %Suspension{} = susp, turn: turn}} = state,
         from
       ) do
-    cancel_timer(susp.timer)
+    cancel_timers(susp)
     {_revoked_ids, releasing?, state} = Runs.revoke(state, susp.turn_id)
 
     if releasing? do
@@ -314,25 +340,20 @@ defmodule Helyx.Session.Server.Suspended do
       %{state | phase: %Flow.Waiting{wait: wait, provider: :none}}
     else
       GenServer.reply(from, :ok)
-      put_phase(state, %{susp | timer: nil}, %{turn | tool_queue: %ToolQueue{}})
+
+      put_phase(state, %{susp | timer: nil, sources_timer: nil}, %{
+        turn
+        | tool_queue: %ToolQueue{}
+      })
     end
   end
 
   @doc "Aborts a durably suspended turn cleanly, cancelling remaining parked items, asks, and queue."
   @spec abort(State.t(), GenServer.from()) :: State.t()
   def abort(%State{phase: %Suspended{suspension: %Suspension{} = susp}} = state, from) do
-    cancel_timer(susp.timer)
+    cancel_timers(susp)
     state = Asks.finish(state)
     {revoked_ids, releasing?, state} = Runs.revoke(state, susp.turn_id)
-
-    state =
-      Enum.reduce(susp.items, state, fn
-        %Item{ask_id: ask_id, stage: :waiting}, acc when is_binary(ask_id) ->
-          emit(acc, susp.turn_id, :ask_end, %{ask_id: ask_id, outcome: :ended})
-
-        _item, acc ->
-          acc
-      end)
 
     specs =
       Enum.map(susp.items, fn item ->
@@ -340,28 +361,77 @@ defmodule Helyx.Session.Server.Suspended do
       end)
 
     state =
-      state
-      |> Records.record_suspended_results_and_suspension(
+      Records.record_suspended_results_and_suspension(
+        state,
         susp.turn_id,
         specs,
         Suspension.encode_entry(susp, :cancelled)
       )
-      |> Steering.abort()
 
-    if releasing? do
-      cleanup = %{turn_id: susp.turn_id, scope: :all, revoked_ids: revoked_ids, error: nil}
+    {reply_value, end_data, state} =
+      if state.save == :stopped do
+        {{:error, :persistence_failed}, %{outcome: :error, error: Runs.persistence_refusal()},
+         state}
+      else
+        state = emit_waiting_ask_ends(state, susp)
+        {:ok, %{outcome: :aborted}, state}
+      end
 
-      wait = %Wait{
-        cleanup: cleanup,
-        turn: susp.turn_id,
-        running: %{data: %{outcome: :aborted}, started_ms: System.monotonic_time(:millisecond)},
-        callers: [from]
-      }
+    state = Steering.abort(state)
 
-      %{state | phase: %Flow.Waiting{wait: wait, provider: :none}}
+    finish_failed_turn(
+      state,
+      susp.turn_id,
+      revoked_ids,
+      releasing?,
+      end_data,
+      [from],
+      reply_value
+    )
+  end
+
+  defp emit_waiting_ask_ends(state, %Suspension{turn_id: turn_id, items: items}) do
+    Enum.reduce(items, state, fn
+      %Item{ask_id: ask_id, stage: :waiting}, acc when is_binary(ask_id) ->
+        emit(acc, turn_id, :ask_end, %{ask_id: ask_id, outcome: :ended})
+
+      _item, acc ->
+        acc
+    end)
+  end
+
+  defp finish_failed_turn(state, turn_id, revoked_ids, true, end_data, callers, reply_value) do
+    cleanup = %{turn_id: turn_id, scope: :all, revoked_ids: revoked_ids, error: nil}
+
+    wait = %Wait{
+      cleanup: cleanup,
+      turn: turn_id,
+      running: %{data: end_data, started_ms: System.monotonic_time(:millisecond)},
+      callers: callers,
+      reply_value: reply_value
+    }
+
+    %{state | phase: %Flow.Waiting{wait: wait, provider: :none}}
+  end
+
+  defp finish_failed_turn(state, turn_id, revoked_ids, false, end_data, callers, reply_value) do
+    state = if revoked_ids == [], do: state, else: Steering.revoked(state, revoked_ids)
+    state = emit(state, turn_id, :turn_end, end_data)
+    Enum.each(callers, &GenServer.reply(&1, reply_value))
+    TurnLoop.settle(%{state | phase: %Flow.Idle{provider: :none}})
+  end
+
+  defp fail_persistence(state, %Suspension{} = susp, mode \\ :live) do
+    cancel_timers(susp)
+    state = Asks.finish(state)
+    {revoked_ids, releasing?, state} = Runs.revoke(state, susp.turn_id)
+
+    if mode == :live do
+      state = Steering.end_turn(state, susp.turn_id, false)
+      data = %{outcome: :error, error: Runs.persistence_refusal()}
+      finish_failed_turn(state, susp.turn_id, revoked_ids, releasing?, data, [], :ok)
     else
-      state = emit(state, susp.turn_id, :turn_end, %{outcome: :aborted})
-      GenServer.reply(from, :ok)
+      state = if revoked_ids == [], do: state, else: Steering.revoked(state, revoked_ids)
       TurnLoop.settle(%{state | phase: %Flow.Idle{provider: :none}})
     end
   end
@@ -434,6 +504,7 @@ defmodule Helyx.Session.Server.Suspended do
            metadata: spec.metadata,
            ask_id: ask_id,
            request: spec.ask,
+           approved_hooks: Map.get(spec, :approved_hooks, []),
            expires_at: Suspension.expires_at(spec.ttl_ms, now)
          }}
     end
@@ -454,21 +525,27 @@ defmodule Helyx.Session.Server.Suspended do
        ask_id: Id.new(),
        request: spec.request,
        hook: Atom.to_string(spec.hook),
+       approved_hooks: Map.get(spec, :approved_hooks, []),
        expires_at: Suspension.expires_at(spec.ttl_ms, now)
      }}
   end
 
-  defp persist_parked(state, %Turn{parked: parked} = turn, item) do
-    susp = %Suspension{
+  defp live_suspension(state, %Turn{} = turn, parked) do
+    modes = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
+
+    %Suspension{
       turn_id: turn.id,
-      message_id: item.message_id,
+      message_id: hd(parked).message_id,
       model: turn.model,
-      modes: turn.tool_modes || turn.modes,
+      modes: modes,
       start: turn.start || 0,
-      items: parked ++ [item],
+      items: parked,
       any_delivered: Enum.any?(parked, &(&1.stage != :waiting))
     }
+  end
 
+  defp persist_parked(state, %Turn{parked: parked} = turn, item) do
+    susp = live_suspension(state, turn, parked ++ [item])
     state = persist_status(state, susp, :suspended)
 
     if state.save == :stopped,
@@ -557,24 +634,17 @@ defmodule Helyx.Session.Server.Suspended do
   end
 
   defp accept_live_parked(state, %Turn{} = turn, %Item{} = item, delivery, ask_outcome) do
-    accepted_item = %{item | stage: :accepted, accepted: delivery}
-    next_parked = replace_item(turn.parked, item.call_id, accepted_item)
-
-    susp = %Suspension{
-      turn_id: turn.id,
-      message_id: hd(next_parked).message_id,
-      model: turn.model,
-      modes: turn.tool_modes || turn.modes,
-      start: turn.start || 0,
-      items: next_parked,
-      any_delivered: true
-    }
-
-    state = persist_status(state, susp, :suspended)
+    state =
+      Records.suspension(
+        state,
+        Suspension.encode_accepted_entry(turn.id, item.call_id, delivery)
+      )
 
     if state.save == :stopped do
       {{:error, :persistence_failed}, state}
     else
+      accepted_item = %{item | stage: :accepted, accepted: delivery}
+      next_parked = replace_item(turn.parked, item.call_id, accepted_item)
       turn = %{turn | parked: next_parked}
       state = %{state | phase: %{state.phase | turn: turn}}
       state = maybe_emit_ask_end(state, turn.id, item, ask_outcome)
@@ -589,24 +659,28 @@ defmodule Helyx.Session.Server.Suspended do
          delivery,
          ask_outcome
        ) do
-    accepted_item = %{item | stage: :accepted, accepted: delivery}
-
-    next_susp = %{
-      susp
-      | items: replace_item(susp.items, item.call_id, accepted_item),
-        any_delivered: true
-    }
-
-    state = persist_status(state, next_susp, :suspended)
+    state =
+      Records.suspension(
+        state,
+        Suspension.encode_accepted_entry(susp.turn_id, item.call_id, delivery)
+      )
 
     if state.save == :stopped do
       {{:error, :persistence_failed}, state}
     else
+      accepted_item = %{item | stage: :accepted, accepted: delivery}
+
+      next_susp = %{
+        susp
+        | items: replace_item(susp.items, item.call_id, accepted_item),
+          any_delivered: true
+      }
+
       state =
         state
         |> put_phase(next_susp, turn)
         |> maybe_emit_ask_end(susp.turn_id, item, ask_outcome)
-        |> enqueue_item(accepted_item)
+        |> enqueue_item(accepted_item, :force)
         |> arm_timer()
         |> IdleStop.arm()
 
@@ -638,35 +712,88 @@ defmodule Helyx.Session.Server.Suspended do
   # -- ToolQueue Scheduling & Resolution --
 
   defp enqueue_accepted_items(
-         %State{phase: %Suspended{suspension: %Suspension{items: items}}} = state
+         %State{phase: %Suspended{suspension: %Suspension{items: items}}} = state,
+         source_mode
        ) do
-    Enum.reduce(items, state, fn
-      %Item{stage: :accepted} = item, acc -> enqueue_item(acc, item)
-      _other, acc -> acc
-    end)
+    state =
+      Enum.reduce(items, state, fn
+        %Item{stage: :accepted} = item, acc -> enqueue_item(acc, item, source_mode)
+        _other, acc -> acc
+      end)
+
+    sync_sources_timer(state, source_mode)
   end
 
-  defp enqueue_accepted_items(state), do: state
+  defp enqueue_accepted_items(state, _source_mode), do: state
 
   defp enqueue_item(
          %State{phase: %Suspended{suspension: susp, turn: %Turn{} = turn}} = state,
-         %Item{} = item
+         %Item{} = item,
+         source_mode
        ) do
-    if ToolQueue.open?(turn.tool_queue, item.call_id) do
-      state
-    else
-      {state, snapshot} = Calls.sync_plugins(state)
-      concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
-      call = item_call(item)
+    cond do
+      ToolQueue.open?(turn.tool_queue, item.call_id) ->
+        state
 
-      case ToolQueue.request(turn.tool_queue, call, 0, concurrent_fn.(call.name), concurrent_fn) do
-        {:ok, {queue, effects}} ->
-          state = put_phase(state, susp, %{turn | tool_queue: queue})
-          run_queued_effects(state, effects, snapshot)
+      not ToolQueue.has_room?(turn.tool_queue) ->
+        state
 
-        :open ->
-          state
-      end
+      defer_for_sources?(state, item, source_mode) ->
+        state
+
+      true ->
+        enqueue_into_queue(state, susp, turn, item)
+    end
+  end
+
+  defp defer_for_sources?(state, %Item{tool: tool_name}, :defer_sources) do
+    map_size(state.sources) > 0 and Runs.lookup_tool(state, tool_name) == :error
+  end
+
+  defp defer_for_sources?(_state, _item, _mode), do: false
+
+  defp sync_sources_timer(
+         %State{phase: %Suspended{suspension: %Suspension{} = susp, turn: %Turn{} = turn}} = state,
+         :defer_sources
+       ) do
+    waiting_for_source? =
+      Enum.any?(susp.items, fn
+        %Item{stage: :accepted, call_id: cid} = item ->
+          not ToolQueue.open?(turn.tool_queue, cid) and
+            defer_for_sources?(state, item, :defer_sources)
+
+        _other ->
+          false
+      end)
+
+    cond do
+      waiting_for_source? and susp.sources_timer == nil ->
+        ref = :erlang.start_timer(@sources_wait_ms, self(), :suspension_sources_timeout)
+        put_phase(state, %{susp | sources_timer: ref}, turn)
+
+      not waiting_for_source? and susp.sources_timer != nil ->
+        cancel_timer(susp.sources_timer)
+        put_phase(state, %{susp | sources_timer: nil}, turn)
+
+      true ->
+        state
+    end
+  end
+
+  defp sync_sources_timer(state, _mode), do: state
+
+  defp enqueue_into_queue(state, susp, turn, item) do
+    {state, snapshot} = Calls.sync_plugins(state)
+    concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
+    call = item_call(item)
+
+    case ToolQueue.request(turn.tool_queue, call, 0, concurrent_fn.(call.name), concurrent_fn) do
+      {:ok, {queue, effects}} ->
+        state = put_phase(state, susp, %{turn | tool_queue: queue})
+        run_queued_effects(state, effects, snapshot)
+
+      :open ->
+        state
     end
   end
 
@@ -683,8 +810,11 @@ defmodule Helyx.Session.Server.Suspended do
             acc
         end
 
-      {:result, call_id, result}, acc ->
-        call_done(acc, call_id, result)
+      {:result, call_id, result}, %State{phase: %Suspended{suspension: susp}} = acc ->
+        case Enum.find(susp.items, &(&1.call_id == call_id)) do
+          %Item{} = item -> record_completed_item(acc, item, result)
+          nil -> acc
+        end
     end)
   end
 
@@ -725,7 +855,7 @@ defmodule Helyx.Session.Server.Suspended do
     state = state |> put_phase(next_susp, turn) |> persist_status(next_susp, :suspended)
 
     if state.save == :stopped do
-      record_completed_item(state, next_item, {:error, Runs.persistence_refusal()})
+      fail_persistence(state, next_susp)
     else
       state = remember_token(state, next_item)
 
@@ -752,7 +882,9 @@ defmodule Helyx.Session.Server.Suspended do
         Suspension.encode_entry(next_susp, status)
       )
 
-    put_phase(state, next_susp, turn)
+    if state.save == :stopped,
+      do: fail_persistence(state, susp),
+      else: put_phase(state, next_susp, turn)
   end
 
   defp maybe_finish_suspension(
@@ -764,7 +896,7 @@ defmodule Helyx.Session.Server.Suspended do
          } = state
        )
        when map_size(running) == 0 do
-    cancel_timer(susp.timer)
+    cancel_timers(susp)
     resume_turn(state, susp)
   end
 
@@ -827,28 +959,33 @@ defmodule Helyx.Session.Server.Suspended do
             Suspension.encode_entry(next_susp, status)
           )
 
-        if kept == [],
-          do: resume_turn(state, next_susp),
-          else: put_phase(state, next_susp, turn)
+        cond do
+          state.save == :stopped -> fail_persistence(state, susp, :on_open)
+          kept == [] -> resume_turn(state, next_susp)
+          true -> put_phase(state, next_susp, turn)
+        end
     end
   end
+
+  defp resolve_crashed_executing(state), do: state
 
   defp finish_or_replay_on_open(
          %State{phase: %Suspended{suspension: %Suspension{items: []} = susp}} = state
        ) do
     if susp.any_delivered do
-      state
-      |> persist_status(susp, :resumed)
-      |> resume_turn(susp)
+      state = persist_status(state, susp, :resumed)
+
+      if state.save == :stopped,
+        do: fail_persistence(state, susp, :on_open),
+        else: resume_turn(state, susp)
     else
-      state
-      |> persist_status(susp, :expired)
-      |> then(&%{&1 | phase: %Flow.Idle{provider: :none}})
+      state = persist_status(state, susp, :expired)
+      %{state | phase: %Flow.Idle{provider: :none}}
     end
   end
 
   defp finish_or_replay_on_open(%State{phase: %Suspended{}} = state),
-    do: state |> enqueue_accepted_items() |> arm_timer()
+    do: state |> enqueue_accepted_items(:defer_sources) |> arm_timer()
 
   defp finish_or_replay_on_open(state), do: state
 
@@ -873,19 +1010,6 @@ defmodule Helyx.Session.Server.Suspended do
          kept,
          mode
        ) do
-    state =
-      if mode == :live do
-        Enum.reduce(expired, state, fn
-          %Item{ask_id: ask_id}, acc when is_binary(ask_id) ->
-            emit(acc, susp.turn_id, :ask_end, %{ask_id: ask_id, outcome: :ended})
-
-          _item, acc ->
-            acc
-        end)
-      else
-        state
-      end
-
     next_susp = %{susp | items: kept}
     done? = kept == [] and turn.tool_queue.running == %{} and turn.tool_queue.waiting == []
 
@@ -909,24 +1033,33 @@ defmodule Helyx.Session.Server.Suspended do
         Suspension.encode_entry(next_susp, status)
       )
 
-    finish_expiry(state, next_susp, turn, done?, mode)
+    if state.save == :stopped do
+      fail_persistence(state, susp, mode)
+    else
+      state = emit_expired_asks(state, susp.turn_id, expired, mode)
+      finish_expiry(state, next_susp, turn, done?, mode)
+    end
   end
 
+  defp emit_expired_asks(state, turn_id, expired, :live) do
+    Enum.reduce(expired, state, fn
+      %Item{ask_id: ask_id}, acc when is_binary(ask_id) ->
+        emit(acc, turn_id, :ask_end, %{ask_id: ask_id, outcome: :ended})
+
+      _item, acc ->
+        acc
+    end)
+  end
+
+  defp emit_expired_asks(state, _turn_id, _expired, _mode), do: state
+
   defp finish_expiry(state, next_susp, _turn, true, mode) do
-    cancel_timer(next_susp.timer)
+    cancel_timers(next_susp)
 
     if next_susp.any_delivered do
       resume_turn(state, next_susp)
     else
-      state =
-        if mode == :live,
-          do:
-            state
-            |> emit(next_susp.turn_id, :turn_end, %{outcome: :error, error: @expired_turn_error})
-            |> Steering.end_turn(next_susp.turn_id, false),
-          else: state
-
-      TurnLoop.settle(%{state | phase: %Flow.Idle{provider: :none}})
+      finish_expired_turn(state, next_susp, mode)
     end
   end
 
@@ -935,6 +1068,17 @@ defmodule Helyx.Session.Server.Suspended do
     |> put_phase(next_susp, turn)
     |> arm_timer()
   end
+
+  defp finish_expired_turn(state, susp, :live) do
+    state = Asks.finish(state)
+    {revoked_ids, releasing?, state} = Runs.revoke(state, susp.turn_id)
+    state = Steering.end_turn(state, susp.turn_id, false)
+    data = %{outcome: :error, error: @expired_turn_error}
+    finish_failed_turn(state, susp.turn_id, revoked_ids, releasing?, data, [], :ok)
+  end
+
+  defp finish_expired_turn(state, _susp, _mode),
+    do: TurnLoop.settle(%{state | phase: %Flow.Idle{provider: :none}})
 
   defp arm_timer(%State{phase: %Suspended{suspension: %Suspension{} = susp, turn: turn}} = state) do
     cancel_timer(susp.timer)
@@ -957,6 +1101,11 @@ defmodule Helyx.Session.Server.Suspended do
   end
 
   defp arm_timer(state), do: state
+
+  defp cancel_timers(%Suspension{timer: timer, sources_timer: sources_timer}) do
+    cancel_timer(timer)
+    cancel_timer(sources_timer)
+  end
 
   defp cancel_timer(nil), do: :ok
   defp cancel_timer(ref), do: :erlang.cancel_timer(ref)

@@ -67,6 +67,9 @@ defmodule Helyx.Session.ToolQueue do
   def open?(%__MODULE__{} = tools, id),
     do: is_map_key(tools.running, id) or Enum.any?(tools.waiting, &(id(&1) == id))
 
+  @spec has_room?(t()) :: boolean()
+  def has_room?(%__MODULE__{waiting: waiting}), do: length(waiting) < @max_waiting
+
   @spec result(
           t(),
           String.t(),

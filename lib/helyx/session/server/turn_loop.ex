@@ -299,7 +299,7 @@ defmodule Helyx.Session.Server.TurnLoop do
           phase: %Waiting{wait: %Wait{cleanup: nil, reply: nil, settle: nil} = wait} = phase
         } = state
       ) do
-    Enum.each(wait.callers, &GenServer.reply(&1, :ok))
+    Enum.each(wait.callers, &GenServer.reply(&1, wait.reply_value))
     settle(%{state | phase: %Idle{provider: phase.provider}})
   end
 

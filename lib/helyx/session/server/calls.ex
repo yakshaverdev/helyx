@@ -180,7 +180,8 @@ defmodule Helyx.Session.Server.Calls do
 
   defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
     strictest = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
-    %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}
+    state = %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}
+    if turn.parked != [], do: Suspended.persist_live_modes(state), else: state
   end
 
   defp narrow_active_turn_modes(state), do: state

@@ -454,7 +454,7 @@ defmodule Helyx.Session.Runs do
   end
 
   defp resume_suspended_fun(
-         %Suspension.Item{kind: :tool, token: token},
+         %Suspension.Item{kind: :tool, token: token, approved_hooks: approved},
          delivery,
          tool,
          call,
@@ -462,11 +462,11 @@ defmodule Helyx.Session.Runs do
          turn_id,
          hooks
        ) do
-    fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks) end
+    fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks, approved) end
   end
 
   defp resume_suspended_fun(
-         %Suspension.Item{kind: :approval_ask, hook: hook_name},
+         %Suspension.Item{kind: :approval_ask, hook: hook_name, approved_hooks: approved},
          {:answer, answer},
          tool,
          call,
@@ -478,7 +478,7 @@ defmodule Helyx.Session.Runs do
 
     case split_around_hook(before_hooks, hook_name, []) do
       {:ok, split} ->
-        build_approval_resume_fun(split, tool, call, cwd, turn_id, hooks, answer)
+        build_approval_resume_fun(split, tool, call, cwd, turn_id, hooks, answer, approved)
 
       :error ->
         fn -> {:error, "approval hook #{hook_name} is no longer available"} end
@@ -492,10 +492,11 @@ defmodule Helyx.Session.Runs do
          cwd,
          turn_id,
          hooks,
-         answer
+         answer,
+         approved
        ) do
     if function_exported?(hook_mod, :resume_before_tool, 2) do
-      fn -> Chain.resume_approval(split, tool, call, cwd, turn_id, hooks, answer) end
+      fn -> Chain.resume_approval(split, tool, call, cwd, turn_id, hooks, answer, approved) end
     else
       fn -> {:error, "approval hook #{hook_mod} does not support durable resume"} end
     end

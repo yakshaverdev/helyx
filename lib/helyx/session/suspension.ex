@@ -32,6 +32,7 @@ defmodule Helyx.Session.Suspension do
       :expires_at,
       :accepted,
       stage: :waiting,
+      approved_hooks: [],
       arguments: %{},
       metadata: %{}
     ]
@@ -59,6 +60,7 @@ defmodule Helyx.Session.Suspension do
             hook: String.t() | nil,
             expires_at: integer() | nil,
             stage: stage(),
+            approved_hooks: [String.t()],
             accepted: delivery() | nil
           }
   end
@@ -71,6 +73,7 @@ defmodule Helyx.Session.Suspension do
     :modes,
     :start,
     :timer,
+    :sources_timer,
     items: [],
     any_delivered: false
   ]
@@ -83,7 +86,8 @@ defmodule Helyx.Session.Suspension do
           start: non_neg_integer(),
           items: [Item.t()],
           any_delivered: boolean(),
-          timer: reference() | nil
+          timer: reference() | nil,
+          sources_timer: reference() | nil
         }
 
   @spec max_token_bytes() :: pos_integer()
@@ -324,10 +328,69 @@ defmodule Helyx.Session.Suspension do
     }
   end
 
-  @spec decode_entry(map()) :: {:ok, {:suspended, t()} | :cleared} | {:error, term()}
+  @spec encode_accepted_entry(String.t(), String.t(), Item.delivery()) :: map()
+  def encode_accepted_entry(turn_id, call_id, delivery)
+      when is_binary(turn_id) and is_binary(call_id) do
+    %{
+      "status" => "accepted",
+      "turn_id" => turn_id,
+      "call_id" => call_id,
+      "accepted" => encode_delivery(delivery)
+    }
+  end
+
+  @spec attach_accepted(t(), %{String.t() => Item.delivery()}) :: {:ok, t()} | {:error, term()}
+  def attach_accepted(%__MODULE__{items: items} = susp, deliveries) when is_map(deliveries) do
+    Enum.reduce_while(items, {:ok, []}, fn
+      %Item{stage: :accepted, call_id: cid, accepted: nil} = item, {:ok, acc} ->
+        case Map.fetch(deliveries, cid) do
+          {:ok, delivery} ->
+            {:cont, {:ok, [%{item | accepted: delivery} | acc]}}
+
+          :error ->
+            {:halt, {:error, {:invalid_entry, "an accepted suspension item has no delivery"}}}
+        end
+
+      item, {:ok, acc} ->
+        {:cont, {:ok, [item | acc]}}
+    end)
+    |> case do
+      {:ok, list} -> {:ok, %{susp | items: Enum.reverse(list)}}
+      {:error, _} = error -> error
+    end
+  end
+
+  @spec apply_accepted(t(), String.t(), Item.delivery()) :: t()
+  def apply_accepted(%__MODULE__{items: items} = susp, call_id, delivery) do
+    updated =
+      Enum.map(items, fn
+        %Item{call_id: ^call_id} = item -> %{item | stage: :accepted, accepted: delivery}
+        other -> other
+      end)
+
+    %{susp | items: updated, any_delivered: true}
+  end
+
+  @spec decode_entry(map()) ::
+          {:ok,
+           {:suspended, t()} | {:accepted, String.t(), String.t(), Item.delivery()} | :cleared}
+          | {:error, term()}
   def decode_entry(%{"status" => status, "turn_id" => turn_id})
       when status in ["resumed", "cancelled", "expired"] and is_binary(turn_id) and turn_id != "",
       do: {:ok, :cleared}
+
+  def decode_entry(%{
+        "status" => "accepted",
+        "turn_id" => turn_id,
+        "call_id" => call_id,
+        "accepted" => %{} = raw
+      })
+      when is_binary(turn_id) and turn_id != "" and is_binary(call_id) and call_id != "" do
+    case decode_delivery(raw) do
+      {:ok, delivery} -> {:ok, {:accepted, turn_id, call_id, delivery}}
+      :error -> {:error, {:invalid_entry, "a suspension accepted entry is not valid"}}
+    end
+  end
 
   def decode_entry(
         %{
@@ -409,7 +472,7 @@ defmodule Helyx.Session.Suspension do
   defp decode_interaction_mode(_other), do: :error
 
   defp encode_item(%Item{} = item) do
-    base = %{
+    %{
       "kind" => Atom.to_string(item.kind),
       "call_id" => item.call_id,
       "tool" => item.tool,
@@ -421,13 +484,10 @@ defmodule Helyx.Session.Suspension do
       "ask_id" => item.ask_id,
       "request" => item.request,
       "hook" => item.hook,
+      "approved_hooks" => item.approved_hooks,
       "expires_at" => item.expires_at,
       "stage" => Atom.to_string(item.stage)
     }
-
-    if item.stage == :accepted and item.accepted != nil,
-      do: Map.put(base, "accepted", encode_delivery(item.accepted)),
-      else: base
   end
 
   defp encode_delivery({:answer, answer}), do: %{"kind" => "answer", "answer" => answer}
@@ -478,6 +538,7 @@ defmodule Helyx.Session.Suspension do
          {:ok, metadata} <- decode_metadata(map["metadata"]),
          {:ok, ask_id, request} <- decode_item_ask(kind, map["ask_id"], map["request"]),
          {:ok, hook} <- decode_item_hook(kind, map["hook"]),
+         {:ok, approved_hooks} <- decode_approved_hooks(map["approved_hooks"]),
          {:ok, expires_at} <- decode_optional_int(map["expires_at"]),
          {:ok, stage, accepted} <- decode_stage_and_accepted(map["stage"], map["accepted"]) do
       {:ok,
@@ -493,6 +554,7 @@ defmodule Helyx.Session.Suspension do
          ask_id: ask_id,
          request: request,
          hook: hook,
+         approved_hooks: approved_hooks,
          expires_at: expires_at,
          stage: stage,
          accepted: accepted
@@ -507,6 +569,7 @@ defmodule Helyx.Session.Suspension do
   defp decode_stage_and_accepted(nil, nil), do: {:ok, :waiting, nil}
   defp decode_stage_and_accepted("waiting", nil), do: {:ok, :waiting, nil}
   defp decode_stage_and_accepted("executing", nil), do: {:ok, :executing, nil}
+  defp decode_stage_and_accepted("accepted", nil), do: {:ok, :accepted, nil}
 
   defp decode_stage_and_accepted("accepted", %{} = raw) do
     with {:ok, delivery} <- decode_delivery(raw),
@@ -514,6 +577,16 @@ defmodule Helyx.Session.Suspension do
   end
 
   defp decode_stage_and_accepted(_stage, _accepted), do: :error
+
+  defp decode_approved_hooks(nil), do: {:ok, []}
+
+  defp decode_approved_hooks(list) when is_list(list) and length(list) <= 64 do
+    if Enum.all?(list, &(is_binary(&1) and &1 != "")),
+      do: {:ok, Enum.uniq(list)},
+      else: :error
+  end
+
+  defp decode_approved_hooks(_other), do: :error
 
   defp decode_delivery(%{"kind" => "answer", "answer" => answer}) when is_map(answer) do
     case Helyx.Session.check_answer(answer) do

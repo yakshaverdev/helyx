@@ -2,7 +2,7 @@ defmodule Helyx.Session.Server.Sources do
   @moduledoc false
 
   alias Helyx.Session.{Runs, ToolRegistry}
-  alias Helyx.Session.Server.{Events, Records, State}
+  alias Helyx.Session.Server.{Events, Records, State, Suspended}
 
   def start(%State{} = state) do
     info = %{core: state.core, session_id: state.id, cwd: state.cwd}
@@ -20,14 +20,17 @@ defmodule Helyx.Session.Server.Sources do
 
       {plugin, sources} ->
         {registry, notices} = ToolRegistry.remove(state.registry, plugin)
-        sync(%{state | sources: sources}, registry, notices)
+
+        %{state | sources: sources}
+        |> sync(registry, notices)
+        |> Suspended.sources_updated()
     end
   end
 
   def call(%State{} = state, pid, request) do
     with {:ok, plugin} <- Map.fetch(state.sources, pid),
          {:ok, registry, notices, reply} <- apply_call(state.registry, plugin, request) do
-      {:ok, reply, sync(state, registry, notices)}
+      {:ok, reply, state |> sync(registry, notices) |> Suspended.sources_updated()}
     end
   end
 

@@ -681,7 +681,7 @@ defmodule Helyx.Session do
   until the end of the wait. An unconfirmed resource release returns `:ok` and
   gives a `:notice`.
   """
-  @spec abort(t()) :: :ok | {:error, :session_not_found}
+  @spec abort(t()) :: :ok | {:error, :session_not_found | :persistence_failed}
   def abort(%__MODULE__{} = session), do: call(session, :abort, :infinity)
 
   defp call(session, request, timeout \\ @call_timeout_ms),
