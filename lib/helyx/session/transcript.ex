@@ -38,38 +38,50 @@ defmodule Helyx.Session.Transcript do
   end
 
   @doc false
-  @spec resolve_call([Message.t()], [Message.block()] | nil, String.t() | nil, String.t()) ::
+  @spec resolve_call(
+          [Message.t()],
+          [Message.block()] | nil,
+          String.t() | nil,
+          String.t(),
+          MapSet.t({String.t(), non_neg_integer()})
+        ) ::
           {:persisted | :partial, String.t(), String.t(), non_neg_integer()} | :unmapped
-  def resolve_call(transcript, partial, partial_message_id, call_id) when is_binary(call_id) do
-    with nil <- find_partial_call(partial, partial_message_id, call_id),
-         nil <- find_persisted_call(transcript, call_id) do
+  def resolve_call(transcript, partial, partial_message_id, call_id, claimed \\ MapSet.new())
+      when is_binary(call_id) do
+    with nil <- find_partial_call(partial, partial_message_id, call_id, claimed),
+         nil <- find_persisted_call(transcript, call_id, claimed) do
       :unmapped
     end
   end
 
-  defp find_persisted_call(transcript, call_id) do
+  defp find_persisted_call(transcript, call_id, claimed) do
     with {msg_id, open} when is_binary(msg_id) <- open_call_entries(transcript),
-         {_call, place} <- Enum.find(open, fn {call, _place} -> call.id == call_id end) do
+         {_call, place} <-
+           Enum.find(open, fn {call, place} ->
+             call.id == call_id and not MapSet.member?(claimed, {msg_id, place})
+           end) do
       {:persisted, execution_id(msg_id, place), msg_id, place}
     else
       _other -> nil
     end
   end
 
-  defp find_partial_call(partial, msg_id, call_id)
+  defp find_partial_call(partial, msg_id, call_id, claimed)
        when is_list(partial) and is_binary(msg_id) do
     partial
     |> Enum.reverse()
     |> Enum.filter(&match?(%Message.ToolCall{}, &1))
     |> Enum.with_index()
-    |> Enum.find(fn {call, _place} -> call.id == call_id end)
+    |> Enum.find(fn {call, place} ->
+      call.id == call_id and not MapSet.member?(claimed, {msg_id, place})
+    end)
     |> case do
       {_call, place} -> {:partial, execution_id(msg_id, place), msg_id, place}
       nil -> nil
     end
   end
 
-  defp find_partial_call(_partial, _msg_id, _call_id), do: nil
+  defp find_partial_call(_partial, _msg_id, _call_id, _claimed), do: nil
 
   defp open_call?(transcript, partial, call_id) do
     Enum.any?(partial || [], &match?(%Message.ToolCall{id: ^call_id}, &1)) or
@@ -82,7 +94,12 @@ defmodule Helyx.Session.Transcript do
       not open_call?(transcript, partial, call_id)
   end
 
-  defp pair(%Message{id: msg_id, content: content}, results) do
+  defp pair(
+         %Message{id: msg_id, content: content},
+         results,
+         bindings \\ %{},
+         unjoined \\ MapSet.new()
+       ) do
     calls = Enum.with_index(for %Message.ToolCall{} = call <- content, do: call)
 
     {open, kept} =
@@ -91,8 +108,8 @@ defmodule Helyx.Session.Transcript do
           nil ->
             {open, kept}
 
-          {_call, place} = matched ->
-            result = backfill_execution_id(result, msg_id, place)
+          {call, place} = matched ->
+            result = backfill_execution_id(result, call.name, msg_id, place, bindings, unjoined)
             {List.delete(open, matched), [result | kept]}
         end
       end)
@@ -100,35 +117,82 @@ defmodule Helyx.Session.Transcript do
     {open, Enum.reverse(kept)}
   end
 
-  defp backfill_execution_id(%Message{execution_id: nil} = result, msg_id, place)
-       when is_binary(msg_id),
-       do: %{result | execution_id: execution_id(msg_id, place)}
+  defp backfill_execution_id(
+         %Message{execution_id: nil} = result,
+         call_name,
+         msg_id,
+         place,
+         bindings,
+         unjoined
+       )
+       when is_binary(msg_id) do
+    case Map.fetch(bindings, {msg_id, place}) do
+      {:ok, exec_id} ->
+        %{result | execution_id: exec_id}
 
-  defp backfill_execution_id(result, _msg_id, _place), do: result
+      :error ->
+        if Helyx.Session.Server.Executions.unjoined_mcp_call?(call_name, unjoined),
+          do: result,
+          else: %{result | execution_id: execution_id(msg_id, place)}
+    end
+  end
+
+  defp backfill_execution_id(result, _call_name, _msg_id, _place, _bindings, _unjoined),
+    do: result
 
   # Read-time repair only (resume writes nothing): pair each call with its result
   # or synthesize an interrupted result, and drop orphan tool_results.
-  @spec repair([Message.t()]) :: [Message.t()]
-  def repair(transcript), do: walk(transcript, [])
+  @spec repair([Message.t()], [Helyx.Store.Resumed.tool_execution()]) :: [Message.t()]
+  def repair(transcript, tool_executions \\ []) do
+    bindings =
+      for %{execution_id: id, message_id: msg_id, position: place} <- tool_executions,
+          is_binary(id) and is_binary(msg_id) and is_integer(place) and place >= 0,
+          into: %{},
+          do: {{msg_id, place}, id}
 
-  defp walk([%Message{role: :assistant} = message | rest], out) do
-    {results, rest} = Enum.split_while(rest, &match?(%Message{role: :tool_result}, &1))
-    {open, kept} = pair(message, results)
-    results = Enum.map(open, &interrupted(message, &1))
-    walk(rest, Enum.reverse(results, Enum.reverse(kept, [message | out])))
+    unjoined =
+      for %{call_id: "mcp_" <> _, message_id: nil, tool: tool} <- tool_executions,
+          is_binary(tool) and tool != "",
+          into: MapSet.new(),
+          do: tool
+
+    walk(transcript, [], bindings, unjoined)
   end
 
-  defp walk([%Message{role: :tool_result} | rest], out), do: walk(rest, out)
-  defp walk([message | rest], out), do: walk(rest, [message | out])
-  defp walk([], out), do: Enum.reverse(out)
+  defp walk([%Message{role: :assistant} = message | rest], out, bindings, unjoined) do
+    {results, rest} = Enum.split_while(rest, &match?(%Message{role: :tool_result}, &1))
+    {open, kept} = pair(message, results, bindings, unjoined)
+    results = Enum.map(open, &interrupted(message, &1, bindings, unjoined))
+    walk(rest, Enum.reverse(results, Enum.reverse(kept, [message | out])), bindings, unjoined)
+  end
+
+  defp walk([%Message{role: :tool_result} | rest], out, bindings, unjoined),
+    do: walk(rest, out, bindings, unjoined)
+
+  defp walk([message | rest], out, bindings, unjoined),
+    do: walk(rest, [message | out], bindings, unjoined)
+
+  defp walk([], out, _bindings, _unjoined), do: Enum.reverse(out)
 
   # Deterministic id across resumes; ":" is outside Session.Id's alphabet so it cannot collide.
-  defp interrupted(%Message{id: id}, {call, place}) when is_binary(id) do
-    exec_id = execution_id(id, place)
-    %{Message.tool_result(call, interrupted_result()) | id: exec_id, execution_id: exec_id}
+  defp interrupted(%Message{id: id}, {call, place}, bindings, unjoined) when is_binary(id) do
+    derived = execution_id(id, place)
+
+    exec_id =
+      case Map.fetch(bindings, {id, place}) do
+        {:ok, bound} ->
+          bound
+
+        :error ->
+          if Helyx.Session.Server.Executions.unjoined_mcp_call?(call.name, unjoined),
+            do: nil,
+            else: derived
+      end
+
+    %{Message.tool_result(call, interrupted_result()) | id: derived, execution_id: exec_id}
   end
 
-  defp interrupted(%Message{id: nil}, {call, _place}),
+  defp interrupted(%Message{id: nil}, {call, _place}, _bindings, _unjoined),
     do: Message.tool_result(call, interrupted_result())
 
   @spec interrupted_result() :: {:error, String.t()}

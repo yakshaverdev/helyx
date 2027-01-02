@@ -118,6 +118,7 @@ export interface WireAsk {
   ask_id: string;
   call_id: string;
   execution_id?: string;
+  parent_execution_id?: string;
   tool: string;
   request: JsonObject;
 }

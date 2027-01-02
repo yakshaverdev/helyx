@@ -29,7 +29,7 @@ defmodule Helyx.Session.Turn do
     asks: [],
     held_results: %{},
     helyx_calls: %{},
-    executions: %{}
+    executions: Helyx.Session.Server.Executions.new()
   ]
 
   @type t :: %__MODULE__{
@@ -70,7 +70,7 @@ defmodule Helyx.Session.Turn do
           asks: [{String.t(), GenServer.from(), Helyx.Session.Snapshot.ask(), pid()}],
           held_results: %{String.t() => [Helyx.UIBlock.t()]},
           helyx_calls: %{String.t() => true},
-          executions: %{String.t() => map()}
+          executions: Helyx.Session.Server.Executions.t()
         }
 
   @max_message_bytes 8 * 1_048_576

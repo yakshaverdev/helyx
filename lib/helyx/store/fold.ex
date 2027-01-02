@@ -20,13 +20,19 @@ defmodule Helyx.Store.Fold do
       compacted: nil,
       activated: [],
       activated_order: [],
-      tool_executions: [],
+      tool_executions: %{},
+      tool_execution_order: [],
       count: 0,
       system_hash: :unset
     }
 
     case Enum.reduce_while(rows, {:ok, init}, &fold_row/2) do
       {:ok, acc} ->
+        tool_executions =
+          acc.tool_execution_order
+          |> Enum.reverse()
+          |> Enum.map(&Map.fetch!(acc.tool_executions, &1))
+
         {:ok,
          %Resumed{
            handle: %Store{
@@ -46,7 +52,7 @@ defmodule Helyx.Store.Fold do
            resume_ids: acc.resume_ids,
            activated: acc.activated,
            activated_order: acc.activated_order,
-           tool_executions: Enum.reverse(acc.tool_executions)
+           tool_executions: tool_executions
          }}
 
       {:error, _reason} = error ->
@@ -108,7 +114,16 @@ defmodule Helyx.Store.Fold do
         message = Codec.decode(entry)
         count = if message.role == :assistant, do: acc.count + 1, else: acc.count
         ids = Map.put(acc.ids, id, message.role)
-        {:ok, %{acc | messages: [message | acc.messages], count: count, ids: ids}}
+        tool_executions = mark_result_execution(acc.tool_executions, message)
+
+        {:ok,
+         %{
+           acc
+           | messages: [message | acc.messages],
+             count: count,
+             ids: ids,
+             tool_executions: tool_executions
+         }}
     end
   end
 
@@ -197,21 +212,28 @@ defmodule Helyx.Store.Fold do
          acc
        )
        when is_binary(turn_id) and is_binary(call_id) and is_binary(tool) do
-    if Message.execution_id?(exec_id) do
+    with true <- Message.execution_id?(exec_id),
+         {:ok, message_id} <- checked_optional_binary(entry["message_id"]),
+         {:ok, position} <- checked_optional_non_neg_int(entry["position"]),
+         {:ok, parent_exec_id} <- checked_optional_execution_id(entry["parent_execution_id"]),
+         {:ok, parent_call_id} <- checked_optional_binary(entry["parent_call_id"]),
+         {:ok, status} <- checked_execution_status(entry["status"]) do
       item = %{
         execution_id: exec_id,
         turn_id: turn_id,
         call_id: call_id,
         tool: tool,
-        message_id: optional_binary(entry["message_id"]),
-        position: optional_non_neg_int(entry["position"]),
-        parent_execution_id: optional_execution_id(entry["parent_execution_id"]),
-        parent_call_id: optional_binary(entry["parent_call_id"])
+        message_id: message_id,
+        position: position,
+        parent_execution_id: parent_exec_id,
+        parent_call_id: parent_call_id,
+        status: status
       }
 
-      {:ok, %{acc | tool_executions: [item | acc.tool_executions]}}
+      {:ok, put_tool_execution(acc, item)}
     else
-      {:error, {:invalid_entry, "a tool execution entry has an invalid execution_id"}}
+      _error ->
+        {:error, {:invalid_entry, "a tool execution entry is not valid"}}
     end
   end
 
@@ -220,6 +242,67 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}
+
+  defp put_tool_execution(acc, %{execution_id: id} = item) do
+    case Map.fetch(acc.tool_executions, id) do
+      {:ok, existing} ->
+        merged = %{
+          existing
+          | tool: if(existing.tool == "", do: item.tool, else: existing.tool),
+            message_id: item.message_id || existing.message_id,
+            position: if(is_nil(item.position), do: existing.position, else: item.position),
+            parent_execution_id: item.parent_execution_id || existing.parent_execution_id,
+            parent_call_id: item.parent_call_id || existing.parent_call_id,
+            status: merge_status(existing.status, item.status)
+        }
+
+        %{acc | tool_executions: Map.put(acc.tool_executions, id, merged)}
+
+      :error ->
+        %{
+          acc
+          | tool_executions:
+              Map.put(acc.tool_executions, id, %{item | status: initial_status(item.status)}),
+            tool_execution_order: [id | acc.tool_execution_order]
+        }
+    end
+  end
+
+  defp mark_result_execution(execs, %Message{role: :tool_result, execution_id: id, is_error: err?})
+       when is_binary(id) and is_map_key(execs, id) do
+    status = if err?, do: :error, else: :completed
+    Map.update!(execs, id, &%{&1 | status: merge_status(&1.status, status)})
+  end
+
+  defp mark_result_execution(execs, _message), do: execs
+
+  defp initial_status(:bound), do: :started
+  defp initial_status(status), do: status
+
+  defp merge_status(prev, :bound), do: prev
+  defp merge_status(prev, :started) when prev in [:completed, :error, :aborted], do: prev
+  defp merge_status(_prev, next), do: next
+
+  defp checked_optional_binary(nil), do: {:ok, nil}
+  defp checked_optional_binary(v) when is_binary(v), do: {:ok, v}
+  defp checked_optional_binary(_v), do: :error
+
+  defp checked_optional_non_neg_int(nil), do: {:ok, nil}
+  defp checked_optional_non_neg_int(v) when is_integer(v) and v >= 0, do: {:ok, v}
+  defp checked_optional_non_neg_int(_v), do: :error
+
+  defp checked_optional_execution_id(nil), do: {:ok, nil}
+
+  defp checked_optional_execution_id(v),
+    do: if(Message.execution_id?(v), do: {:ok, v}, else: :error)
+
+  defp checked_execution_status(nil), do: {:ok, :started}
+  defp checked_execution_status("started"), do: {:ok, :started}
+  defp checked_execution_status("bound"), do: {:ok, :bound}
+  defp checked_execution_status("completed"), do: {:ok, :completed}
+  defp checked_execution_status("error"), do: {:ok, :error}
+  defp checked_execution_status("aborted"), do: {:ok, :aborted}
+  defp checked_execution_status(_other), do: :error
 
   defp resume_id(%{"provider" => provider} = entry, acc) when is_binary(provider) do
     if Message.resume_id?(entry["resume_id"]),
@@ -233,14 +316,6 @@ defmodule Helyx.Store.Fold do
     do: {id, if(wire_tokens?(entry["tokens_after"]), do: entry["tokens_after"])}
 
   defp compacted(_entry), do: nil
-
-  defp optional_binary(v) when is_binary(v), do: v
-  defp optional_binary(_v), do: nil
-
-  defp optional_non_neg_int(v) when is_integer(v) and v >= 0, do: v
-  defp optional_non_neg_int(_v), do: nil
-
-  defp optional_execution_id(v), do: if(Message.execution_id?(v), do: v, else: nil)
 
   defp format_markdown_message(%Message{role: :user} = m),
     do: ["\n## User\n\n", Message.render_text(m), "\n"]

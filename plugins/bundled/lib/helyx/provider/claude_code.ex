@@ -127,7 +127,8 @@ defmodule Helyx.Provider.ClaudeCode do
   def info({:timeout, ref, :steer_wait}, %State{turn: %Turn{phase: {:steer_wait, ref}}} = state),
     do: {:stop, :steer_not_started, state}
 
-  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, %State{turn: turn} = state) do
+  def info(call, %State{turn: turn} = state)
+      when is_tuple(call) and tuple_size(call) in [5, 6] and elem(call, 0) == :mcp_call do
     turn_id = if started?(turn), do: turn.id
     {actions, mcp} = MCPServer.request(state.mcp, turn_id, call)
     {:ok, actions, %{state | mcp: mcp}}

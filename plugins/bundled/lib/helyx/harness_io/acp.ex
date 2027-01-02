@@ -408,7 +408,8 @@ defmodule Helyx.HarnessIO.ACP do
   defp render_history_block(%Message.Thinking{}), do: ""
   defp render_history_block(block), do: Message.Content.render_block(block)
 
-  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, state) do
+  def info(call, state)
+      when is_tuple(call) and tuple_size(call) in [5, 6] and elem(call, 0) == :mcp_call do
     {actions, mcp} = MCPServer.request(state.mcp, turn_id(state), call)
     {:ok, actions, %{state | mcp: mcp}}
   end

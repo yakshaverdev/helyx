@@ -5,8 +5,8 @@ defmodule Helyx.Session.Server.ToolRuns do
 
   alias Helyx.Message.ToolCall
   alias Helyx.Session
-  alias Helyx.Session.{ApprovalChains, Id, Runs, ToolQueue, Transcript, Turn}
-  alias Helyx.Session.Server.{Approvals, Asks, Calls, State, UIBlocks}
+  alias Helyx.Session.{ApprovalChains, Runs, ToolQueue, Turn}
+  alias Helyx.Session.Server.{Approvals, Asks, Calls, Executions, State, UIBlocks}
   alias Helyx.Session.Server.Flow.Provider
 
   # Reject call_id already owned by approval so one call never runs two chains.
@@ -21,7 +21,8 @@ defmodule Helyx.Session.Server.ToolRuns do
            ToolQueue.request(turn.tool_queue, call, bytes, concurrent?, concurrent_fn) do
       state =
         if ToolQueue.open?(queue, call.id) do
-          put_execution(state, call.id, resolve_execution(state, turn, call.id))
+          {_execution, state} = Executions.resolve_and_claim(state, call)
+          state
         else
           state
         end
@@ -34,47 +35,6 @@ defmodule Helyx.Session.Server.ToolRuns do
     else
       stop when stop in [true, :open] ->
         {:stop, {:bad_action, {:event, turn.id, {:tool_request, call}}}}
-    end
-  end
-
-  defp resolve_execution(state, turn, call_id) do
-    case Transcript.resolve_call(state.transcript, turn.partial, turn.message_id, call_id) do
-      {:persisted, exec_id, msg_id, place} ->
-        %{execution_id: exec_id, message_id: msg_id, position: place, persist?: false}
-
-      {:partial, exec_id, msg_id, place} ->
-        %{execution_id: exec_id, message_id: msg_id, position: place, persist?: true}
-
-      :unmapped ->
-        %{execution_id: "x:" <> Id.new(), message_id: nil, position: nil, persist?: true}
-    end
-  end
-
-  @max_retained_executions 256
-
-  defp put_execution(
-         %State{phase: %{turn: %Turn{executions: execs} = turn} = phase} = state,
-         call_id,
-         execution
-       ) do
-    %{state | phase: %{phase | turn: %{turn | executions: Map.put(execs, call_id, execution)}}}
-  end
-
-  # Message-backed calls recompute the exact same ID on record_result; only retain
-  # unmapped ("x:...") IDs until record_result (bounded) so a late provider echo matches.
-  defp drop_mapped_execution(
-         %State{phase: %{turn: %Turn{executions: execs} = turn} = phase} = state,
-         id
-       ) do
-    case Map.fetch(execs, id) do
-      {:ok, %{message_id: nil}} when map_size(execs) <= @max_retained_executions ->
-        state
-
-      {:ok, _exec} ->
-        %{state | phase: %{phase | turn: %{turn | executions: Map.delete(execs, id)}}}
-
-      :error ->
-        state
     end
   end
 
@@ -93,7 +53,7 @@ defmodule Helyx.Session.Server.ToolRuns do
     concurrent? = fn name -> match?({_tool, true}, state.registry.tools[name]) end
 
     state
-    |> drop_mapped_execution(id)
+    |> Executions.complete(id, result)
     |> UIBlocks.result(id, blocks)
     |> Asks.call_end(id)
     |> Approvals.own(id, :tool)
@@ -115,9 +75,7 @@ defmodule Helyx.Session.Server.ToolRuns do
          snapshot
        )
        when status != :dying do
-    execution =
-      Map.get(turn.executions, call.id) || resolve_execution(state, turn, call.id)
-
+    {execution, state} = Executions.fetch_or_claim(state, call)
     Runs.run_tool(state, turn_id, call, tool_context(state, turn), snapshot, execution)
   end
 

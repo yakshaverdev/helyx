@@ -547,7 +547,8 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
           data: {
             ask_id: "a1",
             call_id: "c1",
-            execution_id: "m1:0",
+            execution_id: "m1:0/n1",
+            parent_execution_id: "m1:0",
             tool: "mail",
             request: { prompt: "Approve?" },
           },
@@ -557,9 +558,12 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
     );
     expect(
       askFrame.type === "event" && askFrame.event.data?.type === "ask"
-        ? askFrame.event.data.ask.execution_id
+        ? {
+            exec: askFrame.event.data.ask.execution_id,
+            parentExec: askFrame.event.data.ask.parent_execution_id,
+          }
         : undefined,
-    ).toBe("m1:0");
+    ).toEqual({ exec: "m1:0/n1", parentExec: "m1:0" });
 
     const progressFrame = parseServerFrame(
       {
@@ -593,23 +597,80 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
     ).toEqual({ exec: "m1:0/n1", parentExec: "m1:0" });
 
     for (const bad of ["", "a".repeat(65), "bad\0id", "\uD800", 123]) {
-      expect(() =>
-        parseServerFrame(
-          {
-            type: "event",
-            sub: "0",
-            event: {
-              type: "ask",
-              session_id: "s1",
-              instance_id: "i1",
-              turn_id: "t1",
-              seq: 4,
-              data: { ask_id: "a1", call_id: "c1", execution_id: bad, tool: "mail", request: {} },
+      const badFrames = [
+        {
+          type: "event",
+          sub: "0",
+          event: {
+            type: "ask",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 4,
+            data: { ask_id: "a1", call_id: "c1", execution_id: bad, tool: "mail", request: {} },
+          },
+        },
+        {
+          type: "event",
+          sub: "0",
+          event: {
+            type: "ask",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 5,
+            data: { ask_id: "a1", call_id: "c1", parent_execution_id: bad, tool: "mail", request: {} },
+          },
+        },
+        {
+          type: "event",
+          sub: "0",
+          event: {
+            type: "tool_execution_end",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 6,
+            data: {
+              message: {
+                id: "m2",
+                role: "tool_result",
+                tool_call_id: "c1",
+                tool_name: "mail",
+                execution_id: bad,
+                content: [{ type: "text", text: "ok" }],
+              },
             },
           },
-          () => null,
-        ),
-      ).toThrow(ProtocolBreakError);
+        },
+        {
+          type: "event",
+          sub: "0",
+          event: {
+            type: "tool_execution_update",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 7,
+            data: { call_id: "c1", tool: "bash", execution_id: bad, text: "working" },
+          },
+        },
+        {
+          type: "event",
+          sub: "0",
+          event: {
+            type: "tool_execution_update",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 8,
+            data: { call_id: "n1", parent_call_id: "c1", tool: "bash", parent_execution_id: bad, text: "working" },
+          },
+        },
+      ];
+      for (const frame of badFrames) {
+        expect(() => parseServerFrame(frame, () => null)).toThrow(ProtocolBreakError);
+      }
     }
   });
 });

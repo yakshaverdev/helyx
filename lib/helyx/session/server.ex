@@ -234,6 +234,9 @@ defmodule Helyx.Session.Server do
   defp event(state, {:tool_result, call_id, result}),
     do: Records.tool_result(state, call_id, result)
 
+  defp event(state, {:tool_result, call_id, exec_id, result}),
+    do: Records.tool_result(state, call_id, result, exec_id)
+
   defp event(state, {:user_message, steer_id}), do: Steering.take(state, steer_id)
 
   defp event(state, event) do

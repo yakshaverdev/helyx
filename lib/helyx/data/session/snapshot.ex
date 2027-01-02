@@ -51,7 +51,8 @@ defmodule Helyx.Session.Snapshot do
           required(:call_id) => String.t(),
           required(:tool) => String.t(),
           required(:request) => map(),
-          optional(:execution_id) => String.t()
+          optional(:execution_id) => String.t(),
+          optional(:parent_execution_id) => String.t()
         }
 
   @type turn :: %{

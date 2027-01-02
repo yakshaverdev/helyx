@@ -241,7 +241,8 @@ snapshot = {instance_id: string, seq: int, messages: [message], older: int,
             permission_mode?: permission_mode, interaction_mode?: interaction_mode,
             usage: totals, context: context | null, asks: [ask],
             activated: [string]}
-ask      = {ask_id: string, call_id: string, execution_id?: id, tool: string, request: object}
+ask      = {ask_id: string, call_id: string, execution_id?: id,
+            parent_execution_id?: id, tool: string, request: object}
 turn     = {id: string, partial: message | null, elapsed_ms: int}
 queue    = {steers: int, follow_ups: int, running: int, held: int, waiting: int}
 totals   = {input: int, output: int, cache_read: int, cache_write: int,

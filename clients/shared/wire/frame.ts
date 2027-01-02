@@ -411,10 +411,12 @@ export function parseAsk(map: JsonObject): WireAsk {
     checkUiBlockEnvelope(request);
   }
   const execution_id = parseOptExecutionId(map, "execution_id", "ask execution_id");
+  const parent_execution_id = parseOptExecutionId(map, "parent_execution_id", "ask parent_execution_id");
   return {
     ask_id: reqString(map, "ask_id", "ask"),
     call_id: reqString(map, "call_id", "ask"),
     ...(execution_id !== undefined ? { execution_id } : {}),
+    ...(parent_execution_id !== undefined ? { parent_execution_id } : {}),
     tool: reqString(map, "tool", "ask"),
     request,
   };

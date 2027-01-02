@@ -111,7 +111,7 @@ defmodule Helyx.Session.Server.Open do
         cwd: resumed.cwd,
         parent: resumed.parent,
         save: {:saving, resumed.handle},
-        transcript: Transcript.repair(resumed.messages),
+        transcript: Transcript.repair(resumed.messages, resumed.tool_executions),
         summary: resumed.summary,
         resume_ids: resumed.resume_ids,
         compacted: resumed.compacted,

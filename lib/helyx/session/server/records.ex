@@ -7,7 +7,7 @@ defmodule Helyx.Session.Server.Records do
 
   alias Helyx.{Message, ModelRef, Session, Store}
   alias Helyx.Session.{HookEntry, Id, Progress, Transcript, Turn}
-  alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
+  alias Helyx.Session.Server.{Approvals, Asks, Executions, Settle, State, UIBlocks}
 
   def append_user(state, %Message{role: :user, id: id} = user) do
     state =
@@ -46,18 +46,27 @@ defmodule Helyx.Session.Server.Records do
     %{state | phase: %{state.phase | turn: Turn.close_partial(state.phase.turn)}}
   end
 
-  def tool_result(state, call_id, result) do
+  def tool_result(state, call_id, result, explicit_exec_id \\ nil) do
     state =
       state
       |> Progress.clear_call(call_id)
       |> close_if(&match?(%Message.ToolCall{id: ^call_id}, &1))
 
     with {msg_id, open} <- Transcript.open_call_entries(state.transcript),
-         {call, place} <- Enum.find(open, fn {call, _place} -> call.id == call_id end) do
-      exec_id = execution_id_for_call(state, call_id, msg_id, place)
+         {call, place} <- Enum.find(open, fn {call, _place} -> call.id == call_id end),
+         {:ok, exec_id, state} <-
+           Executions.accept_result(
+             state,
+             call_id,
+             explicit_exec_id,
+             result,
+             msg_id,
+             place,
+             call.name
+           ) do
       record_result(call, exec_id, result, state, UIBlocks.result_blocks(state, call_id))
     else
-      nil -> state
+      _other -> state
     end
   end
 
@@ -200,6 +209,7 @@ defmodule Helyx.Session.Server.Records do
   defp close_assistant(state, stop_reason, usage, data \\ %{}) do
     state = state |> abort_open_calls() |> start_assistant_message()
     assistant = Turn.assistant_message(state.phase.turn, stop_reason: stop_reason, usage: usage)
+    state = Executions.bind_assistant(state, assistant)
     data = Map.put(data, :message, assistant)
     emit(append_message(state, assistant), :message_end, data)
   end
@@ -219,7 +229,6 @@ defmodule Helyx.Session.Server.Records do
     }
 
     state
-    |> drop_execution(call.id)
     |> UIBlocks.call_end(call.id)
     |> Asks.result_joined(call.id)
     |> append_message(message)
@@ -227,39 +236,17 @@ defmodule Helyx.Session.Server.Records do
     |> emit(:tool_execution_end, %{message: message})
   end
 
-  defp drop_execution(%State{phase: %{turn: %Turn{executions: execs} = turn} = phase} = state, id)
-       when is_map_key(execs, id),
-       do: %{state | phase: %{phase | turn: %{turn | executions: Map.delete(execs, id)}}}
-
-  defp drop_execution(state, _id), do: state
-
   defp abort_open_calls(%State{} = state) do
     case Transcript.open_call_entries(state.transcript) do
       {msg_id, open} ->
         Enum.reduce(open, state, fn {call, place}, acc ->
-          exec_id = execution_id_for_call(acc, call.id, msg_id, place)
+          {exec_id, acc} = Executions.consume_abort(acc, call.id, msg_id, place, call.name)
           record_result(call, exec_id, Session.aborted_result(), acc)
         end)
 
       nil ->
         state
     end
-  end
-
-  defp execution_id_for_call(
-         %State{phase: %{turn: %Turn{executions: execs}}},
-         call_id,
-         msg_id,
-         place
-       ) do
-    case Map.fetch(execs, call_id) do
-      {:ok, %{execution_id: id}} -> id
-      :error -> if is_binary(msg_id), do: Transcript.execution_id(msg_id, place)
-    end
-  end
-
-  defp execution_id_for_call(_state, _call_id, msg_id, place) do
-    if is_binary(msg_id), do: Transcript.execution_id(msg_id, place)
   end
 
   defp append_message(%State{} = state, %Message{} = message) do

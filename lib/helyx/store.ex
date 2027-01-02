@@ -69,6 +69,8 @@ defmodule Helyx.Store do
     @moduledoc """
     State restored from `Helyx.Store.load_session/3`.
     """
+    @type execution_status :: :started | :completed | :error | :aborted
+
     @type tool_execution :: %{
             execution_id: String.t(),
             turn_id: String.t(),
@@ -77,7 +79,8 @@ defmodule Helyx.Store do
             message_id: String.t() | nil,
             position: non_neg_integer() | nil,
             parent_execution_id: String.t() | nil,
-            parent_call_id: String.t() | nil
+            parent_call_id: String.t() | nil,
+            status: execution_status()
           }
 
     @enforce_keys [:handle, :id, :cwd, :model, :messages]
@@ -309,6 +312,17 @@ defmodule Helyx.Store do
   @spec append_tool_execution(t(), map()) :: {:ok, t()} | {:error, term()}
   def append_tool_execution(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "tool_execution", entry)
+
+  @doc false
+  @spec find_tool_execution(GenServer.server(), String.t(), String.t(), String.t()) ::
+          String.t() | nil
+  def find_tool_execution(store, session_id, turn_id, call_id)
+      when is_binary(session_id) and is_binary(turn_id) and is_binary(call_id) do
+    case DB.read(store, &do_find_tool_execution(&1, session_id, turn_id, call_id)) do
+      {:ok, exec_id} -> exec_id
+      _other -> nil
+    end
+  end
 
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`
@@ -982,6 +996,33 @@ defmodule Helyx.Store do
         end)
 
       {:ok, entries}
+    end
+  end
+
+  defp do_find_tool_execution(db, session_id, turn_id, call_id) do
+    sql = """
+    SELECT payload
+    FROM session_entries
+    WHERE session_id = ?1 AND type = 'tool_execution'
+    ORDER BY seq DESC
+    """
+
+    with {:ok, rows} <- DB.all(db, sql, [session_id]) do
+      found =
+        Enum.find_value(rows, fn [payload] -> match_tool_execution(payload, turn_id, call_id) end)
+
+      {:ok, found}
+    end
+  end
+
+  defp match_tool_execution(payload, turn_id, call_id) do
+    case decode_payload(payload) do
+      %{"turn_id" => ^turn_id, "call_id" => ^call_id, "execution_id" => exec_id} = map ->
+        if Map.get(map, "parent_execution_id") == nil and Message.execution_id?(exec_id),
+          do: exec_id
+
+      _other ->
+        nil
     end
   end
 

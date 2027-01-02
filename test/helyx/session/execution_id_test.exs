@@ -37,6 +37,13 @@ defmodule Helyx.Session.ExecutionIdTest do
        %{state | script: next_script}}
     end
 
+    def request({:approval, turn_id, approval_id, decision}, from, state) do
+      {events, next_script} = state.script.(:approval, turn_id, approval_id, decision)
+
+      {:ok, [{:reply, from, :ok} | Enum.map(events, &{:event, turn_id, &1})],
+       %{state | script: next_script}}
+    end
+
     def request(:abort, from, state), do: {:ok, [{:reply, from, :ok}], state}
     def request(:close, from, state), do: {:ok, [{:reply, from, :ok}], state}
   end
@@ -57,6 +64,7 @@ defmodule Helyx.Session.ExecutionIdTest do
       case mode do
         :allow -> :allow
         {:deny, reason} -> {:deny, reason}
+        fun when is_function(fun, 1) -> fun.(input)
       end
     end
 
@@ -100,12 +108,13 @@ defmodule Helyx.Session.ExecutionIdTest do
       end
 
       if args["nest"] do
-        ref =
-          Helyx.Tool.start_call("probe", %{
-            "tag" => "child",
-            "check_store" => true,
-            "progress" => "child-step"
-          })
+        child_args =
+          Map.merge(
+            %{"tag" => "child", "check_store" => true, "progress" => "child-step"},
+            if(args["nest_ask"], do: %{"ask" => args["nest_ask"]}, else: %{})
+          )
+
+        ref = Helyx.Tool.start_call("probe", child_args)
 
         receive do
           {^ref, {:ok, text}} -> {:ok, "parent:" <> text}
@@ -750,8 +759,15 @@ defmodule Helyx.Session.ExecutionIdTest do
     assert repaired.is_error == true
     assert Message.text(repaired) =~ "may have run in full, in part, or not at all"
 
-    # Reconciling by execution_id resolves the ambiguous write without creating a duplicate v2.
+    # Reconciling by execution_id when the publisher is temporarily unavailable keeps
+    # the outcome unknown (never blindly re-publishing) until lookup succeeds.
+    assert :unavailable ==
+             Agent.get(pub, fn _ -> :unavailable end)
+
+    # Once reachable, reconciling by execution_id resolves the ambiguous write without
+    # creating a duplicate v2.
     assert %{rev: 1, body: "v2"} = Agent.get(pub, &Map.get(&1.by_exec, repaired.execution_id))
+    assert Agent.get(pub, &map_size(&1.by_exec)) == 1
 
     # A deliberate subsequent publish attempt receives a fresh execution_id.
     :ok = Session.prompt(resumed, "publish v3")
@@ -762,5 +778,347 @@ defmodule Helyx.Session.ExecutionIdTest do
 
     assert [%{message: %Message{execution_id: ^exec_id_2, is_error: false}}] =
              of_type(events2, :tool_execution_end)
+  end
+
+  @tag :tmp_dir
+  @tag capture_log: true
+  test "fail-closed store persistence, partial approval, nested ask parent_execution_id, unmapped resume/fork, duplicate call_ids, delayed duplicate, overflow fallback, and codec/fold bounds",
+       %{tmp_dir: dir} do
+    dest = start_supervised!({Agent, fn -> %{drafts: %{}, dupes: 0} end}, id: :edge_dest)
+    core = start_core([ScriptProvider, AuditHook, ProbeTool, MailDraftTool], sessions_dir: dir)
+    store = Helyx.Core.store(core)
+    register_pt({AuditHook, core}, {self(), :allow})
+    register_pt({ProbeTool, core}, {self(), dir})
+    register_pt({MailDraftTool, core}, {dest, self()})
+
+    # 1. Partial-message approval hook persists tool_execution BEFORE running, and nested ask
+    #    carries both execution_id and parent_execution_id.
+    register_pt(
+      {AuditHook, core},
+      {self(),
+       fn input ->
+         if input.provider != nil do
+           {:ok, loaded} = Store.load_session(store, input.session_id)
+           send(self(), {:checked_approval_store, input.execution_id, loaded.tool_executions})
+
+           send(
+             elem(:persistent_term.get({ProbeTool, core}), 0),
+             {:approval_store, input.execution_id, loaded.tool_executions}
+           )
+         end
+
+         :allow
+       end}
+    )
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        call = %Message.ToolCall{id: "ap1", name: "Bash", arguments: %{"command" => "ls"}}
+
+        {[
+           {:tool_call, call},
+           {:approval, "req_1", "ap1"}
+         ],
+         fn :approval, _tid, "req_1", :allow ->
+           {[
+              {:tool_result, "ap1", {:ok, "listed"}},
+              {:done, %{stop_reason: :end_turn, usage: nil}}
+            ], nil}
+         end}
+      end
+    )
+
+    {:ok, s_ap} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(s_ap, answers: true)
+    :ok = Session.prompt(s_ap, "approve partial")
+    _ap_events = collect_until(:turn_end)
+
+    assert_receive {:approval_store, ap_exec_id, ap_execs}
+
+    assert Enum.any?(ap_execs, fn e ->
+             e.execution_id == ap_exec_id and e.call_id == "ap1" and is_binary(e.message_id)
+           end)
+
+    # Nested ask carries both nested execution_id and parent_execution_id.
+    register_pt({AuditHook, core}, {self(), :allow})
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        call = %Message.ToolCall{
+          id: "nask1",
+          name: "probe",
+          arguments: %{"tag" => "p", "nest" => true, "nest_ask" => "child-ok?"}
+        }
+
+        {[
+           {:tool_call, call},
+           {:message_end, :tool_use, nil},
+           {:tool_request, call.id, call.name, call.arguments}
+         ],
+         fn :tool_result, _tid, "nask1", result ->
+           {[{:tool_result, "nask1", result}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+            nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_ap, "nested ask")
+    assert_receive {:helyx_event, %{type: :ask, data: nested_ask}}
+    assert is_binary(nested_ask.execution_id)
+    assert is_binary(nested_ask.parent_execution_id)
+    assert String.starts_with?(nested_ask.execution_id, nested_ask.parent_execution_id <> "/")
+    :ok = Session.answer(s_ap, nested_ask.ask_id, %{"ok" => true})
+    _ = collect_until(:turn_end)
+
+    # Nested execution completion status is folded as :completed in Store.
+    {:ok, loaded_ap} = Store.load_session(store, s_ap.id)
+
+    assert Enum.any?(loaded_ap.tool_executions, fn e ->
+             e.execution_id == nested_ask.execution_id and e.status == :completed
+           end)
+
+    stop_session(s_ap, fn _ -> Sessions.stop(s_ap) end)
+
+    # 2. Store failure (read-only DB) fails closed BEFORE executing external side effects
+    #    for persisted, partial, unmapped, and nested tool calls.
+    {:ok, s_ro} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(s_ro)
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        :ok = Store.execute(store, "PRAGMA query_only = ON")
+        call = %Message.ToolCall{id: "ro1", name: "create_draft", arguments: %{"tag" => "ro"}}
+
+        {[{:tool_request, call.id, call.name, call.arguments}],
+         fn :tool_result, _tid, "ro1", result ->
+           send(elem(:persistent_term.get({ProbeTool, core}), 0), {:ro_result, result})
+           {[{:done, %{stop_reason: :end_turn, usage: nil}}], nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_ro, "read only")
+    _ = collect_until(:turn_end)
+    assert_receive {:ro_result, {:error, ro_err}}
+    assert ro_err =~ "persistence failed"
+    refute_received {:draft_written, "ro", _, _}
+    assert Agent.get(dest, &map_size(&1.drafts)) == 0
+    :ok = Store.execute(store, "PRAGMA query_only = OFF")
+    stop_session(s_ro, fn _ -> Sessions.stop(s_ro) end)
+
+    # 3. Unmapped x:... execution ID is preserved across BOTH resume AND fork when session
+    #    crashes after assistant message_end and before tool_result.
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        call = %Message.ToolCall{id: "u1", name: "create_draft", arguments: %{"tag" => "u1"}}
+
+        {[{:tool_request, call.id, call.name, call.arguments}],
+         fn :tool_result, _tid, "u1", _result ->
+           {[{:tool_call, call}, {:message_end, :tool_use, nil}], nil}
+         end}
+      end
+    )
+
+    {:ok, s_unmap} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(s_unmap)
+    :ok = Session.prompt(s_unmap, "unmapped then crash")
+    assert_receive {:draft_written, "u1", unmapped_exec_id, {:created, _}}
+    assert String.starts_with?(unmapped_exec_id, "x:")
+    assert_receive {:helyx_event, %{type: :message_end, data: %{message: %{role: :assistant}}}}
+    stop_session(s_unmap, &Process.exit(&1, :kill))
+
+    {:ok, s_unmap_resumed, _} = Sessions.resume(core, id: s_unmap.id)
+    {:ok, snap_resumed, _} = Session.subscribe(s_unmap_resumed)
+
+    assert %Message{tool_call_id: "u1", execution_id: ^unmapped_exec_id, is_error: true} =
+             Enum.find(snap_resumed.messages, &(&1.role == :tool_result))
+
+    {:ok, s_unmap_forked} = Sessions.fork(core, s_unmap.id)
+    {:ok, snap_forked, _} = Session.subscribe(s_unmap_forked)
+
+    assert %Message{tool_call_id: "u1", execution_id: ^unmapped_exec_id, is_error: true} =
+             Enum.find(snap_forked.messages, &(&1.role == :tool_result))
+
+    stop_session(s_unmap_resumed, fn _ -> Sessions.stop(s_unmap_resumed) end)
+    stop_session(s_unmap_forked, fn _ -> Sessions.stop(s_unmap_forked) end)
+
+    # 4. Duplicate provider call_ids in one assistant message requested sequentially before
+    #    echoing results reserve distinct positions (:0 and :1).
+    dup_c1 = %Message.ToolCall{id: "dup_same", name: "probe", arguments: %{"tag" => "d0"}}
+    dup_c2 = %Message.ToolCall{id: "dup_same", name: "probe", arguments: %{"tag" => "d1"}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, dup_c1},
+           {:tool_call, dup_c2},
+           {:message_end, :tool_use, nil},
+           {:tool_request, dup_c1.id, dup_c1.name, dup_c1.arguments}
+         ],
+         fn :tool_result, _tid, "dup_same", r1 ->
+           {[{:tool_request, dup_c2.id, dup_c2.name, dup_c2.arguments}],
+            fn :tool_result, _tid, "dup_same", r2 ->
+              {[
+                 {:tool_result, "dup_same", r1},
+                 {:tool_result, "dup_same", r2},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    {:ok, s_dup} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(s_dup)
+    :ok = Session.prompt(s_dup, "dup ids")
+    dup_events = collect_until(:turn_end)
+
+    assert_receive {:probe_ctx, "d0", ctx_d0}
+    assert_receive {:probe_ctx, "d1", ctx_d1}
+    assert ctx_d0.execution_id != ctx_d1.execution_id
+    assert String.ends_with?(ctx_d0.execution_id, ":0")
+    assert String.ends_with?(ctx_d1.execution_id, ":1")
+
+    [%{message: rd0}, %{message: rd1}] = of_type(dup_events, :tool_execution_end)
+    assert rd0.execution_id == ctx_d0.execution_id
+    assert rd1.execution_id == ctx_d1.execution_id
+
+    # 5. Delayed duplicate reply through Core is rejected (both 3-tuple digest check and
+    #    explicit 4-tuple execution_id check) and never closes the newer open execution.
+    seq_c1 = %Message.ToolCall{id: "reuse", name: "probe", arguments: %{"tag" => "first"}}
+    seq_c2 = %Message.ToolCall{id: "reuse", name: "probe", arguments: %{"tag" => "second"}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, seq_c1},
+           {:message_end, :tool_use, nil},
+           {:tool_request, seq_c1.id, seq_c1.name, seq_c1.arguments}
+         ],
+         fn :tool_result, _tid, "reuse", r1 ->
+           {[
+              {:tool_result, "reuse", r1},
+              {:tool_call, seq_c2},
+              {:message_end, :tool_use, nil},
+              {:tool_request, seq_c2.id, seq_c2.name, seq_c2.arguments}
+            ],
+            fn :tool_result, _tid, "reuse", r2 ->
+              {[
+                 # Stale 4-tuple with wrong execution_id AND stale 3-tuple duplicate of r1
+                 {:tool_result, "reuse", "wrong:0", r1},
+                 {:tool_result, "reuse", r1},
+                 # Genuine reply r2 must still close call 2
+                 {:tool_result, "reuse", r2},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "delayed dup")
+    delay_events = collect_until(:turn_end)
+
+    assert [%{message: m_first}, %{message: m_second}] =
+             of_type(delay_events, :tool_execution_end)
+
+    assert Message.text(m_first) == "ok:first"
+    assert Message.text(m_second) == "ok:second"
+
+    # 6. >256 sequential unmapped requests preserve original x:... ID via Store fallback
+    #    even for the evicted 1st call AND the 257th call.
+    n_unmapped = 258
+
+    unmapped_step =
+      fn step_fn, idx ->
+        call = %Message.ToolCall{
+          id: "um_#{idx}",
+          name: "probe",
+          arguments: %{"tag" => "u_#{idx}"}
+        }
+
+        if idx < n_unmapped do
+          {[{:tool_request, call.id, call.name, call.arguments}],
+           fn :tool_result, _tid, _id, _res -> step_fn.(step_fn, idx + 1) end}
+        else
+          {[{:tool_request, call.id, call.name, call.arguments}],
+           fn :tool_result, _tid, _id, res ->
+             c1 = %Message.ToolCall{id: "um_1", name: "probe", arguments: %{"tag" => "u_1"}}
+
+             {[
+                {:tool_call, c1},
+                {:tool_call, call},
+                {:message_end, :tool_use, nil},
+                {:tool_result, "um_1", {:ok, "ok:u_1"}},
+                {:tool_result, call.id, res},
+                {:done, %{stop_reason: :end_turn, usage: nil}}
+              ], nil}
+           end}
+        end
+      end
+
+    register_pt({ScriptProvider, core}, fn :turn, _tid, _ctx, _st ->
+      unmapped_step.(unmapped_step, 1)
+    end)
+
+    :ok = Session.prompt(s_dup, "many unmapped")
+    many_events = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "u_1", ctx_u1}
+    assert_receive {:probe_ctx, "u_258", ctx_u258}
+    [%{message: ru1}, %{message: ru258}] = of_type(many_events, :tool_execution_end)
+    assert ru1.execution_id == ctx_u1.execution_id
+    assert ru258.execution_id == ctx_u258.execution_id
+    stop_session(s_dup, fn _ -> Sessions.stop(s_dup) end)
+
+    # 7. Store.Codec & Store.Fold negative validation on malformed execution_ids/fields.
+    for bad <- ["", String.duplicate("a", 65), "bad\0id", 123] do
+      decoded =
+        Helyx.Store.Codec.decode(%{
+          "id" => "MSG000000001",
+          "role" => "tool_result",
+          "content" => [%{"type" => "text", "text" => "ok"}],
+          "tool_call_id" => "c1",
+          "tool_name" => "probe",
+          "execution_id" => bad
+        })
+
+      assert is_nil(decoded.execution_id)
+    end
+
+    meta = %{id: "S1", model: "script/ok", parent: nil, tools: nil}
+
+    for bad_payload <- [
+          %{"execution_id" => "", "turn_id" => "t", "call_id" => "c", "tool" => "p"},
+          %{
+            "execution_id" => "m:0",
+            "turn_id" => "t",
+            "call_id" => "c",
+            "tool" => "p",
+            "parent_execution_id" => "bad\0id"
+          },
+          %{
+            "execution_id" => "m:0",
+            "turn_id" => "t",
+            "call_id" => "c",
+            "tool" => "p",
+            "position" => -1
+          },
+          %{
+            "execution_id" => "m:0",
+            "turn_id" => "t",
+            "call_id" => "c",
+            "tool" => "p",
+            "status" => "bogus"
+          }
+        ] do
+      assert {:error, {:invalid_entry, _}} =
+               Helyx.Store.Fold.rows([{"tool_execution", bad_payload}], meta, store, dir, nil)
+    end
   end
 end

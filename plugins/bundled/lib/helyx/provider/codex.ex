@@ -128,7 +128,8 @@ defmodule Helyx.Provider.Codex do
     do: actions(reply(%{state | mcp: MCPServer.result(state.mcp, call_id, result)}, from, :ok))
 
   @impl true
-  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, state) do
+  def info(call, state)
+      when is_tuple(call) and tuple_size(call) in [5, 6] and elem(call, 0) == :mcp_call do
     turn_id = if State.program(state), do: State.turn_id(state)
     {events, mcp} = MCPServer.request(state.mcp, turn_id, call)
     {:ok, events, %{state | mcp: mcp}}
