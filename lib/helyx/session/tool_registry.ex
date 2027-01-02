@@ -11,6 +11,7 @@ defmodule Helyx.Session.ToolRegistry do
             announced: %{},
             sources: [],
             activated: [],
+            activated_order: [],
             version: 0,
             fixed_version: 0,
             waiters: %{},
@@ -25,6 +26,7 @@ defmodule Helyx.Session.ToolRegistry do
           announced: %{module() => [String.t()]},
           sources: [module()],
           activated: [String.t()],
+          activated_order: [String.t()],
           version: non_neg_integer(),
           fixed_version: non_neg_integer(),
           waiters: %{reference() => {GenServer.from(), reference()}},
@@ -81,7 +83,7 @@ defmodule Helyx.Session.ToolRegistry do
       for %{exposure: :deferred} = entry <- source_entries, into: %{}, do: {entry.name, entry}
 
     activated =
-      for name <- registry.activated,
+      for name <- registry.activated_order,
           entry = Map.get(deferred_by_name, name),
           entry != nil,
           do: spec(entry)
@@ -180,7 +182,9 @@ defmodule Helyx.Session.ToolRegistry do
   # Re-cap activated list after group changes because spec byte sizes may have grown.
   defp changed(registry) do
     registry = %{registry | version: registry.version + 1}
-    derive(%{registry | activated: capped(registry, registry.activated)})
+    next_activated = capped(registry, registry.activated)
+    next_order = sync_order(registry.activated_order, next_activated)
+    derive(%{registry | activated: next_activated, activated_order: next_order})
   end
 
   defp others(registry, key),
@@ -268,14 +272,27 @@ defmodule Helyx.Session.ToolRegistry do
   end
 
   # Reverse batch so highest-ranked names sit at the tail and are evicted last.
+  # Keep wire presentation order (`activated_order`) separate from LRU eviction
+  # order (`activated`) so re-activating an already-loaded tool never reorders specs.
   def activate(%__MODULE__{} = registry, names) do
     deferred = Map.new(deferred(registry))
     batch = names |> Enum.uniq() |> Enum.filter(&is_map_key(deferred, &1))
     list = (registry.activated -- batch) ++ Enum.reverse(batch)
-    derive(%{registry | activated: capped(registry, list)})
+    next_activated = capped(registry, list)
+    next_order = sync_order(registry.activated_order, next_activated)
+    derive(%{registry | activated: next_activated, activated_order: next_order})
   end
 
-  def restore(%__MODULE__{} = registry, activated), do: derive(%{registry | activated: activated})
+  def restore(%__MODULE__{} = registry, activated),
+    do: derive(%{registry | activated: activated, activated_order: activated})
+
+  defp sync_order(prev_order, next_activated) do
+    kept_set = MapSet.new(next_activated)
+    retained = Enum.filter(prev_order, &MapSet.member?(kept_set, &1))
+    retained_set = MapSet.new(retained)
+    added = Enum.reject(next_activated, &MapSet.member?(retained_set, &1))
+    retained ++ added
+  end
 
   defp capped(registry, list) do
     deferred = Map.new(deferred(registry))

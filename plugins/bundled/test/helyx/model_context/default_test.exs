@@ -248,6 +248,23 @@ defmodule Helyx.ModelContext.DefaultTest do
 
       assert hd(built_other_session.system) == static_block
 
+      # An empty base_prompt in an empty workspace omits the empty static block instead of emitting "".
+      empty_dir = Path.join(dir, "empty_ws")
+      File.mkdir_p!(empty_dir)
+
+      empty_built =
+        Default.build(%Helyx.Context{},
+          cwd: nil,
+          home: empty_dir,
+          model: @model,
+          session_id: "s-empty",
+          base_prompt: ""
+        )
+
+      assert [only_session] = empty_built.system
+      assert only_session =~ "## This session"
+      assert {:ok, _} = Helyx.Session.Stream.prepare(nil, nil, empty_built, [])
+
       refute Helyx.Context.system_text(
                build_tools.([%{name: "read", description: "", parameters: %{}}])
              ) =~

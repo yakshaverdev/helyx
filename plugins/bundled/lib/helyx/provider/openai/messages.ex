@@ -122,8 +122,10 @@ defmodule Helyx.Provider.OpenAI.Messages do
   end
 
   defp attach_cache_control(%{role: role, content: text} = msg)
-       when role in ["user", "assistant", "tool"] and is_binary(text) and text != "" do
-    {:ok, %{msg | content: [%{type: "text", text: text, cache_control: @ephemeral_cache}]}}
+       when role in ["user", "assistant", "tool"] and is_binary(text) do
+    if String.trim(text) != "",
+      do: {:ok, %{msg | content: [%{type: "text", text: text, cache_control: @ephemeral_cache}]}},
+      else: :skip
   end
 
   defp attach_cache_control(%{role: role, content: parts} = msg)
@@ -139,8 +141,10 @@ defmodule Helyx.Provider.OpenAI.Messages do
   defp mark_last_text_part([], _acc), do: :skip
 
   defp mark_last_text_part([%{type: "text", text: text} = part | rest], acc)
-       when is_binary(text) and text != "" do
-    {:ok, Enum.reverse(rest, [Map.put(part, :cache_control, @ephemeral_cache) | acc])}
+       when is_binary(text) do
+    if String.trim(text) != "",
+      do: {:ok, Enum.reverse(rest, [Map.put(part, :cache_control, @ephemeral_cache) | acc])},
+      else: mark_last_text_part(rest, [part | acc])
   end
 
   defp mark_last_text_part([part | rest], acc), do: mark_last_text_part(rest, [part | acc])

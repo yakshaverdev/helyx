@@ -225,8 +225,12 @@ defmodule Helyx.Compaction.Summary do
   # With a summary present, stored message usages reflect pre-compaction context, so estimate from `sent`.
   defp estimate(context, sent, nil) do
     case Totals.of(context.messages) do
-      {_totals, nil} -> size(sent)
-      {_totals, %{tokens: tokens, bytes: bytes}} -> tokens + div(bytes, 4)
+      {_totals, nil} ->
+        size(sent)
+
+      {_totals, %{tokens: tokens, bytes: bytes}} ->
+        ephemeral_bytes = Enum.sum_by(sent.ephemeral, &byte_size/1)
+        tokens + div(bytes + ephemeral_bytes, 4)
     end
   end
 

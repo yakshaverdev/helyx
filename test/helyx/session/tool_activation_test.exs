@@ -105,11 +105,12 @@ defmodule Helyx.Session.ToolActivationTest do
     # Activated deferred tools append after fixed and direct tools so activation preserves the tool prefix.
     assert context_tools(session) == "in_call,g__direct,g__b"
 
-    # No change, no entry and no event; re-activating moves a name to its new rank.
+    # No change, no entry and no event; re-activating updates eviction rank without shifting wire order.
     assert {["g__b"], []} = activate(session, ["g__b", "nope"])
     assert {["g__c", "g__b", "g__a"], [_]} = activate(session, ~w(g__a g__b g__c))
-    assert context_tools(session) == "in_call,g__direct,g__c,g__b,g__a"
+    assert context_tools(session) == "in_call,g__direct,g__b,g__c,g__a"
     assert {["g__c", "g__a", "g__d", "g__b"], [_]} = activate(session, ~w(g__b g__d))
+    assert context_tools(session) == "in_call,g__direct,g__b,g__c,g__a,g__d"
   end
 
   test "activation caps at 32 names and 65,536 spec bytes, evicting oldest", %{core: core} do

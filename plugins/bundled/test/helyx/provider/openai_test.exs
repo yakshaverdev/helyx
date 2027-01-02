@@ -836,22 +836,17 @@ defmodule Helyx.Provider.OpenAITest do
     a1 = %Message{role: :assistant, content: [tc]}
     t1 = Message.tool_result(tc, {:ok, "tool output"})
 
-    # 1. OpenAI auto mode: sends prompt_cache_key (clamped to 64 chars) and keeps prefix identical across ephemeral changes.
+    # 1. OpenAI auto mode: identical history with changing ephemeral produces byte-identical prefix before the reminder.
     long_sid = String.duplicate("s", 80)
 
     ctx1 = %Context{
       system: ["Workspace rules", "Session s1"],
-      messages: [u1],
+      messages: [u1, a1, t1],
       ephemeral: ["Clock: 10:00"],
       tools: [tool_a, tool_b]
     }
 
-    ctx2 = %Context{
-      system: ["Workspace rules", "Session s1"],
-      messages: [u1, a1, t1],
-      ephemeral: ["Clock: 10:01"],
-      tools: [tool_a, tool_b]
-    }
+    ctx1_next_tick = %{ctx1 | ephemeral: ["Clock: 10:01"]}
 
     assert {:ok, s1} =
              OpenAI.stream("gpt-5", ctx1,
@@ -863,26 +858,29 @@ defmodule Helyx.Provider.OpenAITest do
     assert Enum.to_list(s1) != []
     assert_received {:raw_request, raw1, body1}
 
-    assert {:ok, s2} =
-             OpenAI.stream("gpt-5", ctx2,
+    assert {:ok, s1_tick} =
+             OpenAI.stream("gpt-5", ctx1_next_tick,
                provider_id: "openai",
                session_id: long_sid,
                turn_id: "t2"
              )
 
-    assert Enum.to_list(s2) != []
-    assert_received {:raw_request, _raw2, body2}
+    assert Enum.to_list(s1_tick) != []
+    assert_received {:raw_request, raw1_tick, body1_tick}
 
     assert body1["prompt_cache_key"] == String.duplicate("s", 64)
-    assert body1["tools"] == body2["tools"]
-    assert Enum.take(body1["messages"], 2) == Enum.take(body2["messages"], 2)
+    assert body1["tools"] == body1_tick["tools"]
+    assert Enum.drop(body1["messages"], -1) == Enum.drop(body1_tick["messages"], -1)
+    [raw_prefix_1, _] = String.split(raw1, "<system-reminder>", parts: 2)
+    [raw_prefix_2, _] = String.split(raw1_tick, "<system-reminder>", parts: 2)
+    assert raw_prefix_1 == raw_prefix_2
 
     assert List.last(body1["messages"]) == %{
              "role" => "user",
              "content" => "<system-reminder>\nClock: 10:00\n</system-reminder>"
            }
 
-    assert List.last(body2["messages"]) == %{
+    assert List.last(body1_tick["messages"]) == %{
              "role" => "user",
              "content" => "<system-reminder>\nClock: 10:01\n</system-reminder>"
            }
@@ -890,16 +888,17 @@ defmodule Helyx.Provider.OpenAITest do
     # Canonical JSON sorts keys deterministically (including nested tool parameters and 40-key tool_call arguments).
     assert raw1 =~ ~s("properties":{"a":{"type":"integer"},"z":{"type":"string"}})
 
-    assert Enum.at(body2["messages"], 2)["tool_calls"]
+    assert Enum.at(body1["messages"], 2)["tool_calls"]
            |> hd()
            |> get_in(["function", "arguments"])
            |> String.starts_with?(~s({"k1":1,"k10":10,))
 
-    # 2. OpenRouter Anthropic auto mode: stamps <= 4 cache_control breakpoints (last tool, system[0], system[last], last stable msg before ephemeral).
+    # 2. OpenRouter Anthropic auto mode: identical history + changing ephemeral keeps raw prefix byte-identical,
+    #    and stamps <= 4 cache_control breakpoints (last tool, system[0], system[last], last stable msg before ephemeral).
     ctx_or = %Context{
       system: ["Workspace rules", "Middle block", "Session s1"],
       messages: [u1, a1, t1],
-      ephemeral: ["Mode: safe"],
+      ephemeral: ["Mode: safe (1)"],
       tools: [tool_a, tool_b]
     }
 
@@ -911,7 +910,20 @@ defmodule Helyx.Provider.OpenAITest do
              )
 
     assert Enum.to_list(s_or) != []
-    assert_received {:raw_request, _raw_or, body_or}
+    assert_received {:raw_request, raw_or_1, body_or}
+
+    assert {:ok, s_or_2} =
+             OpenAI.stream("anthropic/claude-sonnet-4", %{ctx_or | ephemeral: ["Mode: safe (2)"]},
+               provider_id: "openrouter",
+               session_id: "sess-or",
+               turn_id: "t2"
+             )
+
+    assert Enum.to_list(s_or_2) != []
+    assert_received {:raw_request, raw_or_2, _body_or_2}
+    [or_prefix_1, _] = String.split(raw_or_1, "<system-reminder>", parts: 2)
+    [or_prefix_2, _] = String.split(raw_or_2, "<system-reminder>", parts: 2)
+    assert or_prefix_1 == or_prefix_2
 
     refute Map.has_key?(body_or, "prompt_cache_key")
     [wire_a, wire_b] = body_or["tools"]
@@ -948,8 +960,22 @@ defmodule Helyx.Provider.OpenAITest do
     # Trailing ephemeral reminder is never marked as a cache breakpoint.
     assert eph_msg == %{
              "role" => "user",
-             "content" => "<system-reminder>\nMode: safe\n</system-reminder>"
+             "content" => "<system-reminder>\nMode: safe (1)\n</system-reminder>"
            }
+
+    # Explicit prompt_cache: :none opt disables breakpoints and prompt_cache_key (e.g. one-shot UtilityModel calls).
+    assert {:ok, s_or_none} =
+             OpenAI.stream("anthropic/claude-sonnet-4", ctx_or,
+               provider_id: "openrouter",
+               session_id: "sess-or",
+               turn_id: "t3",
+               prompt_cache: :none
+             )
+
+    assert Enum.to_list(s_or_none) != []
+    assert_received {:raw_request, _, body_or_none}
+    assert is_binary(hd(body_or_none["messages"])["content"])
+    refute Enum.any?(body_or_none["tools"], &Map.has_key?(&1, "cache_control"))
 
     # 3. Non-Anthropic OpenRouter models and custom local endpoints do not receive cache_control.
     assert {:ok, s_or_oai} =
@@ -1007,15 +1033,16 @@ defmodule Helyx.Provider.OpenAITest do
                "[DONE]"
              ])
 
-    # 5. HarnessIO.split_prompt appends ephemeral reminders to the current turn's prompt, not history.
+    # 5. HarnessIO.split_prompt prepends ephemeral reminders before the trailing user prompt
+    #    so harness CLIs (like Claude Code) still recognize slash commands in the last text block.
     {prompt, history} =
-      Helyx.HarnessIO.split_prompt([u1, a1, Message.user("next")], ["Mode: safe"])
+      Helyx.HarnessIO.split_prompt([u1, a1, Message.user("/context")], ["Mode: safe"])
 
     assert Enum.map(history, & &1.role) == [:user, :assistant]
 
     assert Enum.map(prompt, &Message.text/1) == [
-             "next",
-             "<system-reminder>\nMode: safe\n</system-reminder>"
+             "<system-reminder>\nMode: safe\n</system-reminder>",
+             "/context"
            ]
 
     # 6. Endpoint rejects invalid :prompt_cache modes.

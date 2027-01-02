@@ -49,7 +49,8 @@ defmodule Helyx.UtilityModel do
         session_id: Helyx.Session.Id.new(),
         turn_id: "utility",
         cwd: File.cwd!(),
-        max_output_tokens: nil
+        max_output_tokens: nil,
+        prompt_cache: :none
       ]
 
       task =
@@ -68,7 +69,21 @@ defmodule Helyx.UtilityModel do
   defp system_blocks(nil), do: []
   defp system_blocks(""), do: []
   defp system_blocks(text) when is_binary(text), do: [text]
-  defp system_blocks(list) when is_list(list), do: Enum.reject(list, &(&1 == ""))
+
+  defp system_blocks(list) when is_list(list) do
+    if Enum.all?(list, &is_binary/1) do
+      Enum.reject(list, &(&1 == ""))
+    else
+      raise ArgumentError, ":system list entries must be strings"
+    end
+  end
+
+  defp system_blocks(other),
+    do:
+      raise(
+        ArgumentError,
+        ":system must be a string, list of strings, or nil, got: #{inspect(other)}"
+      )
 
   # A stream that ends with no `:done` or `:error` fails, as in `Helyx.Provider.Loop`.
   defp call(provider, model, context, opts) do

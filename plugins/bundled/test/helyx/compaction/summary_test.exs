@@ -53,6 +53,12 @@ defmodule Helyx.Compaction.SummaryTest do
     with_u2 = &(base ++ [user("u2", &1)])
     assert %Context{} = compact(with_u2.("hi"), :auto)
     assert {:summarize, %Plan{tokens_before: 83_617}} = compact(with_u2.("abcd"), :auto)
+
+    # New ephemeral content counts toward auto-compaction trigger after provider-reported usage.
+    assert {:summarize, %Plan{tokens_before: tokens_with_eph}} =
+             compact(with_u2.("hi"), :auto, ephemeral: [String.duplicate("e", 1_000)])
+
+    assert tokens_with_eph > 83_616
     big = compact(with_u2.(words(30_000)), :auto)
     assert {:summarize, %Plan{first_kept_id: "u2", tokens_before: 113_616}} = big
 

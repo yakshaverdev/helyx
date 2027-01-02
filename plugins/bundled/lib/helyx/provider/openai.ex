@@ -11,12 +11,21 @@ defmodule Helyx.Provider.OpenAI do
   at start:
 
       config :helyx_plugins, :openai_endpoints, [
-        [id: "openai", base_url: "https://api.openai.com/v1", key_env: "OPENAI_API_KEY"],
+        [
+          id: "openai",
+          base_url: "https://api.openai.com/v1",
+          key_env: "OPENAI_API_KEY",
+          prompt_cache: :auto
+        ],
         [id: "ollama", base_url: "http://localhost:11434/v1"]
       ]
 
-  With no such env it serves `openai/<model>` and `openrouter/<model>`.
-  A module can also serve one endpoint fixed at compile time:
+  With no such env it serves `openai/<model>` and `openrouter/<model>` with
+  `prompt_cache: :auto`. `:prompt_cache` accepts `:auto` (sends
+  `prompt_cache_key` on OpenAI and OpenRouter `openai/*`, and Anthropic
+  `cache_control` breakpoints on OpenRouter `anthropic/*`), `:openai`,
+  `:anthropic`, or `:none` (default for custom endpoints). A module can also
+  serve one endpoint fixed at compile time:
 
       defmodule Acme.Provider.Local do
         use Helyx.Provider.OpenAI, id: "local", base_url: "http://localhost:11434/v1"
@@ -215,11 +224,17 @@ defmodule Helyx.Provider.OpenAI do
   defp request(endpoint, model, context, opts, key, req_options) do
     encoded_body = Messages.canonical_json!(body(endpoint, model, context, opts))
     custom_headers = headers(endpoint.headers, opts)
+    present = MapSet.new(custom_headers, fn {name, _} -> String.downcase(name) end)
 
-    req_headers =
-      if Enum.any?(custom_headers, fn {name, _} -> String.downcase(name) == "content-type" end),
-        do: custom_headers,
-        else: [{"content-type", "application/json"} | custom_headers]
+    default_headers =
+      for {name, _} = pair <- [
+            {"accept", "application/json"},
+            {"content-type", "application/json"}
+          ],
+          not MapSet.member?(present, name),
+          do: pair
+
+    req_headers = default_headers ++ custom_headers
 
     Req.new(
       [
@@ -249,7 +264,7 @@ defmodule Helyx.Provider.OpenAI do
   defp body(endpoint, model, context, opts) do
     core = Keyword.get(opts, :core)
     resolver = content_resolver(core, opts)
-    cache_mode = resolve_prompt_cache(endpoint, model)
+    cache_mode = resolve_prompt_cache(endpoint, model, Keyword.get(opts, :prompt_cache))
 
     msg_opts = [
       supports_images?: resolve_supports_images(endpoint, model, core, opts),
@@ -269,7 +284,10 @@ defmodule Helyx.Provider.OpenAI do
     |> put_limit(endpoint.max_tokens_field, opts[:max_output_tokens])
   end
 
-  defp resolve_prompt_cache(%Endpoint{prompt_cache: :auto} = endpoint, model) do
+  defp resolve_prompt_cache(_endpoint, _model, mode) when mode in [:openai, :anthropic, :none],
+    do: mode
+
+  defp resolve_prompt_cache(%Endpoint{prompt_cache: :auto} = endpoint, model, _override) do
     host = endpoint_host(endpoint.base_url)
 
     cond do
@@ -288,7 +306,7 @@ defmodule Helyx.Provider.OpenAI do
     end
   end
 
-  defp resolve_prompt_cache(%Endpoint{prompt_cache: mode}, _model), do: mode
+  defp resolve_prompt_cache(%Endpoint{prompt_cache: mode}, _model, _override), do: mode
 
   defp endpoint_host(url) do
     case URI.new(url) do
