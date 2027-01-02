@@ -82,8 +82,8 @@ function WorkGroup({ tools, running, ms }: { tools: ToolRow[]; running: boolean;
                 </T>
               </View>
               {t.running && t.progressText ? (
-                <View style={{ backgroundColor: c.block, borderRadius: radius.block, paddingHorizontal: 10, paddingVertical: 6 }}>
-                  <T variant="mono" tone="ink3" numberOfLines={6}>
+                <View style={{ backgroundColor: c.block, borderRadius: radius.block, paddingHorizontal: 10, paddingVertical: 6, maxHeight: 132, overflow: "hidden", justifyContent: "flex-end" }}>
+                  <T variant="mono" tone="ink3">
                     {t.progressText}
                   </T>
                 </View>

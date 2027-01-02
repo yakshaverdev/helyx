@@ -110,8 +110,8 @@ defmodule Helyx.Tool.ProgressE2ETest do
           id: "c_burst",
           name: "bash",
           arguments: %{
-            "command" => "head -c 33554432 /dev/zero | tr '\\000' '\\377'; printf '\\nDONE\\n'",
-            "timeout" => 5
+            "command" => "head -c 100663296 /dev/zero | tr '\\000' '\\200'; printf '\\nDONE\\n'",
+            "timeout" => 1
           }
         }
       ],
@@ -155,7 +155,7 @@ defmodule Helyx.Tool.ProgressE2ETest do
              match?([%{"kind" => "code_trace", "total" => n} | _] when n >= 1, d["ui_blocks"])
            end)
 
-    # 3. High-throughput invalid-UTF-8 Bash burst finishes promptly without timing out or corrupting UTF-8.
+    # 3. 96 MiB invalid-UTF-8 (0x80) Bash burst finishes within 1s and stays coalesced.
     _ = req(sock, "5", "prompt", %{"session" => sid, "text" => "run burst"})
     burst_events = collect_ws_until(sock, sub, "turn_end")
 
@@ -171,6 +171,9 @@ defmodule Helyx.Tool.ProgressE2ETest do
       for %{"type" => "tool_execution_update", "data" => d} <- burst_events,
           d["call_id"] == "c_burst",
           do: d
+
+    assert burst_updates != []
+    assert length(burst_updates) <= 20
 
     assert Enum.all?(burst_updates, fn d ->
              is_binary(d["text"]) and String.valid?(d["text"]) and byte_size(d["text"]) <= 16_384

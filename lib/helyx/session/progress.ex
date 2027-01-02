@@ -181,7 +181,7 @@ defmodule Helyx.Session.Progress do
   def tail_utf8(bin, max_bytes \\ @max_text_bytes) when is_binary(bin) and max_bytes > 0 do
     slice =
       if byte_size(bin) > max_bytes,
-        do: bin |> binary_part(byte_size(bin) - max_bytes, max_bytes) |> drop_leading_cont(),
+        do: bin |> binary_part(byte_size(bin) - max_bytes, max_bytes) |> drop_leading_cont(3),
         else: bin
 
     repaired = if String.valid?(slice), do: slice, else: String.replace_invalid(slice)
@@ -192,7 +192,7 @@ defmodule Helyx.Session.Progress do
       else
         repaired
         |> binary_part(byte_size(repaired) - max_bytes, max_bytes)
-        |> drop_leading_cont()
+        |> drop_leading_cont(3)
       end
 
     :binary.copy(trimmed)
@@ -343,7 +343,7 @@ defmodule Helyx.Session.Progress do
       {:ok, blocks} when is_list(blocks) ->
         case UIBlock.check_list(blocks) do
           {:ok, checked} ->
-            checked
+            detach_binaries(checked)
 
           :error ->
             raise ArgumentError,
@@ -415,7 +415,9 @@ defmodule Helyx.Session.Progress do
         put_entry(state, token, %{entry | timer: timer, pending?: false})
 
       :missing ->
-        put_entry(state, token, %{entry | timer: nil, pending?: false})
+        # Still arm cooldown so an empty or unemittable slot cannot bypass coalescing.
+        timer = Process.send_after(self(), {:tool_progress_flush, token}, runs.progress_ms)
+        put_entry(state, token, %{entry | timer: timer, pending?: false})
     end
   end
 
@@ -479,6 +481,19 @@ defmodule Helyx.Session.Progress do
     ArgumentError -> :ok
   end
 
-  defp drop_leading_cont(<<2::2, _::6, rest::binary>>), do: drop_leading_cont(rest)
-  defp drop_leading_cont(bin), do: bin
+  # A single UTF-8 code point has at most 3 continuation bytes; bounding the skip
+  # ensures repeated raw 0x80..0xBF streams repair to U+FFFD instead of emptying.
+  defp drop_leading_cont(<<2::2, _::6, rest::binary>>, n) when n > 0,
+    do: drop_leading_cont(rest, n - 1)
+
+  defp drop_leading_cont(bin, _n), do: bin
+
+  defp detach_binaries(bin) when is_binary(bin), do: :binary.copy(bin)
+  defp detach_binaries(list) when is_list(list), do: Enum.map(list, &detach_binaries/1)
+
+  defp detach_binaries(map) when is_map(map) do
+    Map.new(map, fn {k, v} -> {detach_binaries(k), detach_binaries(v)} end)
+  end
+
+  defp detach_binaries(other), do: other
 end

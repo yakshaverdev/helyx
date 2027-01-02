@@ -172,11 +172,55 @@ export function ownGet<T>(record: Record<string, T> | undefined | null, key: str
   return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
+export interface ToolProgressLike<B = JsonObject> {
+  call_id: string;
+  tool: string;
+  parent_call_id?: string | null;
+  text?: string | null;
+  ui_blocks?: B[];
+}
+
+/**
+ * Resolves live progress for a top-level call, merging direct progress with the
+ * latest live nested child progress matched via `parent_call_id` (e.g. Codemode
+ * `ui_blocks` combined with its running nested Bash `text`).
+ */
+export function progressForCall<B = JsonObject>(
+  record: Record<string, ToolProgressLike<B>> | undefined | null,
+  callId: string,
+): { call_id: string; tool: string; parent_call_id: string | null; text: string | null; ui_blocks: B[] } | undefined {
+  if (!record) return undefined;
+  const direct = ownGet(record, callId);
+  let nestedText: string | null = null;
+  let nestedBlocks: B[] = [];
+  let latestNested: ToolProgressLike<B> | undefined;
+  for (const key of Object.keys(record)) {
+    const entry = record[key];
+    if (entry.parent_call_id !== callId) continue;
+    latestNested = entry;
+    if (entry.text) nestedText = entry.text;
+    if (entry.ui_blocks && entry.ui_blocks.length > 0) nestedBlocks = entry.ui_blocks;
+  }
+  if (!direct && !latestNested) return undefined;
+  const directText = direct?.text ?? null;
+  const directBlocks = direct?.ui_blocks ?? [];
+  const base = direct ?? latestNested!;
+  return {
+    call_id: base.call_id,
+    tool: base.tool,
+    parent_call_id: base.parent_call_id ?? null,
+    text: directText ?? nestedText,
+    ui_blocks: directBlocks.length > 0 ? directBlocks : nestedBlocks,
+  };
+}
+
 function putToolProgress(
   prev: Record<string, ToolProgress>,
   progress: ToolProgress,
 ): Record<string, ToolProgress> {
   const next = Object.assign(emptyToolProgress(), prev);
+  // Delete before re-inserting so key order reflects the most recently updated call.
+  delete next[progress.call_id];
   next[progress.call_id] = progress;
   const keys = Object.keys(next);
   if (keys.length > MAX_TOOL_PROGRESS_ENTRIES) {

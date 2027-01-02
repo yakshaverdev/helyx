@@ -1,4 +1,4 @@
-import { ownGet } from "../../../shared/wire";
+import { progressForCall } from "../../../shared/wire";
 import type { ContentBlock, Message, ToolProgress, UiBlock } from "./types";
 
 export interface ToolCall {
@@ -78,7 +78,7 @@ export function transcriptRows(
     message.content.forEach((block, index) => {
       const id = `${message.id}:${index}`;
       if (block.type === "tool_call") {
-        const live = ownGet(toolProgress, block.id);
+        const live = progressForCall(toolProgress, block.id);
         const call: ToolCall = {
           id: block.id,
           name: block.name,

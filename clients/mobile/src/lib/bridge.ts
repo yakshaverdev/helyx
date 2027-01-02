@@ -14,7 +14,7 @@ import {
   WireError,
   deadlineMs,
   isPlainObject,
-  ownGet,
+  progressForCall,
   transcriptRows,
   utf8ByteLength,
   type JsonObject,
@@ -472,7 +472,7 @@ function mapSessionState(fold: SessionFoldState): SessionState {
   const rows: Row[] = transcriptRows(fold.messages).map((r) => {
     if (r.kind === "message") return { type: "message", message: mapMessage(r.message) };
     if (r.kind === "orphan") return { type: "orphan", message: mapMessage(r.message) };
-    const rawProgress = r.result === null ? ownGet(fold.tool_progress, r.call.id) : undefined;
+    const rawProgress = r.result === null ? progressForCall(fold.tool_progress, r.call.id) : undefined;
     const progress = rawProgress
       ? {
           callId: rawProgress.call_id,

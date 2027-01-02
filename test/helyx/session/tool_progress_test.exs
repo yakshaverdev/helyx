@@ -76,7 +76,15 @@ defmodule Helyx.Session.ToolProgressTest do
 
     def run(%{"mode" => "large_binary"}, _cwd) do
       huge = String.duplicate("a", 2 * 1_048_576) <> "TAIL_MARKER"
-      :ok = Helyx.Tool.progress(huge)
+      # Also slice a small sub-binary from `huge` into top-level and nested ui_blocks fields.
+      slice = binary_part(huge, byte_size(huge) - 64, 64)
+
+      :ok =
+        Helyx.Tool.progress(
+          text: huge,
+          ui_blocks: [%{"kind" => "note", "text" => slice, "meta" => %{"detail" => slice}}]
+        )
+
       Process.sleep(50)
       {:ok, "large_done"}
     end
@@ -144,6 +152,12 @@ defmodule Helyx.Session.ToolProgressTest do
     # and still validates bad arguments.
     assert :ok = Helyx.Tool.progress("outside_call")
     assert_raise ArgumentError, fn -> Helyx.Tool.progress(unknown: "x") end
+
+    # Repeated 0x80 continuation bytes repair to non-empty valid UTF-8 instead of collapsing to "".
+    cont_tail = Progress.tail_utf8(String.duplicate(<<0x80>>, 32_768))
+    assert cont_tail != ""
+    assert String.valid?(cont_tail)
+    assert byte_size(cont_tail) <= Progress.max_text_bytes()
 
     core = :"prog_core_#{System.unique_integer([:positive])}"
     model = "pm_#{System.unique_integer([:positive])}"
@@ -215,6 +229,10 @@ defmodule Helyx.Session.ToolProgressTest do
     assert String.ends_with?(large_update.text, "TAIL_MARKER")
     assert byte_size(large_update.text) <= Progress.max_text_bytes()
     assert :binary.referenced_byte_size(large_update.text) <= Progress.max_text_bytes()
+
+    [%{"text" => block_text, "meta" => %{"detail" => nested_detail}}] = large_update.ui_blocks
+    assert :binary.referenced_byte_size(block_text) <= 1_024
+    assert :binary.referenced_byte_size(nested_detail) <= 1_024
 
     # 1b. Flood of 5,000 updates coalesces to a handful of bounded valid-UTF-8 tails keeping latest line.
     assert :ok = Session.prompt(session, "run flood")

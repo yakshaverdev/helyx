@@ -40,6 +40,20 @@ describe("turns and cites", () => {
     const liveBlocksRow = runningTurn.rows.find((r) => r.kind === "blocks");
     expect(liveBlocksRow && liveBlocksRow.kind === "blocks" ? liveBlocksRow.blocks : null).toEqual([liveBlock]);
 
+    // Nested child progress (e.g. Bash inside Codemode) surfaces live output on its parent call row.
+    const nestedProgress = {
+      "a2-c": { call_id: "a2-c", tool: "codemode", ui_blocks: [liveBlock] },
+      "nested-1": { call_id: "nested-1", tool: "bash", parent_call_id: "a2-c", text: "nested step 1" },
+      "nested-2": { call_id: "nested-2", tool: "bash", parent_call_id: "a2-c", text: "nested step 2" },
+    };
+    const nestedTurn = foldTurns([user("u1", "Run"), call("a2", "codemode", { code: "..." })], NONE, true, nestedProgress)[0];
+    const nestedTools = nestedTurn.rows.find((r) => r.kind === "tools");
+    expect(nestedTools && nestedTools.kind === "tools" ? nestedTools.calls[0] : null).toMatchObject({
+      state: "running",
+      output: "nested step 2",
+      ui_blocks: [liveBlock],
+    });
+
     const finishedTurn = foldTurns(
       [user("u1", "Run"), call("a2", "bash", { command: "mix test" }), result("r2", "a2-c", "bash", "all passed")],
       NONE,

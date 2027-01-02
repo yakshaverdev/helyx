@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatDuration } from "../lib/attention";
 import { cutPath, formatCounts, formatSummary, lineNumber, parseUnifiedDiff, totalsOfFiles } from "../lib/diff";
-import { argumentOf, foldTranscript, footerLabel, pathOfCall, workLabel } from "../lib/transcript";
+import { argumentOf, foldTranscript, footerLabel, pathOfCall, tailProgressLines, workLabel } from "../lib/transcript";
 import type { Message, Row, SessionState } from "../lib/types";
 
 let n = 0;
@@ -48,6 +48,19 @@ describe("foldTranscript", () => {
 
     const streaming = foldTranscript({ session: session([say("user", "Hi")], { running: true, partial: msg("assistant", "Hel") }) });
     expect(streaming.items[streaming.items.length - 1]).toMatchObject({ kind: "prose", text: "Hel", streaming: true });
+
+    // Live progress keeps the newest 6 lines instead of truncating at the first 6.
+    const tenLines = Array.from({ length: 10 }, (_, i) => `line-${i + 1}`).join("\n") + "\n";
+    expect(tailProgressLines(tenLines)).toBe("line-5\nline-6\nline-7\nline-8\nline-9\nline-10");
+    const liveCall: Row = {
+      type: "call",
+      call: { type: "toolCall", id: "c-live", name: "bash", arguments: JSON.stringify({ command: "make" }) },
+      result: null,
+      progress: { callId: "c-live", tool: "bash", parentCallId: null, text: tenLines, uiBlocks: [] },
+    };
+    const withProgress = foldTranscript({ session: session([say("user", "Build"), liveCall], { running: true }) });
+    const liveWork = withProgress.items.find((i) => i.kind === "work");
+    expect(liveWork?.kind === "work" ? liveWork.tools[0].progressText : null).toBe("line-5\nline-6\nline-7\nline-8\nline-9\nline-10");
   });
 
   it("gives each finished turn a footer with known duration and preserves UI blocks and notices", () => {

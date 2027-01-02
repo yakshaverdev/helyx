@@ -80,6 +80,15 @@ function parseArgs(json: string): { [key: string]: unknown } {
 const PATH_KEYS = ["path", "file_path", "filePath", "file", "notebook_path"];
 const ARG_KEYS = ["command", "cmd", ...PATH_KEYS, "pattern", "query", "url", "description"];
 const EDIT_TOOLS = /^(edit|write|multi_?edit|apply_?patch|create|str_replace.*|notebook_?edit)$/i;
+const MAX_LIVE_PROGRESS_LINES = 6;
+
+/** Keeps the newest `maxLines` lines of live tool progress so long outputs scroll forward. */
+export function tailProgressLines(text: string, maxLines = MAX_LIVE_PROGRESS_LINES): string {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return "";
+  const lines = trimmed.split("\n");
+  return lines.length <= maxLines ? trimmed : lines.slice(-maxLines).join("\n");
+}
 
 /** The main argument of a call, cut to one line. */
 export function argumentOf(json: string): string {
@@ -164,7 +173,8 @@ export function foldTranscript({ session, durations }: FoldInput): { items: Tran
       const turn = open();
       const group = work(turn);
       const running = row.result === null;
-      const progressText = running && row.progress?.text ? row.progress.text : undefined;
+      const tail = running && row.progress?.text ? tailProgressLines(row.progress.text) : "";
+      const progressText = tail ? tail : undefined;
       group.tools.push({
         id: row.call.id,
         name: row.call.name,
