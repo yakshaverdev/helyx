@@ -241,8 +241,13 @@ defmodule Helyx.Session do
 
       init = Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit})
 
-      fork_opts =
-        [at: at, cwd: final_cwd, model: override_model, tools: effective_only]
+      fork_opts = [
+        at: at,
+        cwd: final_cwd,
+        model: override_model,
+        tools: effective_only,
+        requester: self()
+      ]
 
       Server.create(
         %{

@@ -502,8 +502,9 @@ defmodule Helyx.Store do
     at = Keyword.get(opts, :at)
     override_model = Keyword.get(opts, :model)
     deadline = Keyword.get(opts, :deadline, :infinity)
+    requester_pid = Keyword.get(opts, :requester)
 
-    with :ok <- check_caller_alive(caller_pid),
+    with :ok <- check_callers_alive(caller_pid, requester_pid),
          :ok <- check_id(source_id),
          :ok <- check_id(new_id),
          :ok <- check_fork_at(at),
@@ -518,6 +519,7 @@ defmodule Helyx.Store do
         req_tools: req_tools,
         validate_model: validate_model,
         caller_pid: caller_pid,
+        requester_pid: requester_pid,
         now: Keyword.get_lazy(opts, :now, &now_unix/0),
         ts: Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
       }
@@ -561,16 +563,18 @@ defmodule Helyx.Store do
          },
          {:ok, %Resumed{} = resumed} <-
            Fold.rows(decoded_rows, fork_meta, store, dir, final_cwd),
-         :ok <- check_caller_alive(ctx.caller_pid),
+         :ok <- check_callers_alive(ctx.caller_pid, ctx.requester_pid),
          :ok <- insert_fork_row(conn, fork_meta, initial_model, prompt),
          :ok <- insert_fork_entries(conn, stmts, ctx.new_id, entries),
-         :ok <- check_caller_alive(ctx.caller_pid) do
+         :ok <- check_callers_alive(ctx.caller_pid, ctx.requester_pid) do
       {:ok, {resumed, validated}}
     end
   end
 
-  defp check_caller_alive(pid) when is_pid(pid) do
-    if Process.alive?(pid), do: :ok, else: {:error, :timeout}
+  defp check_callers_alive(caller_pid, requester_pid) when is_pid(caller_pid) do
+    if Process.alive?(caller_pid) and (is_nil(requester_pid) or Process.alive?(requester_pid)),
+      do: :ok,
+      else: {:error, :timeout}
   end
 
   defp check_id(id) do

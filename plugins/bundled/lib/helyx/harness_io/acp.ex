@@ -331,20 +331,32 @@ defmodule Helyx.HarnessIO.ACP do
         do: %{type: "text", text: text}
   end
 
+  @history_wrapper_bytes byte_size(
+                           JSON.encode!(%{
+                             type: "text",
+                             text: "<conversation-history>\n\n</conversation-history>"
+                           })
+                         )
+
   defp build_history_block(false, _history, _provider), do: {:ok, [], 0}
   defp build_history_block(true, [], _provider), do: {:ok, [], 0}
 
   defp build_history_block(true, history, provider) do
     entries = for message <- history, do: {message, 1, message.role != :tool_result}
 
-    case HarnessIO.cap_replay(entries, length(history), &encode_history_message/1) do
+    case HarnessIO.cap_replay(
+           entries,
+           length(history),
+           &encode_history_budget/1,
+           @history_wrapper_bytes
+         ) do
       {:ok, [], cut} ->
         {:ok, [], cut}
 
       {:ok, kept, cut} ->
         text =
           "<conversation-history>\n" <>
-            Enum.map_join(kept, "\n\n", &elem(&1, 1)) <>
+            Enum.map_join(kept, "\n\n", fn {msg, _} -> format_history_message(msg) end) <>
             "\n</conversation-history>"
 
         {:ok, [%{type: "text", text: text}], cut}
@@ -354,24 +366,34 @@ defmodule Helyx.HarnessIO.ACP do
     end
   end
 
-  defp encode_history_message(%Message{role: :user} = message) do
+  # Measure the exact JSON-encoded byte contribution of each message plus the
+  # 4-byte `\\n\\n` separator (`JSON.encode!/1` adds 2 quotes + 2 padding bytes).
+  defp encode_history_budget(message) do
+    case format_history_message(message) do
+      false -> false
+      text -> [JSON.encode!(text), "  "]
+    end
+  end
+
+  defp format_history_message(%Message{role: :user} = message) do
     case render_history_blocks(message.content) do
       "" -> false
       text -> "User:\n" <> text
     end
   end
 
-  defp encode_history_message(%Message{role: :assistant} = message) do
+  defp format_history_message(%Message{role: :assistant} = message) do
     case render_history_blocks(message.content) do
       "" -> false
       text -> "Assistant:\n" <> text
     end
   end
 
-  defp encode_history_message(%Message{role: :tool_result} = message) do
+  defp format_history_message(%Message{role: :tool_result} = message) do
     label = message.tool_name || "tool"
-    text = Message.render_text(message)
-    "Tool result (#{label}):\n" <> text
+    id_part = if is_binary(message.tool_call_id), do: ", id=#{message.tool_call_id}", else: ""
+    err_part = if message.is_error, do: ", error", else: ""
+    "Tool result (#{label}#{id_part}#{err_part}):\n" <> Message.render_text(message)
   end
 
   defp render_history_blocks(blocks) do
@@ -380,9 +402,6 @@ defmodule Helyx.HarnessIO.ACP do
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n")
   end
-
-  defp render_history_block(%Message.ToolCall{name: name, arguments: args}),
-    do: "[tool_call #{name}: #{JSON.encode!(args)}]"
 
   defp render_history_block(%Message.Thinking{}), do: ""
   defp render_history_block(block), do: Message.Content.render_block(block)

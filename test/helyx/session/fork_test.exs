@@ -287,6 +287,34 @@ defmodule Helyx.Session.ForkTest do
     assert {:error, :not_found} = Store.find(store, dead_id)
     assert {:ok, ^before_rows} = Helyx.DB.all(store, "SELECT id FROM sessions ORDER BY id")
 
+    # Original requester dying during Sessions.fork/3 while the session process waits behind
+    # a busy writer also rolls back and leaves zero orphan rows.
+    holder2 =
+      Task.async(fn ->
+        Helyx.DB.transaction(store, fn _conn ->
+          send(parent_pid, {:writer_locked_2, self()})
+          receive do: (:release_writer_2 -> :ok)
+        end)
+      end)
+
+    assert_receive {:writer_locked_2, writer_pid_2}
+
+    requester =
+      spawn(fn ->
+        send(parent_pid, {:requester_started, self()})
+        _ = Sessions.fork(core, src_id, permission_mode: :full_access)
+      end)
+
+    assert_receive {:requester_started, ^requester}
+    req_ref = Process.monitor(requester)
+    Process.sleep(30)
+    Process.exit(requester, :kill)
+    assert_receive {:DOWN, ^req_ref, :process, ^requester, :killed}
+
+    send(writer_pid_2, :release_writer_2)
+    assert :ok = Task.await(holder2)
+    assert {:ok, ^before_rows} = Helyx.DB.all(store, "SELECT id FROM sessions ORDER BY id")
+
     # In-memory Core (no :sessions_dir) returns {:error, :not_found}.
     mem_core = start_core([Helyx.Test.Provider], [])
     assert {:error, :not_found} = Sessions.fork(mem_core, src_id)
