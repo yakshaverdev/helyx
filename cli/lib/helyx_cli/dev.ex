@@ -15,7 +15,7 @@ defmodule HelyxCLI.Dev do
   #   5. Runs a zero-dependency polling file watcher (`lib/**/*.ex` -> server,
   #      `clients/desktop/**` -> ui, both -> all) with clean teardown.
 
-  alias HelyxCLI.{CodeBridge, ControlClient, DesktopRuntime, Toolchain}
+  alias HelyxCLI.{CodeBridge, ControlClient, DesktopRuntime, ServerRuntime, Toolchain}
 
   @default_poll_ms 500
   @default_debounce_ms 150
@@ -39,6 +39,8 @@ defmodule HelyxCLI.Dev do
     --data-dir DIR         Override product data directory (default: ~/.helyx/products/<app>)
     --desktop-tag TAG      Override Desktop release tag (e.g. v0.2.0 or desktop-v0.1.0)
     --desktop-app PATH     Use a local Helyx.app bundle or helyx-desktop binary
+    --runtime-tag TAG      Override bundled Elixir/OTP runtime release tag (e.g. v0.2.0)
+    --runtime-dir PATH     Use a local unpacked Helyx runtime directory
     --help                 Show this help
   """
 
@@ -213,7 +215,8 @@ defmodule HelyxCLI.Dev do
   end
 
   defp run_managed(project_dir, manifest, data_dir, flags, opts, write, write_err) do
-    with {:ok, %{mix: mix_exe, env: toolchain_env}} <- Toolchain.resolve_mix(project_dir, opts),
+    with {:ok, %{mix: mix_exe, env: toolchain_env}} <-
+           resolve_mix_toolchain(project_dir, flags, opts, write),
          :ok <- ensure_deps_ready(project_dir, mix_exe, toolchain_env, opts, write) do
       # Capture baseline snapshot BEFORE booting server so edits saved during
       # compilation or Desktop download are picked up immediately on first poll.
@@ -270,6 +273,132 @@ defmodule HelyxCLI.Dev do
         write_err.("error: #{reason}")
         1
     end
+  end
+
+  defp resolve_mix_toolchain(project_dir, flags, opts, write) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+    runtime_opts = build_runtime_opts(flags, opts, write)
+
+    if explicit_runtime?(flags, get_env) do
+      resolve_bundled_runtime(project_dir, runtime_opts, opts)
+    else
+      resolve_host_or_bundled_mix(project_dir, runtime_opts, opts)
+    end
+  end
+
+  defp resolve_host_or_bundled_mix(project_dir, runtime_opts, opts) do
+    case Toolchain.resolve_mix(project_dir, opts) do
+      {:ok, resolved} ->
+        {:ok, maybe_attach_prebuilt_watchdog(resolved, runtime_opts, opts)}
+
+      {:error, host_err} ->
+        fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts)
+    end
+  end
+
+  # When host `mix` is used on a machine without a C compiler, supply the bundled
+  # runtime's prebuilt `helyx_watchdog` so `helyx_plugins` still compiles with zero `cc`.
+  defp maybe_attach_prebuilt_watchdog(%{env: env} = resolved, runtime_opts, opts) do
+    get_env = Keyword.get(opts, :get_env, &System.get_env/1)
+
+    has_watchdog? =
+      non_empty(env_value(env, "HELYX_PREBUILT_WATCHDOG") || get_env.("HELYX_PREBUILT_WATCHDOG")) !=
+        nil
+
+    if has_watchdog? or c_compiler_available?(env, get_env, opts) do
+      resolved
+    else
+      case ServerRuntime.ensure_installed(runtime_opts) do
+        {:ok, runtime} ->
+          %{resolved | env: env ++ [{"HELYX_PREBUILT_WATCHDOG", runtime.watchdog}]}
+
+        {:error, _} ->
+          resolved
+      end
+    end
+  end
+
+  defp c_compiler_available?(env, get_env, opts) do
+    raw = non_empty(env_value(env, "CC") || get_env.("CC")) || "cc"
+
+    case OptionParser.split(raw) do
+      [cmd | _] -> find_c_compiler(cmd, env, opts) != nil
+      [] -> false
+    end
+  end
+
+  defp find_c_compiler(cmd, env, opts) do
+    cond do
+      String.contains?(cmd, "/") ->
+        if HelyxCLI.ReleaseArchive.executable_file?(cmd), do: cmd, else: nil
+
+      is_binary(env_path = env_value(env, "PATH")) ->
+        find_in_path_list(env_path, cmd)
+
+      true ->
+        HelyxCLI.ReleaseArchive.find_tool(cmd, opts)
+    end
+  end
+
+  defp find_in_path_list(path, name) do
+    path
+    |> String.split(":", trim: true)
+    |> Enum.find_value(fn dir ->
+      candidate = Path.join(dir, name)
+      if HelyxCLI.ReleaseArchive.executable_file?(candidate), do: candidate
+    end)
+  end
+
+  defp fallback_to_bundled_runtime(project_dir, runtime_opts, host_err, opts) do
+    case resolve_bundled_runtime(project_dir, runtime_opts, opts) do
+      {:ok, bundled} ->
+        {:ok, bundled}
+
+      {:error, rt_err} ->
+        {:error, "#{host_err}\n\nAutomatic runtime fallback also failed: #{rt_err}"}
+    end
+  end
+
+  defp resolve_bundled_runtime(project_dir, runtime_opts, opts) do
+    with {:ok, runtime} <- ServerRuntime.ensure_installed(runtime_opts),
+         :ok <- ServerRuntime.verify_executable(runtime, opts),
+         %{mix: mix_exe, env: env} = bundled <- ServerRuntime.mix_toolchain(runtime, opts),
+         :ok <- Toolchain.verify_elixir_version(project_dir, mix_exe, env, opts) do
+      {:ok, bundled}
+    end
+  end
+
+  defp explicit_runtime?(flags, get_env) do
+    Enum.any?(
+      [
+        flags.runtime_dir,
+        flags.runtime_tag,
+        get_env.("HELYX_RUNTIME_DIR"),
+        get_env.("HELYX_RUNTIME_TAG")
+      ],
+      &(non_empty(&1) != nil)
+    )
+  end
+
+  defp build_runtime_opts(flags, opts, write) do
+    opts
+    |> Keyword.take([
+      :get_env,
+      :cache_dir,
+      :url_base,
+      :download,
+      :os_type,
+      :arch,
+      :run_cmd,
+      :find_executable,
+      :verify_runtime,
+      :probe_timeout_ms
+    ])
+    |> Keyword.merge(
+      runtime_dir: flags.runtime_dir,
+      runtime_tag: flags.runtime_tag,
+      write: write
+    )
   end
 
   defp run_attached(session) do
@@ -1119,7 +1248,9 @@ defmodule HelyxCLI.Dev do
       dir: :string,
       data_dir: :string,
       desktop_tag: :string,
-      desktop_app: :string
+      desktop_app: :string,
+      runtime_tag: :string,
+      runtime_dir: :string
     ]
 
     case OptionParser.parse(argv, strict: strict) do
@@ -1150,7 +1281,9 @@ defmodule HelyxCLI.Dev do
          dir: Keyword.get(flags, :dir),
          data_dir: Keyword.get(flags, :data_dir),
          desktop_tag: Keyword.get(flags, :desktop_tag),
-         desktop_app: Keyword.get(flags, :desktop_app)
+         desktop_app: Keyword.get(flags, :desktop_app),
+         runtime_tag: Keyword.get(flags, :runtime_tag),
+         runtime_dir: Keyword.get(flags, :runtime_dir)
        }}
     end
   end

@@ -491,5 +491,53 @@ defmodule Helyx.WatchdogTest do
       assert File.regular?(bin)
       assert File.regular?(stamp)
     end
+
+    @tag :tmp_dir
+    test "HELYX_PREBUILT_WATCHDOG installs without cc when source SHA matches and falls back on mismatch",
+         %{tmp_dir: dir} do
+      src_dir = Path.join(dir, "c_src")
+      File.mkdir_p!(src_dir)
+      src = Path.join(src_dir, "helyx_watchdog.c")
+      File.write!(src, "/* watchdog v1 */\n")
+      src_sha = :crypto.hash(:sha256, File.read!(src)) |> Base.encode16(case: :lower)
+
+      prebuilt = Path.join(dir, "prebuilt_watchdog")
+      File.write!(prebuilt, "#!/bin/sh\necho prebuilt-ok\n")
+      File.chmod!(prebuilt, 0o755)
+      File.write!(prebuilt <> ".src.sha256", src_sha <> "\n")
+
+      parent = self()
+
+      fallback = fn _targets, _opts ->
+        send(parent, :native_build_invoked)
+        {:ok, []}
+      end
+
+      assert {:ok, []} =
+               Mix.Tasks.Compile.HelyxWatchdog.compile_in(dir,
+                 prebuilt: prebuilt,
+                 fallback: fallback
+               )
+
+      assert File.read!(Path.join(dir, "priv/helyx_watchdog")) =~ "prebuilt-ok"
+      refute_received :native_build_invoked
+
+      assert {:noop, []} =
+               Mix.Tasks.Compile.HelyxWatchdog.compile_in(dir,
+                 prebuilt: prebuilt,
+                 fallback: fallback
+               )
+
+      # Editing c_src/helyx_watchdog.c invalidates the prebuilt match and falls back to NativeBuild.
+      File.write!(src, "/* watchdog v2 */\n")
+
+      assert {:ok, []} =
+               Mix.Tasks.Compile.HelyxWatchdog.compile_in(dir,
+                 prebuilt: prebuilt,
+                 fallback: fallback
+               )
+
+      assert_received :native_build_invoked
+    end
   end
 end

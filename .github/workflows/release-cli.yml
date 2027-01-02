@@ -188,8 +188,8 @@ jobs:
           PY
           done
 
-  # On unified `v*` tags, build prebuilt bare Desktop binaries in parallel with CLI
-  # so the single `publish` job uploads both CLI and Desktop assets atomically.
+  # On unified `v*` tags, build prebuilt bare Desktop binaries and server runtimes
+  # in parallel with CLI so `publish` uploads CLI, Desktop, and Runtime atomically.
   desktop:
     name: desktop
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
@@ -199,10 +199,18 @@ jobs:
       require_tag_match: true
       allowed_prefix: "v"
 
+  runtime:
+    name: runtime
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    uses: ./.github/workflows/build-runtime.yml
+    with:
+      tag: ${{ github.ref_name }}
+      require_tag_match: true
+
   publish:
     name: publish
-    needs: [build, smoke-test, desktop]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.smoke-test.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') }}
+    needs: [build, smoke-test, desktop, runtime]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.smoke-test.result == 'success' && (needs.desktop.result == 'success' || needs.desktop.result == 'skipped') && (needs.runtime.result == 'success' || needs.runtime.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -224,6 +232,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           REPO: ${{ github.repository }}
           INCLUDE_DESKTOP: ${{ needs.desktop.result == 'success' && 'true' || 'false' }}
+          INCLUDE_RUNTIME: ${{ needs.runtime.result == 'success' && 'true' || 'false' }}
         run: |
           EXPECTED=(
             "helyx-${TAG}-aarch64-apple-darwin.tar.gz"
@@ -257,6 +266,24 @@ jobs:
             sha256sum "${DESKTOP_EXPECTED[@]}" | sort -k2 > DESKTOP-SHA256SUMS.txt
             test -s DESKTOP-SHA256SUMS.txt
             cat DESKTOP-SHA256SUMS.txt
+          fi
+
+          if [ "$INCLUDE_RUNTIME" = "true" ]; then
+            RUNTIME_EXPECTED=(
+              "helyx-runtime-${TAG}-aarch64-apple-darwin.tar.gz"
+              "helyx-runtime-${TAG}-x86_64-apple-darwin.tar.gz"
+              "helyx-runtime-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+              "helyx-runtime-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            )
+            for archive in "${RUNTIME_EXPECTED[@]}"; do
+              if [ ! -f "$archive" ]; then
+                echo "Missing expected server runtime archive: $archive" >&2
+                exit 1
+              fi
+            done
+            sha256sum "${RUNTIME_EXPECTED[@]}" | sort -k2 > RUNTIME-SHA256SUMS.txt
+            test -s RUNTIME-SHA256SUMS.txt
+            cat RUNTIME-SHA256SUMS.txt
           fi
 
           python3 - "$TAG" "$VERSION" "$REPO" <<'PY' > helyx.rb
@@ -330,6 +357,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           REPO: ${{ github.repository }}
           INCLUDE_DESKTOP: ${{ needs.desktop.result == 'success' && 'true' || 'false' }}
+          INCLUDE_RUNTIME: ${{ needs.runtime.result == 'success' && 'true' || 'false' }}
         run: |
           PRERELEASE_FLAG=()
           LATEST_FLAG=(--latest)
@@ -354,6 +382,17 @@ jobs:
               "dist/helyx-desktop-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
             )
             CHECKSUMS+=("dist/DESKTOP-SHA256SUMS.txt")
+            TITLE="Helyx ${TAG}"
+          fi
+
+          if [ "$INCLUDE_RUNTIME" = "true" ]; then
+            ARCHIVES+=(
+              "dist/helyx-runtime-${TAG}-aarch64-apple-darwin.tar.gz"
+              "dist/helyx-runtime-${TAG}-x86_64-apple-darwin.tar.gz"
+              "dist/helyx-runtime-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+              "dist/helyx-runtime-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            )
+            CHECKSUMS+=("dist/RUNTIME-SHA256SUMS.txt")
             TITLE="Helyx ${TAG}"
           fi
 

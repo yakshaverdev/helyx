@@ -79,6 +79,13 @@ defmodule HelyxCLI.Toolchain do
       File.regular?(Path.join(project_dir, ".tool-versions"))
   end
 
+  @doc false
+  @spec verify_elixir_version(Path.t() | nil, Path.t(), [{String.t(), String.t()}], keyword()) ::
+          :ok | {:error, String.t()}
+  def verify_elixir_version(project_dir, mix_exe, extra_env, opts \\ []) do
+    check_elixir_version(project_dir, mix_exe, extra_env, nil, opts)
+  end
+
   defp check_elixir_version(nil, _mix_exe, _extra_env, _mise, _opts), do: :ok
 
   defp check_elixir_version(project_dir, mix_exe, extra_env, mise, opts) do
