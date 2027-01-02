@@ -84,7 +84,7 @@ defmodule Helyx.Session.ApprovalsTest do
   end
 
   defp tool_reply(pid, turn_id, id) do
-    assert {:tool_result, ^turn_id, ^id, result} = next_request(pid, [:tool_result])
+    assert {:tool_result, ^turn_id, ^id, _, result} = next_request(pid, [:tool_result])
     result
   end
 
@@ -273,7 +273,10 @@ defmodule Helyx.Session.ApprovalsTest do
       assert {:approval, ^turn_id, "0", {:deny, _reason}} = next_request(pid, kinds)
 
       if with_tool?,
-        do: assert({:tool_result, ^turn_id, "c1", {:error, "aborted"}} = next_request(pid, kinds))
+        do:
+          assert(
+            {:tool_result, ^turn_id, "c1", _, {:error, "aborted"}} = next_request(pid, kinds)
+          )
 
       assert {:interrupt, ^turn_id} = next_request(pid, kinds)
       assert %{data: %{outcome: :aborted}} = List.last(collect_until(session, :turn_end))
