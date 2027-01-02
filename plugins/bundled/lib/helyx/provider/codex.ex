@@ -131,8 +131,24 @@ defmodule Helyx.Provider.Codex do
   def info(call, state)
       when is_tuple(call) and tuple_size(call) in [5, 6] and elem(call, 0) == :mcp_call do
     turn_id = if State.program(state), do: State.turn_id(state)
+
+    {call, items} =
+      case call do
+        {:mcp_call, caller, ref, name, args} when is_binary(turn_id) ->
+          case Items.claim_helyx_mcp(state.items, name) do
+            {item_id, items} when is_binary(item_id) ->
+              {{:mcp_call, caller, ref, name, args, item_id}, items}
+
+            {nil, items} ->
+              {call, items}
+          end
+
+        _other ->
+          {call, state.items}
+      end
+
     {events, mcp} = MCPServer.request(state.mcp, turn_id, call)
-    {:ok, events, %{state | mcp: mcp}}
+    {:ok, events, %{state | mcp: mcp, items: items}}
   end
 
   def info(message, state) do

@@ -118,8 +118,8 @@ defmodule Helyx.Session.ProviderProcess do
 
   defp action({:event, turn_id, event}, proc) when is_binary(turn_id) do
     case Stream.check(event) do
-      {:send, {:tool_request, call, bytes}} ->
-        message = {:tool_request, self(), turn_id, call, bytes}
+      {:send, {:tool_request, call, bytes, origin_call_id}} ->
+        message = {:tool_request, self(), turn_id, call, bytes, origin_call_id}
         sent(Stream.send_checked(proc.session, message), proc)
 
       {:send, {:approval, approval_id, call_id}} ->

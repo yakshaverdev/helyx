@@ -59,4 +59,43 @@ defmodule Helyx.Provider.Codex.ToolItemsTest do
              {:stop, :tool_running}
            ] = run_direct([Message.user("go")], work)
   end
+
+  test "Codex helyx mcpToolCall joins single open call and marks unjoined echoes :unjoined" do
+    alias Helyx.Provider.Codex.Items
+
+    item1 = %{"type" => "mcpToolCall", "id" => "m1", "server" => "helyx", "tool" => "probe"}
+    item2 = %{"type" => "mcpToolCall", "id" => "m2", "server" => "helyx", "tool" => "probe"}
+
+    # Single open helyx MCP item: claimed -> normal tool_result (joined).
+    {[{:tool_call, %{id: "m1"}}], items} =
+      Items.notification("item/started", %{"item" => item1}, %Items{})
+
+    assert {"m1", items} = Items.claim_helyx_mcp(items, "probe")
+
+    assert {[{:tool_result, "m1", {:ok, _}}], items} =
+             Items.notification(
+               "item/completed",
+               %{"item" => Map.put(item1, "status", "completed")},
+               items
+             )
+
+    # Ambiguous parallel helyx MCP items (or unjoined item): not claimed -> :unjoined tool_result.
+    {_evs, items} = Items.notification("item/started", %{"item" => item1}, items)
+    {_evs, items} = Items.notification("item/started", %{"item" => item2}, items)
+    assert {nil, items} = Items.claim_helyx_mcp(items, "probe")
+
+    assert {[{:tool_result, "m1", :unjoined, {:ok, _}}], items} =
+             Items.notification(
+               "item/completed",
+               %{"item" => Map.put(item1, "status", "completed")},
+               items
+             )
+
+    assert {[{:tool_result, "m2", :unjoined, {:ok, _}}], _items} =
+             Items.notification(
+               "item/completed",
+               %{"item" => Map.put(item2, "status", "completed")},
+               items
+             )
+  end
 end

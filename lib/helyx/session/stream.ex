@@ -116,7 +116,7 @@ defmodule Helyx.Session.Stream do
   end
 
   def check({:tool_result, id, exec_id, result} = event) when is_binary(id) do
-    if Message.execution_id?(exec_id) do
+    if exec_id == :unjoined or Message.execution_id?(exec_id) do
       case provider_event({:tool_result, id, result}) do
         {:ok, {:tool_result, ^id, checked}} -> {:send, {:tool_result, id, exec_id, checked}}
         {:error, _} -> {:bad, malformed(event)}
@@ -131,10 +131,25 @@ defmodule Helyx.Session.Stream do
   def check({:tool_request, id, name, args}) do
     case tool_call(%Message.ToolCall{id: id, name: name, arguments: args}) do
       {:send, {:tool_call, call, bytes}} ->
-        {:send, {:tool_request, call, bytes}}
+        {:send, {:tool_request, call, bytes, nil}}
 
       {:bad, {:error, {:bad_stream_event, {:tool_call, call}}}} ->
         {:bad, malformed({:tool_request, call.id, call.name, call.arguments})}
+    end
+  end
+
+  def check({:tool_request, id, name, args, origin_call_id} = event)
+      when is_binary(origin_call_id) and origin_call_id != "" do
+    if String.valid?(origin_call_id) and not String.contains?(origin_call_id, <<0>>) do
+      case tool_call(%Message.ToolCall{id: id, name: name, arguments: args}) do
+        {:send, {:tool_call, call, bytes}} ->
+          {:send, {:tool_request, call, bytes, origin_call_id}}
+
+        {:bad, {:error, {:bad_stream_event, {:tool_call, call}}}} ->
+          {:bad, malformed({:tool_request, call.id, call.name, call.arguments, origin_call_id})}
+      end
+    else
+      {:bad, malformed(event)}
     end
   end
 

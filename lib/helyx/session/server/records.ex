@@ -55,15 +55,7 @@ defmodule Helyx.Session.Server.Records do
     with {msg_id, open} <- Transcript.open_call_entries(state.transcript),
          {call, place} <- Enum.find(open, fn {call, _place} -> call.id == call_id end),
          {:ok, exec_id, state} <-
-           Executions.accept_result(
-             state,
-             call_id,
-             explicit_exec_id,
-             result,
-             msg_id,
-             place,
-             call.name
-           ) do
+           Executions.accept_result(state, call_id, explicit_exec_id, result, msg_id, place) do
       record_result(call, exec_id, result, state, UIBlocks.result_blocks(state, call_id))
     else
       _other -> state
@@ -240,7 +232,7 @@ defmodule Helyx.Session.Server.Records do
     case Transcript.open_call_entries(state.transcript) do
       {msg_id, open} ->
         Enum.reduce(open, state, fn {call, place}, acc ->
-          {exec_id, acc} = Executions.consume_abort(acc, call.id, msg_id, place, call.name)
+          {exec_id, acc} = Executions.consume_abort(acc, call.id, msg_id, place)
           record_result(call, exec_id, Session.aborted_result(), acc)
         end)
 

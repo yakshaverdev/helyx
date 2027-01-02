@@ -2,131 +2,105 @@ defmodule Helyx.Session.Server.Executions do
   @moduledoc false
   # Per-turn durable execution ID state:
   # - reserves {message_id, position} slots so duplicate provider call_ids get distinct IDs
-  # - tracks unmapped ("x:...") executions in a bounded, SHA-256-keyed FIFO (<= 256 entries,
-  #   falling back to Store lookup if overflowed) and binds them to assistant messages before
-  #   persistence so resume and fork keep the original ID
-  # - tracks completed result digests to reject stale duplicate replies for reused call_ids
-  # - tracks unjoined synthetic "mcp_..." tool names so unjoined harness echoes do not
-  #   fabricate contradicting derived IDs
+  # - tracks outstanding unmapped ("x:...") executions in a bounded FIFO per call_id hash
+  #   (<= 256 total entries, SQL-filtered Store fallback if overflowed) and binds them to
+  #   assistant messages before persistence so resume and fork keep the original ID
+  # - rejects stale duplicate replies (both explicit 4-tuple execution_id and 3-tuple digest
+  #   matching previously closed executions while a call is running or awaiting a different result)
+  # - records slot-scoped :unjoined markers when a provider reports an unjoined harness MCP echo
 
   alias Helyx.{Message, Store}
   alias Helyx.Session.{Id, Transcript, Turn}
   alias Helyx.Session.Server.{Records, State}
 
   @max_unmapped 256
-  @max_closed_keys 256
+  @max_digest_keys 256
   @max_digests_per_key 8
-  @max_unjoined_tools 256
 
   defstruct active: %{},
             unmapped: %{},
             unmapped_order: :queue.new(),
+            unmapped_count: 0,
             unmapped_overflow?: false,
             claimed: MapSet.new(),
             bindings: %{},
             closed_digests: %{},
             closed_order: :queue.new(),
             pending_digests: %{},
-            unjoined_mcp_tools: MapSet.new()
+            pending_order: :queue.new()
 
   @type execution :: %{
-          execution_id: String.t(),
-          message_id: String.t() | nil,
-          position: non_neg_integer() | nil,
-          persist?: boolean(),
-          unmapped?: boolean()
+          required(:execution_id) => String.t(),
+          required(:message_id) => String.t() | nil,
+          required(:position) => non_neg_integer() | nil,
+          required(:persist?) => boolean(),
+          required(:unmapped?) => boolean(),
+          optional(:origin_call_id) => String.t() | nil
         }
 
   @type t :: %__MODULE__{
           active: %{binary() => execution()},
-          unmapped: %{binary() => String.t()},
-          unmapped_order: :queue.queue(binary()),
+          unmapped: %{binary() => :queue.queue(String.t())},
+          unmapped_order: :queue.queue({binary(), String.t()}),
+          unmapped_count: non_neg_integer(),
           unmapped_overflow?: boolean(),
           claimed: MapSet.t({String.t(), non_neg_integer()}),
           bindings: %{{String.t(), non_neg_integer()} => String.t()},
           closed_digests: %{binary() => MapSet.t(binary())},
           closed_order: :queue.queue(binary()),
           pending_digests: %{binary() => MapSet.t(binary())},
-          unjoined_mcp_tools: MapSet.t(String.t())
+          pending_order: :queue.queue(binary())
         }
 
   @spec new() :: t()
   def new, do: %__MODULE__{}
 
-  @doc "Resolves and claims an execution identity for `call`, updating turn state."
-  @spec resolve_and_claim(State.t(), Message.ToolCall.t()) :: {execution(), State.t()}
-  def resolve_and_claim(
+  @doc "Resolves and claims an execution identity for a tool request (optionally joined via `origin_call_id`)."
+  @spec resolve_for_tool_request(State.t(), Message.ToolCall.t(), String.t() | nil) ::
+          {execution(), State.t()}
+  def resolve_for_tool_request(state, call, origin_call_id \\ nil)
+
+  def resolve_for_tool_request(
         %State{phase: %{turn: %Turn{executions: %__MODULE__{} = execs} = turn}} = state,
-        %Message.ToolCall{id: call_id, name: tool_name}
+        %Message.ToolCall{id: call_id},
+        origin_call_id
       ) do
-    key = key(call_id)
+    lookup_id = origin_call_id || call_id
+    call_key = key(call_id)
+    lookup_key = key(lookup_id)
 
-    {execution, execs} =
-      case Transcript.resolve_call(
-             state.transcript,
-             turn.partial,
-             turn.message_id,
-             call_id,
-             execs.claimed
-           ) do
-        {:persisted, exec_id, msg_id, place} ->
-          exec = %{
-            execution_id: exec_id,
-            message_id: msg_id,
-            position: place,
-            persist?: false,
-            unmapped?: false
-          }
+    case origin_call_id && Map.fetch(execs.active, lookup_key) do
+      {:ok, existing} ->
+        reused = %{existing | persist?: false, origin_call_id: origin_call_id}
+        active = Map.put(execs.active, call_key, reused)
+        {reused, put_execs(state, %{execs | active: active})}
 
-          {exec, %{execs | claimed: MapSet.put(execs.claimed, {msg_id, place})}}
+      _other ->
+        {execution, execs} = resolve_slot(state, turn, execs, lookup_id, origin_call_id)
 
-        {:partial, exec_id, msg_id, place} ->
-          exec = %{
-            execution_id: exec_id,
-            message_id: msg_id,
-            position: place,
-            persist?: true,
-            unmapped?: false
-          }
+        active =
+          execs.active
+          |> Map.put(call_key, execution)
+          |> then(&if(origin_call_id, do: Map.put(&1, lookup_key, execution), else: &1))
 
-          {exec, %{execs | claimed: MapSet.put(execs.claimed, {msg_id, place})}}
-
-        :unmapped ->
-          exec_id = "x:" <> Id.new()
-
-          exec = %{
-            execution_id: exec_id,
-            message_id: nil,
-            position: nil,
-            persist?: true,
-            unmapped?: true
-          }
-
-          execs =
-            execs
-            |> put_unmapped(key, exec_id)
-            |> maybe_record_unjoined_mcp(call_id, tool_name)
-
-          {exec, execs}
-      end
-
-    execs = %{execs | active: Map.put(execs.active, key, execution)}
-    {execution, put_execs(state, execs)}
+        {execution, put_execs(state, %{execs | active: active})}
+    end
   end
 
-  def resolve_and_claim(state, _call) do
+  def resolve_for_tool_request(state, _call, origin_call_id) do
     exec = %{
       execution_id: "x:" <> Id.new(),
       message_id: nil,
       position: nil,
       persist?: true,
-      unmapped?: true
+      unmapped?: true,
+      origin_call_id: origin_call_id
     }
 
     {exec, state}
   end
 
-  @doc "Returns the active claimed execution for `call`, or resolves one if absent."
+  @doc "Returns the active claimed execution for `call`, or claims one if absent."
   @spec fetch_or_claim(State.t(), Message.ToolCall.t()) :: {execution(), State.t()}
   def fetch_or_claim(
         %State{phase: %{turn: %Turn{executions: %__MODULE__{active: active}}}} = state,
@@ -134,11 +108,42 @@ defmodule Helyx.Session.Server.Executions do
       ) do
     case Map.fetch(active, key(call_id)) do
       {:ok, exec} -> {exec, state}
-      :error -> resolve_and_claim(state, call)
+      :error -> resolve_for_tool_request(state, call, nil)
     end
   end
 
-  def fetch_or_claim(state, call), do: resolve_and_claim(state, call)
+  def fetch_or_claim(state, call), do: resolve_for_tool_request(state, call, nil)
+
+  @doc "Marks an active execution as persisted so repeated approvals or joined requests do not duplicate its Store entry."
+  @spec mark_persisted(State.t(), String.t(), String.t() | nil) :: State.t()
+  def mark_persisted(state, call_id, origin_call_id \\ nil)
+
+  def mark_persisted(
+        %State{phase: %{turn: %Turn{executions: %__MODULE__{active: active} = execs}}} = state,
+        call_id,
+        origin_call_id
+      ) do
+    active =
+      active
+      |> mark_active_persisted(key(call_id))
+      |> then(
+        &if(is_binary(origin_call_id),
+          do: mark_active_persisted(&1, key(origin_call_id)),
+          else: &1
+        )
+      )
+
+    put_execs(state, %{execs | active: active})
+  end
+
+  def mark_persisted(state, _call_id, _origin_call_id), do: state
+
+  defp mark_active_persisted(active, k) do
+    case Map.fetch(active, k) do
+      {:ok, exec} -> Map.put(active, k, %{exec | persist?: false})
+      :error -> active
+    end
+  end
 
   @doc "Marks a Helyx-executed call completed, records its expected result digest, and persists completion for unmapped calls."
   @spec complete(State.t(), String.t(), term()) :: State.t()
@@ -149,8 +154,15 @@ defmodule Helyx.Session.Server.Executions do
       ) do
     k = key(call_id)
     {exec, active} = Map.pop(execs.active, k)
-    pending = Map.put(execs.pending_digests, k, result_digests(result))
-    state = put_execs(state, %{execs | active: active, pending_digests: pending})
+    origin_id = exec && Map.get(exec, :origin_call_id)
+    active = if is_binary(origin_id), do: Map.delete(active, key(origin_id)), else: active
+    echo_id = origin_id || call_id
+
+    execs =
+      %{execs | active: active}
+      |> maybe_put_pending_digest(echo_id, result)
+
+    state = put_execs(state, execs)
 
     case exec do
       %{unmapped?: true, execution_id: exec_id} ->
@@ -158,7 +170,7 @@ defmodule Helyx.Session.Server.Executions do
           "type" => "tool_execution",
           "execution_id" => exec_id,
           "turn_id" => turn_id,
-          "call_id" => call_id,
+          "call_id" => echo_id,
           "tool" => "",
           "status" => result_status(result)
         })
@@ -171,9 +183,9 @@ defmodule Helyx.Session.Server.Executions do
   def complete(state, _call_id, _result), do: state
 
   @doc """
-  Binds any unmapped executions matching ToolCalls in `assistant` BEFORE `assistant`
-  is persisted, writing `"tool_execution"` binding entries so both resume and fork
-  preserve the original `"x:..."` IDs.
+  Binds outstanding unmapped executions matching ToolCalls in `assistant` BEFORE
+  `assistant` is persisted, writing `"tool_execution"` binding entries so resume
+  and fork preserve the original `"x:..."` IDs in exact FIFO order.
   """
   @spec bind_assistant(State.t(), Message.t()) :: State.t()
   def bind_assistant(
@@ -184,11 +196,11 @@ defmodule Helyx.Session.Server.Executions do
     calls = Enum.with_index(for %Message.ToolCall{} = c <- content, do: c)
 
     Enum.reduce(calls, state, fn {call, place}, acc ->
-      case lookup_unmapped(acc, turn_id, call.id) do
-        nil ->
+      case pop_unmapped(acc, turn_id, call.id) do
+        {nil, acc} ->
           acc
 
-        exec_id ->
+        {exec_id, acc} ->
           acc =
             Records.tool_execution(acc, %{
               "type" => "tool_execution",
@@ -202,13 +214,7 @@ defmodule Helyx.Session.Server.Executions do
             })
 
           execs = acc.phase.turn.executions
-          k = key(call.id)
-
-          put_execs(acc, %{
-            execs
-            | unmapped: Map.delete(execs.unmapped, k),
-              bindings: Map.put(execs.bindings, {msg_id, place}, exec_id)
-          })
+          put_execs(acc, %{execs | bindings: Map.put(execs.bindings, {msg_id, place}, exec_id)})
       end
     end)
   end
@@ -222,42 +228,62 @@ defmodule Helyx.Session.Server.Executions do
   @spec accept_result(
           State.t(),
           String.t(),
-          String.t() | nil,
+          String.t() | :unjoined | nil,
           term(),
           String.t() | nil,
-          non_neg_integer(),
-          String.t()
+          non_neg_integer()
         ) :: {:ok, String.t() | nil, State.t()} | :reject
+  def accept_result(
+        %State{phase: %{turn: %Turn{id: turn_id, executions: %__MODULE__{}}}} = state,
+        call_id,
+        :unjoined,
+        result,
+        msg_id,
+        place
+      ) do
+    state = persist_unjoined_slot(state, turn_id, call_id, msg_id, place)
+    execs = state.phase.turn.executions
+    k = key(call_id)
+
+    execs =
+      execs
+      |> record_closed_digest(k, result)
+      |> clear_slot(k, msg_id, place)
+
+    {:ok, nil, put_execs(state, execs)}
+  end
+
   def accept_result(
         %State{phase: %{turn: %Turn{id: turn_id, executions: %__MODULE__{} = execs}}} = state,
         call_id,
         explicit_exec_id,
         result,
         msg_id,
-        place,
-        call_name
+        place
       ) do
-    exec_id = resolve_for_result(state, turn_id, call_id, msg_id, place, call_name)
     k = key(call_id)
 
-    cond do
-      is_binary(explicit_exec_id) and explicit_exec_id != exec_id ->
-        :reject
+    if stale_duplicate?(execs, k, result) do
+      :reject
+    else
+      {exec_id, state} = resolve_for_result(state, turn_id, call_id, msg_id, place)
 
-      stale_duplicate?(execs, k, result) ->
+      if is_binary(explicit_exec_id) and explicit_exec_id != exec_id do
         :reject
-
-      true ->
+      else
         execs =
-          execs
+          state.phase.turn.executions
           |> record_closed_digest(k, result)
           |> clear_slot(k, msg_id, place)
 
         {:ok, exec_id, put_execs(state, execs)}
+      end
     end
   end
 
-  def accept_result(state, _call_id, explicit_exec_id, _result, msg_id, place, _call_name) do
+  def accept_result(state, _call_id, :unjoined, _result, _msg_id, _place), do: {:ok, nil, state}
+
+  def accept_result(state, _call_id, explicit_exec_id, _result, msg_id, place) do
     exec_id = if is_binary(msg_id), do: Transcript.execution_id(msg_id, place)
 
     if is_binary(explicit_exec_id) and explicit_exec_id != exec_id,
@@ -266,21 +292,20 @@ defmodule Helyx.Session.Server.Executions do
   end
 
   @doc "Resolves and clears the execution ID for an aborted open call."
-  @spec consume_abort(State.t(), String.t(), String.t() | nil, non_neg_integer(), String.t()) ::
+  @spec consume_abort(State.t(), String.t(), String.t() | nil, non_neg_integer()) ::
           {String.t() | nil, State.t()}
   def consume_abort(
-        %State{phase: %{turn: %Turn{id: turn_id, executions: %__MODULE__{} = execs}}} = state,
+        %State{phase: %{turn: %Turn{id: turn_id, executions: %__MODULE__{}}}} = state,
         call_id,
         msg_id,
-        place,
-        call_name
+        place
       ) do
-    exec_id = resolve_for_result(state, turn_id, call_id, msg_id, place, call_name)
-    execs = clear_slot(execs, key(call_id), msg_id, place)
+    {exec_id, state} = resolve_for_result(state, turn_id, call_id, msg_id, place)
+    execs = clear_slot(state.phase.turn.executions, key(call_id), msg_id, place)
     {exec_id, put_execs(state, execs)}
   end
 
-  def consume_abort(state, _call_id, msg_id, place, _call_name) do
+  def consume_abort(state, _call_id, msg_id, place) do
     exec_id = if is_binary(msg_id), do: Transcript.execution_id(msg_id, place)
     {exec_id, state}
   end
@@ -293,109 +318,229 @@ defmodule Helyx.Session.Server.Executions do
   def result_status({:error, "aborted", _}), do: "aborted"
   def result_status(_other), do: "error"
 
-  @doc "True when `call_name` matches a tool run via an unjoined synthetic `mcp_` call."
-  @spec unjoined_mcp_call?(String.t(), MapSet.t(String.t())) :: boolean()
-  def unjoined_mcp_call?(call_name, unjoined_tools)
-      when is_binary(call_name) and is_struct(unjoined_tools, MapSet) do
-    MapSet.size(unjoined_tools) > 0 and
-      Enum.any?(unjoined_tools, fn tool ->
-        call_name == tool or
-          call_name == "mcp__helyx__" <> tool or
-          call_name == "helyx:" <> tool or
-          call_name == "helyx/" <> tool
-      end)
+  defp resolve_slot(state, turn, execs, lookup_id, origin_call_id) do
+    case Transcript.resolve_call(
+           state.transcript,
+           turn.partial,
+           turn.message_id,
+           lookup_id,
+           execs.claimed
+         ) do
+      {:persisted, exec_id, msg_id, place} ->
+        exec = %{
+          execution_id: exec_id,
+          message_id: msg_id,
+          position: place,
+          persist?: false,
+          unmapped?: false,
+          origin_call_id: origin_call_id
+        }
+
+        {exec, %{execs | claimed: MapSet.put(execs.claimed, {msg_id, place})}}
+
+      {:partial, exec_id, msg_id, place} ->
+        exec = %{
+          execution_id: exec_id,
+          message_id: msg_id,
+          position: place,
+          persist?: true,
+          unmapped?: false,
+          origin_call_id: origin_call_id
+        }
+
+        {exec, %{execs | claimed: MapSet.put(execs.claimed, {msg_id, place})}}
+
+      :unmapped ->
+        exec_id = "x:" <> Id.new()
+
+        exec = %{
+          execution_id: exec_id,
+          message_id: nil,
+          position: nil,
+          persist?: true,
+          unmapped?: true,
+          origin_call_id: origin_call_id
+        }
+
+        execs = push_unmapped(execs, key(lookup_id), exec_id)
+        {exec, execs}
+    end
   end
 
-  def unjoined_mcp_call?(_call_name, _unjoined_tools), do: false
-
-  defp resolve_for_result(state, turn_id, call_id, msg_id, place, call_name) do
+  defp resolve_for_result(state, turn_id, call_id, msg_id, place) do
     execs = state.phase.turn.executions
 
-    Map.get(execs.bindings, {msg_id, place}) ||
-      lookup_unmapped(state, turn_id, call_id) ||
-      default_result_exec_id(call_name, execs.unjoined_mcp_tools, msg_id, place)
-  end
-
-  defp default_result_exec_id(call_name, unjoined_tools, msg_id, place) do
-    if unjoined_mcp_call?(call_name, unjoined_tools) or not is_binary(msg_id),
-      do: nil,
-      else: Transcript.execution_id(msg_id, place)
-  end
-
-  defp lookup_unmapped(
-         %State{phase: %{turn: %Turn{executions: %__MODULE__{} = execs}}, save: save},
-         turn_id,
-         call_id
-       ) do
-    case Map.fetch(execs.unmapped, key(call_id)) do
+    case Map.fetch(execs.bindings, {msg_id, place}) do
       {:ok, id} ->
-        id
+        {id, state}
 
       :error ->
-        case {execs.unmapped_overflow?, save} do
-          {true, {:saving, %Store{store: store, session_id: sid}}} ->
-            Store.find_tool_execution(store, sid, turn_id, call_id)
+        case pop_unmapped(state, turn_id, call_id) do
+          {id, state} when is_binary(id) ->
+            {id, state}
 
-          _other ->
-            nil
+          {nil, state} ->
+            {if(is_binary(msg_id), do: Transcript.execution_id(msg_id, place)), state}
         end
     end
   end
 
-  defp put_unmapped(%__MODULE__{} = execs, k, exec_id) do
-    execs =
-      if is_map_key(execs.unmapped, k) do
-        %{execs | unmapped: Map.put(execs.unmapped, k, exec_id)}
-      else
-        order = :queue.in(k, execs.unmapped_order)
-        unmapped = Map.put(execs.unmapped, k, exec_id)
-        evict_unmapped(%{execs | unmapped: unmapped, unmapped_order: order})
-      end
+  defp push_unmapped(%__MODULE__{} = execs, k, exec_id) do
+    q = Map.get(execs.unmapped, k, :queue.new())
+    unmapped = Map.put(execs.unmapped, k, :queue.in(exec_id, q))
+    order = :queue.in({k, exec_id}, execs.unmapped_order)
 
-    execs
+    evict_unmapped(%{
+      execs
+      | unmapped: unmapped,
+        unmapped_order: order,
+        unmapped_count: execs.unmapped_count + 1
+    })
   end
 
-  defp evict_unmapped(%__MODULE__{unmapped: unmapped} = execs)
-       when map_size(unmapped) <= @max_unmapped,
-       do: execs
+  defp evict_unmapped(%__MODULE__{unmapped_count: count} = execs) when count <= @max_unmapped,
+    do: execs
 
-  defp evict_unmapped(%__MODULE__{unmapped: unmapped, unmapped_order: order} = execs) do
+  defp evict_unmapped(%__MODULE__{unmapped_order: order} = execs) do
     case :queue.out(order) do
-      {{:value, old_k}, rest} ->
-        overflow? = execs.unmapped_overflow? or is_map_key(unmapped, old_k)
+      {{:value, {old_k, old_id}}, rest} ->
+        case remove_from_key_queue(execs.unmapped, old_k, old_id) do
+          {:removed, unmapped} ->
+            evict_unmapped(%{
+              execs
+              | unmapped: unmapped,
+                unmapped_order: rest,
+                unmapped_count: execs.unmapped_count - 1,
+                unmapped_overflow?: true
+            })
 
-        evict_unmapped(%{
-          execs
-          | unmapped: Map.delete(unmapped, old_k),
-            unmapped_order: rest,
-            unmapped_overflow?: overflow?
-        })
+          :missing ->
+            evict_unmapped(%{execs | unmapped_order: rest})
+        end
 
       {:empty, rest} ->
-        %{execs | unmapped_order: rest}
+        %{execs | unmapped_order: rest, unmapped_count: 0}
     end
   end
 
-  defp maybe_record_unjoined_mcp(
-         %__MODULE__{unjoined_mcp_tools: tools} = execs,
-         "mcp_" <> _,
-         name
-       )
-       when is_binary(name) do
-    if MapSet.size(tools) < @max_unjoined_tools,
-      do: %{execs | unjoined_mcp_tools: MapSet.put(tools, name)},
-      else: execs
+  defp remove_from_key_queue(unmapped, k, target_id) do
+    with {:ok, q} <- Map.fetch(unmapped, k),
+         {{:value, ^target_id}, rest} <- :queue.out(q) do
+      updated =
+        if :queue.is_empty(rest), do: Map.delete(unmapped, k), else: Map.put(unmapped, k, rest)
+
+      {:removed, updated}
+    else
+      _other -> :missing
+    end
   end
 
-  defp maybe_record_unjoined_mcp(execs, _call_id, _name), do: execs
+  defp pop_unmapped(
+         %State{phase: %{turn: %Turn{executions: %__MODULE__{} = execs}}, save: save} = state,
+         turn_id,
+         call_id
+       ) do
+    k = key(call_id)
 
-  defp stale_duplicate?(%__MODULE__{} = execs, k, result) do
-    with {:ok, pending} <- Map.fetch(execs.pending_digests, k),
-         {:ok, closed} <- Map.fetch(execs.closed_digests, k) do
-      incoming = result_digests(result)
-      MapSet.disjoint?(incoming, pending) and not MapSet.disjoint?(incoming, closed)
+    case pop_unmapped_in_mem(execs, k) do
+      {exec_id, execs} when is_binary(exec_id) ->
+        {exec_id, put_execs(state, execs)}
+
+      nil ->
+        {find_overflow_unmapped(execs.unmapped_overflow?, save, turn_id, call_id), state}
+    end
+  end
+
+  defp pop_unmapped_in_mem(%__MODULE__{unmapped: unmapped} = execs, k) do
+    with {:ok, q} <- Map.fetch(unmapped, k),
+         {{:value, exec_id}, rest} <- :queue.out(q) do
+      unmapped =
+        if :queue.is_empty(rest), do: Map.delete(unmapped, k), else: Map.put(unmapped, k, rest)
+
+      order = prune_unmapped_order(execs.unmapped_order, unmapped)
+
+      {exec_id,
+       %{
+         execs
+         | unmapped: unmapped,
+           unmapped_order: order,
+           unmapped_count: max(execs.unmapped_count - 1, 0)
+       }}
     else
+      _other -> nil
+    end
+  end
+
+  defp prune_unmapped_order(order, unmapped) do
+    case :queue.out(order) do
+      {{:value, {k, id}}, rest} ->
+        if head_matches?(unmapped, k, id), do: order, else: prune_unmapped_order(rest, unmapped)
+
+      {:empty, rest} ->
+        rest
+    end
+  end
+
+  defp head_matches?(unmapped, k, id) do
+    case Map.fetch(unmapped, k) do
+      {:ok, q} -> match?({:value, ^id}, :queue.peek(q))
       :error -> false
+    end
+  end
+
+  defp find_overflow_unmapped(
+         true,
+         {:saving, %Store{store: store, session_id: sid}},
+         turn_id,
+         call_id
+       ),
+       do: Store.find_unmapped_tool_execution(store, sid, turn_id, call_id)
+
+  defp find_overflow_unmapped(_overflow?, _save, _turn_id, _call_id), do: nil
+
+  defp persist_unjoined_slot(state, turn_id, call_id, msg_id, place)
+       when is_binary(msg_id) and is_integer(place) and place >= 0 do
+    Records.tool_execution(state, %{
+      "type" => "tool_execution",
+      "execution_id" => nil,
+      "turn_id" => turn_id,
+      "call_id" => call_id,
+      "tool" => "",
+      "message_id" => msg_id,
+      "position" => place,
+      "status" => "unjoined"
+    })
+  end
+
+  defp persist_unjoined_slot(state, _turn_id, _call_id, _msg_id, _place), do: state
+
+  defp maybe_put_pending_digest(%__MODULE__{} = execs, call_id, result) do
+    k = key(call_id)
+    digests = result_digests(result)
+    is_new? = not is_map_key(execs.pending_digests, k)
+    order = if is_new?, do: :queue.in(k, execs.pending_order), else: execs.pending_order
+    pending = Map.put(execs.pending_digests, k, digests)
+    {pending, order} = evict_bounded_map(pending, order)
+    %{execs | pending_digests: pending, pending_order: order}
+  end
+
+  # Reject a reply matching a previously closed execution when a new execution for the
+  # same call_id is still running OR completed with a different result.
+  defp stale_duplicate?(%__MODULE__{} = execs, k, result) do
+    case Map.fetch(execs.closed_digests, k) do
+      {:ok, closed} ->
+        incoming = result_digests(result)
+
+        if MapSet.disjoint?(incoming, closed) do
+          false
+        else
+          is_map_key(execs.active, k) or
+            (match?({:ok, pending} when not is_nil(pending), Map.fetch(execs.pending_digests, k)) and
+               MapSet.disjoint?(incoming, Map.fetch!(execs.pending_digests, k)))
+        end
+
+      :error ->
+        false
     end
   end
 
@@ -404,10 +549,19 @@ defmodule Helyx.Session.Server.Executions do
     existing = Map.get(execs.closed_digests, k, MapSet.new())
     merged = cap_digests(MapSet.union(existing, digests))
     is_new? = not is_map_key(execs.closed_digests, k)
-
     order = if is_new?, do: :queue.in(k, execs.closed_order), else: execs.closed_order
     closed = Map.put(execs.closed_digests, k, merged)
-    evict_closed(%{execs | closed_digests: closed, closed_order: order})
+    {closed, order} = evict_bounded_map(closed, order)
+    %{execs | closed_digests: closed, closed_order: order}
+  end
+
+  defp evict_bounded_map(map, order) when map_size(map) <= @max_digest_keys, do: {map, order}
+
+  defp evict_bounded_map(map, order) do
+    case :queue.out(order) do
+      {{:value, old_k}, rest} -> evict_bounded_map(Map.delete(map, old_k), rest)
+      {:empty, rest} -> {map, rest}
+    end
   end
 
   defp cap_digests(set) do
@@ -416,31 +570,12 @@ defmodule Helyx.Session.Server.Executions do
       else: set |> Enum.take(@max_digests_per_key) |> MapSet.new()
   end
 
-  defp evict_closed(%__MODULE__{closed_digests: closed} = execs)
-       when map_size(closed) <= @max_closed_keys,
-       do: execs
-
-  defp evict_closed(%__MODULE__{closed_digests: closed, closed_order: order} = execs) do
-    case :queue.out(order) do
-      {{:value, old_k}, rest} ->
-        evict_closed(%{
-          execs
-          | closed_digests: Map.delete(closed, old_k),
-            closed_order: rest
-        })
-
-      {:empty, rest} ->
-        %{execs | closed_order: rest}
-    end
-  end
-
   defp clear_slot(%__MODULE__{} = execs, k, msg_id, place) do
     slot = {msg_id, place}
 
     %{
       execs
       | active: Map.delete(execs.active, k),
-        unmapped: Map.delete(execs.unmapped, k),
         pending_digests: Map.delete(execs.pending_digests, k),
         claimed: MapSet.delete(execs.claimed, slot),
         bindings: Map.delete(execs.bindings, slot)

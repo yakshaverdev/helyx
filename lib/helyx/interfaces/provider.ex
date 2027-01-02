@@ -37,12 +37,16 @@ defmodule Helyx.Provider do
           | {:message_end, stop_reason(), Helyx.Usage.t() | nil}
           | {:tool_result, String.t(),
              {:ok | :error, String.t() | [Helyx.Message.content_block()]}}
+          | {:tool_result, String.t(), String.t() | :unjoined,
+             {:ok | :error, String.t() | [Helyx.Message.content_block()]}}
           | {:resume_id, String.t(), non_neg_integer()}
           | {:user_message, String.t()}
           | {:compaction, tokens_before :: non_neg_integer() | nil,
              tokens_after :: non_neg_integer() | nil}
           | {:tool_request, call_id :: String.t(), name :: String.t(),
              arguments :: map() | String.t()}
+          | {:tool_request, call_id :: String.t(), name :: String.t(),
+             arguments :: map() | String.t(), origin_call_id :: String.t()}
           | {:approval, approval_id :: String.t(), call_id :: String.t()}
           | :turn_start
 

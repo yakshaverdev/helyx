@@ -258,7 +258,7 @@ defmodule Helyx.Session.Runs do
         {execution, state} =
           if execution,
             do: {execution, state},
-            else: Helyx.Session.Server.Executions.resolve_and_claim(state, call)
+            else: Helyx.Session.Server.Executions.resolve_for_tool_request(state, call)
 
         case persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
           {:error, state} ->
@@ -326,9 +326,21 @@ defmodule Helyx.Session.Runs do
     state =
       maybe_persist_execution(state, turn_id, call, execution, parent_exec_id, parent_call_id)
 
-    if state.save == :stopped,
-      do: {:error, state},
-      else: {:ok, state}
+    if state.save == :stopped do
+      {:error, state}
+    else
+      state =
+        if is_nil(parent_exec_id),
+          do:
+            Helyx.Session.Server.Executions.mark_persisted(
+              state,
+              call.id,
+              Map.get(execution, :origin_call_id)
+            ),
+          else: state
+
+      {:ok, state}
+    end
   end
 
   @doc false
@@ -340,7 +352,7 @@ defmodule Helyx.Session.Runs do
       "type" => "tool_execution",
       "execution_id" => execution.execution_id,
       "turn_id" => turn_id,
-      "call_id" => call.id,
+      "call_id" => Map.get(execution, :origin_call_id) || call.id,
       "tool" => call.name,
       "message_id" => execution.message_id,
       "position" => execution.position,
@@ -393,7 +405,7 @@ defmodule Helyx.Session.Runs do
         deliver_approval(state, turn_id, call.id, {:deny, "no approval hook is active"})
 
       hooks ->
-        {execution, state} = Helyx.Session.Server.Executions.resolve_and_claim(state, call)
+        {execution, state} = Helyx.Session.Server.Executions.fetch_or_claim(state, call)
 
         case persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
           {:error, state} ->

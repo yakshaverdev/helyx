@@ -69,10 +69,10 @@ defmodule Helyx.Store do
     @moduledoc """
     State restored from `Helyx.Store.load_session/3`.
     """
-    @type execution_status :: :started | :completed | :error | :aborted
+    @type execution_status :: :started | :completed | :error | :aborted | :unjoined
 
     @type tool_execution :: %{
-            execution_id: String.t(),
+            execution_id: String.t() | nil,
             turn_id: String.t(),
             call_id: String.t(),
             tool: String.t(),
@@ -314,11 +314,11 @@ defmodule Helyx.Store do
     do: append_for(handle, "tool_execution", entry)
 
   @doc false
-  @spec find_tool_execution(GenServer.server(), String.t(), String.t(), String.t()) ::
+  @spec find_unmapped_tool_execution(GenServer.server(), String.t(), String.t(), String.t()) ::
           String.t() | nil
-  def find_tool_execution(store, session_id, turn_id, call_id)
+  def find_unmapped_tool_execution(store, session_id, turn_id, call_id)
       when is_binary(session_id) and is_binary(turn_id) and is_binary(call_id) do
-    case DB.read(store, &do_find_tool_execution(&1, session_id, turn_id, call_id)) do
+    case DB.read(store, &do_find_unmapped_tool_execution(&1, session_id, turn_id, call_id)) do
       {:ok, exec_id} -> exec_id
       _other -> nil
     end
@@ -999,32 +999,41 @@ defmodule Helyx.Store do
     end
   end
 
-  defp do_find_tool_execution(db, session_id, turn_id, call_id) do
+  defp do_find_unmapped_tool_execution(db, session_id, turn_id, call_id) do
     sql = """
     SELECT payload
     FROM session_entries
-    WHERE session_id = ?1 AND type = 'tool_execution'
-    ORDER BY seq DESC
+    WHERE session_id = ?1
+      AND type = 'tool_execution'
+      AND json_extract(payload, '$.turn_id') = ?2
+      AND json_extract(payload, '$.call_id') = ?3
+    ORDER BY seq ASC
     """
 
-    with {:ok, rows} <- DB.all(db, sql, [session_id]) do
-      found =
-        Enum.find_value(rows, fn [payload] -> match_tool_execution(payload, turn_id, call_id) end)
+    with {:ok, rows} <- DB.all(db, sql, [session_id, turn_id, call_id]) do
+      entries = Enum.map(rows, fn [payload] -> decode_payload(payload) end)
+
+      bound =
+        for %{"execution_id" => id} = e <- entries,
+            is_binary(id) and (e["status"] == "bound" or is_binary(e["message_id"])),
+            into: MapSet.new(),
+            do: id
+
+      found = Enum.find_value(entries, &unbound_execution_id(&1, bound))
 
       {:ok, found}
     end
   end
 
-  defp match_tool_execution(payload, turn_id, call_id) do
-    case decode_payload(payload) do
-      %{"turn_id" => ^turn_id, "call_id" => ^call_id, "execution_id" => exec_id} = map ->
-        if Map.get(map, "parent_execution_id") == nil and Message.execution_id?(exec_id),
-          do: exec_id
-
-      _other ->
-        nil
-    end
+  defp unbound_execution_id(%{"execution_id" => id} = e, bound) when is_binary(id) do
+    if Map.get(e, "parent_execution_id") == nil and
+         is_nil(e["message_id"]) and
+         not MapSet.member?(bound, id) and
+         Message.execution_id?(id),
+       do: id
   end
+
+  defp unbound_execution_id(_entry, _bound), do: nil
 
   # Each word becomes an FTS5 string, so no input is parsed as query syntax.
   defp match_query(query) when is_binary(query) and byte_size(query) <= @max_query_bytes do

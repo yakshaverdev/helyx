@@ -308,16 +308,17 @@ defmodule Helyx.MCPServer do
     {[], calls}
   end
 
+  # Keep a distinct "mcp_..." call_id so ToolRuns never collides with harness approval
+  # ownership on `tool_use_id`; pass `tool_use_id` as origin_call_id for execution ID join.
   defp dispatch_call(calls, turn_id, caller, ref, name, arguments, tool_use_id) do
-    call_id =
-      if is_binary(tool_use_id) and not is_map_key(calls, tool_use_id) do
-        tool_use_id
-      else
-        "mcp_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
-      end
+    call_id = "mcp_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
-    event = {:event, turn_id, {:tool_request, call_id, name, arguments}}
-    {[event], Map.put(calls, call_id, {caller, ref})}
+    req =
+      if is_binary(tool_use_id),
+        do: {:tool_request, call_id, name, arguments, tool_use_id},
+        else: {:tool_request, call_id, name, arguments}
+
+    {[{:event, turn_id, req}], Map.put(calls, call_id, {caller, ref})}
   end
 
   @doc "Gives the result of the session for `call_id` to its caller, if it waits."

@@ -107,6 +107,27 @@ defmodule Helyx.Session.ExecutionIdTest do
         {:ok, %{"ok" => true}} = Helyx.Tool.ask(%{"prompt" => args["ask"]})
       end
 
+      if args["block_nested_parent"] do
+        ref = Helyx.Tool.start_call("probe", %{"tag" => "child_ok"})
+
+        receive do
+          {^ref, {:ok, _}} ->
+            send(test, {:parent_after_child, ctx.execution_id})
+
+            receive do
+              :never -> :ok
+            end
+        end
+      end
+
+      if args["block_until"] do
+        send(test, {:probe_blocked, args["tag"], self()})
+
+        receive do
+          :release -> :ok
+        end
+      end
+
       if args["nest"] do
         child_args =
           Map.merge(
@@ -1074,7 +1095,269 @@ defmodule Helyx.Session.ExecutionIdTest do
     [%{message: ru1}, %{message: ru258}] = of_type(many_events, :tool_execution_end)
     assert ru1.execution_id == ctx_u1.execution_id
     assert ru258.execution_id == ctx_u258.execution_id
+
+    # 6b. After overflow, reusing an already-bound call_id ("um_1") on a new message-backed call
+    #     must NOT restore the consumed old x:... ID.
+    reuse_um1 = %Message.ToolCall{
+      id: "um_1",
+      name: "probe",
+      arguments: %{"tag" => "reused_after_overflow"}
+    }
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, reuse_um1},
+           {:message_end, :tool_use, nil},
+           {:tool_request, reuse_um1.id, reuse_um1.name, reuse_um1.arguments}
+         ],
+         fn :tool_result, _tid, "um_1", res ->
+           {[{:tool_result, "um_1", res}, {:done, %{stop_reason: :end_turn, usage: nil}}], nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "reuse um_1 after overflow")
+    reuse_events = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "reused_after_overflow", ctx_reused}
+    refute ctx_reused.execution_id == ctx_u1.execution_id
+    [%{message: r_reused}] = of_type(reuse_events, :tool_execution_end)
+    assert r_reused.execution_id == ctx_reused.execution_id
     stop_session(s_dup, fn _ -> Sessions.stop(s_dup) end)
+
+    # 6c. Repeated unmapped call_ids before assistant message arrives preserve FIFO order;
+    #     delayed duplicate arriving WHILE Call 2 is still running is rejected;
+    #     second approval for one call_id reuses the exact same execution_id;
+    #     lost provider echo preserves confirmed :completed status in Store.Fold;
+    #     nested child completion does NOT overwrite parent recovery ID after parent crash;
+    #     slot-scoped :unjoined does NOT suppress later joined/message-backed calls to same tool.
+    {:ok, s_r2} = Sessions.start(core, model: "script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(s_r2)
+
+    # Repeated unmapped call_id "rep_u" twice before assistant message closes.
+    rep1 = %Message.ToolCall{id: "rep_u", name: "probe", arguments: %{"tag" => "rep1"}}
+    rep2 = %Message.ToolCall{id: "rep_u", name: "probe", arguments: %{"tag" => "rep2"}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_request, rep1.id, rep1.name, rep1.arguments}],
+         fn :tool_result, _tid, "rep_u", r1 ->
+           {[{:tool_request, rep2.id, rep2.name, rep2.arguments}],
+            fn :tool_result, _tid, "rep_u", r2 ->
+              {[
+                 {:tool_call, rep1},
+                 {:tool_call, rep2},
+                 {:message_end, :tool_use, nil},
+                 {:tool_result, "rep_u", r1},
+                 {:tool_result, "rep_u", r2},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "repeated unmapped")
+    rep_events = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "rep1", ctx_rep1}
+    assert_receive {:probe_ctx, "rep2", ctx_rep2}
+    assert ctx_rep1.execution_id != ctx_rep2.execution_id
+    [%{message: mr1}, %{message: mr2}] = of_type(rep_events, :tool_execution_end)
+    assert mr1.execution_id == ctx_rep1.execution_id
+    assert mr2.execution_id == ctx_rep2.execution_id
+
+    # Delayed duplicate arriving WHILE Call 2 is still running.
+    run_c1 = %Message.ToolCall{id: "in_flight_dup", name: "probe", arguments: %{"tag" => "first"}}
+
+    run_c2 = %Message.ToolCall{
+      id: "in_flight_dup",
+      name: "probe",
+      arguments: %{"tag" => "second", "block_until" => true}
+    }
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, run_c1},
+           {:message_end, :tool_use, nil},
+           {:tool_request, run_c1.id, run_c1.name, run_c1.arguments}
+         ],
+         fn :tool_result, _tid, "in_flight_dup", r1 ->
+           {[
+              {:tool_result, "in_flight_dup", r1},
+              {:tool_call, run_c2},
+              {:message_end, :tool_use, nil},
+              {:tool_request, run_c2.id, run_c2.name, run_c2.arguments},
+              # Stale duplicate of r1 delivered WHILE run_c2 is still running!
+              {:tool_result, "in_flight_dup", r1}
+            ],
+            fn :tool_result, _tid, "in_flight_dup", r2 ->
+              {[
+                 {:tool_result, "in_flight_dup", r2},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "in flight dup")
+    assert_receive {:probe_blocked, "second", blocked_pid}
+    send(blocked_pid, :release)
+    inflight_events = collect_until(:turn_end)
+    assert [%{message: m_if1}, %{message: m_if2}] = of_type(inflight_events, :tool_execution_end)
+    assert Message.text(m_if1) == "ok:first"
+    assert Message.text(m_if2) == "ok:second"
+
+    # Second approval for same call_id reuses the exact same execution_id.
+    register_pt(
+      {AuditHook, core},
+      {self(),
+       fn input ->
+         send(
+           elem(:persistent_term.get({ProbeTool, core}), 0),
+           {:dup_approval_exec, input.call_id, input.execution_id}
+         )
+
+         :allow
+       end}
+    )
+
+    ap_call = %Message.ToolCall{id: "ap_twice", name: "Bash", arguments: %{}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_call, ap_call}, {:approval, "a1", "ap_twice"}],
+         fn :approval, _tid, "a1", :allow ->
+           {[{:approval, "a2", "ap_twice"}],
+            fn :approval, _tid, "a2", :allow ->
+              {[
+                 {:tool_result, "ap_twice", {:ok, "ok"}},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "two approvals")
+    ap2_events = collect_until(:turn_end)
+    assert_receive {:dup_approval_exec, "ap_twice", ap_exec_1}
+    assert_receive {:dup_approval_exec, "ap_twice", ap_exec_2}
+    assert ap_exec_1 == ap_exec_2
+    assert [%{message: %{execution_id: ^ap_exec_1}}] = of_type(ap2_events, :tool_execution_end)
+
+    # Unjoined :unjoined slot does NOT suppress a later joined/message-backed call to same tool,
+    # AND lost provider echo preserves confirmed :completed status in Store.Fold.
+    register_pt({AuditHook, core}, {self(), :allow})
+    uj_call = %Message.ToolCall{id: "uj_1", name: "probe", arguments: %{"tag" => "uj"}}
+
+    ok_call = %Message.ToolCall{
+      id: "uj_2",
+      name: "probe",
+      arguments: %{"tag" => "joined_after_uj"}
+    }
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, uj_call},
+           {:tool_call, ok_call},
+           {:message_end, :tool_use, nil},
+           {:tool_result, "uj_1", :unjoined, {:ok, "ok:uj"}},
+           {:tool_request, ok_call.id, ok_call.name, ok_call.arguments}
+         ],
+         fn :tool_result, _tid, "uj_2", r2 ->
+           {[{:tool_result, "uj_2", r2}, {:done, %{stop_reason: :end_turn, usage: nil}}], nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "unjoined then joined")
+    uj_events = collect_until(:turn_end)
+    assert [%{message: m_uj}, %{message: m_joined}] = of_type(uj_events, :tool_execution_end)
+    assert is_nil(m_uj.execution_id)
+    assert is_binary(m_joined.execution_id) and String.ends_with?(m_joined.execution_id, ":1")
+
+    # Lost echo after unmapped completion preserves :completed status in Store.Fold.
+    lost_call = %Message.ToolCall{
+      id: "lost_echo",
+      name: "probe",
+      arguments: %{"tag" => "lost_echo"}
+    }
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_request, lost_call.id, lost_call.name, lost_call.arguments}],
+         fn :tool_result, _tid, "lost_echo", _r ->
+           {[
+              {:tool_call, lost_call},
+              {:message_end, :tool_use, nil},
+              {:error, "provider crashed"}
+            ], nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "lost echo")
+    _ = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "lost_echo", ctx_lost}
+    {:ok, loaded_r2} = Store.load_session(store, s_r2.id)
+
+    assert Enum.any?(loaded_r2.tool_executions, fn e ->
+             e.execution_id == ctx_lost.execution_id and e.status == :completed
+           end)
+
+    # Nested child completion does NOT overwrite parent recovery ID after parent crashes!
+    nest_crash_call = %Message.ToolCall{
+      id: "nest_parent_crash",
+      name: "probe",
+      arguments: %{"tag" => "parent_crash", "block_nested_parent" => true}
+    }
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, nest_crash_call},
+           {:message_end, :tool_use, nil},
+           {:tool_request, nest_crash_call.id, nest_crash_call.name, nest_crash_call.arguments}
+         ], fn :tool_result, _tid, _id, _r -> {[], nil} end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "nested then parent crash")
+    assert_receive {:parent_after_child, crashed_parent_exec_id}
+    stop_session(s_r2, &Process.exit(&1, :kill))
+
+    {:ok, s_r2_resumed, _} = Sessions.resume(core, id: s_r2.id)
+    {:ok, snap_r2, _} = Session.subscribe(s_r2_resumed)
+
+    parent_repaired =
+      Enum.find(
+        snap_r2.messages,
+        &(&1.role == :tool_result and &1.tool_call_id == "nest_parent_crash")
+      )
+
+    assert parent_repaired.execution_id == crashed_parent_exec_id
+    refute String.contains?(parent_repaired.execution_id, "/")
+
+    # Confirm the earlier unjoined slot stayed nil on resume, while joined slot kept its ID.
+    resumed_uj =
+      Enum.find(snap_r2.messages, &(&1.role == :tool_result and &1.tool_call_id == "uj_1"))
+
+    resumed_joined =
+      Enum.find(snap_r2.messages, &(&1.role == :tool_result and &1.tool_call_id == "uj_2"))
+
+    assert is_nil(resumed_uj.execution_id)
+    assert resumed_joined.execution_id == m_joined.execution_id
+    stop_session(s_r2_resumed, fn _ -> Sessions.stop(s_r2_resumed) end)
 
     # 7. Store.Codec & Store.Fold negative validation on malformed execution_ids/fields.
     for bad <- ["", String.duplicate("a", 65), "bad\0id", 123] do

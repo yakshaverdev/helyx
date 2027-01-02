@@ -76,7 +76,7 @@ defmodule Helyx.Session.Server do
     do: {:noreply, Summary.handle(message, state)}
 
   defp info(
-         {:tool_request, pid, _, _, _} = message,
+         {:tool_request, pid, _, _, _, _} = message,
          %State{summary_call: %Summary{pid: pid}} = state
        ),
        do: {:noreply, Summary.handle(message, state)}
@@ -102,18 +102,18 @@ defmodule Helyx.Session.Server do
     do: {:noreply, state |> TurnInactivity.touch() |> event(event)}
 
   defp info(
-         {:tool_request, _pid, turn_id, call, bytes},
+         {:tool_request, _pid, turn_id, call, bytes, origin_call_id},
          %State{phase: %{turn: %Turn{id: turn_id}}} = state
        ) do
     state = TurnInactivity.touch(state)
 
-    case ToolRuns.request(state, call, bytes) do
+    case ToolRuns.request(state, call, bytes, origin_call_id) do
       {:ok, state} -> {:noreply, state}
       {:stop, reason} -> {:noreply, TurnLoop.stop_provider(state, reason)}
     end
   end
 
-  defp info({:tool_request, pid, turn_id, call, _bytes}, state),
+  defp info({:tool_request, pid, turn_id, call, _bytes, _origin_call_id}, state),
     do: {:noreply, ToolRuns.late(state, pid, turn_id, call.id)}
 
   defp info(

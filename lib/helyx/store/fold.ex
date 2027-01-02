@@ -204,6 +204,47 @@ defmodule Helyx.Store.Fold do
   defp fold_entry(
          "tool_execution",
          %{
+           "execution_id" => nil,
+           "turn_id" => turn_id,
+           "call_id" => call_id,
+           "tool" => tool,
+           "message_id" => msg_id,
+           "position" => pos,
+           "status" => "unjoined"
+         },
+         acc
+       )
+       when is_binary(turn_id) and is_binary(call_id) and is_binary(tool) and
+              is_binary(msg_id) and is_integer(pos) and pos >= 0 do
+    key = {:unjoined, msg_id, pos}
+
+    item = %{
+      execution_id: nil,
+      turn_id: turn_id,
+      call_id: call_id,
+      tool: tool,
+      message_id: msg_id,
+      position: pos,
+      parent_execution_id: nil,
+      parent_call_id: nil,
+      status: :unjoined
+    }
+
+    if is_map_key(acc.tool_executions, key) do
+      {:ok, %{acc | tool_executions: Map.put(acc.tool_executions, key, item)}}
+    else
+      {:ok,
+       %{
+         acc
+         | tool_executions: Map.put(acc.tool_executions, key, item),
+           tool_execution_order: [key | acc.tool_execution_order]
+       }}
+    end
+  end
+
+  defp fold_entry(
+         "tool_execution",
+         %{
            "execution_id" => exec_id,
            "turn_id" => turn_id,
            "call_id" => call_id,
@@ -280,6 +321,7 @@ defmodule Helyx.Store.Fold do
   defp initial_status(status), do: status
 
   defp merge_status(prev, :bound), do: prev
+  defp merge_status(:completed, _next), do: :completed
   defp merge_status(prev, :started) when prev in [:completed, :error, :aborted], do: prev
   defp merge_status(_prev, next), do: next
 

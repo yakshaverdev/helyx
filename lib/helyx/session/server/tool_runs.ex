@@ -10,7 +10,12 @@ defmodule Helyx.Session.Server.ToolRuns do
   alias Helyx.Session.Server.Flow.Provider
 
   # Reject call_id already owned by approval so one call never runs two chains.
-  def request(%State{phase: %{turn: %Turn{} = turn}} = state, %ToolCall{} = call, bytes) do
+  def request(
+        %State{phase: %{turn: %Turn{} = turn}} = state,
+        %ToolCall{} = call,
+        bytes,
+        origin_call_id \\ nil
+      ) do
     {state, snapshot} = Calls.sync_plugins(state)
     concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
     concurrent? = concurrent_fn.(call.name)
@@ -21,7 +26,7 @@ defmodule Helyx.Session.Server.ToolRuns do
            ToolQueue.request(turn.tool_queue, call, bytes, concurrent?, concurrent_fn) do
       state =
         if ToolQueue.open?(queue, call.id) do
-          {_execution, state} = Executions.resolve_and_claim(state, call)
+          {_execution, state} = Executions.resolve_for_tool_request(state, call, origin_call_id)
           state
         else
           state
