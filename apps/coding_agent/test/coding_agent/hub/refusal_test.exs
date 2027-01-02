@@ -22,7 +22,7 @@ defmodule CodingAgent.Hub.RefusalTest do
                 records.subscribe records.unsubscribe
                 changes.wait ui.screens ui.render ui.action data.query)
 
-  @bare_session_ops ~w(abort stop checkpoints.list resume hub.records.get hub.records.delete
+  @bare_session_ops ~w(abort stop checkpoints.list resume fork hub.records.get hub.records.delete
                        hub.schedules.list hub.subscriptions.list)
 
   setup %{tmp_dir: dir} do

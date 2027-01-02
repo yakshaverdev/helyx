@@ -256,31 +256,30 @@ defmodule Helyx.HarnessIO.ACP do
       ) do
     {prompt, history} = HarnessIO.split_prompt(messages, ephemeral)
 
-    blocks =
-      for %Message{content: content} <- prompt,
-          block <- content,
-          text = Message.Content.render_block(block),
-          text != "",
-          do: %{type: "text", text: text}
+    case build_history_block(state.fresh?, history, state.id) do
+      {:ok, history_blocks, cut} ->
+        blocks = history_blocks ++ prompt_blocks(prompt)
+        {rpc_id, state} = open(state, "session/prompt")
 
-    {rpc_id, state} = open(state, "session/prompt")
+        send_line(state, %{
+          id: rpc_id,
+          method: "session/prompt",
+          params: %{sessionId: state.session, prompt: blocks}
+        })
 
-    send_line(state, %{
-      id: rpc_id,
-      method: "session/prompt",
-      params: %{sessionId: state.session, prompt: blocks}
-    })
+        resume =
+          if state.fresh? and state.persist?,
+            do: [
+              {:event, id, {:resume_id, HarnessIO.session_id(state.session, state.args), cut}}
+            ],
+            else: []
 
-    resume =
-      if state.fresh? and state.persist?,
-        do: [
-          {:event, id,
-           {:resume_id, HarnessIO.session_id(state.session, state.args), length(history)}}
-        ],
-        else: []
+        state = %{state | phase: {:running, id, rpc_id}, fresh?: false, calls: %{}}
+        {:ok, [{:reply, from, :ok} | resume], state}
 
-    state = %{state | phase: {:running, id, rpc_id}, fresh?: false, calls: %{}}
-    {:ok, [{:reply, from, :ok} | resume], state}
+      {:error, reason} ->
+        {:ok, [{:reply, from, :ok}, {:event, id, {:error, reason}}], state}
+    end
   end
 
   def request({:turn, _id, _context}, from, state),
@@ -323,6 +322,70 @@ defmodule Helyx.HarnessIO.ACP do
 
   def request({:tool_result, _turn_id, call_id, result}, from, state),
     do: {:ok, [{:reply, from, :ok}], %{state | mcp: MCPServer.result(state.mcp, call_id, result)}}
+
+  defp prompt_blocks(prompt) do
+    for %Message{content: content} <- prompt,
+        block <- content,
+        text = Message.Content.render_block(block),
+        text != "",
+        do: %{type: "text", text: text}
+  end
+
+  defp build_history_block(false, _history, _provider), do: {:ok, [], 0}
+  defp build_history_block(true, [], _provider), do: {:ok, [], 0}
+
+  defp build_history_block(true, history, provider) do
+    entries = for message <- history, do: {message, 1, message.role != :tool_result}
+
+    case HarnessIO.cap_replay(entries, length(history), &encode_history_message/1) do
+      {:ok, [], cut} ->
+        {:ok, [], cut}
+
+      {:ok, kept, cut} ->
+        text =
+          "<conversation-history>\n" <>
+            Enum.map_join(kept, "\n\n", &elem(&1, 1)) <>
+            "\n</conversation-history>"
+
+        {:ok, [%{type: "text", text: text}], cut}
+
+      {:error, reason} ->
+        {:error, HarnessIO.replay_error(provider, reason)}
+    end
+  end
+
+  defp encode_history_message(%Message{role: :user} = message) do
+    case render_history_blocks(message.content) do
+      "" -> false
+      text -> "User:\n" <> text
+    end
+  end
+
+  defp encode_history_message(%Message{role: :assistant} = message) do
+    case render_history_blocks(message.content) do
+      "" -> false
+      text -> "Assistant:\n" <> text
+    end
+  end
+
+  defp encode_history_message(%Message{role: :tool_result} = message) do
+    label = message.tool_name || "tool"
+    text = Message.render_text(message)
+    "Tool result (#{label}):\n" <> text
+  end
+
+  defp render_history_blocks(blocks) do
+    blocks
+    |> Enum.map(&render_history_block/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n")
+  end
+
+  defp render_history_block(%Message.ToolCall{name: name, arguments: args}),
+    do: "[tool_call #{name}: #{JSON.encode!(args)}]"
+
+  defp render_history_block(%Message.Thinking{}), do: ""
+  defp render_history_block(block), do: Message.Content.render_block(block)
 
   def info({:mcp_call, _caller, _ref, _name, _arguments} = call, state) do
     {actions, mcp} = MCPServer.request(state.mcp, turn_id(state), call)

@@ -171,6 +171,23 @@ defmodule Helyx.Store do
     GenServer.call(store, {:fork_session, store, source_id, new_id, opts}, :infinity)
   end
 
+  @doc false
+  @spec fork_session_checked(
+          GenServer.server(),
+          String.t(),
+          String.t(),
+          keyword(),
+          (String.t() -> {:ok, term()} | {:error, term()})
+        ) :: {:ok, Resumed.t(), term()} | {:error, term()}
+  def fork_session_checked(store, source_id, new_id, opts, validate_model)
+      when is_list(opts) and is_function(validate_model, 1) do
+    GenServer.call(
+      store,
+      {:fork_session_checked, store, source_id, new_id, opts, validate_model},
+      :infinity
+    )
+  end
+
   @doc "Appends a raw entry map to `session_id` and updates session metadata."
   @spec append_entry(GenServer.server(), String.t(), String.t(), map(), keyword()) ::
           :ok | {:error, term()}
@@ -382,8 +399,22 @@ defmodule Helyx.Store do
     {:reply, reply, state}
   end
 
-  def handle_call({:fork_session, store, source_id, new_id, opts}, _from, state) do
-    reply = do_fork_session(state.db, state.stmts, store, state.dir, source_id, new_id, opts)
+  def handle_call({:fork_session, store, source_id, new_id, opts}, {caller_pid, _tag}, state) do
+    reply =
+      case do_fork_session(state, store, source_id, new_id, opts, nil, caller_pid) do
+        {:ok, resumed, _validated} -> {:ok, resumed}
+        {:error, _} = error -> error
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(
+        {:fork_session_checked, store, source_id, new_id, opts, validate_model},
+        {caller_pid, _tag},
+        state
+      ) do
+    reply = do_fork_session(state, store, source_id, new_id, opts, validate_model, caller_pid)
     {:reply, reply, state}
   end
 
@@ -467,44 +498,55 @@ defmodule Helyx.Store do
 
   @fork_dropped_types ["resume_id", "compaction"]
 
-  defp do_fork_session(db, stmts, store, dir, source_id, new_id, opts) do
+  defp do_fork_session(state, store, source_id, new_id, opts, validate_model, caller_pid) do
     at = Keyword.get(opts, :at)
     override_model = Keyword.get(opts, :model)
-    validate_model = Keyword.get(opts, :validate_model)
+    deadline = Keyword.get(opts, :deadline, :infinity)
 
-    with :ok <- check_id(source_id),
+    with :ok <- check_caller_alive(caller_pid),
+         :ok <- check_id(source_id),
          :ok <- check_id(new_id),
          :ok <- check_fork_at(at),
-         {:ok, cwd_opt} <- fork_cwd_opt(opts),
+         {:ok, cwd_opt} <- Input.fork_cwd_option(opts),
          {:ok, req_tools} <- Input.tools_option(Keyword.get(opts, :tools)) do
-      now = Keyword.get_lazy(opts, :now, &now_unix/0)
-      ts = Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
+      ctx = %{
+        source_id: source_id,
+        new_id: new_id,
+        at: at,
+        cwd_opt: cwd_opt,
+        override_model: override_model,
+        req_tools: req_tools,
+        validate_model: validate_model,
+        caller_pid: caller_pid,
+        now: Keyword.get_lazy(opts, :now, &now_unix/0),
+        ts: Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
+      }
 
-      DB.transaction(db, fn conn ->
-        fork_in_tx(conn, stmts, store, dir, %{
-          source_id: source_id,
-          new_id: new_id,
-          at: at,
-          cwd_opt: cwd_opt,
-          override_model: override_model,
-          req_tools: req_tools,
-          validate_model: validate_model,
-          now: now,
-          ts: ts
-        })
-      end)
+      state.db
+      |> DB.transaction(&fork_in_tx(&1, state.stmts, store, state.dir, ctx), deadline: deadline)
+      |> unwrap_fork_tx()
     end
   end
 
+  defp unwrap_fork_tx({:ok, {resumed, validated}}), do: {:ok, resumed, validated}
+  defp unwrap_fork_tx(other), do: other
+
   defp fork_in_tx(conn, stmts, store, dir, ctx) do
     with {:ok, source, initial_model} <- do_find_with_initial(conn, ctx.source_id),
-         {:ok, final_cwd} <- resolve_fork_cwd(ctx.cwd_opt, source.cwd),
+         {:ok, final_cwd} <- Input.resolve_fork_cwd(ctx.cwd_opt, source.cwd),
          {:ok, raw_entries} <- fetch_fork_entries(conn, ctx.source_id, ctx.at),
-         {:ok, kept, prefix_model, prompt, last_msg_id} <-
+         {:ok, kept_raw, kept_decoded, prefix_model, prompt, last_msg_id} <-
            scan_fork_entries(raw_entries, initial_model),
          final_model = ctx.override_model || prefix_model,
-         :ok <- run_model_validator(ctx.validate_model, final_model),
-         entries = maybe_append_model_override(kept, prefix_model, ctx.override_model, ctx.ts),
+         {:ok, validated} <- run_model_validator(ctx.validate_model, final_model),
+         {entries, decoded_rows} =
+           maybe_append_model_override(
+             kept_raw,
+             kept_decoded,
+             prefix_model,
+             ctx.override_model,
+             ctx.ts
+           ),
          effective_tools = Input.narrow_tools(source.tools, ctx.req_tools),
          fork_at = ctx.at || last_msg_id,
          fork_meta = %{
@@ -517,12 +559,18 @@ defmodule Helyx.Store do
            updated_at: ctx.now,
            tools: effective_tools
          },
-         fold_rows = Enum.map(entries, fn [type, _ts, payload] -> [type, payload] end),
-         {:ok, %Resumed{} = resumed} <- Fold.rows(fold_rows, fork_meta, store, dir, final_cwd),
+         {:ok, %Resumed{} = resumed} <-
+           Fold.rows(decoded_rows, fork_meta, store, dir, final_cwd),
+         :ok <- check_caller_alive(ctx.caller_pid),
          :ok <- insert_fork_row(conn, fork_meta, initial_model, prompt),
-         :ok <- insert_fork_entries(conn, stmts, ctx.new_id, entries) do
-      {:ok, resumed}
+         :ok <- insert_fork_entries(conn, stmts, ctx.new_id, entries),
+         :ok <- check_caller_alive(ctx.caller_pid) do
+      {:ok, {resumed, validated}}
     end
+  end
+
+  defp check_caller_alive(pid) when is_pid(pid) do
+    if Process.alive?(pid), do: :ok, else: {:error, :timeout}
   end
 
   defp check_id(id) do
@@ -534,18 +582,6 @@ defmodule Helyx.Store do
   defp check_fork_at(at) do
     if Id.valid?(at), do: :ok, else: {:error, :unknown_message}
   end
-
-  defp fork_cwd_opt(opts) do
-    if Keyword.has_key?(opts, :cwd) do
-      with {:ok, cwd} <- Input.optional_cwd(Keyword.get(opts, :cwd)),
-           do: {:ok, {:override, cwd}}
-    else
-      {:ok, :inherit}
-    end
-  end
-
-  defp resolve_fork_cwd(:inherit, source_cwd), do: Input.optional_cwd(source_cwd)
-  defp resolve_fork_cwd({:override, cwd}, _source_cwd), do: {:ok, cwd}
 
   defp fetch_fork_entries(conn, source_id, nil) do
     DB.all(
@@ -580,11 +616,11 @@ defmodule Helyx.Store do
   end
 
   defp scan_fork_entries(rows, initial_model) do
-    init = {[], initial_model, nil, nil}
+    init = {[], [], initial_model, nil, nil}
 
     case Enum.reduce_while(rows, {:ok, init}, &scan_fork_row/2) do
-      {:ok, {kept, model, prompt, last_msg_id}} ->
-        {:ok, Enum.reverse(kept), model, prompt, last_msg_id}
+      {:ok, {kept_raw, kept_decoded, model, prompt, last_msg_id}} ->
+        {:ok, Enum.reverse(kept_raw), Enum.reverse(kept_decoded), model, prompt, last_msg_id}
 
       {:error, _} = error ->
         error
@@ -594,13 +630,16 @@ defmodule Helyx.Store do
   defp scan_fork_row([type, _ts, _payload], {:ok, acc}) when type in @fork_dropped_types,
     do: {:cont, {:ok, acc}}
 
-  defp scan_fork_row([type, _ts, payload] = row, {:ok, {kept, model, prompt, last_msg_id}}) do
+  defp scan_fork_row(
+         [type, _ts, payload] = row,
+         {:ok, {kept_raw, kept_decoded, model, prompt, last_msg_id}}
+       ) do
     case Helyx.JSON.decode(payload) do
       {:ok, %{} = map} ->
         {:cont,
          {:ok,
-          {[row | kept], fork_model(type, map, model), fork_prompt(type, map, prompt),
-           fork_last_msg_id(type, map, last_msg_id)}}}
+          {[row | kept_raw], [[type, map] | kept_decoded], fork_model(type, map, model),
+           fork_prompt(type, map, prompt), fork_last_msg_id(type, map, last_msg_id)}}}
 
       _other ->
         {:halt, {:error, {:invalid_entry, "entry payload is not a JSON object"}}}
@@ -619,22 +658,22 @@ defmodule Helyx.Store do
   defp fork_last_msg_id("message", %{"id" => id}, _cur) when is_binary(id), do: id
   defp fork_last_msg_id(_type, _map, cur), do: cur
 
-  defp run_model_validator(nil, _model), do: :ok
+  defp run_model_validator(nil, _model), do: {:ok, nil}
 
   defp run_model_validator(fun, model) when is_function(fun, 1) do
     case fun.(model) do
-      :ok -> :ok
-      {:ok, _} -> :ok
+      {:ok, value} -> {:ok, value}
+      :ok -> {:ok, nil}
       {:error, _} = error -> error
     end
   end
 
-  defp maybe_append_model_override(kept, _prefix_model, nil, _ts), do: kept
-  defp maybe_append_model_override(kept, same, same, _ts), do: kept
+  defp maybe_append_model_override(raw, decoded, _prefix_model, nil, _ts), do: {raw, decoded}
+  defp maybe_append_model_override(raw, decoded, same, same, _ts), do: {raw, decoded}
 
-  defp maybe_append_model_override(kept, _prefix_model, override_model, ts) do
-    payload = JSON.encode!(%{"type" => "model_change", "model" => override_model})
-    kept ++ [["model_change", ts, payload]]
+  defp maybe_append_model_override(raw, decoded, _prefix_model, override_model, ts) do
+    map = %{"type" => "model_change", "model" => override_model}
+    {raw ++ [["model_change", ts, JSON.encode!(map)]], decoded ++ [["model_change", map]]}
   end
 
   defp insert_fork_row(conn, fork_meta, initial_model, prompt) do

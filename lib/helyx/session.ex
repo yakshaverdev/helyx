@@ -211,7 +211,7 @@ defmodule Helyx.Session do
     _ = Keyword.fetch!(opts, :sessions_dir)
 
     with {:ok, dir} <- Input.sessions_dir(core, opts),
-         {:ok, cwd_opt} <- fork_cwd_option(opts),
+         {:ok, cwd_opt} <- Input.fork_cwd_option(opts),
          {:ok, provider_opts} <- Input.provider_opts(opts),
          {:ok, modes} <-
            Input.modes(opts, %{permission_mode: :supervised, interaction_mode: :default}),
@@ -222,7 +222,7 @@ defmodule Helyx.Session do
          {:ok, override_model} <- fork_model_option(opts),
          {:ok, store} <- fork_store(core, dir),
          {:ok, source} <- Helyx.Store.find(store, source_id),
-         {:ok, final_cwd} <- resolve_fork_cwd(cwd_opt, source.cwd),
+         {:ok, final_cwd} <- Input.resolve_fork_cwd(cwd_opt, source.cwd),
          effective_only = Input.narrow_tools(source.tools, requested_tools),
          :ok <- maybe_check_model(core, override_model, limit, effective_only),
          plugin_generation = Helyx.Core.PluginState.snapshot!(core).generation,
@@ -269,18 +269,6 @@ defmodule Helyx.Session do
 
   defp fork_store(_core, nil), do: {:error, :not_found}
   defp fork_store(core, _dir), do: {:ok, Helyx.Core.store(core)}
-
-  defp fork_cwd_option(opts) do
-    if Keyword.has_key?(opts, :cwd) do
-      with {:ok, cwd} <- Input.optional_cwd(Keyword.get(opts, :cwd)),
-           do: {:ok, {:override, cwd}}
-    else
-      {:ok, :inherit}
-    end
-  end
-
-  defp resolve_fork_cwd(:inherit, source_cwd), do: Input.optional_cwd(source_cwd)
-  defp resolve_fork_cwd({:override, cwd}, _source_cwd), do: {:ok, cwd}
 
   defp fork_at_option(nil), do: {:ok, nil}
   defp fork_at_option(at), do: if(Id.valid?(at), do: {:ok, at}, else: {:error, :unknown_message})

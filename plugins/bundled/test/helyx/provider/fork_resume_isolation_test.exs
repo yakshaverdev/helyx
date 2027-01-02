@@ -154,4 +154,116 @@ defmodule Helyx.Provider.ForkResumeIsolationTest do
       assert length(fork_resumed.messages) == 4
     end
   end
+
+  describe "ACP (OpenCode) harness isolation and history replay" do
+    @acp_fake ~S"""
+    #!/usr/bin/perl
+    use strict; use JSON::PP;
+    my $d = $0; $d =~ s{/[^/]*$}{};
+    my $run = 1;
+    if (open(my $c, '<', "$d/count")) { $run = (<$c> || 0) + 1; close $c; }
+    open(my $cw, '>', "$d/count"); print $cw $run; close $cw;
+    my $sid = "ses_$run";
+    $| = 1;
+    while (my $line = <STDIN>) {
+      open(my $l, '>>', "$d/stdin.$run"); print $l $line; close $l;
+      my $o = eval { decode_json($line) } or next;
+      my $m = $o->{method} // '';
+      my $id = $o->{id};
+      if ($m eq 'initialize') {
+        print encode_json({jsonrpc => '2.0', id => $id,
+          result => {protocolVersion => 1,
+            agentCapabilities => {loadSession => JSON::PP::true}}}) . "\n";
+      } elsif ($m eq 'session/new') {
+        print encode_json({jsonrpc => '2.0', id => $id, result => {sessionId => $sid}}) . "\n";
+      } elsif ($m eq 'session/set_config_option') {
+        print encode_json({jsonrpc => '2.0', id => $id,
+          result => {configOptions => [{id => 'model', category => 'model',
+            currentValue => 'opencode-go/glm-5.3'}]}}) . "\n";
+      } elsif ($m eq 'session/prompt') {
+        my $reply = $run == 1 ? "Parent ACP reply." : "Fork ACP reply.";
+        print encode_json({jsonrpc => '2.0', method => 'session/update',
+          params => {sessionId => $sid, update => {sessionUpdate => 'agent_message_chunk',
+            content => {type => 'text', text => $reply}}}}) . "\n";
+        print encode_json({jsonrpc => '2.0', id => $id, result => {stopReason => 'end_turn'}}) . "\n";
+      }
+    }
+    """
+
+    test "forked OpenCode ACP session starts fresh via session/new, replays history with cut 0, and leaves parent untouched",
+         %{tmp_dir: tmp} do
+      Helyx.Test.Hands.fake()
+      bin = Path.join(tmp, "acp_bin")
+      File.mkdir_p!(bin)
+      exe = Path.join(bin, "opencode")
+      File.write!(exe, @acp_fake)
+      File.chmod!(exe, 0o755)
+
+      work = Path.join(tmp, "work")
+      File.mkdir_p!(work)
+      sessions = Path.join(tmp, "sessions")
+      core = :"core_acp_fork_#{System.unique_integer([:positive])}"
+
+      start_supervised!(
+        {Helyx.Core, name: core, plugins: [Helyx.Provider.OpenCode], sessions_dir: sessions}
+      )
+
+      {:ok, parent} =
+        Sessions.start(core,
+          model: "opencode/opencode-go/glm-5.3",
+          cwd: work,
+          permission_mode: :full_access,
+          provider_opts: [program: exe]
+        )
+
+      parent_events = prompt_events(parent, "parent acp prompt")
+      expected_parent_rid = Helyx.Provider.OpenCode.stored_id("ses_1")
+
+      assert [%{provider: "opencode", resume_id: ^expected_parent_rid, lost: false, cut: 0}] =
+               Events.of_type(parent_events, :resume_id)
+
+      {:ok, fork} =
+        Sessions.fork(core, parent.id,
+          permission_mode: :full_access,
+          provider_opts: [program: exe]
+        )
+
+      fork_events = prompt_events(fork, "fork acp follow-up")
+      expected_fork_rid = Helyx.Provider.OpenCode.stored_id("ses_2")
+
+      assert [%{provider: "opencode", resume_id: ^expected_fork_rid, lost: false, cut: 0}] =
+               Events.of_type(fork_events, :resume_id)
+
+      stdin2 =
+        bin
+        |> Path.join("stdin.2")
+        |> File.read!()
+        |> String.split("\n", trim: true)
+        |> Enum.map(&JSON.decode!/1)
+
+      assert Enum.any?(stdin2, &(&1["method"] == "session/new"))
+      refute Enum.any?(stdin2, &(&1["method"] == "session/load"))
+
+      [%{"params" => %{"sessionId" => "ses_2", "prompt" => prompt_blocks}}] =
+        Enum.filter(stdin2, &(&1["method"] == "session/prompt"))
+
+      assert [%{"text" => history_block}, %{"text" => "fork acp follow-up"}] = prompt_blocks
+      assert history_block =~ "<conversation-history>"
+      assert history_block =~ "parent acp prompt"
+      assert history_block =~ "Parent ACP reply."
+
+      store = Core.store(core)
+      {:ok, parent_resumed} = Store.load_session(store, parent.id, work)
+      assert parent_resumed.resume_ids == %{"opencode" => {expected_parent_rid, 0, nil}}
+
+      assert Enum.map(parent_resumed.messages, &Message.text/1) == [
+               "parent acp prompt",
+               "Parent ACP reply."
+             ]
+
+      {:ok, fork_resumed} = Store.load_session(store, fork.id, work)
+      assert fork_resumed.resume_ids == %{"opencode" => {expected_fork_rid, 1, nil}}
+      assert length(fork_resumed.messages) == 4
+    end
+  end
 end

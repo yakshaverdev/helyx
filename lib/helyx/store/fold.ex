@@ -71,6 +71,13 @@ defmodule Helyx.Store.Fold do
     IO.iodata_to_binary([header | body])
   end
 
+  defp fold_row([type, %{} = entry], {:ok, acc}) do
+    case fold_entry(type, entry, acc) do
+      {:ok, acc} -> {:cont, {:ok, acc}}
+      {:error, _reason} = error -> {:halt, error}
+    end
+  end
+
   defp fold_row([type, payload_json], {:ok, acc}) do
     with {:ok, %{} = entry} <- decode_entry_json(payload_json),
          {:ok, acc} <- fold_entry(type, entry, acc) do

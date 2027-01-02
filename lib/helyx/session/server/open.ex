@@ -47,6 +47,8 @@ defmodule Helyx.Session.Server.Open do
   end
 
   def fork(state, store, source_id, fork_opts, {tools, concurrent, sources}, effective_only) do
+    deadline = System.monotonic_time(:millisecond) + state.deadline_ms.open
+
     validate_model = fn model ->
       Input.model(state.core, model,
         max_output_tokens: state.init.max_output_tokens,
@@ -54,14 +56,29 @@ defmodule Helyx.Session.Server.Open do
       )
     end
 
-    with {:ok, resumed} <-
-           Helyx.Store.fork_session(
-             store,
-             source_id,
-             state.id,
-             Keyword.put(fork_opts, :validate_model, validate_model)
-           ) do
-      finish_resumed(state, resumed, {tools, concurrent, sources}, effective_only)
+    case Helyx.Store.fork_session_checked(
+           store,
+           source_id,
+           state.id,
+           Keyword.put(fork_opts, :deadline, deadline),
+           validate_model
+         ) do
+      {:ok, resumed, {ref, provider}} ->
+        {:ok,
+         apply_resumed(
+           state,
+           resumed,
+           ref,
+           provider,
+           {tools, concurrent, sources},
+           effective_only
+         )}
+
+      {:error, :timeout} ->
+        {:error, :open_timeout}
+
+      {:error, _} = error ->
+        error
     end
   end
 

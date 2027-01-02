@@ -25,6 +25,22 @@ defmodule Helyx.Session.Input do
   @spec cwd_option(keyword()) :: {:ok, String.t() | nil} | {:error, :invalid_cwd}
   def cwd_option(opts), do: opts |> Keyword.get(:cwd) |> optional_cwd()
 
+  @spec fork_cwd_option(keyword()) ::
+          {:ok, :inherit | {:override, String.t() | nil}} | {:error, :invalid_cwd}
+  def fork_cwd_option(opts) do
+    if Keyword.has_key?(opts, :cwd) do
+      with {:ok, cwd} <- optional_cwd(Keyword.get(opts, :cwd)),
+           do: {:ok, {:override, cwd}}
+    else
+      {:ok, :inherit}
+    end
+  end
+
+  @spec resolve_fork_cwd(:inherit | {:override, String.t() | nil}, String.t() | nil) ::
+          {:ok, String.t() | nil} | {:error, :invalid_cwd}
+  def resolve_fork_cwd(:inherit, source_cwd), do: optional_cwd(source_cwd)
+  def resolve_fork_cwd({:override, cwd}, _source_cwd), do: {:ok, cwd}
+
   @spec sessions_dir(Helyx.Core.name(), keyword()) ::
           {:ok, String.t() | nil} | {:error, {:invalid_option, :sessions_dir}}
   def sessions_dir(core, opts) do

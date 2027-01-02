@@ -15,7 +15,13 @@ defmodule Helyx.Session.ForkTest do
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
-    plugins = [Helyx.Test.Provider, Helyx.Test.Tool.Upcase, Helyx.Test.Tool.Context]
+    plugins = [
+      Helyx.Test.Provider,
+      Helyx.Test.ProviderOther,
+      Helyx.Test.Tool.Upcase,
+      Helyx.Test.Tool.Context
+    ]
+
     %{core: start_core(plugins, sessions_dir: dir)}
   end
 
@@ -108,15 +114,24 @@ defmodule Helyx.Session.ForkTest do
     {:ok, loaded_after_diverge} = Store.load_session(store, fork_early_id)
     assert length(loaded_after_diverge.messages) == 4
 
-    # 2. Fork at latest (at omitted) with model + cwd override preserves Helyx summary
-    #    while still stripping harness resume_id + provider compaction.
+    # Fork right after a provider compaction entry (before any Helyx summary) strips compaction
+    # metadata too (`compacted: nil`).
+    {:ok, fork_post_compaction} =
+      Sessions.fork(core, src.id, at: u2.id, permission_mode: :full_access)
+
+    {:ok, loaded_post_compaction} = Store.load_session(store, fork_post_compaction.id)
+    assert loaded_post_compaction.compacted == nil
+    assert loaded_post_compaction.model == "test/tools"
+
+    # 2. Fork at latest (at omitted) with a 3rd distinct model ("other/m") + cwd override
+    #    preserves Helyx summary while still stripping harness resume_id + provider compaction.
     other_cwd = Path.join(dir, "branch-dir")
     File.mkdir_p!(other_cwd)
 
     {:ok, fork_latest} =
       Sessions.fork(core, src.id,
         cwd: other_cwd,
-        model: "test/ok",
+        model: "other/m",
         permission_mode: :full_access
       )
 
@@ -125,25 +140,33 @@ defmodule Helyx.Session.ForkTest do
     {:ok, loaded_latest} = Store.load_session(store, fork_latest.id)
     assert loaded_latest.parent == expected_latest_parent
     assert loaded_latest.cwd == other_cwd
-    assert loaded_latest.model == "test/ok"
+    assert loaded_latest.model == "other/m"
     assert loaded_latest.resume_ids == %{}
     assert loaded_latest.summary == summary
     assert loaded_latest.compacted == {a2.id, nil}
     assert Enum.map(loaded_latest.messages, & &1.id) == [u1.id, a1.id, u2.id, a2.id]
+    assert {:ok, fork_latest_picked, ^other_cwd} = Store.pick(store, other_cwd, [])
+    assert fork_latest_picked == fork_latest.id
 
     # Stopping and resuming keeps the overridden model (trailing model_change) and cleared resume_ids.
     :ok = Sessions.stop(fork_latest)
     {:ok, resumed_fork, :started} = Sessions.resume(core, id: fork_latest.id)
     {:ok, snap, ref} = Session.subscribe(resumed_fork)
     Process.demonitor(ref, [:flush])
-    assert snap.model == "test/ok"
+    assert snap.model == "other/m"
     assert Enum.map(snap.messages, & &1.id) == [u1.id, a1.id, u2.id, a2.id]
 
-    # 3. Forking the fork at u1.id preserves source initial_model ("test/ok") across chained forks.
-    {:ok, nested_fork} = Sessions.fork(core, fork_latest.id, at: u1.id)
+    # 3. Forking the fork at u1.id (before model_change), u2.id (after model_change), and latest
+    #    proves all three distinct models ("test/ok", "test/tools", "other/m") are preserved.
+    {:ok, nested_before} = Sessions.fork(core, fork_latest.id, at: u1.id)
+    {:ok, nested_mid} = Sessions.fork(core, fork_latest.id, at: u2.id)
+    {:ok, nested_latest} = Sessions.fork(core, fork_latest.id)
 
     assert {:ok, %{model: "test/ok", parent: %{kind: :fork, id: fork_latest_id, at: u1_id}}} =
-             Store.find(store, nested_fork.id)
+             Store.find(store, nested_before.id)
+
+    assert {:ok, %{model: "test/tools"}} = Store.find(store, nested_mid.id)
+    assert {:ok, %{model: "other/m"}} = Store.find(store, nested_latest.id)
 
     assert fork_latest_id == fork_latest.id
     assert u1_id == u1.id
@@ -226,6 +249,43 @@ defmodule Helyx.Session.ForkTest do
 
     # Duplicate target id in Store.fork_session fails cleanly with :eexist.
     assert {:error, {:create_failed, :eexist}} = Store.fork_session(store, src_id, src_id)
+
+    # Expired deadline on Store.fork_session refuses without creating an orphan row.
+    expired_id = Id.new()
+    past = System.monotonic_time(:millisecond) - 1
+    assert {:error, :timeout} = Store.fork_session(store, src_id, expired_id, deadline: past)
+    assert {:error, :not_found} = Store.find(store, expired_id)
+
+    # Caller that dies while a fork waits behind a busy writer leaves zero orphan rows.
+    dead_id = Id.new()
+    parent_pid = self()
+
+    holder =
+      Task.async(fn ->
+        Helyx.DB.transaction(store, fn _conn ->
+          send(parent_pid, {:writer_locked, self()})
+          receive do: (:release_writer -> :ok)
+        end)
+      end)
+
+    assert_receive {:writer_locked, writer_pid}
+
+    forker =
+      spawn(fn ->
+        send(parent_pid, {:forker_started, self()})
+        _ = Store.fork_session(store, src_id, dead_id)
+      end)
+
+    assert_receive {:forker_started, ^forker}
+    ref = Process.monitor(forker)
+    Process.sleep(20)
+    Process.exit(forker, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^forker, :killed}
+
+    send(writer_pid, :release_writer)
+    assert :ok = Task.await(holder)
+    assert {:error, :not_found} = Store.find(store, dead_id)
+    assert {:ok, ^before_rows} = Helyx.DB.all(store, "SELECT id FROM sessions ORDER BY id")
 
     # In-memory Core (no :sessions_dir) returns {:error, :not_found}.
     mem_core = start_core([Helyx.Test.Provider], [])
