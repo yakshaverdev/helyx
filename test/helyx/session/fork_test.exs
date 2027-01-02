@@ -284,6 +284,8 @@ defmodule Helyx.Session.ForkTest do
 
     send(writer_pid, :release_writer)
     assert :ok = Task.await(holder)
+    # Drain the Store writer mailbox so any queued fork finishes before we assert.
+    assert :ok = Helyx.DB.transaction(store, fn _conn -> :ok end)
     assert {:error, :not_found} = Store.find(store, dead_id)
     assert {:ok, ^before_rows} = Helyx.DB.all(store, "SELECT id FROM sessions ORDER BY id")
 
@@ -313,6 +315,7 @@ defmodule Helyx.Session.ForkTest do
 
     send(writer_pid_2, :release_writer_2)
     assert :ok = Task.await(holder2)
+    assert :ok = Helyx.DB.transaction(store, fn _conn -> :ok end)
     assert {:ok, ^before_rows} = Helyx.DB.all(store, "SELECT id FROM sessions ORDER BY id")
 
     # In-memory Core (no :sessions_dir) returns {:error, :not_found}.

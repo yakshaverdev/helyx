@@ -317,9 +317,25 @@ defmodule Helyx.Provider.OpenCodeTest do
     assert history_text =~ "User:\na"
     assert history_text =~ "Assistant:\nb"
 
-    # Replay byte budget accounts for framing and JSON encoding overhead (400,000-byte limit).
+    # Replay byte budget accounts for framing and JSON encoding overhead (400,000-byte limit):
+    # exact 400,000-byte block passes with cut 0; framing and quote-escaping overflows cut.
+    exact = fake(work, "exact_limit", [{"session/prompt", [stop("end_turn", "@")]}])
+
+    exact_msgs = [
+      Message.user(String.duplicate("a", 399_902)),
+      %Message{role: :assistant, content: [%Message.Text{text: "b"}]},
+      Message.user("next")
+    ]
+
+    assert [{:resume_id, ^stored, 0}, {:done, _}] = run_turn(exact, work, [], exact_msgs)
+
+    assert [%{"prompt" => [exact_block, %{"text" => "next"}]}] =
+             sent_params(exact, "session/prompt")
+
+    assert byte_size(JSON.encode!(exact_block)) == 400_000
+
     for {name, body} <- [
-          {"framing_over", String.duplicate("a", 399_990)},
+          {"framing_over", String.duplicate("a", 399_950)},
           {"escaped_over", String.duplicate("\"", 210_000)}
         ] do
       capped = fake(work, name, [{"session/prompt", [stop("end_turn", "@")]}])

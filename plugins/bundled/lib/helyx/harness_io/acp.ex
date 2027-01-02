@@ -331,12 +331,14 @@ defmodule Helyx.HarnessIO.ACP do
         do: %{type: "text", text: text}
   end
 
+  # Exact JSON block overhead minus one 4-byte separator, since each entry adds 4 bytes
+  # (`2` quotes from `JSON.encode!/1` + `2` padding bytes), giving exact bytes for k >= 1 entries.
   @history_wrapper_bytes byte_size(
                            JSON.encode!(%{
                              type: "text",
                              text: "<conversation-history>\n\n</conversation-history>"
                            })
-                         )
+                         ) - 4
 
   defp build_history_block(false, _history, _provider), do: {:ok, [], 0}
   defp build_history_block(true, [], _provider), do: {:ok, [], 0}
