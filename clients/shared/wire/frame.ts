@@ -56,6 +56,7 @@ import type {
   ServerFrame,
   SessionRecord,
   Subscribed,
+  ToolProgress,
   TurnOutcome,
   Usage,
   UsageTotals,
@@ -466,6 +467,40 @@ function parseDelta(data: JsonObject): Delta {
   return { kind: "tool_call", block: parseToolCall(asObject(reqField(data, "tool_call", "tool_call"), "tool_call")) };
 }
 
+const MAX_PROGRESS_TEXT_BYTES = 16_384;
+
+function parseToolProgress(data: JsonObject): ToolProgress {
+  const call_id = reqString(data, "call_id", "tool_execution_update");
+  const tool = reqString(data, "tool", "tool_execution_update");
+  if (call_id.length === 0 || tool.length === 0) broken("tool_execution_update");
+
+  const rawParent = optional(data, "parent_call_id");
+  let parent_call_id: string | null = null;
+  if (rawParent !== undefined) {
+    parent_call_id = reqString(data, "parent_call_id", "tool_execution_update");
+    if (parent_call_id.length === 0) broken("tool_execution_update");
+  }
+
+  const rawText = optional(data, "text");
+  let text: string | null = null;
+  if (rawText !== undefined) {
+    text = reqString(data, "text", "tool_execution_update");
+    if (text.length === 0 || utf8ByteLength(text) > MAX_PROGRESS_TEXT_BYTES) broken("tool_execution_update");
+  }
+
+  const rawUiBlocks = optional(data, "ui_blocks");
+  let ui_blocks: JsonObject[] = [];
+  if (rawUiBlocks !== undefined) {
+    if (!Array.isArray(rawUiBlocks) || rawUiBlocks.length === 0 || rawUiBlocks.length > MAX_RESULT_BLOCKS) {
+      broken("tool_execution_update");
+    }
+    ui_blocks = rawUiBlocks.map(checkUiBlock);
+  }
+
+  if (text === null && ui_blocks.length === 0) broken("tool_execution_update");
+  return { call_id, tool, parent_call_id, text, ui_blocks };
+}
+
 function parseEventData(kind: string, data: JsonObject): EventData | null {
   switch (kind) {
     case "turn_start":
@@ -483,6 +518,8 @@ function parseEventData(kind: string, data: JsonObject): EventData | null {
         error: rawErr === undefined ? null : parseMessageError(rawErr),
       };
     }
+    case "tool_execution_update":
+      return { type: "tool_execution_update", progress: parseToolProgress(data) };
     case "tool_execution_end":
       return { type: "tool_execution_end", message: parseMessageWithRole(data, "tool_result", "tool_execution_end") };
     case "turn_end": {

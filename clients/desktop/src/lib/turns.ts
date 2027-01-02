@@ -1,7 +1,7 @@
 // The turns of a transcript, as a person sees them: each prompt opens a
 // turn, and each finished turn ends with one footer line.
 
-import type { Message } from "./types";
+import type { Message, ToolProgress } from "./types";
 import { transcriptRows, type TranscriptRow } from "./transcript";
 
 export interface TurnView {
@@ -17,9 +17,14 @@ export interface TurnView {
 }
 
 /** Splits the rows at each user message. `running` marks the last turn as open. */
-export function foldTurns(messages: Message[], waitingCalls: ReadonlySet<string>, running: boolean): TurnView[] {
+export function foldTurns(
+  messages: Message[],
+  waitingCalls: ReadonlySet<string>,
+  running: boolean,
+  toolProgress?: Record<string, ToolProgress>,
+): TurnView[] {
   const turns: TurnView[] = [];
-  for (const row of transcriptRows(messages, waitingCalls)) {
+  for (const row of transcriptRows(messages, waitingCalls, toolProgress)) {
     if (row.kind === "user" || turns.length === 0) {
       turns.push({ index: turns.length + 1, key: row.id, rows: [], open: false, tools: 0 });
     }

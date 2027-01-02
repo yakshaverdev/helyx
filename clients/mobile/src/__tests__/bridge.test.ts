@@ -714,5 +714,89 @@ describe("createWireMobileBridge", () => {
       { type: "image", contentType: "image/png", data: "iVBORw==", size: 4, id: null, revision: null, alt: "shot" },
       { type: "fileRef", id: "blob://1", contentType: "application/pdf", size: 123, revision: "r1", name: "doc.pdf" },
     ]);
+
+    // Live tool_execution_update attaches ephemeral progress to a running call row and clears on tool_execution_end.
+    emit(1, {
+      kind: "frames",
+      epoch: 1,
+      frames: [
+        JSON.stringify({
+          type: "event",
+          sub: "sub-s1",
+          event: {
+            type: "message_end",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 2,
+            data: {
+              message: {
+                id: "a1",
+                role: "assistant",
+                model: "openai/gpt-4o",
+                stop_reason: "tool_use",
+                content: [{ type: "tool_call", id: "c_live", name: "bash", arguments: { command: "make" } }],
+              },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "event",
+          sub: "sub-s1",
+          event: {
+            type: "tool_execution_update",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 3,
+            data: {
+              call_id: "c_live",
+              tool: "bash",
+              text: "compiling...",
+              ui_blocks: [{ kind: "note", text: "running" }],
+            },
+          },
+        }),
+      ],
+    });
+
+    await vi.waitFor(() => {
+      const callRow = latest?.session?.rows.find((r) => r.type === "call" && r.call.type === "toolCall" && r.call.id === "c_live");
+      expect(callRow && callRow.type === "call" ? callRow.progress?.text : null).toBe("compiling...");
+    });
+
+    emit(1, {
+      kind: "frames",
+      epoch: 1,
+      frames: [
+        JSON.stringify({
+          type: "event",
+          sub: "sub-s1",
+          event: {
+            type: "tool_execution_end",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 4,
+            data: {
+              message: {
+                id: "r_live",
+                role: "tool_result",
+                tool_call_id: "c_live",
+                tool_name: "bash",
+                is_error: false,
+                content: [{ type: "text", text: "done" }],
+              },
+            },
+          },
+        }),
+      ],
+    });
+
+    await vi.waitFor(() => {
+      const callRow = latest?.session?.rows.find((r) => r.type === "call" && r.call.type === "toolCall" && r.call.id === "c_live");
+      expect(callRow && callRow.type === "call" ? callRow.result?.id : null).toBe("r_live");
+      expect(callRow && callRow.type === "call" ? callRow.progress : undefined).toBeUndefined();
+    });
   });
 });

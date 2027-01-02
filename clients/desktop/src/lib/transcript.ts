@@ -1,4 +1,4 @@
-import type { ContentBlock, Message, UiBlock } from "./types";
+import type { ContentBlock, Message, ToolProgress, UiBlock } from "./types";
 
 export interface ToolCall {
   id: string;
@@ -49,7 +49,11 @@ const textOf = (blocks: ContentBlock[]) =>
  * with their results, join one group; the UI blocks of a result (other than
  * its diff, shown in the group) follow the group.
  */
-export function transcriptRows(messages: Message[], waitingCalls: ReadonlySet<string> = new Set()): TranscriptRow[] {
+export function transcriptRows(
+  messages: Message[],
+  waitingCalls: ReadonlySet<string> = new Set(),
+  toolProgress: Record<string, ToolProgress> = {},
+): TranscriptRow[] {
   const rows: TranscriptRow[] = [];
   const calls = new Map<string, ToolCall>();
   let group: Extract<TranscriptRow, { kind: "tools" }> | null = null;
@@ -73,7 +77,15 @@ export function transcriptRows(messages: Message[], waitingCalls: ReadonlySet<st
     message.content.forEach((block, index) => {
       const id = `${message.id}:${index}`;
       if (block.type === "tool_call") {
-        const call: ToolCall = { id: block.id, name: block.name, arguments: block.arguments, state: waitingCalls.has(block.id) ? "waiting" : "running", output: "", ui_blocks: [] };
+        const live = toolProgress[block.id];
+        const call: ToolCall = {
+          id: block.id,
+          name: block.name,
+          arguments: block.arguments,
+          state: waitingCalls.has(block.id) ? "waiting" : "running",
+          output: live?.text ?? "",
+          ui_blocks: live?.ui_blocks ?? [],
+        };
         calls.set(block.id, call);
         if (!group || rows[rows.length - 1] !== group) {
           group = { kind: "tools", id, calls: [] };

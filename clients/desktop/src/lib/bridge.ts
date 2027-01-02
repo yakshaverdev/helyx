@@ -53,6 +53,7 @@ import type {
   SessionView,
   StartRequest,
   Thread,
+  ToolProgress,
   UiBlock,
 } from "./types";
 
@@ -468,6 +469,23 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
     const messages = sameList && prev ? prev.list : mappedMessages;
     memory.messages = { session: followedId, instance: foldState.instance_id, byId, list: messages };
 
+    const progressEntries = Object.entries(foldState.tool_progress);
+    const tool_progress =
+      progressEntries.length > 0
+        ? Object.fromEntries(
+            progressEntries.map(([id, p]): [string, ToolProgress] => [
+              id,
+              {
+                call_id: p.call_id,
+                tool: p.tool,
+                ...(p.parent_call_id !== null ? { parent_call_id: p.parent_call_id } : {}),
+                ...(p.text !== null ? { text: p.text } : {}),
+                ...(p.ui_blocks.length > 0 ? { ui_blocks: p.ui_blocks.map(mapUiBlock) } : {}),
+              },
+            ]),
+          )
+        : undefined;
+
     const open = memory.turns.get(followedId);
     followed = {
       session: followedId,
@@ -480,6 +498,7 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
           }
         : null,
       asks,
+      ...(tool_progress ? { tool_progress } : {}),
       queue: {
         steers: foldState.queue.steers,
         follow_ups: foldState.queue.follow_ups,

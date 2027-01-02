@@ -282,7 +282,9 @@ defmodule Helyx.Tool.Bash do
   @doc false
   def add(%Out{} = out, data) do
     {tail, cut?} = keep_tail(out.tail <> data)
-    write(%{out | tail: tail, dropped?: out.dropped? or cut?}, data)
+    out = write(%{out | tail: tail, dropped?: out.dropped? or cut?}, data)
+    if data != "" and out.file == nil, do: Helyx.Tool.progress(out.tail)
+    out
   end
 
   defp write(%Out{file: nil} = out, _data), do: out

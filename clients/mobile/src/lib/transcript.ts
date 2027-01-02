@@ -13,6 +13,8 @@ export interface ToolRow {
   /** The call has no result yet while the turn runs. */
   running: boolean;
   error: boolean;
+  /** Ephemeral live output tail while running; omitted once finished. */
+  progressText?: string | null;
 }
 
 export type TranscriptItem =
@@ -162,11 +164,22 @@ export function foldTranscript({ session, durations }: FoldInput): { items: Tran
       const turn = open();
       const group = work(turn);
       const running = row.result === null;
-      group.tools.push({ id: row.call.id, name: row.call.name, argument: argumentOf(row.call.arguments), running, error: row.result?.isError ?? false });
+      const progressText = running && row.progress?.text ? row.progress.text : undefined;
+      group.tools.push({
+        id: row.call.id,
+        name: row.call.name,
+        argument: argumentOf(row.call.arguments),
+        running,
+        error: row.result?.isError ?? false,
+        ...(progressText !== undefined ? { progressText } : {}),
+      });
       turn.summary.tools++;
       const path = pathOfCall(row.call.name, row.call.arguments);
       if (path && !turn.summary.paths.includes(path)) turn.summary.paths.push(path);
       if (row.result) blocks(turn, row.result.id, row.result.uiBlocks);
+      else if (row.progress && row.progress.uiBlocks.length > 0) {
+        blocks(turn, `progress-${row.call.id}`, row.progress.uiBlocks);
+      }
     } else {
       blocks(open(), row.message.id, row.message.uiBlocks);
     }

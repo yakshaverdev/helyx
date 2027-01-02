@@ -9,6 +9,7 @@ import type {
   JsonObject,
   SessionFoldState,
   Subscribed,
+  ToolProgress,
   TranscriptRow,
   UsageTotals,
   WireEvent,
@@ -49,6 +50,7 @@ export function createSessionState(): SessionFoldState {
     messages: [],
     more: false,
     partial: null,
+    tool_progress: {},
     notices: [],
     usage: emptyTotals(),
     context: null,
@@ -158,6 +160,37 @@ function pushNotice(notices: string[], text: string): string[] {
   return next.length > MAX_NOTICES ? next.slice(next.length - MAX_NOTICES) : next;
 }
 
+const MAX_TOOL_PROGRESS_ENTRIES = 64;
+
+function putToolProgress(
+  prev: Record<string, ToolProgress>,
+  progress: ToolProgress,
+): Record<string, ToolProgress> {
+  const next: Record<string, ToolProgress> = { ...prev, [progress.call_id]: progress };
+  const keys = Object.keys(next);
+  if (keys.length > MAX_TOOL_PROGRESS_ENTRIES) {
+    delete next[keys[0]];
+  }
+  return next;
+}
+
+function clearToolProgress(
+  prev: Record<string, ToolProgress>,
+  callId: string | null,
+): Record<string, ToolProgress> {
+  if (!callId) return prev;
+  let changed = false;
+  const next: Record<string, ToolProgress> = {};
+  for (const [key, entry] of Object.entries(prev)) {
+    if (key === callId || entry.parent_call_id === callId) {
+      changed = true;
+    } else {
+      next[key] = entry;
+    }
+  }
+  return changed ? next : prev;
+}
+
 function appendDelta(partial: WireMessage | null, delta: Delta): WireMessage | null {
   if (!partial) return null;
   const content = partial.content.slice();
@@ -211,6 +244,7 @@ export function applySubscribed(state: SessionFoldState, subscribed: Subscribed)
       messages: trimmed.messages,
       more: trimmed.more,
       partial: snap.turn ? snap.turn.partial : null,
+      tool_progress: {},
       notices: [],
       usage: snap.usage,
       context: snap.context,
@@ -253,13 +287,19 @@ export function applyEvent(state: SessionFoldState, event: WireEvent): SessionFo
       if (data.message.role === "tool_result") return base;
       if (data.message.role === "assistant") return recordMessage(base, data.message, null);
       return recordMessage(base, data.message, base.partial);
+    case "tool_execution_update":
+      return { ...base, tool_progress: putToolProgress(base.tool_progress, data.progress) };
     case "tool_execution_end":
-      return recordMessage(base, data.message, base.partial);
+      return {
+        ...recordMessage(base, data.message, base.partial),
+        tool_progress: clearToolProgress(base.tool_progress, data.message.tool_call_id),
+      };
     case "turn_end":
       return {
         ...base,
         running: false,
         partial: null,
+        tool_progress: {},
         notices: data.outcome.kind === "error" ? pushNotice(base.notices, data.outcome.text) : base.notices,
         outcome: data.outcome,
       };

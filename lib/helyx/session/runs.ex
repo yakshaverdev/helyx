@@ -6,7 +6,7 @@ defmodule Helyx.Session.Runs do
   # `Helyx.Session.Server`.
 
   alias Helyx.Message.ToolCall
-  alias Helyx.Session.{ApprovalChains, Background, ToolRegistry, Turn}
+  alias Helyx.Session.{ApprovalChains, Background, Progress, ToolRegistry, Turn}
   alias Helyx.Session.Runs.{Chain, Nested}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, IdleStop, Records, Settle, Sources}
   alias Helyx.Session.Server.{State, Steering, Summary, ToolRuns, TurnInactivity, TurnLoop, Wait}
@@ -20,7 +20,7 @@ defmodule Helyx.Session.Runs do
   defmodule Entry do
     @moduledoc false
     @enforce_keys [:task, :kind]
-    defstruct [:task, :kind, :turn_id, :tool, handles: []]
+    defstruct [:task, :kind, :turn_id, :tool, :progress_token, handles: []]
 
     @type kind ::
             {:call, String.t()}
@@ -39,6 +39,7 @@ defmodule Helyx.Session.Runs do
             kind: kind(),
             turn_id: String.t() | nil,
             tool: module() | nil,
+            progress_token: reference() | nil,
             handles: [term()]
           }
   end
@@ -71,9 +72,12 @@ defmodule Helyx.Session.Runs do
           }
   end
 
-  # release_ms and connect_ms are test seams.
+  # release_ms, connect_ms, and progress_ms are test seams.
   defstruct tasks: %{},
             nested: %{},
+            progress_table: nil,
+            progress: %{},
+            progress_ms: Progress.coalesce_ms(),
             releases: %{},
             release_queue: [],
             exiting: MapSet.new(),
@@ -85,6 +89,9 @@ defmodule Helyx.Session.Runs do
   @type t :: %__MODULE__{
           tasks: %{reference() => Entry.t()},
           nested: %{String.t() => Nested.state()},
+          progress_table: :ets.tid() | nil,
+          progress: %{reference() => Progress.entry()},
+          progress_ms: pos_integer(),
           releases: %{reference() => Job.t()},
           release_queue: [Job.t()],
           exiting: MapSet.t(pid()),
@@ -235,11 +242,22 @@ defmodule Helyx.Session.Runs do
             call_id: call.id
           })
 
+        {progress_token, progress_ctx, state} =
+          Progress.register(state, turn_id, call.id, nil, call.name)
+
         {_task, state} =
-          spawn_task(state, {:call, call.id}, turn_id, tool, fn ->
-            Process.put(:helyx_call, context)
-            Chain.run(tool, call, cwd, turn_id, hooks)
-          end)
+          spawn_task(
+            state,
+            {:call, call.id},
+            turn_id,
+            tool,
+            fn ->
+              Process.put(:helyx_call, context)
+              Process.put(:helyx_progress, progress_ctx)
+              Chain.run(tool, call, cwd, turn_id, hooks)
+            end,
+            progress_token
+          )
 
         state
     end
@@ -435,9 +453,11 @@ defmodule Helyx.Session.Runs do
       {ref, %Entry{kind: {:placed, call_id, id}, turn_id: turn_id} = entry} ->
         state =
           state
+          |> Progress.clear_token(entry.progress_token)
+          |> Progress.clear_call(call_id)
           |> Nested.cancel_siblings(turn_id, call_id)
           |> Nested.drop(call_id)
-          |> put_entry(ref, %{entry | kind: {:run, id}})
+          |> put_entry(ref, %{entry | kind: {:run, id}, progress_token: nil})
 
         result = checked({status, Background.start(id, text)})
         state = state |> Steering.started() |> deliver_tool_result(turn_id, call_id, result)
@@ -496,7 +516,12 @@ defmodule Helyx.Session.Runs do
           not match?({:run, _id}, kind),
           do: ref
 
-    state = state |> Nested.drop_for_turn(turn_id) |> kill_and_release(refs, turn_id)
+    state =
+      state
+      |> Progress.clear_turn(turn_id)
+      |> Nested.drop_for_turn(turn_id)
+      |> kill_and_release(refs, turn_id)
+
     {releasing_turn?(state.runs, turn_id, :foreground), state}
   end
 
@@ -520,6 +545,7 @@ defmodule Helyx.Session.Runs do
 
     state =
       %{state | runs: %{runs | releases: releases, release_queue: release_queue}}
+      |> Progress.clear_turn(turn_id)
       |> Nested.drop_for_turn(turn_id)
       |> kill_and_release(refs, turn_id)
 
@@ -762,9 +788,11 @@ defmodule Helyx.Session.Runs do
               do: ref
 
         {gone, tasks} = Map.split(runs.tasks, nested_refs ++ hook_refs)
+        orphans = Map.values(gone)
         state = %{state | runs: %{runs | tasks: tasks}}
+        state = Progress.clear_tokens(state, Enum.map(orphans, & &1.progress_token))
         state = if call_kind?(entry.kind), do: Nested.drop(state, chain_id), else: state
-        {Map.values(gone), state}
+        {orphans, state}
     end
   end
 
@@ -775,7 +803,9 @@ defmodule Helyx.Session.Runs do
     for entry <- entries, do: shutdown_task(entry.task)
 
     state =
-      %{state | runs: %{runs | tasks: tasks}} |> drop_exits(Enum.map(entries, & &1.task.pid))
+      %{state | runs: %{runs | tasks: tasks}}
+      |> Progress.clear_tokens(Enum.map(entries, & &1.progress_token))
+      |> drop_exits(Enum.map(entries, & &1.task.pid))
 
     by_tool = collect_handles(entries)
 
@@ -1019,7 +1049,7 @@ defmodule Helyx.Session.Runs do
   defp hook_outcome(answer, _run), do: answer
 
   @doc false
-  def spawn_task(%State{} = state, kind, turn_id, tool, fun) do
+  def spawn_task(%State{} = state, kind, turn_id, tool, fun, progress_token \\ nil) do
     session = self()
     background_dir = state.background_dir
 
@@ -1030,7 +1060,14 @@ defmodule Helyx.Session.Runs do
         fun.()
       end)
 
-    entry = %Entry{task: task, kind: kind, turn_id: turn_id, tool: tool}
+    entry = %Entry{
+      task: task,
+      kind: kind,
+      turn_id: turn_id,
+      tool: tool,
+      progress_token: progress_token
+    }
+
     state = put_entry(state, task.ref, entry)
     {task, %{state | runs: %{state.runs | exiting: MapSet.put(state.runs.exiting, task.pid)}}}
   end
@@ -1141,8 +1178,11 @@ defmodule Helyx.Session.Runs do
   defp put_entry(%State{runs: runs} = state, ref, entry),
     do: %{state | runs: %{runs | tasks: Map.put(runs.tasks, ref, entry)}}
 
-  defp pop_tasks(%State{runs: runs} = state, refs),
-    do: %{state | runs: %{runs | tasks: Map.drop(runs.tasks, refs)}}
+  defp pop_tasks(%State{runs: runs} = state, refs) do
+    {gone, tasks} = Map.split(runs.tasks, refs)
+    tokens = for {_ref, entry} <- gone, do: entry.progress_token
+    Progress.clear_tokens(%{state | runs: %{runs | tasks: tasks}}, tokens)
+  end
 
   defp collect_handles(entries) do
     Enum.reduce(entries, %{}, fn

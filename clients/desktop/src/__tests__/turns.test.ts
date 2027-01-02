@@ -23,6 +23,32 @@ describe("turns and cites", () => {
     ]);
     expect(foldTurns(MESSAGES, NONE, true).map((t) => t.open)).toEqual([false, true]);
     expect(foldTurns([text("a0", "A provider turn"), user("u1", "Next")], NONE, false).map((t) => t.key)).toEqual(["a0:0", "u1"]);
+
+    // Live ephemeral tool_progress populates running call output/ui_blocks without altering final tool results.
+    const liveBlock = { kind: "code_trace" as const, text: "1 call", duration_ms: 12, total: 1, failed: 0, calls: [] };
+    const liveProgress = {
+      "a2-c": { call_id: "a2-c", tool: "bash", text: "running test 1/3", ui_blocks: [liveBlock] },
+    };
+    const runningTurn = foldTurns([user("u1", "Run"), call("a2", "bash", { command: "mix test" })], NONE, true, liveProgress)[0];
+    const runningTools = runningTurn.rows.find((r) => r.kind === "tools");
+    expect(runningTools && runningTools.kind === "tools" ? runningTools.calls[0] : null).toMatchObject({
+      state: "running",
+      output: "running test 1/3",
+      ui_blocks: [liveBlock],
+    });
+
+    const finishedTurn = foldTurns(
+      [user("u1", "Run"), call("a2", "bash", { command: "mix test" }), result("r2", "a2-c", "bash", "all passed")],
+      NONE,
+      false,
+      liveProgress,
+    )[0];
+    const finishedTools = finishedTurn.rows.find((r) => r.kind === "tools");
+    expect(finishedTools && finishedTools.kind === "tools" ? finishedTools.calls[0] : null).toMatchObject({
+      state: "ok",
+      output: "all passed",
+      ui_blocks: [],
+    });
   });
 
   it("formats diff and file cites, deduplicates them, and composes messages", () => {

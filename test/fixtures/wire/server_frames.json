@@ -6455,6 +6455,92 @@
           "data": {}
         }
       }
+    },
+    {
+      "name": "tool_execution_update with text and ui_blocks",
+      "expect": "valid",
+      "frame": {
+        "type": "event",
+        "sub": "0",
+        "event": {
+          "type": "tool_execution_update",
+          "session_id": "s1",
+          "instance_id": "i1",
+          "turn_id": "t1",
+          "seq": 1,
+          "data": {
+            "call_id": "c1",
+            "tool": "bash",
+            "text": "compiling...\n",
+            "ui_blocks": [
+              {
+                "kind": "note",
+                "text": "running"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "tool_execution_update of a nested call",
+      "expect": "valid",
+      "frame": {
+        "type": "event",
+        "sub": "0",
+        "event": {
+          "type": "tool_execution_update",
+          "session_id": "s1",
+          "instance_id": "i1",
+          "turn_id": "t1",
+          "seq": 2,
+          "data": {
+            "call_id": "c2",
+            "parent_call_id": "c1",
+            "tool": "bash",
+            "text": "step 1\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "tool_execution_update with neither text nor ui_blocks",
+      "expect": "broken",
+      "frame": {
+        "type": "event",
+        "sub": "0",
+        "event": {
+          "type": "tool_execution_update",
+          "session_id": "s1",
+          "instance_id": "i1",
+          "turn_id": "t1",
+          "seq": 1,
+          "data": {
+            "call_id": "c1",
+            "tool": "bash"
+          }
+        }
+      }
+    },
+    {
+      "name": "tool_execution_update with empty call_id",
+      "expect": "broken",
+      "frame": {
+        "type": "event",
+        "sub": "0",
+        "event": {
+          "type": "tool_execution_update",
+          "session_id": "s1",
+          "instance_id": "i1",
+          "turn_id": "t1",
+          "seq": 1,
+          "data": {
+            "call_id": "",
+            "tool": "bash",
+            "text": "hi"
+          }
+        }
+      }
     }
   ],
   "session_end": [

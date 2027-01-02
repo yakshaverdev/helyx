@@ -161,11 +161,20 @@ export type TurnOutcome =
   | { kind: "aborted" }
   | { kind: "error"; text: string };
 
+export interface ToolProgress {
+  call_id: string;
+  tool: string;
+  parent_call_id: string | null;
+  text: string | null;
+  ui_blocks: JsonObject[];
+}
+
 export type EventData =
   | { type: "turn_start" }
   | { type: "message_start"; message: WireMessage }
   | { type: "message_update"; delta: Delta }
   | { type: "message_end"; message: WireMessage; error: MessageError | null }
+  | { type: "tool_execution_update"; progress: ToolProgress }
   | { type: "tool_execution_end"; message: WireMessage }
   | { type: "turn_end"; outcome: TurnOutcome }
   | { type: "queue_update"; queue: WireQueue }
@@ -203,6 +212,7 @@ export interface SessionFoldState {
   messages: WireMessage[];
   more: boolean;
   partial: WireMessage | null;
+  tool_progress: Record<string, ToolProgress>;
   notices: string[];
   usage: UsageTotals;
   context: ContextEstimate | null;

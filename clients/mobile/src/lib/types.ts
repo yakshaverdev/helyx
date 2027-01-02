@@ -262,9 +262,17 @@ export type AskAnswer =
   | { type: "secret"; value: string }
   | { type: "cancel" };
 
+export interface ToolProgress {
+  callId: string;
+  tool: string;
+  parentCallId: string | null;
+  text: string | null;
+  uiBlocks: BlockView[];
+}
+
 export type Row =
   | { type: "message"; message: Message }
-  | { type: "call"; call: Block; result: Message | null }
+  | { type: "call"; call: Block; result: Message | null; progress?: ToolProgress | null }
   | { type: "orphan"; message: Message };
 
 export type Role = "user" | "assistant" | "toolResult";
