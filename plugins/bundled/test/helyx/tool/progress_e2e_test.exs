@@ -110,8 +110,8 @@ defmodule Helyx.Tool.ProgressE2ETest do
           id: "c_burst",
           name: "bash",
           arguments: %{
-            "command" => "head -c 100663296 /dev/zero | tr '\\000' '\\200'; printf '\\nDONE\\n'",
-            "timeout" => 1
+            "command" => "head -c 33554432 /dev/zero | tr '\\000' '\\200'; printf '\\nDONE\\n'",
+            "timeout" => 5
           }
         }
       ],
@@ -155,7 +155,7 @@ defmodule Helyx.Tool.ProgressE2ETest do
              match?([%{"kind" => "code_trace", "total" => n} | _] when n >= 1, d["ui_blocks"])
            end)
 
-    # 3. 96 MiB invalid-UTF-8 (0x80) Bash burst finishes within 1s and stays coalesced.
+    # 3. 32 MiB invalid-UTF-8 (0x80) Bash burst stays coalesced and completes cleanly.
     _ = req(sock, "5", "prompt", %{"session" => sid, "text" => "run burst"})
     burst_events = collect_ws_until(sock, sub, "turn_end")
 
@@ -178,6 +178,31 @@ defmodule Helyx.Tool.ProgressE2ETest do
     assert Enum.all?(burst_updates, fn d ->
              is_binary(d["text"]) and String.valid?(d["text"]) and byte_size(d["text"]) <= 16_384
            end)
+
+    # 4. Producer hot path stays O(1) per chunk with no per-chunk UTF-8 repair (deterministic via reductions).
+    table = Helyx.Session.Progress.new_table()
+
+    Process.put(:helyx_progress, %{
+      session: self(),
+      table: table,
+      token: make_ref(),
+      flag: :atomics.new(1, signed: false)
+    })
+
+    try do
+      chunk = String.duplicate(<<0xFF>>, 400)
+      {:reductions, r0} = Process.info(self(), :reductions)
+
+      Enum.reduce(1..2_000, %Helyx.Tool.Bash.Out{}, fn _, acc ->
+        Helyx.Tool.Bash.add(acc, chunk)
+      end)
+
+      {:reductions, r1} = Process.info(self(), :reductions)
+      assert r1 - r0 < 5_000_000
+    after
+      Process.delete(:helyx_progress)
+      :ets.delete(table)
+    end
   end
 
   defp req(sock, id, op, params) do
