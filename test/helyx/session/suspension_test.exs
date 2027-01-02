@@ -134,6 +134,19 @@ defmodule Helyx.Session.SuspensionTest do
       Process.sleep(:infinity)
     end
 
+    defp dispatch_run(%{"slow_release" => true}, ctx) do
+      {:ok, _bg} = Helyx.Tool.background()
+      :ok = Helyx.Tool.hold({:slow_rel, ctx.core})
+      :ok = Helyx.Tool.started("held-bg")
+      Process.sleep(:infinity)
+    end
+
+    defp dispatch_run(%{"bad_meta" => "struct"}, _ctx),
+      do: {:suspend, "tok_bad_struct", ~D[2027-01-01]}
+
+    defp dispatch_run(%{"bad_meta" => "bigint"}, _ctx),
+      do: {:suspend, "tok_bad_bigint", %{"n" => String.to_integer(String.duplicate("9", 120))}}
+
     defp dispatch_run(%{"plain_ok" => true}, ctx),
       do: {:ok, "ran:" <> to_string(ctx.permission_mode) <> ":" <> ctx.execution_id}
 
@@ -144,6 +157,27 @@ defmodule Helyx.Session.SuspensionTest do
         |> then(&if(args["ask"], do: [{:ask, args["ask"]} | &1], else: &1))
 
       {:suspend, args["token"], Map.get(args, "meta", %{"step" => 1}), opts}
+    end
+
+    @impl true
+    def release(handles, _mode, _deadline) do
+      for {:slow_rel, core} <- handles do
+        case :persistent_term.get({__MODULE__, :release_gate, core}, nil) do
+          test when is_pid(test) ->
+            send(test, {:release_started, self()})
+
+            receive do
+              :finish_release -> :ok
+            after
+              5_000 -> :ok
+            end
+
+          _ ->
+            :ok
+        end
+      end
+
+      []
     end
 
     defp block_for(ctx, notice, release, ok_text) do
@@ -472,6 +506,7 @@ defmodule Helyx.Session.SuspensionTest do
       case Map.get(input, :answer) do
         nil -> suspend_return
         %{"decision" => "allow"} -> :allow
+        %{"decision" => "pass"} -> :pass
         %{"decision" => "deny", "reason" => reason} -> {:deny, reason}
         _other -> {:deny, "rejected"}
       end
@@ -2015,8 +2050,8 @@ defmodule Helyx.Session.SuspensionTest do
     assert Helyx.Test.Events.snapshot(sb).queue.running == 0
     :ok = Sessions.stop(sb)
 
-    # 4. Read-only SQLite fails closed on abort (returns :persistence_failed, never :ok)
-    #    and on completion (ends with :error, never :done)!
+    # 4. Read-only SQLite fails closed on abort (emits ask_end + turn_end, returns :persistence_failed),
+    #    on accept (ends live suspension cleanly so session is not wedged), and on completion!
     ro_dir2 = Path.join(dir, "ro2")
     File.mkdir_p!(ro_dir2)
     ro_core2 = start_core([LoopScriptProvider, ParkTool], sessions_dir: ro_dir2)
@@ -2033,10 +2068,20 @@ defmodule Helyx.Session.SuspensionTest do
                 %Message.ToolCall{
                   id: "ro_ab",
                   name: "park_tool",
-                  arguments: %{"token" => "tok_ro_ab"}
+                  arguments: %{"token" => "tok_ro_ab", "ask" => %{"prompt" => "Ro abort ask?"}}
                 }},
                {:done, %{stop_reason: :tool_use, usage: nil}}
              ],
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "ro_acc",
+                  name: "park_tool",
+                  arguments: %{"token" => "tok_ro_acc", "ask" => %{"prompt" => "Ro accept ask?"}}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "after-ro-acc"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
              [
                {:tool_call,
                 %Message.ToolCall{
@@ -2053,12 +2098,34 @@ defmodule Helyx.Session.SuspensionTest do
 
     register_pt({LoopScriptProvider, ro_core2}, {self(), ro_turns2})
     {:ok, s_ro_ab} = Sessions.start(ro_core2, model: "loop_script/ok")
-    {:ok, _snap_ra, _} = Session.subscribe(s_ro_ab)
+    {:ok, _snap_ra, _} = Session.subscribe(s_ro_ab, answers: true)
     :ok = Session.prompt(s_ro_ab, "abort fails closed")
-    _ = collect_until(:turn_suspended)
+    ra_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: ra_ask_id}] = of_type(ra_susp, :ask)
     :ok = Helyx.Store.execute(Helyx.Core.store(ro_core2), "PRAGMA query_only = ON")
     assert {:error, :persistence_failed} = Session.abort(s_ro_ab)
+    ra_end = collect_until(:turn_end)
+    assert [%{ask_id: ^ra_ask_id, outcome: :ended}] = of_type(ra_end, :ask_end)
     :ok = Helyx.Store.execute(Helyx.Core.store(ro_core2), "PRAGMA query_only = OFF")
+
+    # Failed accept while suspended ends the live turn cleanly (not stuck :turn_suspended!).
+    {:ok, s_ro_acc} = Sessions.start(ro_core2, model: "loop_script/ok")
+    {:ok, _snap_racc, _} = Session.subscribe(s_ro_acc, answers: true)
+    :ok = Session.prompt(s_ro_acc, "accept fails closed")
+    racc_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: racc_ask_id}] = of_type(racc_susp, :ask)
+    :ok = Helyx.Store.execute(Helyx.Core.store(ro_core2), "PRAGMA query_only = ON")
+
+    assert {:error, :persistence_failed} =
+             Session.deliver_result(s_ro_acc, "tok_ro_acc", {:ok, "v"})
+
+    racc_end = collect_until(:turn_end)
+    assert [%{ask_id: ^racc_ask_id, outcome: :ended}] = of_type(racc_end, :ask_end)
+    assert [%{outcome: :error}] = of_type(racc_end, :turn_end)
+    :ok = Helyx.Store.execute(Helyx.Core.store(ro_core2), "PRAGMA query_only = OFF")
+    assert :ok == Session.prompt(s_ro_acc, "not stuck")
+    _ = collect_until(:turn_end)
+    :ok = Sessions.stop(s_ro_acc)
 
     {:ok, s_ro_cmp} = Sessions.start(ro_core2, model: "loop_script/ok")
     {:ok, _snap_rc, _} = Session.subscribe(s_ro_cmp)
@@ -2348,13 +2415,236 @@ defmodule Helyx.Session.SuspensionTest do
     :ok = Sessions.stop(s_mod_ro2)
     :ok = Helyx.Store.execute(Helyx.Core.store(ro_core3), "PRAGMA query_only = OFF")
 
-    # 4. Per-item source timeout: a timed-out first delivery does NOT disable source deferral for
-    #    a later delivery on a second parked call after the source recovers and restarts!
-    to_dir = Path.join(dir, "to_src")
-    File.mkdir_p!(to_dir)
-    to_core = start_core([LoopScriptProvider, DynamicParkSource], sessions_dir: to_dir)
-    register_pt({DynamicParkSource, to_core}, self())
-    register_pt({DynamicParkSource, :gate, to_core}, :pass)
+    # 4. Deleted session fails closed on deliver_result & answer (UPDATE 0 rows -> :not_found),
+    #    removed hook with persisted answer fails closed, prepare_stop during release blocks
+    #    prompt/abort, and non-map/un-decodable metadata fails at park time!
+    edge_dir = Path.join(dir, "edges")
+    File.mkdir_p!(edge_dir)
+
+    edge_core =
+      start_core(
+        [LoopScriptProvider, ParkTool, PrePolicyHook, DurableApprovalHook],
+        sessions_dir: edge_dir
+      )
+
+    register_pt({ParkTool, edge_core}, self())
+    register_pt({PrePolicyHook, edge_core}, {self(), :pass})
+    register_pt({DurableApprovalHook, edge_core}, {self(), :pass})
+
+    edge_turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             # 4a: deliver_result after DELETE FROM sessions
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "del_t",
+                  name: "park_tool",
+                  arguments: %{"token" => "tok_del_t"}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             # 4b: answer (:pass hook) after DELETE FROM sessions
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "del_a",
+                  name: "park_tool",
+                  arguments: %{"plain_ok" => true}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             # 4c: removed hook with persisted answer
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "rm_h",
+                  name: "park_tool",
+                  arguments: %{"plain_ok" => true}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             # 4d: prepare_stop during async resource release
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "rel_sib",
+                  name: "park_tool",
+                  arguments: %{"slow_release" => true}
+                }},
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "rel_pk",
+                  name: "park_tool",
+                  arguments: %{"token" => "tok_rel_pk"}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             # 4e: bad metadata (struct + huge integer) rejected at park time
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "bm_1",
+                  name: "park_tool",
+                  arguments: %{"bad_meta" => "struct"}
+                }},
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "bm_2",
+                  name: "park_tool",
+                  arguments: %{"bad_meta" => "bigint"}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "bm-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t10_edge_turns
+      )
+
+    register_pt({LoopScriptProvider, edge_core}, {self(), edge_turns})
+
+    # 4a. Deleted session -> deliver_result returns :persistence_failed and never runs resume/3.
+    {:ok, s_dt} = Sessions.start(edge_core, model: "loop_script/ok")
+    {:ok, _snap, _} = Session.subscribe(s_dt)
+    :ok = Session.prompt(s_dt, "del tool")
+    _ = collect_until(:turn_suspended)
+
+    :ok =
+      Helyx.Store.execute(Helyx.Core.store(edge_core), "DELETE FROM sessions WHERE id = ?1", [
+        s_dt.id
+      ])
+
+    assert {:error, :persistence_failed} = Session.deliver_result(s_dt, "tok_del_t", {:ok, "x"})
+    refute_receive {:park_tool_resume, "tok_del_t", _, _}, 80
+    :ok = Sessions.stop(s_dt)
+
+    # 4b. Deleted session -> answer (hook returns :pass) returns :persistence_failed and never runs tool!
+    :persistent_term.put({DurableApprovalHook, edge_core}, {self(), :suspend})
+    {:ok, s_da} = Sessions.start(edge_core, model: "loop_script/ok")
+    {:ok, _snap, _} = Session.subscribe(s_da, answers: true)
+    :ok = Session.prompt(s_da, "del ask")
+    da_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: da_ask}] = of_type(da_susp, :ask)
+
+    :ok =
+      Helyx.Store.execute(Helyx.Core.store(edge_core), "DELETE FROM sessions WHERE id = ?1", [
+        s_da.id
+      ])
+
+    assert {:error, :persistence_failed} = Session.answer(s_da, da_ask, %{"decision" => "pass"})
+    refute_receive {:park_tool_run, %{"plain_ok" => true}, _}, 80
+    :ok = Sessions.stop(s_da)
+
+    # 4c. H2 denies -> H1 suspends -> reload WITHOUT H2 -> approve H1 -> tool fails closed!
+    {:ok, s_rmh} = Sessions.start(edge_core, model: "loop_script/ok")
+    {:ok, _snap, _} = Session.subscribe(s_rmh, answers: true)
+    :ok = Session.prompt(s_rmh, "rm hook with answer")
+    rmh_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: rmh_h2}] = of_type(rmh_susp, :ask)
+
+    :persistent_term.put(
+      {PrePolicyHook, edge_core},
+      {self(), {:suspend, %{"prompt" => "H1 gate?"}}}
+    )
+
+    :ok = Session.answer(s_rmh, rmh_h2, %{"decision" => "deny", "reason" => "blocked"})
+
+    rmh_h1 =
+      receive do
+        {:helyx_event, %{type: :ask, data: %{ask_id: id, request: %{"prompt" => "H1 gate?"}}}} ->
+          id
+      after
+        2_000 -> flunk("expected H1 gate ask")
+      end
+
+    :ok = Sessions.stop(s_rmh)
+
+    edge_core_no_h2 =
+      start_core([LoopScriptProvider, ParkTool, PrePolicyHook], sessions_dir: edge_dir)
+
+    register_pt({ParkTool, edge_core_no_h2}, self())
+    register_pt({PrePolicyHook, edge_core_no_h2}, {self(), {:suspend, %{"prompt" => "H1 gate?"}}})
+
+    no_h2_turns =
+      start_supervised!(
+        {Agent,
+         fn -> [[{:text_delta, "no-h2-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]] end},
+        id: :t10_no_h2_turns
+      )
+
+    register_pt({LoopScriptProvider, edge_core_no_h2}, {self(), no_h2_turns})
+    {:ok, s_rmh2, :started} = Sessions.resume(edge_core_no_h2, id: s_rmh.id)
+    {:ok, _snap, _} = Session.subscribe(s_rmh2, answers: true)
+    :ok = Session.answer(s_rmh2, rmh_h1, %{"decision" => "allow"})
+    rmh_end = collect_until(:turn_end)
+    refute_receive {:park_tool_run, %{"plain_ok" => true}, _}, 80
+    assert [%{message: rmh_msg}] = of_type(rmh_end, :tool_execution_end)
+    assert rmh_msg.is_error == true and Message.text(rmh_msg) =~ "is no longer available"
+    :ok = Sessions.stop(s_rmh2)
+
+    # 4d. prepare_stop during async resource release refuses prompt (:turn_suspended) & abort (:stopping)!
+    :persistent_term.put({PrePolicyHook, edge_core}, {self(), :pass})
+    :persistent_term.put({DurableApprovalHook, edge_core}, {self(), :pass})
+    register_pt({ParkTool, :release_gate, edge_core}, self())
+    {:ok, s_rel} = Sessions.start(edge_core, model: "loop_script/ok")
+    {:ok, _snap, _} = Session.subscribe(s_rel)
+    :ok = Session.prompt(s_rel, "slow release")
+    _ = collect_until(:turn_suspended)
+
+    stop_task = Task.async(fn -> Sessions.stop(s_rel) end)
+    assert_receive {:release_started, rel_pid}, 2_000
+    assert {:error, :turn_suspended} = Session.prompt(s_rel, "concurrent prompt")
+    assert {:error, :stopping} = Session.abort(s_rel)
+    send(rel_pid, :finish_release)
+    assert :ok == Task.await(stop_task)
+
+    # Reload confirms durable suspension is still intact after stop.
+    {:ok, s_rel2, :started} = Sessions.resume(edge_core, id: s_rel.id)
+    {:ok, snap_rel2, _} = Session.subscribe(s_rel2)
+    assert %{suspended: true} = snap_rel2.turn
+    :ok = Sessions.stop(s_rel2)
+
+    # 4e. Non-map struct and un-decodable huge-integer metadata fail at park time (session reopenable).
+    {:ok, s_bm} = Sessions.start(edge_core, model: "loop_script/ok")
+    {:ok, _snap, _} = Session.subscribe(s_bm)
+    :ok = Session.prompt(s_bm, "bad meta")
+    bm_end = collect_until(:turn_end)
+    assert [%{outcome: :done}] = of_type(bm_end, :turn_end)
+    bm_msgs = of_type(bm_end, :tool_execution_end)
+    assert length(bm_msgs) == 2
+    assert Enum.all?(bm_msgs, &(&1.message.is_error == true))
+    :ok = Sessions.stop(s_bm)
+    assert {:ok, s_bm2, :started} = Sessions.resume(edge_core, id: s_bm.id)
+    :ok = Sessions.stop(s_bm2)
+  end
+end
+
+defmodule Helyx.Session.SuspensionSourceTimeoutTest do
+  use ExUnit.Case, async: false
+
+  import Helyx.Test.Events, only: [collect_until: 1]
+  import Helyx.Test.SessionCase, only: [start_core: 2]
+
+  alias Helyx.{Message, Session, Sessions}
+  alias Helyx.Session.SuspensionTest.{DynamicParkSource, LoopScriptProvider}
+
+  @tag :tmp_dir
+  test "per-item source timeout does not disable deferral for a later delivery after source recovery",
+       %{tmp_dir: dir} do
+    to_core = start_core([LoopScriptProvider, DynamicParkSource], sessions_dir: dir)
+    :persistent_term.put({DynamicParkSource, to_core}, self())
+    :persistent_term.put({DynamicParkSource, :gate, to_core}, :pass)
+
+    on_exit(fn ->
+      :persistent_term.erase({DynamicParkSource, to_core})
+      :persistent_term.erase({DynamicParkSource, :gate, to_core})
+      :persistent_term.erase({DynamicParkSource, :delay_ms, to_core})
+      :persistent_term.erase({LoopScriptProvider, to_core})
+      Application.delete_env(:helyx, :suspension_sources_wait_ms)
+    end)
 
     to_turns =
       start_supervised!(
@@ -2379,10 +2669,10 @@ defmodule Helyx.Session.SuspensionTest do
              [{:text_delta, "to-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
            ]
          end},
-        id: :t10_to_turns
+        id: :src_to_turns
       )
 
-    register_pt({LoopScriptProvider, to_core}, {self(), to_turns})
+    :persistent_term.put({LoopScriptProvider, to_core}, {self(), to_turns})
     {:ok, s_to} = Sessions.start(to_core, model: "loop_script/ok")
     assert_receive {:dyn_source_ready, ^to_core, _}, 2_000
     {:ok, _snap_to, _} = Session.subscribe(s_to)
@@ -2391,7 +2681,6 @@ defmodule Helyx.Session.SuspensionTest do
     :ok = Sessions.stop(s_to)
 
     Application.put_env(:helyx, :suspension_sources_wait_ms, 80)
-    on_exit(fn -> Application.delete_env(:helyx, :suspension_sources_wait_ms) end)
 
     # First delivery hits the 80ms source wait timeout while source startup takes 250ms.
     :persistent_term.put({DynamicParkSource, :delay_ms, to_core}, 250)
@@ -2426,7 +2715,6 @@ defmodule Helyx.Session.SuspensionTest do
         )
     end)
 
-    Application.delete_env(:helyx, :suspension_sources_wait_ms)
     :ok = Sessions.stop(s_to)
   end
 end

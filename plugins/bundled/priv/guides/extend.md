@@ -43,7 +43,7 @@ end
 Hooks observe or gate lifecycle points (`before_tool/1`, `after_tool/1`, `before_settle/1`) and must export `limit/1` (or `limit/2`) returning a timeout in ms (`1..600_000`). A `before_tool/1` hook is fail-closed: raising or returning an invalid value denies the tool call.
 
 Return contracts:
-- `before_tool/1` → `:allow | {:allow, text} | :pass | {:deny, text}`
+- `before_tool/1` → `:allow | {:allow, text} | :pass | {:deny, text} | {:suspend, ask_request} | {:suspend, ask_request, ttl_ms: ms}` (on durable answer, Core re-runs `before_tool/1` from the top passing each hook its own latest persisted answer in `input.answer`, or `nil` if unanswered)
 - `after_tool/1` → `:keep | {:replace, {:ok | :error, text}}`
 - `before_settle/1` → `:settle | {:continue, text}`
 

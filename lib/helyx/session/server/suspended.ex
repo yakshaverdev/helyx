@@ -330,8 +330,6 @@ defmodule Helyx.Session.Server.Suspended do
     {queue, effects} = ToolQueue.park(turn.tool_queue, call_id, concurrent?)
     turn = %{turn | tool_queue: queue}
 
-    ui_blocks = UIBlocks.result_blocks(state, call_id)
-
     state =
       state
       |> put_phase(susp, turn)
@@ -342,7 +340,7 @@ defmodule Helyx.Session.Server.Suspended do
     state =
       case Enum.find(susp.items, &(&1.call_id == call_id)) do
         nil -> state
-        %Item{} = item -> apply_resolution(state, item, result, ui_blocks)
+        %Item{} = item -> apply_resolution(state, item, result)
       end
 
     state
@@ -391,17 +389,25 @@ defmodule Helyx.Session.Server.Suspended do
     cancel_timers(susp)
     {_revoked_ids, releasing?, state} = Runs.revoke(state, susp.turn_id)
 
+    idle_suspended = %Suspended{
+      suspension: %{susp | timer: nil, sources_timer: nil},
+      turn: %{turn | tool_queue: %ToolQueue{}}
+    }
+
     if releasing? do
       cleanup = %{turn_id: susp.turn_id, scope: :all, revoked_ids: [], error: nil}
-      wait = %Wait{cleanup: cleanup, turn: susp.turn_id, stop_callers: [from]}
+
+      wait = %Wait{
+        cleanup: cleanup,
+        turn: susp.turn_id,
+        stop_callers: [from],
+        suspended: idle_suspended
+      }
+
       %{state | phase: %Flow.Waiting{wait: wait, provider: :none}}
     else
       GenServer.reply(from, :ok)
-
-      put_phase(state, %{susp | timer: nil, sources_timer: nil}, %{
-        turn
-        | tool_queue: %ToolQueue{}
-      })
+      %{state | phase: idle_suspended}
     end
   end
 
@@ -419,14 +425,13 @@ defmodule Helyx.Session.Server.Suspended do
 
     call_ids = Enum.map(susp.items, & &1.call_id)
     state = Records.complete_suspended_calls(state, susp.turn_id, specs, call_ids, true, false)
+    state = emit_waiting_ask_ends(state, susp)
 
-    {reply_value, end_data, state} =
+    {reply_value, end_data} =
       if state.save == :stopped do
-        {{:error, :persistence_failed}, %{outcome: :error, error: Runs.persistence_refusal()},
-         state}
+        {{:error, :persistence_failed}, %{outcome: :error, error: Runs.persistence_refusal()}}
       else
-        state = emit_waiting_ask_ends(state, susp)
-        {:ok, %{outcome: :aborted}, state}
+        {:ok, %{outcome: :aborted}}
       end
 
     state = Steering.abort(state)
@@ -480,6 +485,7 @@ defmodule Helyx.Session.Server.Suspended do
     state = close_open_items_in_memory(state, susp)
 
     if mode == :live do
+      state = emit_waiting_ask_ends(state, susp)
       state = Steering.end_turn(state, susp.turn_id, false)
       data = %{outcome: :error, error: Runs.persistence_refusal()}
       finish_failed_turn(state, susp.turn_id, revoked_ids, releasing?, data, [], :ok)
@@ -604,9 +610,9 @@ defmodule Helyx.Session.Server.Suspended do
   end
 
   defp persist_parked(state, %Turn{parked: parked} = turn, item) do
-    susp = live_suspension(state, turn, parked ++ [item])
+    susp = live_suspension(state, turn, [item | parked])
 
-    case Records.park_suspended_call(state, susp, item) do
+    case Records.park_suspended_call(state, %{susp | items: []}, item) do
       {:ok, state} ->
         {:ok, state}
 
@@ -723,7 +729,7 @@ defmodule Helyx.Session.Server.Suspended do
     state = Records.accept_suspended_call(state, item.call_id, delivery)
 
     if state.save == :stopped do
-      {{:error, :persistence_failed}, state}
+      {{:error, :persistence_failed}, fail_persistence(state, susp, :live)}
     else
       accepted_item = %{item | stage: :accepted, accepted: delivery}
 
@@ -925,8 +931,7 @@ defmodule Helyx.Session.Server.Suspended do
   defp apply_resolution(
          %State{phase: %Suspended{suspension: susp}} = state,
          item,
-         {kind, spec},
-         _ui_blocks
+         {kind, spec}
        )
        when kind in [:suspend_tool, :suspend_hook] do
     other_items = Enum.reject(susp.items, &(&1.call_id == item.call_id))
@@ -942,12 +947,12 @@ defmodule Helyx.Session.Server.Suspended do
            other_items
          ) do
       {:ok, next_item} -> persist_resuspended(state, item, next_item)
-      {:error, reason} -> record_completed_item(state, item, {:error, reason}, [])
+      {:error, reason} -> record_completed_item(state, item, {:error, reason})
     end
   end
 
-  defp apply_resolution(state, item, result, ui_blocks),
-    do: record_completed_item(state, item, result, ui_blocks)
+  defp apply_resolution(state, item, result),
+    do: record_completed_item(state, item, result)
 
   defp persist_resuspended(
          %State{phase: %Suspended{suspension: susp, turn: turn}} = state,
@@ -964,7 +969,7 @@ defmodule Helyx.Session.Server.Suspended do
           else: state
 
       {:error, :duplicate_token, state} ->
-        record_completed_item(state, item, {:error, "duplicate suspension token in session"}, [])
+        record_completed_item(state, item, {:error, "duplicate suspension token in session"})
 
       {:error, :persistence_failed, state} ->
         fail_persistence(state, susp)
@@ -974,8 +979,7 @@ defmodule Helyx.Session.Server.Suspended do
   defp record_completed_item(
          %State{phase: %Suspended{suspension: susp, turn: turn}} = state,
          %Item{} = item,
-         result,
-         ui_blocks \\ []
+         result
        ) do
     remaining = Enum.reject(susp.items, &(&1.call_id == item.call_id))
     next_susp = %{susp | items: remaining, any_delivered: true}
@@ -985,7 +989,7 @@ defmodule Helyx.Session.Server.Suspended do
       Records.complete_suspended_calls(
         state,
         susp.turn_id,
-        [{item_call(item), item.execution_id, result, ui_blocks}],
+        [{item_call(item), item.execution_id, result, []}],
         [item.call_id],
         clear?,
         true

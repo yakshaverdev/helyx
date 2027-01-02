@@ -462,7 +462,15 @@ defmodule Helyx.Session.Runs do
          turn_id,
          hooks
        ) do
-    fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks, answers) end
+    before_hooks = Map.get(hooks, :before_tool, [])
+
+    case check_required_hooks(before_hooks, Map.keys(answers)) do
+      :ok ->
+        fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks, answers) end
+
+      {:error, _reason} = err ->
+        fn -> err end
+    end
   end
 
   defp resume_suspended_fun(
@@ -476,11 +484,27 @@ defmodule Helyx.Session.Runs do
        ) do
     before_hooks = Map.get(hooks, :before_tool, [])
 
-    if Enum.any?(before_hooks, fn {mod, _ms} -> Atom.to_string(mod) == hook_name end) do
-      next_answers = Map.put(answers, hook_name, answer)
-      fn -> Chain.resume_approval(tool, call, cwd, turn_id, hooks, next_answers) end
-    else
-      fn -> {:error, "approval hook #{hook_name} is no longer available"} end
+    case check_required_hooks(before_hooks, [hook_name | Map.keys(answers)]) do
+      :ok ->
+        next_answers = Map.put(answers, hook_name, answer)
+        fn -> Chain.resume_approval(tool, call, cwd, turn_id, hooks, next_answers) end
+
+      {:error, _reason} = err ->
+        fn -> err end
+    end
+  end
+
+  defp check_required_hooks(_before_hooks, []), do: :ok
+
+  defp check_required_hooks(before_hooks, required_names) do
+    present = MapSet.new(before_hooks, fn {mod, _ms} -> Atom.to_string(mod) end)
+
+    case required_names
+         |> Enum.uniq()
+         |> Enum.sort()
+         |> Enum.find(&(not MapSet.member?(present, &1))) do
+      nil -> :ok
+      missing -> {:error, "approval hook #{missing} is no longer available"}
     end
   end
 

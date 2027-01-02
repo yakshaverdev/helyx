@@ -34,6 +34,14 @@ defmodule Helyx.Session.Server.TurnLoop do
   defp admit_checked(_op, _user, _at_most, %State{phase: %Suspended{}} = state),
     do: {{:error, :turn_suspended}, state}
 
+  defp admit_checked(
+         _op,
+         _user,
+         _at_most,
+         %State{phase: %Waiting{wait: %Wait{suspended: %Suspended{}}}} = state
+       ),
+       do: {{:error, :turn_suspended}, state}
+
   defp admit_checked(:prompt, _user, _at_most, %State{phase: %{turn: %Turn{}}} = state),
     do: {{:error, :turn_running}, state}
 
@@ -275,6 +283,11 @@ defmodule Helyx.Session.Server.TurnLoop do
   def abort(%State{phase: %Suspended{}} = state, from),
     do: Helyx.Session.Server.Suspended.abort(state, from)
 
+  def abort(%State{phase: %Waiting{wait: %Wait{suspended: %Suspended{}}}} = state, from) do
+    GenServer.reply(from, {:error, :stopping})
+    state
+  end
+
   def abort(%State{phase: %Waiting{}} = state, from), do: progress(Wait.abort(state, from))
 
   def abort(%State{phase: %{turn: %Turn{}}} = state, from) do
@@ -307,6 +320,19 @@ defmodule Helyx.Session.Server.TurnLoop do
   def progress(%State{phase: %Waiting{wait: %Wait{settle: {:due, _, _}} = wait}} = state)
       when wait.cleanup == nil and wait.reply == nil,
       do: Settle.start(state)
+
+  def progress(
+        %State{
+          phase: %Waiting{
+            wait:
+              %Wait{cleanup: nil, reply: nil, settle: nil, suspended: %Suspended{} = susp} = wait
+          }
+        } = state
+      ) do
+    Enum.each(wait.callers, &GenServer.reply(&1, wait.reply_value))
+    Enum.each(wait.stop_callers, &GenServer.reply(&1, :ok))
+    %{state | phase: susp}
+  end
 
   def progress(
         %State{
@@ -538,6 +564,16 @@ defmodule Helyx.Session.Server.Compaction do
 
   def admit(_text, %State{phase: %Helyx.Session.Server.Flow.Suspended{}} = state),
     do: {{:error, :turn_suspended}, state}
+
+  def admit(
+        _text,
+        %State{
+          phase: %Waiting{
+            wait: %Wait{suspended: %Helyx.Session.Server.Flow.Suspended{}}
+          }
+        } = state
+      ),
+      do: {{:error, :turn_suspended}, state}
 
   def admit(text, %State{phase: %Idle{}} = state),
     do: {:ok, TurnLoop.settle(%{state | pending_compact: text})}

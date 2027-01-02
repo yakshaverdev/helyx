@@ -625,11 +625,13 @@ defmodule Helyx.Session.Suspension do
     end
   end
 
-  defp valid_metadata?(%{} = map) do
-    case Message.encoded_size(map) do
-      {:ok, bytes} when bytes <= @max_metadata_bytes -> true
-      _other -> false
-    end
+  defp valid_metadata?(%{} = map) when not is_struct(map) do
+    encoded = JSON.encode!(map)
+
+    byte_size(encoded) <= @max_metadata_bytes and
+      match?({:ok, decoded} when is_map(decoded), Helyx.JSON.decode(encoded))
+  rescue
+    _ -> false
   end
 
   defp valid_metadata?(_other), do: false

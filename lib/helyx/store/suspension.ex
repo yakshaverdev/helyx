@@ -2,13 +2,91 @@ defmodule Helyx.Store.Suspension do
   @moduledoc false
   # SQLite persistence for durable mid-turn suspension (`suspensions`,
   # `suspended_calls`, `suspension_tokens`). Every transition is an O(1)
-  # row-level write or single-transaction atomic commit.
+  # row-level write or single-transaction atomic commit; JSON encoding runs
+  # in the caller process before crossing into the shared Store writer.
 
   alias Exqlite.Sqlite3
   alias Helyx.{DB, ModelRef}
   alias Helyx.Session.Suspension
   alias Helyx.Session.Suspension.Item
   alias Helyx.Store.{Codec, Sqlite}
+
+  @type encoded_header :: %{
+          turn_id: String.t(),
+          message_id: String.t(),
+          model: String.t(),
+          modes_json: String.t(),
+          start: non_neg_integer(),
+          any_delivered: 0 | 1
+        }
+
+  @type encoded_call :: %{
+          call_id: String.t(),
+          kind: String.t(),
+          tool: String.t(),
+          execution_id: String.t(),
+          message_id: String.t(),
+          position: non_neg_integer(),
+          token: String.t() | nil,
+          token_hash: binary() | nil,
+          metadata_json: String.t(),
+          ask_id: String.t() | nil,
+          request_json: String.t() | nil,
+          hook: String.t() | nil,
+          hook_answers_json: String.t(),
+          stage: String.t(),
+          accepted_json: String.t() | nil,
+          expires_at: integer() | nil
+        }
+
+  @spec encode_header(Suspension.t()) :: encoded_header()
+  def encode_header(%Suspension{} = susp) do
+    %{
+      turn_id: susp.turn_id,
+      message_id: susp.message_id,
+      model: ModelRef.to_string(susp.model),
+      modes_json: encode_modes_json(susp.modes),
+      start: susp.start,
+      any_delivered: if(susp.any_delivered, do: 1, else: 0)
+    }
+  end
+
+  @spec encode_call(Item.t()) :: encoded_call()
+  def encode_call(%Item{} = item) do
+    accepted_json =
+      if item.stage == :accepted and item.accepted != nil,
+        do: encode_delivery_json(item.accepted),
+        else: nil
+
+    %{
+      call_id: item.call_id,
+      kind: Atom.to_string(item.kind),
+      tool: item.tool,
+      execution_id: item.execution_id,
+      message_id: item.message_id,
+      position: item.position,
+      token: item.token,
+      token_hash: item.token && Suspension.token_hash(item.token),
+      metadata_json: JSON.encode!(item.metadata),
+      ask_id: item.ask_id,
+      request_json: item.request && JSON.encode!(item.request),
+      hook: item.hook,
+      hook_answers_json: JSON.encode!(item.hook_answers),
+      stage: Atom.to_string(item.stage),
+      accepted_json: accepted_json,
+      expires_at: item.expires_at
+    }
+  end
+
+  @spec encode_delivery_json(Item.delivery()) :: String.t()
+  def encode_delivery_json(delivery), do: JSON.encode!(Suspension.encode_delivery(delivery))
+
+  @spec encode_modes_json(map()) :: String.t()
+  def encode_modes_json(modes), do: JSON.encode!(Suspension.encode_modes(modes))
+
+  @spec encode_messages_json([Helyx.Message.t()]) :: [String.t()]
+  def encode_messages_json(messages),
+    do: Enum.map(messages, &JSON.encode!(Codec.encode(&1)))
 
   @spec load_rows(Sqlite3.db(), String.t()) ::
           {:ok, {list() | nil, [list()]}} | {:error, term()}
@@ -47,38 +125,37 @@ defmodule Helyx.Store.Suspension do
     end
   end
 
-  @spec park(Sqlite3.db(), String.t(), Suspension.t(), Item.t()) :: :ok | {:error, term()}
-  def park(db, session_id, %Suspension{} = susp, %Item{} = item) do
-    DB.transaction(db, fn conn ->
-      with :ok <- reserve_token(conn, session_id, item.token),
-           :ok <- upsert_suspension(conn, session_id, susp) do
-        upsert_call(conn, session_id, item)
-      end
-    end)
-  end
-
-  @spec replace_call(Sqlite3.db(), String.t(), Item.t()) :: :ok | {:error, term()}
-  def replace_call(db, session_id, %Item{} = item) do
-    DB.transaction(db, fn conn ->
-      with :ok <- reserve_token(conn, session_id, item.token) do
-        upsert_call(conn, session_id, item)
-      end
-    end)
-  end
-
-  @spec accept_call(Sqlite3.db(), String.t(), String.t(), Item.delivery()) ::
+  @spec park(Sqlite3.db(), String.t(), encoded_header(), encoded_call()) ::
           :ok | {:error, term()}
-  def accept_call(db, session_id, call_id, delivery) do
-    accepted_json = JSON.encode!(Suspension.encode_delivery(delivery))
+  def park(db, session_id, header, call) do
+    DB.transaction(db, fn conn ->
+      with :ok <- reserve_token(conn, session_id, call.token_hash),
+           :ok <- upsert_suspension(conn, session_id, header) do
+        upsert_call(conn, session_id, call)
+      end
+    end)
+  end
 
+  @spec replace_call(Sqlite3.db(), String.t(), encoded_call()) :: :ok | {:error, term()}
+  def replace_call(db, session_id, call) do
+    DB.transaction(db, fn conn ->
+      with :ok <- reserve_token(conn, session_id, call.token_hash) do
+        upsert_call(conn, session_id, call)
+      end
+    end)
+  end
+
+  @spec accept_call(Sqlite3.db(), String.t(), String.t(), String.t()) ::
+          :ok | {:error, term()}
+  def accept_call(db, session_id, call_id, accepted_json) do
     DB.transaction(db, fn conn ->
       with :ok <-
-             DB.run(
+             update_one(
                conn,
                "UPDATE suspended_calls SET stage = 'accepted', accepted = ?1 WHERE session_id = ?2 AND call_id = ?3",
                [accepted_json, session_id, call_id]
              ) do
-        DB.run(
+        update_one(
           conn,
           "UPDATE suspensions SET any_delivered = 1 WHERE session_id = ?1",
           [session_id]
@@ -87,11 +164,9 @@ defmodule Helyx.Store.Suspension do
     end)
   end
 
-  @spec update_modes(Sqlite3.db(), String.t(), map()) :: :ok | {:error, term()}
-  def update_modes(db, session_id, modes) do
-    modes_json = JSON.encode!(Suspension.encode_modes(modes))
-
-    DB.run(
+  @spec update_modes(Sqlite3.db(), String.t(), String.t()) :: :ok | {:error, term()}
+  def update_modes(db, session_id, modes_json) do
+    update_one(
       db,
       "UPDATE suspensions SET modes = ?1 WHERE session_id = ?2",
       [modes_json, session_id]
@@ -100,7 +175,7 @@ defmodule Helyx.Store.Suspension do
 
   @spec mark_executing(Sqlite3.db(), String.t(), String.t()) :: :ok | {:error, term()}
   def mark_executing(db, session_id, call_id) do
-    DB.run(
+    update_one(
       db,
       "UPDATE suspended_calls SET stage = 'executing', accepted = NULL WHERE session_id = ?1 AND call_id = ?2",
       [session_id, call_id]
@@ -111,17 +186,17 @@ defmodule Helyx.Store.Suspension do
           Sqlite3.db(),
           map(),
           String.t(),
-          [Helyx.Message.t()],
+          [String.t()],
           [String.t()],
           boolean(),
           boolean()
         ) :: :ok | {:error, term()}
-  def complete_calls(db, stmts, session_id, messages, call_ids, clear_suspension?, any_delivered?) do
+  def complete_calls(db, stmts, session_id, payloads, call_ids, clear_suspension?, any_delivered?) do
     ts = DateTime.to_iso8601(DateTime.utc_now())
     now = System.os_time(:second)
 
     DB.transaction(db, fn conn ->
-      with :ok <- insert_messages(conn, stmts, session_id, messages, ts, now) do
+      with :ok <- insert_messages(conn, stmts, session_id, payloads, ts, now) do
         update_or_clear_calls(conn, session_id, call_ids, clear_suspension?, any_delivered?)
       end
     end)
@@ -131,11 +206,16 @@ defmodule Helyx.Store.Suspension do
   def clear(db, session_id),
     do: DB.run(db, "DELETE FROM suspensions WHERE session_id = ?1", [session_id])
 
+  defp update_one(conn, sql, args) do
+    with :ok <- DB.run(conn, sql, args),
+         {:ok, n} <- Sqlite3.changes(conn) do
+      if n > 0, do: :ok, else: {:error, :not_found}
+    end
+  end
+
   defp reserve_token(_conn, _session_id, nil), do: :ok
 
-  defp reserve_token(conn, session_id, token) when is_binary(token) do
-    hash = Suspension.token_hash(token)
-
+  defp reserve_token(conn, session_id, hash) when is_binary(hash) do
     case DB.run(
            conn,
            "INSERT INTO suspension_tokens (session_id, token_hash) VALUES (?1, ?2)",
@@ -153,7 +233,7 @@ defmodule Helyx.Store.Suspension do
     end
   end
 
-  defp upsert_suspension(conn, session_id, %Suspension{} = susp) do
+  defp upsert_suspension(conn, session_id, header) do
     sql = """
     INSERT INTO suspensions (session_id, turn_id, message_id, model, modes, start_index, any_delivered)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -168,24 +248,21 @@ defmodule Helyx.Store.Suspension do
 
     args = [
       session_id,
-      susp.turn_id,
-      susp.message_id,
-      ModelRef.to_string(susp.model),
-      JSON.encode!(Suspension.encode_modes(susp.modes)),
-      susp.start,
-      if(susp.any_delivered, do: 1, else: 0)
+      header.turn_id,
+      header.message_id,
+      header.model,
+      header.modes_json,
+      header.start,
+      header.any_delivered
     ]
 
     case DB.run(conn, sql, args) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        if DB.foreign_key_error?(reason), do: {:error, :not_found}, else: {:error, reason}
+      :ok -> :ok
+      {:error, reason} -> map_fk_error(reason)
     end
   end
 
-  defp upsert_call(conn, session_id, %Item{} = item) do
+  defp upsert_call(conn, session_id, call) do
     sql = """
     INSERT OR REPLACE INTO suspended_calls (
       session_id, call_id, kind, tool, execution_id, message_id, position,
@@ -194,43 +271,36 @@ defmodule Helyx.Store.Suspension do
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
     """
 
-    accepted_json =
-      if item.stage == :accepted and item.accepted != nil,
-        do: JSON.encode!(Suspension.encode_delivery(item.accepted)),
-        else: nil
-
     args = [
       session_id,
-      item.call_id,
-      Atom.to_string(item.kind),
-      item.tool,
-      item.execution_id,
-      item.message_id,
-      item.position,
-      item.token,
-      JSON.encode!(item.metadata),
-      item.ask_id,
-      item.request && JSON.encode!(item.request),
-      item.hook,
-      JSON.encode!(item.hook_answers),
-      Atom.to_string(item.stage),
-      accepted_json,
-      item.expires_at
+      call.call_id,
+      call.kind,
+      call.tool,
+      call.execution_id,
+      call.message_id,
+      call.position,
+      call.token,
+      call.metadata_json,
+      call.ask_id,
+      call.request_json,
+      call.hook,
+      call.hook_answers_json,
+      call.stage,
+      call.accepted_json,
+      call.expires_at
     ]
 
     case DB.run(conn, sql, args) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        if DB.foreign_key_error?(reason), do: {:error, :not_found}, else: {:error, reason}
+      :ok -> :ok
+      {:error, reason} -> map_fk_error(reason)
     end
   end
 
-  defp insert_messages(conn, stmts, session_id, messages, ts, now) do
-    Enum.reduce_while(messages, :ok, fn msg, :ok ->
-      payload = JSON.encode!(Codec.encode(msg))
+  defp map_fk_error(reason),
+    do: if(DB.foreign_key_error?(reason), do: {:error, :not_found}, else: {:error, reason})
 
+  defp insert_messages(conn, stmts, session_id, payloads, ts, now) do
+    Enum.reduce_while(payloads, :ok, fn payload, :ok ->
       case insert_message_entry(conn, stmts, session_id, payload, ts, now) do
         :ok -> {:cont, :ok}
         {:error, _reason} = error -> {:halt, error}
@@ -248,7 +318,7 @@ defmodule Helyx.Store.Suspension do
         end
 
       {:error, reason} ->
-        if DB.foreign_key_error?(reason), do: {:error, :not_found}, else: {:error, reason}
+        map_fk_error(reason)
     end
   end
 

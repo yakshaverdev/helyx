@@ -29,7 +29,7 @@ defmodule Helyx.Hook do
           required(:execution_id) => String.t(),
           required(:message_id) => String.t() | nil,
           required(:provider) => String.t() | nil,
-          optional(:answer) => map() | nil,
+          required(:answer) => map() | nil,
           optional(:parent_call_id) => String.t() | nil,
           optional(:parent_execution_id) => String.t() | nil
         }

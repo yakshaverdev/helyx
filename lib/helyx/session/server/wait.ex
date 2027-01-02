@@ -17,6 +17,7 @@ defmodule Helyx.Session.Server.Wait do
     :turn,
     :running,
     :settle,
+    :suspended,
     callers: [],
     stop_callers: [],
     reply_value: :ok
@@ -40,6 +41,7 @@ defmodule Helyx.Session.Server.Wait do
             }
             | nil,
           settle: {:due, Helyx.Hook.settle(), map()} | :revoke | reference() | nil,
+          suspended: Flow.Suspended.t() | nil,
           callers: [GenServer.from()],
           stop_callers: [GenServer.from()],
           reply_value: :ok | {:error, term()}
@@ -149,6 +151,9 @@ defmodule Helyx.Session.Server.Wait do
 
   # Keep turn visible in snapshots while turn_end waits for release cleanup.
   @spec snapshot_turn(:idle | t()) :: Helyx.Session.Snapshot.turn() | nil
+  def snapshot_turn(%__MODULE__{suspended: %Flow.Suspended{suspension: susp}}),
+    do: %{id: susp.turn_id, suspended: true, partial: nil, elapsed_ms: 0}
+
   def snapshot_turn(%__MODULE__{turn: id, running: %{started_ms: started}}),
     do: %{id: id, partial: nil, elapsed_ms: Turn.elapsed_ms(started)}
 

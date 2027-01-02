@@ -320,10 +320,13 @@ defmodule Helyx.Store do
   @spec park_suspended_call(t(), Helyx.Session.Suspension.t(), Helyx.Session.Suspension.Item.t()) ::
           {:ok, t()} | {:error, term()}
   def park_suspended_call(%__MODULE__{} = handle, susp, item) do
+    header = StoreSuspension.encode_header(susp)
+    call = StoreSuspension.encode_call(item)
+
     with :ok <-
            GenServer.call(
              handle.store,
-             {:suspension_park, handle.session_id, susp, item},
+             {:suspension_park, handle.session_id, header, call},
              :infinity
            ),
          do: {:ok, handle}
@@ -333,8 +336,10 @@ defmodule Helyx.Store do
   @spec replace_suspended_call(t(), Helyx.Session.Suspension.Item.t()) ::
           {:ok, t()} | {:error, term()}
   def replace_suspended_call(%__MODULE__{} = handle, item) do
+    call = StoreSuspension.encode_call(item)
+
     with :ok <-
-           GenServer.call(handle.store, {:suspension_replace, handle.session_id, item}, :infinity),
+           GenServer.call(handle.store, {:suspension_replace, handle.session_id, call}, :infinity),
          do: {:ok, handle}
   end
 
@@ -342,10 +347,12 @@ defmodule Helyx.Store do
   @spec accept_suspended_call(t(), String.t(), Helyx.Session.Suspension.Item.delivery()) ::
           {:ok, t()} | {:error, term()}
   def accept_suspended_call(%__MODULE__{} = handle, call_id, delivery) do
+    accepted_json = StoreSuspension.encode_delivery_json(delivery)
+
     with :ok <-
            GenServer.call(
              handle.store,
-             {:suspension_accept, handle.session_id, call_id, delivery},
+             {:suspension_accept, handle.session_id, call_id, accepted_json},
              :infinity
            ),
          do: {:ok, handle}
@@ -354,8 +361,14 @@ defmodule Helyx.Store do
   @doc false
   @spec update_suspended_modes(t(), map()) :: {:ok, t()} | {:error, term()}
   def update_suspended_modes(%__MODULE__{} = handle, modes) do
+    modes_json = StoreSuspension.encode_modes_json(modes)
+
     with :ok <-
-           GenServer.call(handle.store, {:suspension_modes, handle.session_id, modes}, :infinity),
+           GenServer.call(
+             handle.store,
+             {:suspension_modes, handle.session_id, modes_json},
+             :infinity
+           ),
          do: {:ok, handle}
   end
 
@@ -381,8 +394,10 @@ defmodule Helyx.Store do
         clear_suspension?,
         any_delivered?
       ) do
+    payloads = StoreSuspension.encode_messages_json(messages)
+
     req =
-      {:suspension_complete, handle.session_id, messages, call_ids, clear_suspension?,
+      {:suspension_complete, handle.session_id, payloads, call_ids, clear_suspension?,
        any_delivered?}
 
     with :ok <- GenServer.call(handle.store, req, :infinity), do: {:ok, handle}
