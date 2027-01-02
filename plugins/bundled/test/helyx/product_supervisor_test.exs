@@ -1800,17 +1800,17 @@ defmodule Helyx.ProductSupervisorTest do
       assert bad_status.last_error =~ "reserved extension"
     end
 
-    test "UiBuilder, scope: :ui reload, and product.ui preserve children and last-good bundle on failure",
+    test "UiBuilder, scope: :ui reload, and web_surface preserve children and last-good bundle on failure",
          %{tmp_dir: dir} do
       uid = System.unique_integer([:positive])
       core = :"ui_core_#{uid}"
       sup = :"ui_sup_#{uid}"
       child_name = :"ui_child_#{uid}"
 
-      ui_dir = Path.join(dir, "clients/desktop")
+      ui_dir = Path.join(dir, "clients/web/demo")
       File.mkdir_p!(ui_dir)
-      entry = Path.join(ui_dir, "index.tsx")
-      File.write!(entry, "export const product = { id: 'demo', name: 'Demo v1', screens: [] };\n")
+      entry = Path.join(ui_dir, "index.ts")
+      File.write!(entry, "console.log('Demo v1');\n")
 
       # Deterministic stub esbuild that honors --outfile=... and fails when source contains SYNTAX_ERR.
       stub_esbuild = Path.join(dir, "fake-esbuild")
@@ -1863,7 +1863,7 @@ defmodule Helyx.ProductSupervisorTest do
       pid_before = Process.whereis(child_name)
       assert is_pid(pid_before)
 
-      # Initial UI reload builds bundle without restarting the Elixir child.
+      # Initial UI reload builds surface bundle without restarting the Elixir child.
       rev_before = Helyx.Changes.snapshot(core).revs["helyx.product"] || 0
 
       assert {:ok, %{loaded: [], ui: %{status: :ready, sha: sha1, error: nil}}} =
@@ -1873,34 +1873,32 @@ defmodule Helyx.ProductSupervisorTest do
       assert Process.whereis(child_name) == pid_before
       assert Helyx.Changes.snapshot(core).revs["helyx.product"] > rev_before
 
-      # product.ui returns full JS+CSS on miss, and unchanged: true when `have` matches.
-      assert {:ok,
-              %{
-                "mode" => "full",
-                "status" => "ready",
-                "sha" => ^sha1,
-                "unchanged" => false,
-                "js" => js1,
-                "css" => css1
-              }} =
-               Helyx.ProductControl.Extension.run("product.ui", %{}, %{core: core}, [])
+      # web_surface returns full JS+CSS on miss, and unchanged: true when `have` matches.
+      assert %{
+               mode: :full,
+               status: :ready,
+               sha: rev1,
+               unchanged: false,
+               js: js1,
+               css: css1
+             } =
+               Helyx.ProductControl.web_surface(core, "demo")
 
+      assert is_binary(rev1)
       assert js1 =~ "Demo v1"
       assert css1 =~ ".demo"
 
-      assert {:ok,
-              %{"mode" => "full", "status" => "ready", "sha" => ^sha1, "unchanged" => true} =
-                same_reply} =
-               Helyx.ProductControl.Extension.run(
-                 "product.ui",
-                 %{"have" => sha1},
-                 %{core: core},
-                 []
-               )
+      assert %{mode: :full, status: :ready, sha: ^rev1, unchanged: true} =
+               same_reply =
+               Helyx.ProductControl.web_surface(core, "demo", have: rev1)
 
-      refute Map.has_key?(same_reply, "js")
+      assert same_reply.js == nil
+      assert same_reply.css == nil
 
-      # Failed UI rebuild keeps last-known-good sha/js and reports sanitized diagnostics.
+      # Legacy product.ui op is removed cleanly.
+      refute Map.has_key?(Helyx.ProductControl.Extension.ops([]), "product.ui")
+
+      # Failed UI rebuild keeps last-known-good rev/js and reports sanitized diagnostics.
       File.write!(entry, "SYNTAX_ERR\n")
       assert {:error, {:ui_build_failed, 1, err_out}} = ProductSupervisor.reload(sup, scope: :ui)
       assert err_out =~ "Expected identifier"
@@ -1911,15 +1909,14 @@ defmodule Helyx.ProductSupervisorTest do
 
       assert ui_err =~ "Expected identifier"
 
-      assert {:ok,
-              %{
-                "mode" => "full",
-                "status" => "error",
-                "sha" => ^sha1,
-                "unchanged" => true,
-                "error" => ^ui_err
-              }} =
-               Helyx.ProductControl.ui(core, sha1)
+      assert %{
+               mode: :full,
+               status: :error,
+               sha: ^rev1,
+               unchanged: true,
+               error: ^ui_err
+             } =
+               Helyx.ProductControl.web_surface(core, "demo", have: rev1)
 
       # Invalid scope is rejected cleanly; embedded `product` tool accepts valid `scope: "ui"`.
       assert {:error, "bad_params", _} =
@@ -1930,7 +1927,7 @@ defmodule Helyx.ProductSupervisorTest do
                  []
                )
 
-      File.write!(entry, "export const product = { id: 'demo', name: 'Demo v2', screens: [] };\n")
+      File.write!(entry, "console.log('Demo v2');\n")
 
       Process.put(:helyx_call, %{core: core})
 
@@ -1942,27 +1939,64 @@ defmodule Helyx.ProductSupervisorTest do
         Process.delete(:helyx_call)
       end
 
-      # Safe mode suppresses UI bundle delivery.
+      # Safe mode suppresses Web Surface bundle delivery.
       assert :ok = ProductSupervisor.enter_safe_mode(sup)
 
-      assert {:ok, %{"mode" => "safe", "status" => "safe", "sha" => nil} = safe_ui} =
-               Helyx.ProductControl.ui(core, nil)
+      assert %{mode: :safe, status: :safe, sha: nil} =
+               safe_ui = Helyx.ProductControl.web_surface(core, "demo")
 
-      refute Map.has_key?(safe_ui, "js")
+      assert safe_ui.js == nil
+      assert safe_ui.css == nil
 
-      # Directory symlink escape in clients/desktop is rejected by UiBuilder.find_entry/1.
+      # Directory symlink escape in clients/web is rejected by UiBuilder.find_entries/1.
       outside = Path.join(dir, "outside_escape")
       File.mkdir_p!(outside)
-
-      File.write!(
-        Path.join(outside, "index.tsx"),
-        "export const product = { id: 'x', name: 'X' };\n"
-      )
+      File.write!(Path.join(outside, "index.ts"), "console.log('escape');\n")
 
       symlink_proj = Path.join(dir, "symlink_proj")
       File.mkdir_p!(Path.join(symlink_proj, "clients"))
-      File.ln_s!(outside, Path.join(symlink_proj, "clients/desktop"))
-      assert :none == Helyx.ProductSupervisor.UiBuilder.find_entry(symlink_proj)
+      File.ln_s!(outside, Path.join(symlink_proj, "clients/web"))
+      assert [] == Helyx.ProductSupervisor.UiBuilder.find_entries(symlink_proj)
+
+      # Root `clients/web/index.ts` (with CSS) and `clients/web/default/index.ts` (without CSS)
+      # use distinct stage dirs so stylesheets never leak across surfaces.
+      dual_proj = Path.join(dir, "dual_default_proj")
+      File.mkdir_p!(Path.join(dual_proj, "clients/web/default"))
+      File.write!(Path.join(dual_proj, "clients/web/index.ts"), "console.log('root');\n")
+
+      File.write!(
+        Path.join(dual_proj, "clients/web/default/index.ts"),
+        "console.log('sub_default');\n"
+      )
+
+      css_selective_esbuild = Path.join(dir, "css-selective-esbuild")
+
+      File.write!(css_selective_esbuild, """
+      #!/bin/sh
+      set -eu
+      entry="$1"
+      outfile=""
+      for arg in "$@"; do
+        case "$arg" in --outfile=*) outfile="${arg#--outfile=}" ;; esac
+      done
+      cat "$entry" > "$outfile"
+      if grep -q "root" "$entry"; then
+        printf '.root-only{color:blue;}\\n' > "${outfile%.js}.css"
+      fi
+      """)
+
+      File.chmod!(css_selective_esbuild, 0o755)
+
+      assert {:ok, %{surfaces: dual_surfaces}} =
+               Helyx.ProductSupervisor.UiBuilder.build(%{
+                 project_dir: dual_proj,
+                 build_dir: Path.join(dir, "_dual_stage"),
+                 esbuild: css_selective_esbuild,
+                 install_esbuild: false
+               })
+
+      assert dual_surfaces["clients/web/index.ts"].css =~ ".root-only"
+      assert dual_surfaces["clients/web/default/index.ts"].css == ""
 
       # Server-only reload preserves initial ui_boot_worker; failed :all reload restarts it and cleans stage dirs.
       slow_esbuild = Path.join(dir, "slow-esbuild")
@@ -1979,7 +2013,7 @@ defmodule Helyx.ProductSupervisorTest do
       """)
 
       File.chmod!(slow_esbuild, 0o755)
-      File.write!(entry, "export const product = { id: 'boot', name: 'Booted', screens: [] };\n")
+      File.write!(entry, "console.log('Booted');\n")
 
       fail_mix = Path.join(dir, "fail_mix_ui")
       File.write!(fail_mix, "#!/bin/sh\nexit 1\n")
@@ -2087,12 +2121,8 @@ defmodule Helyx.ProductSupervisorTest do
         id: :no_ui_sup
       )
 
-      File.mkdir_p!(Path.join(no_ui_dir, "clients/desktop"))
-
-      File.write!(
-        Path.join(no_ui_dir, "clients/desktop/index.tsx"),
-        "export const product = { id: 'late', name: 'Late', screens: [] };\n"
-      )
+      File.mkdir_p!(Path.join(no_ui_dir, "clients/web"))
+      File.write!(Path.join(no_ui_dir, "clients/web/index.ts"), "console.log('late');\n")
 
       assert {:ok, %{ui: %{status: :none, sha: nil}}} =
                ProductSupervisor.reload(no_ui_sup, scope: :server)
@@ -2156,19 +2186,31 @@ defmodule Helyx.ProductSupervisorTest do
                  []
                )
 
-      # If real esbuild is installed in clients/desktop/node_modules, verify real CJS + externalization.
+      # If real esbuild is installed in clients/desktop/node_modules, verify real browser ESM bundling.
       real_esbuild = Path.expand("../../../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
 
       if File.regular?(real_esbuild) do
+        File.write!(
+          Path.join(ui_dir, "helper.ts"),
+          "export const greet = (n: string) => `hi ${n}`;\n"
+        )
+
+        File.write!(Path.join(ui_dir, "style.css"), ".board { display: grid; }\n")
+
         File.write!(entry, """
-        import { useState } from "react";
-        import { Icon } from "@helyx/desktop-shell/shell/icons";
-        import type { Product } from "@helyx/desktop-shell/shell/regions";
-        function Home() { const [n] = useState(1); return <div><Icon name="check" />{n}</div>; }
-        export const product: Product = { id: "real_demo", name: "Real Demo", screens: [{ id: "home", title: "Home", component: Home }] };
+        import "./style.css";
+        import { greet } from "./helper";
+        const root = document.getElementById("root");
+        if (root) root.textContent = greet("surface");
         """)
 
-        assert {:ok, %{js: real_js, sha: real_sha}} =
+        assert {:ok,
+                %{
+                  sha: _,
+                  surfaces: %{
+                    "clients/web/demo/index.ts" => %{js: real_js, css: real_css, sha: real_rev}
+                  }
+                }} =
                  Helyx.ProductSupervisor.UiBuilder.build(%{
                    project_dir: dir,
                    build_dir: Path.join(dir, "_ui_out"),
@@ -2176,10 +2218,10 @@ defmodule Helyx.ProductSupervisorTest do
                    install_esbuild: false
                  })
 
-        assert is_binary(real_sha)
-        assert real_js =~ ~s|require("react")|
-        assert real_js =~ ~s|require("react/jsx-runtime")|
-        assert real_js =~ ~s|require("@helyx/desktop-shell/shell/icons")|
+        assert is_binary(real_rev)
+        assert real_js =~ "surface"
+        refute real_js =~ ~s|require("react")|
+        assert real_css =~ ".board"
       end
     end
   end

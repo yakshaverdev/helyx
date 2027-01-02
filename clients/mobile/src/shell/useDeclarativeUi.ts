@@ -13,7 +13,8 @@ import {
 } from "../lib/declarativeUi";
 import { serverKeyOf, type AppState, type Store } from "../lib/store";
 import type { Product, ShellContext } from "./contributions";
-import { MobileDeclarativeScreenView } from "./DeclarativeScreen";
+import { MobileDeclarativeScreenView, type MobileWidgetRegistry } from "./DeclarativeScreen";
+import { MobileWebSurfaceScreen } from "./WebSurfaceScreen";
 
 export {
   buildDeclarativeMobileProduct,
@@ -22,7 +23,12 @@ export {
   startMobileDeclarativeDiscovery,
 };
 
-export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean): Product | null {
+export function useDeclarativeUi(
+  store: Store,
+  state: AppState,
+  enabled: boolean,
+  widgets?: MobileWidgetRegistry,
+): Product | null {
   const [entry, setEntry] = useState<{ serverGen: number; reply: UiScreensReply | null }>({
     serverGen: state.serverGen,
     reply: null,
@@ -31,6 +37,8 @@ export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean
   const lastServerGenRef = useRef<number>(state.serverGen);
   const componentCacheRef = useRef<Map<string, ComponentType<{ ctx: ShellContext }>>>(new Map());
   const metaByIdRef = useRef<Record<string, UiScreenMeta>>({});
+  const widgetsRef = useRef<MobileWidgetRegistry | undefined>(widgets);
+  widgetsRef.current = widgets;
 
   const connected = enabled && state.phase === "ready" && state.snapshot.connected;
   const epoch = state.snapshot.epoch;
@@ -78,15 +86,34 @@ export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean
     for (const s of activeReply.screens) map[s.id] = s;
     metaByIdRef.current = map;
     const lookupTopics = (id: string): readonly string[] => metaByIdRef.current[id]?.topics ?? [];
-    return buildDeclarativeMobileProduct(activeReply, componentCacheRef.current, (screenId) => {
-      return function MobileDeclarativeScreen({ ctx }: { ctx: ShellContext }) {
-        return createElement(MobileDeclarativeScreenView, {
-          screenId,
-          initialTopics: lookupTopics(screenId),
-          getScreenTopics: lookupTopics,
-          ctx,
-        });
-      };
-    });
+    return buildDeclarativeMobileProduct(
+      activeReply,
+      componentCacheRef.current,
+      (screenId, meta) => {
+        if (meta.renderer === "web") {
+          return function MobileWebSurface({ ctx }: { ctx: ShellContext }) {
+            const cur = metaByIdRef.current[screenId];
+            return createElement(MobileWebSurfaceScreen, {
+              screenId,
+              title: cur?.title ?? screenId,
+              rev: cur?.rev ?? null,
+              ops: cur?.ops ?? [],
+              topics: cur?.topics ?? [],
+              chrome: cur?.chrome ?? "default",
+              ctx,
+            });
+          };
+        }
+        return function MobileDeclarativeScreen({ ctx }: { ctx: ShellContext }) {
+          return createElement(MobileDeclarativeScreenView, {
+            screenId,
+            initialTopics: lookupTopics(screenId),
+            getScreenTopics: lookupTopics,
+            widgets: widgetsRef.current,
+            ctx,
+          });
+        };
+      },
+    );
   }, [activeReply]);
 }

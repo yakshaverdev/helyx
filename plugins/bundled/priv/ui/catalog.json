@@ -34,7 +34,8 @@
     "key_value",
     "markdown",
     "callout",
-    "empty"
+    "empty",
+    "widget"
   ],
   "display_block_types": [
     "section",

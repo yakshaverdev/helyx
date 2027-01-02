@@ -36,6 +36,11 @@ import {
   type UiScreensReply,
 } from "../../../shared/ui";
 import {
+  buildWebSurfaceDocument,
+  WEB_SURFACE_CSP,
+} from "../../../shared/webSurface";
+import { frameMayLoad } from "../lib/htmlFrame";
+import {
   buildDeclarativeMobileProduct,
   fetchDeclarativeScreens,
   mergeMobileProducts,
@@ -1008,5 +1013,111 @@ describe("Mobile declarative Helyx.UI vertical slice", () => {
     screen.stop();
     await pendingUnmountReload;
     expect(screenToasts.length).toBe(toastsBeforeStop);
+  });
+
+  it("supports Helyx.UI widget fallback parsing, Web Surface screen discovery/re-keying, and locked Mobile WebView transport", () => {
+    // 1) `widget` node is valid in screen trees (including nested sheet/list inside fallback)
+    //    and strictly rejected in display-only chat UI blocks.
+    const widgetScreen = parseUiRenderReply({
+      version: 1,
+      screen: "home",
+      topics: [],
+      tree: {
+        type: "screen",
+        title: "Home",
+        children: [
+          {
+            type: "widget",
+            id: "w1",
+            name: "spark_card",
+            props: { count: 3 },
+            fallback: {
+              type: "list",
+              id: "fb_list",
+              items: [{ id: "1", title: "Fallback item" }],
+            },
+          },
+        ],
+      },
+    });
+    expect(widgetScreen).not.toBeNull();
+    expect(findListByKey(widgetScreen!.tree, "root/id:w1/fallback#fb_list")?.items[0].title).toBe(
+      "Fallback item",
+    );
+    expect(
+      parseUiRenderReply({
+        version: 1,
+        screen: "home",
+        topics: [],
+        tree: { type: "screen", title: "Home", children: [{ type: "widget", name: "" }] },
+      }),
+    ).toBeNull();
+    expect(parseUiChatBlock(1, { type: "widget", name: "spark_card", props: {} })).toBeNull();
+
+    // 2) `ui.screens` parses `renderer: "web"`, `rev`, `ops`, `chrome`, and re-keys cached components
+    //    when a screen switches between declarative and web renderers.
+    const parsedWeb = parseUiScreensReply({
+      version: 1,
+      title: "Studio",
+      workspace: "canvas",
+      chat: true,
+      screens: [
+        {
+          id: "scene",
+          title: "3D Scene",
+          renderer: "web",
+          rev: "abc123",
+          ops: ["scene.get", "scene.update"],
+          topics: ["app.scene"],
+          chrome: "minimal",
+        },
+      ],
+      errors: [],
+    });
+    expect(parsedWeb).not.toBeNull();
+    expect(parsedWeb!.screens[0]).toMatchObject({
+      id: "scene",
+      renderer: "web",
+      rev: "abc123",
+      ops: ["scene.get", "scene.update"],
+      chrome: "minimal",
+    });
+
+    const cache = new Map();
+    const pWeb = buildDeclarativeMobileProduct(parsedWeb!, cache, () => () => null)!;
+    const pWebAgain = buildDeclarativeMobileProduct(parsedWeb!, cache, () => () => null)!;
+    expect(pWeb.screens![0].component).toBe(pWebAgain.screens![0].component);
+
+    const parsedDecl = parseUiScreensReply({
+      version: 1,
+      title: "Studio",
+      workspace: "canvas",
+      chat: true,
+      screens: [{ id: "scene", title: "3D Scene", renderer: "declarative", topics: [] }],
+      errors: [],
+    });
+    const pDecl = buildDeclarativeMobileProduct(parsedDecl!, cache, () => () => null)!;
+    expect(pDecl.screens![0].component).not.toBe(pWeb.screens![0].component);
+
+    // 3) Mobile Web Surface document uses reactNativeWebView transport, strict CSP (`frame-src 'none'`),
+    //    and `frameMayLoad` blocks external navigation.
+    const doc = buildWebSurfaceDocument({
+      js: `window.helyx.toast("hi");`,
+      css: `.x { color: var(--ink); }`,
+      theme: {
+        scheme: "dark",
+        tokens: { stage: "#111111", ink: "#eeeeee" },
+        safeArea: { top: 44, right: 0, bottom: 34, left: 0 },
+      },
+      channelToken: "mobtok123",
+      transport: "reactNativeWebView",
+    });
+    expect(doc).toContain(WEB_SURFACE_CSP);
+    expect(doc).toContain("ReactNativeWebView");
+    expect(doc).toContain("__helyxSurfaceRecv");
+    expect(doc).toContain("--safe-top: 44px");
+    expect(frameMayLoad("about:blank")).toBe(true);
+    expect(frameMayLoad("https://evil.example/phish")).toBe(false);
+    expect(frameMayLoad("javascript:alert(1)")).toBe(false);
   });
 });

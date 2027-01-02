@@ -15,11 +15,6 @@ defmodule Helyx.ProductControl.Extension do
   def ops(_opts) do
     %{
       "product.status" => %{params: %{}, access: :operator, deadline: 10_000},
-      "product.ui" => %{
-        params: %{"have" => {:optional, :string}},
-        access: :credential,
-        deadline: 15_000
-      },
       "product.guide" => %{
         params: %{"topic" => {:required, :string}},
         access: :operator,
@@ -38,9 +33,6 @@ defmodule Helyx.ProductControl.Extension do
   @impl true
   def run("product.status", _params, %{core: core}, _opts),
     do: map_result(ProductControl.status(core))
-
-  def run("product.ui", params, %{core: core}, _opts),
-    do: map_result(ProductControl.ui(core, Map.get(params, "have")))
 
   def run("product.guide", %{"topic" => topic}, _env, _opts) do
     case ProductControl.read_guide(topic) do

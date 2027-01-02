@@ -95,7 +95,6 @@ defmodule HelyxCLITest do
       assert spec.app == "crm"
       assert spec.module == "Crm"
       assert spec.platforms == ["server", "desktop", "mobile"]
-      refute spec.custom_ui
       assert length(files) == 18
 
       # .tool-versions pins Erlang and Elixir so mise picks the right toolchain inside the new repo.
@@ -182,20 +181,6 @@ defmodule HelyxCLITest do
       assert File.read!(Path.join(ui_app_dir, "lib/u_i/screens/home.ex")) =~
                "Elixir.UI.runtime_versions()"
 
-      # Mobile-only `--custom-ui` README does not reference a non-existent Desktop template.
-      mob_custom_dir = Path.join(dir, "mob_custom")
-
-      assert {:ok, _} =
-               Scaffold.generate("mob_custom",
-                 dir: mob_custom_dir,
-                 platforms: "mobile",
-                 custom_ui: true
-               )
-
-      refute File.read!(Path.join(mob_custom_dir, "README.md")) =~ "clients/desktop/index.tsx"
-      refute File.exists?(Path.join(mob_custom_dir, "clients/desktop/index.tsx"))
-      assert File.regular?(Path.join(mob_custom_dir, "clients/mobile/App.tsx"))
-
       # CLI packaged UI catalog stays byte-identical to plugins/bundled/priv/ui/catalog.json.
       cli_catalog_path = Path.expand("../priv/ui/catalog.json", __DIR__)
       bundled_catalog_path = Path.expand("../../plugins/bundled/priv/ui/catalog.json", __DIR__)
@@ -231,15 +216,6 @@ defmodule HelyxCLITest do
 
       assert conflict_db =~ "--no-db"
 
-      assert {:error, conflict_custom_ui} =
-               Scaffold.generate("server_custom_bad",
-                 dir: Path.join(dir, "server_custom_bad"),
-                 platforms: "server",
-                 custom_ui: true
-               )
-
-      assert conflict_custom_ui =~ "--custom-ui"
-
       # Packaged manifest distinguishes generator version from framework requirements.
       manifest = target |> Path.join("priv/helyx_manifest.json") |> File.read!() |> JSON.decode!()
       assert manifest["app"] == "crm"
@@ -251,105 +227,6 @@ defmodule HelyxCLITest do
              }
 
       assert manifest["intent"] == "Remember people I meet and when to follow up."
-
-      # Opt-in --custom-ui generates live editable Desktop TSX + Mobile RN templates alongside Helyx.UI.
-      custom_target = Path.join(dir, "crm_custom")
-
-      assert {:ok, %{spec: custom_spec, files: custom_files}} =
-               Scaffold.generate("crm_custom",
-                 dir: custom_target,
-                 custom_ui: true,
-                 intent: "Remember people I meet and when to follow up."
-               )
-
-      assert custom_spec.custom_ui
-      assert length(custom_files) == 22
-      assert File.regular?(Path.join(custom_target, "lib/crm_custom/screens/home.ex"))
-
-      desktop_ui = File.read!(Path.join(custom_target, "clients/desktop/index.tsx"))
-      assert desktop_ui =~ ~s|workspace: "canvas"|
-      assert desktop_ui =~ "function CustomScreen"
-      assert desktop_ui =~ ~s|id: "custom"|
-      assert desktop_ui =~ "screens: [customScreen]"
-      refute File.exists?(Path.join(custom_target, "clients/desktop/main.tsx"))
-
-      desktop_tsconfig_path = Path.join(custom_target, "clients/desktop/tsconfig.json")
-      assert File.regular?(desktop_tsconfig_path)
-      desktop_tsconfig = desktop_tsconfig_path |> File.read!() |> JSON.decode!()
-
-      assert is_list(
-               get_in(desktop_tsconfig, [
-                 "compilerOptions",
-                 "paths",
-                 "@helyx/desktop-shell/shell/regions"
-               ])
-             )
-
-      assert is_list(get_in(desktop_tsconfig, ["compilerOptions", "paths", "react-dom"]))
-      assert Enum.any?(desktop_tsconfig["include"], &String.ends_with?(&1, "/assets.d.ts"))
-
-      # Verify real tsc type-checks the starter screen (required on CI) and esbuild bundles if present.
-      real_esbuild = Path.expand("../../clients/desktop/node_modules/.bin/esbuild", __DIR__)
-      real_tsc = Path.expand("../../clients/desktop/node_modules/.bin/tsc", __DIR__)
-
-      if System.get_env("CI") == "true" do
-        assert File.regular?(real_tsc),
-               "CI must install clients/desktop/node_modules for tsc check"
-      end
-
-      if File.regular?(real_tsc) do
-        # Simulate `mix deps.get` GitHub checkout layout (`deps/helyx_plugins/plugins/bundled/priv/desktop_types`).
-        deps_dir = Path.join(custom_target, "deps")
-        File.mkdir_p!(deps_dir)
-        File.ln_s!(Path.expand("../..", __DIR__), Path.join(deps_dir, "helyx_plugins"))
-
-        # Confirm CSS/PNG imports type-check even in files that never import `regions`.
-        asset_probe = Path.join(custom_target, "clients/desktop/asset_probe.tsx")
-
-        File.write!(
-          asset_probe,
-          ~s(import "./panel.css";\nimport logo from "./logo.png";\nexport const img = <img src={logo} alt="logo" />;\n)
-        )
-
-        {tsc_out, tsc_status} =
-          System.cmd(real_tsc, ["--noEmit", "-p", desktop_tsconfig_path], stderr_to_stdout: true)
-
-        File.rm!(asset_probe)
-        assert tsc_status == 0, "scaffolded Desktop tsconfig failed tsc:\n#{tsc_out}"
-      end
-
-      if File.regular?(real_esbuild) do
-        out_js = Path.join(dir, "starter_bundle.js")
-
-        {eb_out, eb_status} =
-          System.cmd(
-            real_esbuild,
-            [
-              Path.join(custom_target, "clients/desktop/index.tsx"),
-              "--bundle",
-              "--format=cjs",
-              "--jsx=automatic",
-              "--target=safari16",
-              "--tsconfig-raw={}",
-              "--external:react",
-              "--external:react/jsx-runtime",
-              "--external:react-dom",
-              "--external:@helyx/desktop-shell/*",
-              "--outfile=" <> out_js
-            ],
-            stderr_to_stdout: true
-          )
-
-        assert eb_status == 0, eb_out
-        bundled = File.read!(out_js)
-        assert bundled =~ ~s|require("react")|
-        assert bundled =~ ~s|require("react/jsx-runtime")|
-        assert bundled =~ ~s|require("@helyx/desktop-shell/shell/icons")|
-      end
-
-      mobile_app = File.read!(Path.join(custom_target, "clients/mobile/App.tsx"))
-      assert mobile_app =~ "import { HelyxApp, type ProductLoader }"
-      assert mobile_app =~ "loadProduct: ProductLoader"
     end
 
     test "supports server-only generation and rejects colliding stdlib/dep names or non-empty target before writing",
@@ -460,48 +337,6 @@ defmodule HelyxCLITest do
       output = out_agent |> Agent.get(&Enum.reverse/1) |> Enum.join("\n")
       assert output =~ "Fieldnotes is ready"
       assert output =~ "'#{Path.relative_to_cwd(target)}'"
-
-      custom_target = Path.join(dir, "fieldnotes_custom")
-
-      assert 0 ==
-               CLI.run(
-                 [
-                   "new",
-                   "fieldnotes_custom",
-                   "--dir",
-                   custom_target,
-                   "--custom-ui",
-                   "--no-interactive"
-                 ],
-                 write: write,
-                 write_err: write,
-                 find_executable: fn _ -> nil end,
-                 get_env: fn _ -> nil end,
-                 file_regular?: fn _ -> false end
-               )
-
-      assert File.regular?(Path.join(custom_target, "lib/fieldnotes_custom/screens/home.ex"))
-      assert File.regular?(Path.join(custom_target, "clients/desktop/index.tsx"))
-      assert File.regular?(Path.join(custom_target, "clients/mobile/App.tsx"))
-
-      assert 1 ==
-               CLI.run(
-                 [
-                   "new",
-                   "bad_srv",
-                   "--dir",
-                   Path.join(dir, "bad_srv"),
-                   "--platforms",
-                   "server",
-                   "--custom-ui",
-                   "--no-interactive"
-                 ],
-                 write: write,
-                 write_err: write,
-                 find_executable: fn _ -> nil end,
-                 get_env: fn _ -> nil end,
-                 file_regular?: fn _ -> false end
-               )
     end
 
     test "delegates Code invocations when helyx-code-cli is installed, hints without leaking args when absent, and checks PATH order",
@@ -1211,7 +1046,7 @@ defmodule HelyxCLITest do
       assert new_action["params"]["platforms"] =~ "server"
       assert new_action["params"]["plugins"] =~ "compaction"
       assert new_action["params"]["plugins"] =~ "web_fetch"
-      assert new_action["params"]["custom_ui"] =~ "boolean"
+      refute Map.has_key?(new_action["params"], "custom_ui")
 
       # Offline discovery (zero running products) still exposes ui_catalog and pairing guidance.
       empty_products_root = Path.join(dir, "empty_products")
@@ -1233,50 +1068,6 @@ defmodule HelyxCLITest do
       assert empty_disc["products"] == []
       assert empty_disc["ui_catalog"] == Catalog.ui_catalog()
       assert empty_disc["pairing"]["command"] == "helyx dev --public"
-
-      # MCP `new` supports `custom_ui: true` and rejects non-boolean `custom_ui`.
-      custom_mcp_dir = Path.join(dir, "mcp_custom_demo")
-
-      {:reply, %{"result" => %{"isError" => false, "content" => [%{"text" => custom_new_text}]}}} =
-        MCP.handle_message(
-          %{
-            "jsonrpc" => "2.0",
-            "id" => 101,
-            "method" => "tools/call",
-            "params" => %{
-              "name" => "helyx_run",
-              "arguments" => %{
-                "action" => "new",
-                "params" => %{
-                  "name" => "mcp_custom_demo",
-                  "dir" => custom_mcp_dir,
-                  "custom_ui" => true
-                }
-              }
-            }
-          },
-          products_root: empty_products_root
-        )
-
-      assert %{"app" => "mcp_custom_demo", "custom_ui" => true} = JSON.decode!(custom_new_text)
-      assert File.regular?(Path.join(custom_mcp_dir, "clients/desktop/index.tsx"))
-
-      {:reply, %{"result" => %{"isError" => true}}} =
-        MCP.handle_message(
-          %{
-            "jsonrpc" => "2.0",
-            "id" => 102,
-            "method" => "tools/call",
-            "params" => %{
-              "name" => "helyx_run",
-              "arguments" => %{
-                "action" => "new",
-                "params" => %{"name" => "mcp_bad_custom", "custom_ui" => "yes"}
-              }
-            }
-          },
-          products_root: empty_products_root
-        )
 
       assert %{"id" => 7, "error" => %{"code" => -32_602}} = Enum.at(replies, 8)
       assert %{"id" => 8, "error" => %{"code" => -32_602}} = Enum.at(replies, 9)
@@ -1464,94 +1255,7 @@ defmodule HelyxCLITest do
       assert test_status == 0, test_out
       assert test_out =~ "4 passed"
 
-      # 3. Verify opt-in `--custom-ui` Desktop (esbuild runtime bundle) & Mobile UI templates compile cleanly.
-      custom_product_dir = Path.join(dir, "fieldnotes_custom")
-
-      {_, 0} =
-        System.cmd(
-          escript_path,
-          [
-            "new",
-            "fieldnotes_custom",
-            "--dir",
-            custom_product_dir,
-            "--platforms",
-            "server,desktop,mobile",
-            "--custom-ui",
-            "--helyx-path",
-            repo_root,
-            "--no-interactive"
-          ],
-          stderr_to_stdout: true
-        )
-
-      desktop_dir = Path.join([repo_root, "clients", "desktop"])
-      esbuild_bin = Path.join([desktop_dir, "node_modules", ".bin", "esbuild"])
-
-      if File.regular?(esbuild_bin) do
-        out_bundle = Path.join(dir, "desktop_bundle.js")
-
-        {eb_out, eb_status} =
-          System.cmd(
-            esbuild_bin,
-            [
-              Path.join(custom_product_dir, "clients/desktop/index.tsx"),
-              "--bundle",
-              "--format=cjs",
-              "--jsx=automatic",
-              "--target=safari16",
-              "--tsconfig-raw={}",
-              "--external:react",
-              "--external:react/jsx-runtime",
-              "--external:react-dom",
-              "--external:@helyx/desktop-shell/*",
-              "--outfile=" <> out_bundle
-            ],
-            stderr_to_stdout: true
-          )
-
-        assert eb_status == 0, eb_out
-        assert File.read!(out_bundle) =~ ~s|require("react")|
-      end
-
-      mobile_dir = Path.join([repo_root, "clients", "mobile"])
-
-      if File.dir?(Path.join(mobile_dir, "node_modules")) do
-        tsconfig_tmp = Path.join(dir, "mobile-check.tsconfig.json")
-
-        File.write!(
-          tsconfig_tmp,
-          JSON.encode!(%{
-            extends: Path.join(mobile_dir, "tsconfig.json"),
-            compilerOptions: %{
-              typeRoots: [Path.join(mobile_dir, "node_modules/@types")],
-              paths: %{
-                "@helyx/mobile-shell/*" => [Path.join(mobile_dir, "src/*")],
-                "react" => [Path.join(mobile_dir, "node_modules/@types/react")],
-                "react/*" => [Path.join(mobile_dir, "node_modules/@types/react/*")],
-                "react-native" => [
-                  Path.join(mobile_dir, "node_modules/react-native/types_generated/index.d.ts")
-                ],
-                "react-native-svg" => [Path.join(mobile_dir, "node_modules/react-native-svg")]
-              }
-            },
-            include: [
-              Path.join(custom_product_dir, "clients/mobile/**/*.ts"),
-              Path.join(custom_product_dir, "clients/mobile/**/*.tsx")
-            ]
-          })
-        )
-
-        {tsc_out, tsc_status} =
-          System.cmd("npx", ["tsc", "--noEmit", "-p", tsconfig_tmp],
-            cd: mobile_dir,
-            stderr_to_stdout: true
-          )
-
-        assert tsc_status == 0, tsc_out
-      end
-
-      # 4. Build a prod release, relocate it to a clean directory, and DELETE the original build tree.
+      # 3. Build a prod release, relocate it to a clean directory, and DELETE the original build tree.
       {rel_out, rel_status} =
         System.cmd("mix", ["release", "--overwrite"],
           cd: product_dir,
@@ -2042,12 +1746,12 @@ defmodule HelyxCLITest do
       # Pure change classification across UI, server, both, and deps.
       s0 = %{
         "lib/app.ex" => {100, 10},
-        "clients/desktop/index.tsx" => {100, 20},
+        "clients/web/index.ts" => {100, 20},
         "mix.exs" => {100, 30}
       }
 
       assert :none == Dev.classify_changes(s0, s0)
-      assert :ui == Dev.classify_changes(s0, Map.put(s0, "clients/desktop/index.tsx", {101, 22}))
+      assert :ui == Dev.classify_changes(s0, Map.put(s0, "clients/web/index.ts", {101, 22}))
       assert :server == Dev.classify_changes(s0, Map.put(s0, "lib/app.ex", {101, 15}))
 
       assert :all ==
@@ -2055,7 +1759,7 @@ defmodule HelyxCLITest do
                  s0,
                  s0
                  |> Map.put("lib/app.ex", {101, 15})
-                 |> Map.put("clients/desktop/index.tsx", {101, 22})
+                 |> Map.put("clients/web/index.ts", {101, 22})
                )
 
       assert :deps_changed == Dev.classify_changes(s0, Map.put(s0, "mix.exs", {101, 31}))
@@ -2065,7 +1769,7 @@ defmodule HelyxCLITest do
       assert {[], ^part1} = Dev.consume_lines("", part1)
       assert {["✓ ok"], "next"} = Dev.consume_lines(part1, part2)
 
-      # Long 5,000-char intent with interpolation syntax encodes safely in Elixir and TSX (no inspect truncation).
+      # Long 5,000-char intent with interpolation syntax encodes safely in Elixir (no inspect truncation).
       long_dir = Path.join(dir, "long_intent_app")
       long_intent = String.duplicate("a", 5_000) <> ~S|#{System.halt(1)}|
 
@@ -2073,7 +1777,6 @@ defmodule HelyxCLITest do
                Scaffold.generate("long_intent_app",
                  dir: long_dir,
                  platforms: "server,desktop",
-                 custom_ui: true,
                  intent: long_intent
                )
 
@@ -2089,10 +1792,6 @@ defmodule HelyxCLITest do
       assert subtitle_line =~ ~S|\#{System.halt(1)}|
       refute subtitle_line =~ " <> "
 
-      long_tsx = File.read!(Path.join(long_dir, "clients/desktop/index.tsx"))
-      assert long_tsx =~ long_intent
-      refute long_tsx =~ " <> "
-
       # Same-second equal-size edits are detected on text sources; binary assets use {mtime, size}
       # without hashing; directory symlinks do not loop.
       proj_dir = Path.join(dir, "watch_app")
@@ -2100,24 +1799,26 @@ defmodule HelyxCLITest do
       assert {:ok, _} =
                Scaffold.generate("watch_app",
                  dir: proj_dir,
-                 platforms: "server,desktop",
-                 custom_ui: true
+                 platforms: "server,desktop"
                )
 
-      File.ln_s!(proj_dir, Path.join(proj_dir, "clients/desktop/loop_link"))
+      web_dir = Path.join(proj_dir, "clients/web")
+      File.mkdir_p!(web_dir)
+      File.write!(Path.join(web_dir, "index.ts"), "export const v = 0;\n")
+      File.ln_s!(proj_dir, Path.join(web_dir, "loop_link"))
       snap_a = Dev.snapshot_files(proj_dir)
       refute Enum.any?(Map.keys(snap_a), &String.contains?(&1, "loop_link"))
-      eq_file = Path.join(proj_dir, "clients/desktop/eq.ts")
+      eq_file = Path.join(web_dir, "eq.ts")
       File.write!(eq_file, "export const x = 1;\n")
       snap_eq1 = Dev.snapshot_files(proj_dir)
       File.write!(eq_file, "export const x = 2;\n")
       snap_eq2 = Dev.snapshot_files(proj_dir)
       assert :ui == Dev.classify_changes(snap_eq1, snap_eq2)
 
-      png_file = Path.join(proj_dir, "clients/desktop/logo.png")
+      png_file = Path.join(web_dir, "logo.png")
       File.write!(png_file, <<137, 80, 78, 71, 1, 2, 3, 4>>)
       snap_png = Dev.snapshot_files(proj_dir)
-      assert {mtime, 8} = snap_png["clients/desktop/logo.png"]
+      assert {mtime, 8} = snap_png["clients/web/logo.png"]
       assert is_integer(mtime)
 
       # POSIX process-group wrapper starts child in its own group without `set -m` tty warnings
@@ -2310,7 +2011,7 @@ defmodule HelyxCLITest do
       assert Agent.get(status_calls, & &1) >= 2
       assert Process.alive?(dev_task.pid)
 
-      ui_file = Path.join(proj_dir, "clients/desktop/index.tsx")
+      ui_file = Path.join(proj_dir, "clients/web/index.ts")
       File.write!(ui_file, File.read!(ui_file) <> "\n// edited ui\n")
       assert_receive {:watched_reload, "ui"}, 2_000
 

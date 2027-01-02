@@ -1,0 +1,83 @@
+.kb-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 14px;
+  gap: 12px;
+  background: var(--stage, #f8f9fb);
+  color: var(--ink, #14161a);
+}
+
+.kb-composer {
+  display: flex;
+  gap: 8px;
+}
+
+.kb-input {
+  flex: 1 1 auto;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.16));
+  background: var(--card, #ffffff);
+  color: inherit;
+  font: inherit;
+}
+
+.kb-select,
+.kb-add,
+.kb-card-actions button {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.16));
+  background: var(--card, transparent);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.kb-board {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(180px, 1fr));
+  gap: 12px;
+  overflow: auto;
+}
+
+.kb-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.1));
+  overflow-y: auto;
+}
+
+.kb-col-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.kb-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kb-card {
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.12));
+  background: var(--card, rgba(255, 255, 255, 0.7));
+}
+
+.kb-card-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.kb-card-actions {
+  display: flex;
+  gap: 6px;
+}

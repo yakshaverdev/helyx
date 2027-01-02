@@ -19,6 +19,7 @@ defmodule Helyx.Transport.WebSocket.Connection do
   @ping_ms Bounds.get("ping_ms")
   @idle_ms Bounds.get("idle_ms")
   @max_in_flight Bounds.get("requests_in_flight")
+  @max_surface_in_flight 4
   @max_subscriptions Bounds.get("subscriptions")
   @max_hello_bytes 65_536
 
@@ -71,10 +72,20 @@ defmodule Helyx.Transport.WebSocket.Connection do
   defp frame(%{"type" => "req", "id" => id} = req, %{phase: :open} = state)
        when is_binary(id) and byte_size(id) in 1..64 do
     cond do
-      owed?(state, id) -> close(4400, state)
-      not is_binary(req["op"]) or not is_map(req["params"]) -> error(id, "bad_params", state)
-      in_flight(state) >= @max_in_flight -> error(id, "busy", state)
-      true -> request(id, req["op"], req["params"], state)
+      owed?(state, id) ->
+        close(4400, state)
+
+      not is_binary(req["op"]) or not is_map(req["params"]) ->
+        error(id, "bad_params", state)
+
+      in_flight(state) >= @max_in_flight ->
+        error(id, "busy", state)
+
+      req["op"] == "ui.surface_invoke" and surface_in_flight(state) >= @max_surface_in_flight ->
+        error(id, "busy", state)
+
+      true ->
+        request(id, req["op"], req["params"], state)
     end
   end
 
@@ -175,7 +186,8 @@ defmodule Helyx.Transport.WebSocket.Connection do
     case Authorize.worker(self(), state.out, id, op, params, state) do
       {:ok, work} ->
         pid = spawn_link(work)
-        {:ok, put_writer(state, pid, {:worker, id, :none})}
+        kind = if op == "ui.surface_invoke", do: :surface_worker, else: :worker
+        {:ok, put_writer(state, pid, {kind, id, :none})}
 
       :bad_params ->
         error(id, "bad_params", state)
@@ -333,8 +345,8 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp replied(state, pid, id) do
     case Map.fetch!(state.writers, pid) do
-      {:worker, ^id, slot} ->
-        put_writer(state, pid, {:worker, nil, slot})
+      {kind, ^id, slot} when kind in [:worker, :surface_worker] ->
+        put_writer(state, pid, {kind, nil, slot})
 
       {:sub, sub, ^id, unsub, ack, slot} ->
         state = put_writer(state, pid, {:sub, sub, nil, unsub, ack, slot})
@@ -370,14 +382,18 @@ defmodule Helyx.Transport.WebSocket.Connection do
     end
   end
 
-  defp owed({:worker, nil, _slot}), do: []
-  defp owed({:worker, id, _slot}), do: [id]
+  defp owed({kind, nil, _slot}) when kind in [:worker, :surface_worker], do: []
+  defp owed({kind, id, _slot}) when kind in [:worker, :surface_worker], do: [id]
   defp owed({:sub, _sub, req, unsub, _ack, _slot}), do: Enum.reject([req, unsub], &is_nil/1)
 
   defp owed({:records, req, unsub, _slot}), do: Enum.reject([req, unsub], &is_nil/1)
 
   defp in_flight(state), do: Enum.count(state.writers, fn {_, writer} -> in_flight?(writer) end)
-  defp in_flight?({:worker, _id, _slot}), do: true
+
+  defp surface_in_flight(state),
+    do: Enum.count(state.writers, &match?({_, {:surface_worker, _id, _slot}}, &1))
+
+  defp in_flight?({kind, _id, _slot}) when kind in [:worker, :surface_worker], do: true
   defp in_flight?({:sub, _sub, req, _unsub, _ack, _slot}), do: req != nil
   defp in_flight?({:records, req, _unsub, _slot}), do: req != nil
 
@@ -392,10 +408,13 @@ defmodule Helyx.Transport.WebSocket.Connection do
 
   defp unsubscribe({:sub, sub, req, nil, ack, slot}, id), do: {:sub, sub, req, id, ack, slot}
   defp unsubscribe_records({:records, req, nil, slot}, id), do: {:records, req, id, slot}
-  defp slot({:worker, _id, slot}), do: slot
+  defp slot({kind, _id, slot}) when kind in [:worker, :surface_worker], do: slot
   defp slot({:sub, _sub, _req, _unsub, _ack, slot}), do: slot
   defp slot({:records, _req, _unsub, slot}), do: slot
-  defp put_slot({:worker, id, _slot}, slot), do: {:worker, id, slot}
+
+  defp put_slot({kind, id, _slot}, slot) when kind in [:worker, :surface_worker],
+    do: {kind, id, slot}
+
   defp put_slot({:sub, sub, req, unsub, ack, _}, slot), do: {:sub, sub, req, unsub, ack, slot}
   defp put_slot({:records, req, unsub, _}, slot), do: {:records, req, unsub, slot}
 

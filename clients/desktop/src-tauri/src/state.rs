@@ -23,6 +23,21 @@ pub struct HostInfo {
     pub initial_cwd: Option<String>,
     pub active_server: ActiveServerView,
     pub paired_servers: Vec<PairedServerView>,
+    pub safe_boot: bool,
+}
+
+const SAFE_BOOT_MARKER: &str = "safe-boot-once";
+
+/// Writes a one-shot marker file so the next process start boots directly into Safe Mode.
+pub fn write_safe_boot_marker(client_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(client_dir)?;
+    std::fs::write(client_dir.join(SAFE_BOOT_MARKER), b"1")
+}
+
+/// Consumes the one-shot Safe Mode boot marker if present, returning `true` once.
+pub fn take_safe_boot_marker(client_dir: &Path) -> bool {
+    let path = client_dir.join(SAFE_BOOT_MARKER);
+    std::fs::remove_file(path).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,5 +1030,14 @@ mod tests {
                 Ok(Some(OsString::from_vec(b"/tmp/\xffdir".to_vec())))
             );
         }
+    }
+
+    #[test]
+    fn safe_boot_marker_is_consumed_once() {
+        let dir = tmp("safe-boot-marker");
+        assert!(!take_safe_boot_marker(&dir));
+        write_safe_boot_marker(&dir).unwrap();
+        assert!(take_safe_boot_marker(&dir));
+        assert!(!take_safe_boot_marker(&dir));
     }
 }

@@ -22,6 +22,7 @@ export const UI_NODE_TYPES = [
   "markdown",
   "callout",
   "empty",
+  "widget",
 ] as const;
 export type UiNodeType = (typeof UI_NODE_TYPES)[number];
 
@@ -100,6 +101,12 @@ export const UI_ICONS = [
 ] as const;
 export type UiIconName = (typeof UI_ICONS)[number];
 
+export const UI_SCREEN_RENDERERS = ["declarative", "web"] as const;
+export type UiScreenRenderer = (typeof UI_SCREEN_RENDERERS)[number];
+
+export const UI_SCREEN_CHROME = ["default", "minimal", "none"] as const;
+export type UiScreenChrome = (typeof UI_SCREEN_CHROME)[number];
+
 export interface UiScreenMeta {
   id: string;
   title: string;
@@ -108,6 +115,10 @@ export interface UiScreenMeta {
   hidden: boolean;
   topics: string[];
   default?: boolean;
+  renderer?: UiScreenRenderer;
+  rev?: string | null;
+  ops?: string[];
+  chrome?: UiScreenChrome;
 }
 
 export interface UiScreenError {
@@ -383,6 +394,14 @@ export interface UiEmptyNode {
   actions?: UiAction[];
 }
 
+export interface UiWidgetNode {
+  type: "widget";
+  id?: string;
+  name: string;
+  props?: Record<string, unknown>;
+  fallback?: UiNode;
+}
+
 /** Forward-compatible placeholder for unknown node types sent by newer servers. */
 export interface UiUnknownNode {
   type: string;
@@ -405,6 +424,7 @@ export type UiNode =
   | UiScreenNode
   | UiListNode
   | UiFormNode
+  | UiWidgetNode
   | UiDisplayNode
   | UiUnknownNode;
 

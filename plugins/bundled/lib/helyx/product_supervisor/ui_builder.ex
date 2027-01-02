@@ -1,11 +1,11 @@
 defmodule Helyx.ProductSupervisor.UiBuilder do
   @moduledoc false
-  # Zero-Node Desktop UI bundler for `Helyx.ProductSupervisor`.
+  # Zero-Node cross-platform Web Surface bundler for `Helyx.ProductSupervisor`.
   #
-  # Compiles a product's `clients/desktop/index.{tsx,ts}` into a single CommonJS
-  # bundle (plus optional sibling CSS) using the native `esbuild` binary executed
-  # under `Helyx.Watchdog`. React and `@helyx/desktop-shell/*` are kept external
-  # so the prebuilt `Helyx.app` supplies its own React instance and host table.
+  # Discovers Web Surface entrypoints under `clients/web/` (`clients/web/index.{tsx,ts,jsx,js}`
+  # and `clients/web/<name>/index.{tsx,ts,jsx,js}`) and compiles each into a self-contained
+  # browser ESM JS bundle (plus optional sibling CSS) using the native `esbuild` binary
+  # executed under `Helyx.Watchdog`.
 
   alias Helyx.ProtectedPath
   alias Helyx.Watchdog
@@ -13,19 +13,21 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
   @default_timeout_ms 30_000
   @max_bundle_bytes 4 * 1024 * 1024
   @max_output_bytes 16_384
-  @entry_candidates ["clients/desktop/index.tsx", "clients/desktop/index.ts"]
-  @externals [
-    "react",
-    "react/jsx-runtime",
-    "react-dom",
-    "@helyx/desktop-shell/*"
-  ]
+  @max_surfaces 16
+  @index_files ["index.tsx", "index.ts", "index.jsx", "index.js"]
+  @surface_name_rule ~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z/
 
-  @type bundle :: %{
+  @type surface_bundle :: %{
+          name: String.t(),
+          entry: String.t(),
           sha: String.t(),
           js: binary(),
-          css: binary(),
-          entry: String.t()
+          css: binary()
+        }
+
+  @type build_result :: %{
+          sha: String.t(),
+          surfaces: %{String.t() => surface_bundle()}
         }
 
   @spec default_timeout_ms() :: pos_integer()
@@ -33,6 +35,9 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
 
   @spec max_bundle_bytes() :: pos_integer()
   def max_bundle_bytes, do: @max_bundle_bytes
+
+  @spec max_surfaces() :: pos_integer()
+  def max_surfaces, do: @max_surfaces
 
   @doc "Allocates a unique staging directory path under `build_dir` (or system tmp)."
   @spec new_stage_dir(Path.t() | nil) :: Path.t()
@@ -42,21 +47,30 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
     Path.join(base, "ui_stage_#{rand}")
   end
 
-  @doc "Finds `clients/desktop/index.tsx` or `.ts` strictly inside `project_dir`."
-  @spec find_entry(Path.t() | nil) :: {:ok, Path.t(), String.t()} | :none
-  def find_entry(nil), do: :none
-  def find_entry(""), do: :none
+  @doc """
+  Finds Web Surface entrypoints strictly inside `<project_dir>/clients/web/`.
 
-  def find_entry(project_dir) when is_binary(project_dir) do
+  Discovers the root `clients/web/index.{tsx,ts,jsx,js}` (name `"default"`)
+  and any immediate subdirectories `clients/web/<name>/index.{tsx,ts,jsx,js}`
+  (name `<name>`), up to #{@max_surfaces} surfaces in sorted order.
+  """
+  @spec find_entries(Path.t() | nil) :: [{String.t(), Path.t(), String.t()}]
+  def find_entries(nil), do: []
+  def find_entries(""), do: []
+
+  def find_entries(project_dir) when is_binary(project_dir) do
     root = Path.expand(project_dir)
+    web_root = Path.join(root, "clients/web")
 
-    Enum.find_value(@entry_candidates, :none, fn rel ->
-      candidate = Path.expand(rel, root)
+    if File.dir?(web_root) and inside_dir?(web_root, root) do
+      root_entry = find_index_in(web_root, root, "default", "clients/web")
+      sub_entries = find_sub_entries(web_root, root)
 
-      if File.regular?(candidate) and inside_dir?(candidate, root) do
-        {:ok, candidate, rel}
-      end
-    end)
+      (List.wrap(root_entry) ++ sub_entries)
+      |> Enum.take(@max_surfaces)
+    else
+      []
+    end
   end
 
   @doc "Resolves the `esbuild` executable without requiring Node.js."
@@ -91,51 +105,32 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
 
   def resolve_esbuild(_other, _opts), do: {:error, :esbuild_unavailable}
 
-  @doc "Bundles the product's Desktop entrypoint into `{sha, js, css, entry}`, or `:none`."
-  @spec build(map()) :: :none | {:ok, bundle()} | {:error, term()}
+  @doc "Bundles every discovered Web Surface entrypoint into self-contained browser ESM bundles, or `:none`."
+  @spec build(map()) :: :none | {:ok, build_result()} | {:error, term()}
   def build(%{project_dir: project_dir} = cfg) do
-    case find_entry(project_dir) do
-      :none ->
+    case find_entries(project_dir) do
+      [] ->
         :none
 
-      {:ok, entry_path, rel_entry} ->
+      entries ->
         esbuild_opt = Map.get(cfg, :esbuild, :auto)
         install? = Map.get(cfg, :install_esbuild, true)
         timeout_ms = Map.get(cfg, :ui_timeout_ms, @default_timeout_ms)
 
         with {:ok, exe} <-
                resolve_esbuild(esbuild_opt, install?: install?, timeout_ms: timeout_ms) do
-          run_esbuild(exe, project_dir, entry_path, rel_entry, cfg, timeout_ms)
+          build_all(exe, project_dir, entries, cfg, timeout_ms)
         end
     end
   end
 
-  defp run_esbuild(exe, project_dir, entry_path, rel_entry, cfg, timeout_ms) do
+  defp build_all(exe, project_dir, entries, cfg, timeout_ms) do
     stage_dir = Map.get(cfg, :stage_dir) || new_stage_dir(Map.get(cfg, :build_dir))
-    out_js = Path.join(stage_dir, "bundle.js")
-    out_css = Path.join(stage_dir, "bundle.css")
 
     case File.mkdir_p(stage_dir) do
       :ok ->
         try do
-          argv = build_argv(exe, entry_path, out_js)
-
-          case Watchdog.run(argv, project_dir, timeout_ms,
-                 hold: false,
-                 keep: {:tail, @max_output_bytes}
-               ) do
-            {:ok, _output, 0} ->
-              read_bundle_outputs(out_js, out_css, rel_entry)
-
-            {:ok, output, status} ->
-              {:error, {:ui_build_failed, status, String.trim(output)}}
-
-            {:timeout, output} ->
-              {:error, {:ui_build_timeout, String.trim(output)}}
-
-            {:error, reason} ->
-              {:error, {:ui_build_failed, reason}}
-          end
+          compile_entries(exe, project_dir, entries, stage_dir, timeout_ms)
         after
           _ = File.rm_rf(stage_dir)
         end
@@ -145,14 +140,65 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
     end
   end
 
-  defp build_argv(exe, entry_path, out_js) do
-    externals = Enum.map(@externals, &("--external:" <> &1))
+  defp compile_entries(exe, project_dir, entries, stage_dir, timeout_ms) do
+    Enum.reduce_while(entries, {:ok, %{}}, fn {name, entry_path, rel_entry}, {:ok, acc} ->
+      out_dir = Path.join(stage_dir, safe_stage_name(rel_entry))
 
+      case compile_one(exe, project_dir, name, entry_path, rel_entry, out_dir, timeout_ms) do
+        {:ok, bundle} -> {:cont, {:ok, Map.put(acc, rel_entry, bundle)}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, surfaces} ->
+        {:ok, %{sha: aggregate_sha(surfaces), surfaces: surfaces}}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp compile_one(exe, project_dir, name, entry_path, rel_entry, out_dir, timeout_ms) do
+    out_js = Path.join(out_dir, "bundle.js")
+    out_css = Path.join(out_dir, "bundle.css")
+
+    case File.mkdir_p(out_dir) do
+      :ok ->
+        run_esbuild(exe, project_dir, name, entry_path, rel_entry, out_js, out_css, timeout_ms)
+
+      {:error, reason} ->
+        {:error, {:ui_build_failed, reason}}
+    end
+  end
+
+  defp run_esbuild(exe, project_dir, name, entry_path, rel_entry, out_js, out_css, timeout_ms) do
+    argv = build_argv(exe, entry_path, out_js)
+
+    case Watchdog.run(argv, project_dir, timeout_ms,
+           hold: false,
+           keep: {:tail, @max_output_bytes}
+         ) do
+      {:ok, _output, 0} ->
+        read_bundle_outputs(out_js, out_css, name, rel_entry)
+
+      {:ok, output, status} ->
+        {:error, {:ui_build_failed, status, String.trim(output)}}
+
+      {:timeout, output} ->
+        {:error, {:ui_build_timeout, String.trim(output)}}
+
+      {:error, reason} ->
+        {:error, {:ui_build_failed, reason}}
+    end
+  end
+
+  defp build_argv(exe, entry_path, out_js) do
     [
       exe,
       entry_path,
       "--bundle",
-      "--format=cjs",
+      "--format=esm",
+      "--platform=browser",
       "--jsx=automatic",
       "--target=safari16",
       "--tsconfig-raw={}",
@@ -160,20 +206,62 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
       "--loader:.png=dataurl",
       "--loader:.woff2=dataurl",
       "--outfile=" <> out_js
-      | externals
     ]
   end
 
-  defp read_bundle_outputs(out_js, out_css, rel_entry) do
+  defp read_bundle_outputs(out_js, out_css, name, rel_entry) do
     with {:ok, js} <- read_bounded(out_js, @max_bundle_bytes),
          {:ok, css} <- read_optional_bounded(out_css, @max_bundle_bytes - byte_size(js)) do
       sha =
         :crypto.hash(:sha256, js <> <<0>> <> css)
         |> Base.encode16(case: :lower)
 
-      {:ok, %{sha: sha, js: js, css: css, entry: rel_entry}}
+      {:ok, %{name: name, entry: rel_entry, sha: sha, js: js, css: css}}
     end
   end
+
+  defp aggregate_sha(surfaces) do
+    surfaces
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map_join("\n", fn {rel, %{sha: sha}} -> "#{rel}:#{sha}" end)
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.encode16(case: :lower)
+  end
+
+  defp find_sub_entries(web_root, root) do
+    case File.ls(web_root) do
+      {:ok, names} ->
+        names
+        |> Enum.sort()
+        |> Enum.filter(&Regex.match?(@surface_name_rule, &1))
+        |> Enum.flat_map(&find_sub_entry(web_root, root, &1))
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  defp find_sub_entry(web_root, root, name) do
+    sub = Path.join(web_root, name)
+
+    if File.dir?(sub) and inside_dir?(sub, root) do
+      List.wrap(find_index_in(sub, root, name, Path.join("clients/web", name)))
+    else
+      []
+    end
+  end
+
+  defp find_index_in(dir, root, name, rel_prefix) do
+    Enum.find_value(@index_files, fn file ->
+      candidate = Path.join(dir, file)
+
+      if File.regular?(candidate) and inside_dir?(candidate, root) do
+        {name, candidate, Path.join(rel_prefix, file)}
+      end
+    end)
+  end
+
+  defp safe_stage_name(name), do: Base.url_encode64(name, padding: false)
 
   defp read_bounded(path, max_bytes) when max_bytes >= 0 do
     case File.stat(path) do
@@ -239,9 +327,6 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
     end
   end
 
-  # Use `self()` as lock requester ID so concurrent callers serialize cleanly,
-  # and never mutate global `:esbuild` Application env (Esbuild.install/0 already
-  # defaults to configured_version/latest_version and bin_path).
   defp locked_esbuild_install(mod) do
     case :global.trans(
            {{__MODULE__, :install_esbuild}, self()},

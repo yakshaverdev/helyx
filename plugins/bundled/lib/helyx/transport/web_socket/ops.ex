@@ -233,12 +233,18 @@ defmodule Helyx.Transport.WebSocket.Ops do
         bind_builtin(state, op, params, true)
 
       {:static, spec} ->
-        bind_extension(state.core, op, params, spec, nil)
+        bind_extension(state, op, params, spec, nil)
 
       {:dynamic, gen, spec} ->
-        bind_extension(state.core, op, params, spec, gen)
+        bind_extension(state, op, params, spec, gen)
     end
   end
+
+  @doc false
+  def cast_extension_params(core, params_spec, params) when is_map(params),
+    do: typed(core, params_spec, params)
+
+  def cast_extension_params(_core, _params_spec, _params), do: :bad_params
 
   defp bind_builtin(state, op, params, reloading?) do
     case builtin(state, op, params) do
@@ -253,16 +259,46 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
-  defp bind_extension(core, op, params, spec, dynamic_gen) do
-    with {:ok, values} <- typed(core, spec.params, params) do
-      call = fn -> extension_call(spec, op, values, core, dynamic_gen) end
-      {:ok, %{call: call, access: spec.access, slot?: spec.slot?, deadline: spec.deadline}}
+  defp bind_extension(state, op, params, spec, dynamic_gen) do
+    with {:ok, values} <- typed(state.core, spec.params, params) do
+      {env, slot?, deadline} = bind_extension_target(state, op, values, spec)
+      call = fn -> extension_call(spec, op, values, env, dynamic_gen) end
+      {:ok, %{call: call, access: spec.access, slot?: slot?, deadline: deadline}}
     end
   end
 
-  defp extension_call(spec, op, values, core, dynamic_gen) do
+  defp bind_extension_target(state, "ui.surface_invoke", %{"op" => target_op}, spec)
+       when is_binary(target_op) do
+    resolved = Extension.resolve_op(state, target_op)
+    env = Map.put(extension_env(state, "ui.surface_invoke"), :surface_target, resolved)
+
+    {slot?, deadline} =
+      case resolved do
+        {:static, inner} -> {inner.slot?, inner.deadline}
+        {:dynamic, _gen, inner} -> {inner.slot?, inner.deadline}
+        _other -> {spec.slot?, spec.deadline}
+      end
+
+    {env, slot?, deadline}
+  end
+
+  defp bind_extension_target(state, op, _values, spec) do
+    {extension_env(state, op), spec.slot?, spec.deadline}
+  end
+
+  defp extension_env(state, "ui.surface_invoke") do
+    %{
+      core: state.core,
+      extensions: Map.get(state, :extensions, %{ops: %{}}),
+      authorize: Map.get(state, :authorize, fn _target, _params -> :ok end)
+    }
+  end
+
+  defp extension_env(state, _op), do: %{core: state.core}
+
+  defp extension_call(spec, op, values, %{core: core} = env, dynamic_gen) do
     if dynamic_gen == nil or ProductExtensions.current?(core, dynamic_gen) do
-      case spec.module.run(op, values, %{core: core}, spec.opts) do
+      case spec.module.run(op, values, env, spec.opts) do
         {:error, code} when is_atom(code) -> error(op, Atom.to_string(code))
         other -> other
       end

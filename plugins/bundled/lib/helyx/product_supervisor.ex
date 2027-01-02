@@ -113,15 +113,17 @@ defmodule Helyx.ProductSupervisor do
   @type ui_status :: %{
           status: :none | :ready | :error,
           sha: String.t() | nil,
+          surfaces: %{String.t() => String.t()},
           error: String.t() | nil
         }
-  @type ui_bundle :: %{
+  @type surface_reply :: %{
           mode: mode(),
           status: :none | :ready | :error | :safe,
           sha: String.t() | nil,
           unchanged: boolean(),
           js: binary() | nil,
           css: binary() | nil,
+          entry: String.t() | nil,
           error: String.t() | nil
         }
   @type status :: %{
@@ -149,12 +151,26 @@ defmodule Helyx.ProductSupervisor do
   @spec status(GenServer.server(), timeout()) :: status()
   def status(server, timeout \\ 5_000), do: GenServer.call(server, :status, timeout)
 
-  @doc "Returns the compiled Desktop UI bundle (or unchanged/safe status when `have: sha` matches or safe mode is active)."
-  @spec ui_bundle(GenServer.server(), keyword()) :: ui_bundle()
-  def ui_bundle(server, opts \\ []) do
+  @doc "Returns compiled Web Surface summary metadata (per-surface SHA map, mode, and any build error)."
+  @spec web_surfaces(GenServer.server(), timeout()) :: %{
+          mode: mode(),
+          status: :none | :ready | :error | :safe,
+          sha: String.t() | nil,
+          surfaces: %{String.t() => String.t()},
+          error: String.t() | nil
+        }
+  def web_surfaces(server, timeout \\ 5_000), do: GenServer.call(server, :web_surfaces, timeout)
+
+  @doc """
+  Returns a compiled Web Surface bundle matched by explicit `entry`, `screen_id`,
+  or default root `clients/web/index.*` (returning `unchanged: true` when `have` matches).
+  """
+  @spec web_surface(GenServer.server(), String.t(), keyword()) :: surface_reply()
+  def web_surface(server, screen_id, opts \\ []) do
+    entry = Keyword.get(opts, :entry)
     have = Keyword.get(opts, :have)
     timeout = Keyword.get(opts, :timeout, 5_000)
-    GenServer.call(server, {:ui_bundle, have}, timeout)
+    GenServer.call(server, {:web_surface, screen_id, entry, have}, timeout)
   end
 
   @doc """
@@ -234,14 +250,14 @@ defmodule Helyx.ProductSupervisor do
   defp sanitize_error(nil), do: ""
   defp sanitize_error(text) when is_binary(text), do: text
   defp sanitize_error(:deps_changed), do: "restart required (mix.exs or mix.lock changed)"
-  defp sanitize_error(:ui_bundle_too_large), do: "desktop UI bundle exceeds 4 MiB limit"
+  defp sanitize_error(:ui_bundle_too_large), do: "web surface bundle exceeds 4 MiB limit"
   defp sanitize_error(:esbuild_unavailable), do: "esbuild compiler is not available"
 
   defp sanitize_error({:invalid_reload_scope, scope}),
     do: "invalid reload scope #{inspect(scope)}; expected all, server, or ui"
 
   defp sanitize_error({:ui_build_failed, reason}),
-    do: "desktop UI build failed: #{safe_tag(reason)}"
+    do: "web surface build failed: #{safe_tag(reason)}"
 
   defp sanitize_error(:sources_changed),
     do: "source files changed during compilation; retry reload"
@@ -474,7 +490,31 @@ defmodule Helyx.ProductSupervisor do
     {:reply, reply, state}
   end
 
-  def handle_call({:ui_bundle, _have}, _from, %{mode: :safe} = state) do
+  def handle_call(:web_surfaces, _from, %{mode: :safe} = state) do
+    reply = %{
+      mode: :safe,
+      status: :safe,
+      sha: nil,
+      surfaces: %{},
+      error: format_optional_error(state.last_error)
+    }
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(:web_surfaces, _from, %{mode: :full, ui: ui} = state) do
+    reply = %{
+      mode: :full,
+      status: ui.status,
+      sha: ui.sha,
+      surfaces: surface_sha_map(ui.surfaces),
+      error: format_optional_error(ui.error)
+    }
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:web_surface, _screen_id, _entry, _have}, _from, %{mode: :safe} = state) do
     reply = %{
       mode: :safe,
       status: :safe,
@@ -482,47 +522,52 @@ defmodule Helyx.ProductSupervisor do
       unchanged: false,
       js: nil,
       css: nil,
+      entry: nil,
       error: format_optional_error(state.last_error)
     }
 
     {:reply, reply, state}
   end
 
-  def handle_call({:ui_bundle, have}, _from, %{mode: :full, ui: ui} = state) do
+  def handle_call({:web_surface, screen_id, entry, have}, _from, %{mode: :full, ui: ui} = state) do
     reply =
-      cond do
-        ui.status == :none and is_nil(ui.sha) ->
+      case resolve_surface(ui.surfaces, screen_id, entry) do
+        nil ->
           %{
             mode: :full,
-            status: :none,
+            status: if(ui.status == :error, do: :error, else: :none),
             sha: nil,
             unchanged: false,
             js: nil,
             css: nil,
-            error: nil
-          }
-
-        is_binary(have) and have != "" and have == ui.sha ->
-          %{
-            mode: :full,
-            status: ui.status,
-            sha: ui.sha,
-            unchanged: true,
-            js: nil,
-            css: nil,
+            entry: nil,
             error: format_optional_error(ui.error)
           }
 
-        true ->
-          %{
-            mode: :full,
-            status: ui.status,
-            sha: ui.sha,
-            unchanged: false,
-            js: ui.js,
-            css: ui.css,
-            error: format_optional_error(ui.error)
-          }
+        %{sha: sha, js: js, css: css, entry: rel} ->
+          if is_binary(have) and have != "" and have == sha do
+            %{
+              mode: :full,
+              status: ui.status,
+              sha: sha,
+              unchanged: true,
+              js: nil,
+              css: nil,
+              entry: rel,
+              error: format_optional_error(ui.error)
+            }
+          else
+            %{
+              mode: :full,
+              status: ui.status,
+              sha: sha,
+              unchanged: false,
+              js: js,
+              css: css,
+              entry: rel,
+              error: format_optional_error(ui.error)
+            }
+          end
       end
 
     {:reply, reply, state}
@@ -727,15 +772,29 @@ defmodule Helyx.ProductSupervisor do
   # Lifecycle helpers
 
   defp initial_ui_state do
-    %{status: :none, sha: nil, js: nil, css: nil, entry: nil, error: nil}
+    %{status: :none, sha: nil, surfaces: %{}, error: nil}
   end
 
   defp ui_summary(ui) do
     %{
       status: ui.status,
       sha: ui.sha,
+      surfaces: surface_sha_map(ui.surfaces),
       error: format_optional_error(ui.error)
     }
+  end
+
+  defp surface_sha_map(surfaces) do
+    Map.new(surfaces, fn {rel, %{sha: sha}} -> {rel, sha} end)
+  end
+
+  defp resolve_surface(surfaces, _screen_id, entry) when is_binary(entry) and entry != "" do
+    Map.get(surfaces, entry)
+  end
+
+  defp resolve_surface(surfaces, screen_id, _entry) do
+    Enum.find_value(surfaces, fn {_rel, bundle} -> if bundle.name == screen_id, do: bundle end) ||
+      Enum.find_value(surfaces, fn {_rel, bundle} -> if bundle.name == "default", do: bundle end)
   end
 
   defp format_optional_error(nil), do: nil
@@ -828,26 +887,26 @@ defmodule Helyx.ProductSupervisor do
   defp apply_ui_result(state, :keep_ui), do: state
   defp apply_ui_result(state, :none), do: %{state | ui: initial_ui_state()}
 
-  defp apply_ui_result(state, {:ok, %{sha: sha, js: js, css: css, entry: entry}}) do
+  defp apply_ui_result(state, {:ok, %{sha: sha, surfaces: surfaces}}) do
     %{
       state
-      | ui: %{status: :ready, sha: sha, js: js, css: css, entry: entry, error: nil}
+      | ui: %{status: :ready, sha: sha, surfaces: surfaces, error: nil}
     }
   end
 
   defp apply_ui_result(state, {:error, reason}) do
-    # Preserve last-known-good bundle so Desktop keeps rendering while displaying diagnostics.
+    # Preserve last-known-good Web Surface bundles while surfacing build diagnostics.
     %{state | ui: %{state.ui | status: :error, error: reason}}
   end
 
   defp maybe_start_ui_boot_worker(
          %{mode: :full, ui: %{status: :none, sha: nil}, ui_boot_worker: nil} = state
        ) do
-    case UiBuilder.find_entry(state.project_dir) do
-      :none ->
+    case UiBuilder.find_entries(state.project_dir) do
+      [] ->
         state
 
-      {:ok, _entry, _rel} ->
+      [_ | _] ->
         parent = self()
         stage_dir = UiBuilder.new_stage_dir(state.build_dir)
 

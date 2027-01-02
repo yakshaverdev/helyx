@@ -1,10 +1,17 @@
 defmodule Helyx.UI.Screen do
   @moduledoc """
-  Behaviour for declarative cross-platform screens served by `Helyx.UI.Extension`.
+  Behaviour for cross-platform screens served by `Helyx.UI.Extension`.
 
-  A screen declares static metadata via `meta/0`, renders a declarative
-  `Helyx.UI` tree via `render/2`, and optionally handles mutations via
-  `handle_action/3`.
+  A screen declares static metadata via `meta/0`.
+
+  - **Declarative screens** (default, `renderer: :declarative`) render a
+    validated `Helyx.UI` tree via `render/2` and optionally handle mutations via
+    `handle_action/3`.
+  - **Web Surface screens** (`renderer: :web`) declare an explicit `ops` and
+    `topics` allowlist (and optional `entry` under `clients/web/` and `chrome`
+    hint) and are compiled into self-contained ESM bundles by
+    `Helyx.ProductSupervisor.UiBuilder` to run inside isolated WebViews on
+    Desktop and Mobile. Web Surface screens do not need `render/2`.
   """
 
   @type screen_meta :: %{
@@ -14,7 +21,11 @@ defmodule Helyx.UI.Screen do
           optional(:badge) => String.t() | integer() | nil,
           optional(:hidden) => boolean(),
           optional(:topics) => [String.t()],
-          optional(:default) => boolean()
+          optional(:default) => boolean(),
+          optional(:renderer) => :declarative | :web | String.t(),
+          optional(:entry) => String.t(),
+          optional(:ops) => [String.t()],
+          optional(:chrome) => :default | :minimal | :none | String.t()
         }
 
   @type action_outcome ::
@@ -25,14 +36,14 @@ defmodule Helyx.UI.Screen do
           | {:conflict, String.t() | map()}
           | {:error, String.t()}
 
-  @doc "Returns screen metadata (`:id`, `:title`, optional `:icon`, `:badge`, `:hidden`, `:topics`, `:default`)."
+  @doc "Returns screen metadata (`:id`, `:title`, optional `:icon`, `:badge`, `:hidden`, `:topics`, `:default`, `:renderer`, `:entry`, `:ops`, `:chrome`)."
   @callback meta() :: screen_meta()
 
-  @doc "Renders a validated `Helyx.UI.screen/3` tree for the given string-keyed `params` and server `ctx`."
+  @doc "Renders a validated `Helyx.UI.screen/3` tree for declarative screens."
   @callback render(params :: map(), ctx :: map()) :: map()
 
   @doc "Handles a declarative `action` dispatched via `ui.action`."
   @callback handle_action(action :: String.t(), params :: map(), ctx :: map()) :: action_outcome()
 
-  @optional_callbacks handle_action: 3
+  @optional_callbacks render: 2, handle_action: 3
 end

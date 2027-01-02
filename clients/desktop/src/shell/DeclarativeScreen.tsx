@@ -3,7 +3,7 @@
 // idempotency to the shared `createDeclarativeScreenController` and
 // `createDeclarativeFormController` in `clients/shared/ui/controller.ts`.
 
-import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import type { ScreenParams } from "../../../shared/screenNav";
 import {
   computeChartGeometry,
@@ -40,6 +40,7 @@ import {
   type UiProgressNode,
   type UiSheetAction,
   type UiTableNode,
+  type UiWidgetNode,
 } from "../../../shared/ui";
 import { resolveUiFallbackText } from "../../../shared/uiFallback";
 import { desktopUiIcon } from "./declarativeIcons";
@@ -48,9 +49,19 @@ import { Markdown } from "./Markdown";
 import type { ShellApi } from "./regions";
 import { copyText, useDismiss } from "./ui";
 
+export interface DesktopWidgetProps {
+  name: string;
+  props: Record<string, unknown>;
+  api: ShellApi;
+}
+
+export type DesktopWidgetComponent = ComponentType<DesktopWidgetProps>;
+export type DesktopWidgetRegistry = Record<string, DesktopWidgetComponent>;
+
 interface RenderContext {
   screenId: string;
   api: ShellApi;
+  widgets?: DesktopWidgetRegistry;
   connected: boolean;
   busy: boolean;
   rendering: boolean;
@@ -947,8 +958,59 @@ function RenderNode({
       );
     }
 
+    case "widget": {
+      const widget = node as UiWidgetNode;
+      const Custom =
+        ctx?.widgets && Object.prototype.hasOwnProperty.call(ctx.widgets, widget.name)
+          ? ctx.widgets[widget.name]
+          : undefined;
+      if (Custom && ctx) {
+        const resetKey = `${widget.name}:${JSON.stringify(widget.props ?? {})}`;
+        return (
+          <WidgetGuard
+            resetKey={resetKey}
+            fallback={
+              widget.fallback ? (
+                <RenderNode node={widget.fallback} nodePath={`${nodePath}/fallback`} ctx={ctx} />
+              ) : (
+                <div className="hui-fallback">{`Widget failed: ${widget.name}`}</div>
+              )
+            }
+          >
+            <Custom name={widget.name} props={widget.props ?? {}} api={ctx.api} />
+          </WidgetGuard>
+        );
+      }
+      if (widget.fallback) {
+        return <RenderNode node={widget.fallback} nodePath={`${nodePath}/fallback`} ctx={ctx} />;
+      }
+      return <div className="hui-fallback">{resolveUiFallbackText(node)}</div>;
+    }
+
     default:
       return <div className="hui-fallback">{resolveUiFallbackText(node)}</div>;
+  }
+}
+
+class WidgetGuard extends Component<
+  { resetKey: string; fallback: ReactNode; children: ReactNode },
+  { crashed: boolean; lastResetKey: string }
+> {
+  state = { crashed: false, lastResetKey: this.props.resetKey };
+  static getDerivedStateFromError() {
+    return { crashed: true };
+  }
+  static getDerivedStateFromProps(
+    props: { resetKey: string },
+    state: { crashed: boolean; lastResetKey: string },
+  ) {
+    if (props.resetKey !== state.lastResetKey) {
+      return { crashed: false, lastResetKey: props.resetKey };
+    }
+    return null;
+  }
+  render() {
+    return this.state.crashed ? this.props.fallback : this.props.children;
   }
 }
 
@@ -1067,6 +1129,7 @@ export function DeclarativeScreenView({
   initialTopics,
   getScreenTopics,
   api,
+  widgets,
   paramsOverride,
   embedded = false,
   onCloseEmbedded,
@@ -1075,6 +1138,7 @@ export function DeclarativeScreenView({
   initialTopics: readonly string[];
   getScreenTopics?: (id: string) => readonly string[];
   api: ShellApi;
+  widgets?: DesktopWidgetRegistry;
   paramsOverride?: ScreenParams;
   embedded?: boolean;
   onCloseEmbedded?: () => void;
@@ -1164,6 +1228,7 @@ export function DeclarativeScreenView({
   const ctx: RenderContext = {
     screenId,
     api,
+    widgets,
     connected,
     busy: state.actionBusy,
     rendering: state.rendering,
@@ -1236,6 +1301,7 @@ export function DeclarativeScreenView({
             initialTopics={getScreenTopics ? getScreenTopics(detailTarget.screen) : []}
             getScreenTopics={getScreenTopics}
             api={api}
+            widgets={widgets}
             paramsOverride={detailTarget.params}
             embedded
             onCloseEmbedded={() => setDetailTarget(null)}

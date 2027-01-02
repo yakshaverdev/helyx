@@ -15,7 +15,7 @@ use state::{Connect, HostInfo, PairedServerView, SavedPaste, ServerTarget, Serve
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Event emitted to the webview whenever host server metadata changes
 /// (`activeServer` / `pairedServers`).
@@ -23,7 +23,9 @@ const HOST_EVENT: &str = "helyx:host";
 
 struct Desktop {
     data_dir: PathBuf,
+    client_dir: PathBuf,
     initial_cwd: Option<PathBuf>,
+    safe_boot: bool,
     servers: Arc<Mutex<Servers>>,
     network: Network,
     /// Serializes server switches so two switches never interleave.
@@ -33,7 +35,12 @@ struct Desktop {
 impl Desktop {
     fn host_info(&self) -> HostInfo {
         let servers = self.servers.lock().unwrap();
-        build_host_info(&self.data_dir, self.initial_cwd.as_deref(), &servers)
+        build_host_info(
+            &self.data_dir,
+            self.initial_cwd.as_deref(),
+            &servers,
+            self.safe_boot,
+        )
     }
 
     fn switch<T>(
@@ -45,7 +52,12 @@ impl Desktop {
         let (value, next, info) = {
             let mut servers = self.servers.lock().unwrap();
             let (value, next) = change(&mut servers, &self.data_dir)?;
-            let info = build_host_info(&self.data_dir, self.initial_cwd.as_deref(), &servers);
+            let info = build_host_info(
+                &self.data_dir,
+                self.initial_cwd.as_deref(),
+                &servers,
+                self.safe_boot,
+            );
             (value, next, info)
         };
         let _ = app.emit_to(menu::MAIN_WINDOW, HOST_EVENT, info);
@@ -55,6 +67,7 @@ impl Desktop {
                 self.data_dir.clone(),
                 self.initial_cwd.clone(),
                 self.servers.clone(),
+                self.safe_boot,
                 pairing_id,
             );
             self.network.switch(connect, on_paired);
@@ -63,12 +76,18 @@ impl Desktop {
     }
 }
 
-fn build_host_info(data_dir: &Path, initial_cwd: Option<&Path>, servers: &Servers) -> HostInfo {
+fn build_host_info(
+    data_dir: &Path,
+    initial_cwd: Option<&Path>,
+    servers: &Servers,
+    safe_boot: bool,
+) -> HostInfo {
     HostInfo {
         data_dir: data_dir.display().to_string(),
         initial_cwd: initial_cwd.map(|cwd| cwd.display().to_string()),
         active_server: servers.active(),
         paired_servers: servers.paired().to_vec(),
+        safe_boot,
     }
 }
 
@@ -77,6 +96,7 @@ fn make_pairing_hook(
     data_dir: PathBuf,
     initial_cwd: Option<PathBuf>,
     servers: Arc<Mutex<Servers>>,
+    safe_boot: bool,
     pairing_id: Option<u64>,
 ) -> Arc<dyn Fn() + Send + Sync> {
     let Some(pairing_id) = pairing_id else {
@@ -86,7 +106,7 @@ fn make_pairing_hook(
         let info = {
             let mut guard = servers.lock().unwrap();
             match guard.finish_pairing(pairing_id) {
-                Ok(true) => build_host_info(&data_dir, initial_cwd.as_deref(), &guard),
+                Ok(true) => build_host_info(&data_dir, initial_cwd.as_deref(), &guard, safe_boot),
                 Ok(false) => return,
                 Err(err) => {
                     eprintln!("helyx-desktop: could not persist paired target: {err}");
@@ -107,7 +127,12 @@ fn tunnel_attach(desktop: State<'_, Desktop>, on_event: Channel<WireTunnelEvent>
     let (connect, info) = {
         let servers = desktop.servers.lock().unwrap();
         let connect = servers.connect(&desktop.data_dir);
-        let info = build_host_info(&desktop.data_dir, desktop.initial_cwd.as_deref(), &servers);
+        let info = build_host_info(
+            &desktop.data_dir,
+            desktop.initial_cwd.as_deref(),
+            &servers,
+            desktop.safe_boot,
+        );
         (connect, info)
     };
     desktop.network.attach(
@@ -296,6 +321,17 @@ fn take_login_path() {
     }
 }
 
+/// Persists a one-shot safe-boot marker in native Rust and restarts the app
+/// process so even a completely hung WebKit/WebView2 renderer recovers cleanly
+/// without depending on page JS or webview navigation.
+fn reload_without_product(app: &AppHandle) {
+    let desktop = app.state::<Desktop>();
+    if let Err(error) = state::write_safe_boot_marker(&desktop.client_dir) {
+        eprintln!("helyx-desktop: could not write safe-boot marker: {error}");
+    }
+    app.restart();
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     take_login_path();
@@ -316,17 +352,20 @@ fn main() {
     };
     let initial_cwd = state::resolve_initial_cwd();
     let client_dir = state::client_dir(std::env::var_os("HOME"), &data_dir);
+    let safe_boot = state::take_safe_boot_marker(&client_dir);
     let servers = Arc::new(Mutex::new(if explicit_local {
-        Servers::open_local(client_dir)
+        Servers::open_local(client_dir.clone())
     } else {
-        Servers::open(client_dir)
+        Servers::open(client_dir.clone())
     }));
     let initial_connect = servers.lock().unwrap().connect(&data_dir);
     let network = Network::start(initial_connect, Arc::new(|| {}));
 
     let desktop = Desktop {
         data_dir,
+        client_dir,
         initial_cwd,
+        safe_boot,
         servers,
         network,
         switching: Mutex::new(()),
@@ -336,7 +375,14 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(desktop)
         .menu(menu::build)
-        .on_menu_event(|app, event| menu::emit(app, event.id().as_ref()))
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if id == "app.reload_safe" {
+                reload_without_product(app);
+            } else {
+                menu::emit(app, id);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             tunnel_attach,
             tunnel_send,

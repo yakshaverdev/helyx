@@ -387,7 +387,7 @@ params.changes.wait         = {after?: {boot: string, revs: {string: int}},
                                wait_ms?: int}
 result.changes.wait         = {boot: string, revs: {string: int}, changed: bool}
 
-# declarative UI extension (`Helyx.UI.Extension`, advertised as "ui")
+# declarative UI & Web Surface extension (`Helyx.UI.Extension`, advertised as "ui")
 params.ui.screens           = {}
 result.ui.screens           = {version: 1, title: string, workspace: "canvas" | "threads",
                                chat: bool, screens: [object], errors: [object]}
@@ -402,6 +402,14 @@ result.ui.action            = {version: 1, status: "ok", toast?: string, close_s
                                errors: {string: string}}
                             | {version: 1, status: "conflict", message: string,
                                errors?: {string: string}}
+params.ui.surface           = {screen: string, have?: string}
+result.ui.surface           = {version: 1, screen: string, rev: string, unchanged: bool,
+                               js?: string, css?: string, ops: [string], topics: [string],
+                               error?: string}
+# ui.surface_invoke enforces Authority ∩ screen.ops, target op deadline/slot,
+# max 4 concurrent calls per connection, and params <= 512 KiB (2,048 keys/items, depth 16)
+params.ui.surface_invoke    = {screen: string, op: string, params?: object}
+result.ui.surface_invoke    = object
 
 # product_db extension (`Helyx.ProductDB.Extension`, advertised as "product_db")
 # params: up to 128 scalar SQL binds; max_rows: 1..500

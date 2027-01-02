@@ -230,6 +230,8 @@ export interface DesktopState {
   folders: Record<string, string>;
   /** Initial local folder/project when launched from a directory. */
   initial_project: string | null;
+  /** True when the native host restarted via "Reload Without Product". */
+  safe_boot?: boolean;
 }
 
 /** A phone or desktop client app that is paired with the server, from `pair.list`. */

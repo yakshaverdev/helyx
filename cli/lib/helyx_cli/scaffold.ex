@@ -29,7 +29,6 @@ defmodule HelyxCLI.Scaffold do
           platforms: [String.t()],
           plugins: [String.t()],
           db: boolean(),
-          custom_ui: boolean(),
           intent: String.t(),
           helyx_path: Path.t() | nil,
           helyx_ref: String.t() | nil,
@@ -59,8 +58,6 @@ defmodule HelyxCLI.Scaffold do
     with {:ok, app} <- validate_name(name),
          {:ok, platforms} <- resolve_platforms(Keyword.get(opts, :platforms)),
          {:ok, db_opt} <- validate_db_opt(Keyword.get(opts, :db, true)),
-         {:ok, custom_ui} <-
-           validate_custom_ui_opt(Keyword.get(opts, :custom_ui, false), platforms),
          {:ok, plugins, db} <- resolve_plugins_and_db(Keyword.get(opts, :plugins), db_opt),
          {:ok, helyx_path, helyx_ref} <-
            validate_helyx_source(Keyword.get(opts, :helyx_path), Keyword.get(opts, :helyx_ref)) do
@@ -83,7 +80,6 @@ defmodule HelyxCLI.Scaffold do
          platforms: platforms,
          plugins: plugins,
          db: db,
-         custom_ui: custom_ui,
          intent: intent,
          helyx_path: helyx_path,
          helyx_ref: helyx_ref,
@@ -139,18 +135,6 @@ defmodule HelyxCLI.Scaffold do
 
   defp validate_db_opt(other),
     do: {:error, "invalid :db option #{inspect(other)}: expected boolean"}
-
-  defp validate_custom_ui_opt(val, platforms) when is_boolean(val) do
-    if val and not has_ui_platform?(platforms) do
-      {:error,
-       "cannot combine `--custom-ui` with `--platforms server` (include `desktop` or `mobile`)"}
-    else
-      {:ok, val}
-    end
-  end
-
-  defp validate_custom_ui_opt(other, _platforms),
-    do: {:error, "invalid :custom_ui option #{inspect(other)}: expected boolean"}
 
   defp has_ui_platform?(platforms), do: "desktop" in platforms or "mobile" in platforms
 
@@ -310,27 +294,7 @@ defmodule HelyxCLI.Scaffold do
         []
       end
 
-    desktop =
-      if spec.custom_ui and "desktop" in spec.platforms do
-        [
-          {"clients/desktop/tsconfig.json", render_desktop_tsconfig(spec)},
-          {"clients/desktop/index.tsx", render_desktop_product(spec)}
-        ]
-      else
-        []
-      end
-
-    mobile =
-      if spec.custom_ui and "mobile" in spec.platforms do
-        [
-          {"clients/mobile/index.ts", render_mobile_product(spec)},
-          {"clients/mobile/App.tsx", render_mobile_entry(spec)}
-        ]
-      else
-        []
-      end
-
-    (base ++ screens ++ desktop ++ mobile)
+    (base ++ screens)
     |> Enum.map(fn {rel, content} -> {rel, maybe_format_elixir(rel, content)} end)
   end
 
@@ -1358,183 +1322,16 @@ defmodule HelyxCLI.Scaffold do
     end
   end
 
-  defp render_desktop_tsconfig(spec) do
-    type_dirs =
-      case spec.helyx_path do
-        nil ->
-          [
-            "../../deps/helyx_plugins/plugins/bundled/priv/desktop_types",
-            "../../deps/helyx_plugins/priv/desktop_types"
-          ]
-
-        helyx_path ->
-          [
-            Path.join([helyx_path, "plugins", "bundled", "priv", "desktop_types"]),
-            "../../deps/helyx_plugins/plugins/bundled/priv/desktop_types",
-            "../../deps/helyx_plugins/priv/desktop_types"
-          ]
-      end
-
-    type_paths = fn file -> Enum.map(type_dirs, &Path.join(&1, file)) end
-
-    # Load ambient asset declarations unconditionally so screens without a `regions`
-    # import still type-check CSS/image/font imports; pick one path for local checkouts
-    # so `assets.d.ts` is never matched twice.
-    asset_includes =
-      case spec.helyx_path do
-        nil ->
-          type_paths.("assets.d.ts")
-
-        helyx_path ->
-          [Path.join([helyx_path, "plugins", "bundled", "priv", "desktop_types", "assets.d.ts"])]
-      end
-
-    config = %{
-      "compilerOptions" => %{
-        "target" => "ES2022",
-        "lib" => ["ES2022", "DOM", "DOM.Iterable"],
-        "module" => "ESNext",
-        "moduleResolution" => "bundler",
-        "jsx" => "react-jsx",
-        "strict" => true,
-        "noEmit" => true,
-        "skipLibCheck" => true,
-        "types" => [],
-        "paths" => %{
-          "react" => [
-            "./node_modules/@types/react/index.d.ts",
-            "../../node_modules/@types/react/index.d.ts"
-            | type_paths.("react.d.ts")
-          ],
-          "react/jsx-runtime" => [
-            "./node_modules/@types/react/jsx-runtime.d.ts",
-            "../../node_modules/@types/react/jsx-runtime.d.ts"
-            | type_paths.("react-jsx-runtime.d.ts")
-          ],
-          "react-dom" => [
-            "./node_modules/@types/react-dom/index.d.ts",
-            "../../node_modules/@types/react-dom/index.d.ts"
-            | type_paths.("react-dom.d.ts")
-          ],
-          "@helyx/desktop-shell/shell/regions" => type_paths.("regions.d.ts"),
-          "@helyx/desktop-shell/shell/icons" => type_paths.("icons.d.ts"),
-          "@helyx/desktop-shell/shell/ui" => type_paths.("ui.d.ts"),
-          "@helyx/desktop-shell/lib/invoke" => type_paths.("invoke.d.ts")
-        }
-      },
-      "include" => ["./**/*.ts", "./**/*.tsx" | asset_includes]
-    }
-
-    encode_json_pretty(config) <> "\n"
-  end
-
-  defp render_desktop_product(spec) do
-    intent_jsx =
-      if spec.intent == "" do
-        ""
-      else
-        "\n          <p>{#{JSON.encode!(spec.intent)}}</p>"
-      end
-
-    """
-    // Desktop product UI for #{spec.display_name}.
-    // Edit this file and save — `helyx dev` hot-reloads it in Helyx Desktop automatically.
-
-    import { useState } from "react";
-    import { Icon } from "@helyx/desktop-shell/shell/icons";
-    import type { Product, ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
-
-    function CustomScreen({ api }: { api: ShellApi }) {
-      const [count, setCount] = useState(0);
-      const connected = api.state.server.kind === "connected";
-
-      return (
-        <section className="screen-pad">
-          <h1>#{spec.display_name}</h1>#{intent_jsx}
-          <p>
-            <Icon name="check" small /> Server: {connected ? "connected" : api.state.server.kind}
-          </p>
-          <p>
-            <button type="button" className="btn ink" onClick={() => setCount((n) => n + 1)}>
-              Clicks: {count}
-            </button>
-          </p>
-          <p>Edit <code>clients/desktop/index.tsx</code> and save to see live hot-reload.</p>
-        </section>
-      );
-    }
-
-    const customScreen: ScreenContribution = {
-      id: "custom",
-      title: "Custom",
-      component: CustomScreen,
-    };
-
-    export const product: Product = {
-      id: #{inspect(spec.app)},
-      name: #{inspect(spec.display_name)},
-      workspace: "canvas",
-      screens: [customScreen],
-    };
-    """
-  end
-
-  defp render_mobile_product(spec) do
-    """
-    // Mobile product contribution for #{spec.display_name}.
-    // Boots in the neutral blank-canvas bare shell.
-
-    import type { Product } from "@helyx/mobile-shell/shell/contributions";
-
-    export const product: Product = {
-      id: #{inspect(spec.app)},
-      word: #{inspect(spec.display_name)},
-      workspace: "canvas",
-      screens: [],
-    };
-
-    export const PRODUCTS: Product[] = [product];
-    """
-  end
-
-  defp render_mobile_entry(spec) do
-    """
-    // Mobile entrypoint for #{spec.display_name}.
-    // Loads the product lazily inside ProductLoader so OTA safe mode stays intact.
-
-    import { HelyxApp, type ProductLoader } from "@helyx/mobile-shell/App";
-
-    const loadProduct: ProductLoader = () => {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const mod = require("./index") as typeof import("./index");
-      if (!Array.isArray(mod.PRODUCTS)) {
-        throw new Error("#{spec.display_name} product exports are unavailable");
-      }
-      return { products: mod.PRODUCTS };
-    };
-
-    export default function App() {
-      return <HelyxApp loadProducts={loadProduct} />;
-    }
-    """
-  end
-
   defp render_readme(spec) do
     intent_line = if spec.intent == "", do: "", else: "\n#{spec.intent}\n"
     default_data_dir = "~/.helyx/products/#{spec.app}"
     has_ui? = has_ui_platform?(spec.platforms)
-    has_custom_desktop? = spec.custom_ui and "desktop" in spec.platforms
 
     ui_summary =
-      cond do
-        has_custom_desktop? ->
-          "opens the prebuilt Helyx Desktop app showing `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`) and `clients/desktop/index.tsx`, and hot-reloads Elixir (`lib/`) and Desktop UI (`clients/desktop/`) changes on save."
-
-        has_ui? ->
-          "opens the prebuilt Helyx Desktop app rendering `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`), and hot-reloads Elixir (`lib/`) changes on save across Desktop and paired Mobile devices."
-
-        true ->
-          "and hot-reloads Elixir (`lib/`) changes on save."
+      if has_ui? do
+        "opens the prebuilt Helyx Desktop app rendering `lib/#{spec.app}/screens/home.ex` (`Helyx.UI`), and hot-reloads Elixir (`lib/`) and Web Surface (`clients/web/`) changes on save across Desktop and paired Mobile devices."
+      else
+        "and hot-reloads Elixir (`lib/`) changes on save."
       end
 
     mobile_note =
@@ -1629,30 +1426,15 @@ defmodule HelyxCLI.Scaffold do
 
     - Keep all product modules under `#{spec.module}.*` (never define modules under `Helyx.*`).
     - `.tool-versions` pins Elixir `#{Catalog.elixir_version()}` and Erlang `#{Catalog.erlang_version()}`. Run `mix test` (or `mise x -- mix test` if your default shell `mix` is older) to verify changes.
-    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code (including `Helyx.UI` screens) and optional Desktop TSX (`clients/desktop/`); `mix.exs`/`mix.lock` changes require a restart.
+    - `product` (`action: "reload"`, optional `scope`: `"all"` | `"server"` | `"ui"`) compiles and hot-reloads Elixir product code (including `Helyx.UI` screens) and cross-platform Web Surfaces (`clients/web/`); `mix.exs`/`mix.lock` changes require a restart.
     """
   end
 
   defp render_agents_client_block(spec) do
-    lines =
-      [
-        if(has_ui_platform?(spec.platforms),
-          do:
-            "- `lib/#{spec.app}/screens/` — declarative cross-platform `Helyx.UI.Screen` modules (rendered natively on Desktop and Mobile)"
-        ),
-        if(spec.custom_ui and "desktop" in spec.platforms,
-          do:
-            "- `clients/desktop/index.tsx` — optional custom Desktop TSX screens (type-check with `tsc --noEmit -p clients/desktop/tsconfig.json`)"
-        ),
-        if(spec.custom_ui and "mobile" in spec.platforms,
-          do: "- `clients/mobile/index.ts` — optional custom Mobile React Native screens"
-        )
-      ]
-      |> Enum.reject(&is_nil/1)
-
-    case lines do
-      [] -> ""
-      items -> "\n" <> Enum.join(items, "\n")
+    if has_ui_platform?(spec.platforms) do
+      "\n- `lib/#{spec.app}/screens/` — cross-platform `Helyx.UI.Screen` modules (declarative native screens and `renderer: :web` Web Surface declarations)"
+    else
+      ""
     end
   end
 
@@ -1662,9 +1444,9 @@ defmodule HelyxCLI.Scaffold do
 
       ## UI & Cross-Platform Model
 
-      - **Prefer `Helyx.UI` first:** define screens once in `lib/#{spec.app}/screens/` (`@behaviour Helyx.UI.Screen`) and register them in `Helyx.UI.Extension`. Both Helyx Desktop and Helyx Mobile render them natively on hot reload with zero Node/Expo build step.
-      - **Inline chat visuals:** return display-only blocks via `Helyx.UI.to_ui_block/2`, or sandboxed custom HTML widgets via `Helyx.UIBlocks.html/3`.
-      - **Custom client UI (escape hatch):** only add `clients/desktop/index.tsx` or `clients/mobile/` (or scaffold with `--custom-ui`) when you need bespoke native/React components.
+      - **Tier 1 (`Helyx.UI`, default):** define screens once in `lib/#{spec.app}/screens/` (`@behaviour Helyx.UI.Screen`) and register them in `Helyx.UI.Extension`. Both Helyx Desktop and Helyx Mobile render them natively on hot reload with zero Node/Expo build step.
+      - **Tier 2 (Cross-Platform Web Surfaces):** for rich interactive UIs (canvas, WebGL, boards, custom editors), declare a screen with `renderer: :web` and an explicit `ops:` allowlist, and put its source under `clients/web/<name>/index.ts` (or `clients/web/index.ts`). `esbuild` compiles it into a self-contained browser ESM bundle that runs inside isolated WebViews on Desktop and Mobile via the allowlisted `window.helyx` bridge — hot-reloaded on save with zero Node or Expo rebuild.
+      - **Inline chat visuals:** return display-only blocks via `Helyx.UI.to_ui_block/2`, or unprivileged sandboxed HTML via `Helyx.UIBlocks.html/3`.
       - **Mobile pairing:** run `helyx dev --public` (or `--public-address <host:port>`) and scan the QR code from Desktop **Settings → Servers & Devices → Create pairing QR**.
       """
     else
