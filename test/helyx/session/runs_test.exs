@@ -86,7 +86,7 @@ defmodule Helyx.Session.RunsTest do
 
   defp exec(ctx, id, name, args \\ %{}) do
     req(ctx, id, name, args)
-    assert_receive {:conn, :tool_result, _, {:tool_result, _, ^id, result}}, wait_ms()
+    assert_receive {:conn, :tool_result, _, {:tool_result, _, ^id, _, result}}, wait_ms()
     result
   end
 

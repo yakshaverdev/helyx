@@ -965,6 +965,7 @@ defmodule Helyx.Test.Connected do
     :error, reason -> {reason, __STACKTRACE__}
   end
 
+  defp kind({kind, _, _, _, _}), do: kind
   defp kind({kind, _, _, _}), do: kind
   defp kind({kind, _, _}), do: kind
   defp kind({kind, _}), do: kind

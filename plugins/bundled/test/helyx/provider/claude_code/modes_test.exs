@@ -135,7 +135,9 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     assert {:ok, [{:event, "t1", {:tool_request, call_id, "read", %{"path" => "a"}}}], state} =
              ClaudeCode.info(call, state)
 
-    {_from, [{:reply, _, :ok}], _} = request(state, {:tool_result, "t1", call_id, {:ok, "x"}})
+    {_from, [{:reply, _, :ok}], _} =
+      request(state, {:tool_result, "t1", call_id, nil, {:ok, "x"}})
+
     assert_received {^ref, {:ok, "x"}}
   end
 
@@ -152,12 +154,17 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     def parameters, do: %{"type" => "object"}
 
     @impl true
-    def run(_args, _cwd) do
+    def run(args, _cwd) do
       ctx = Helyx.Tool.context()
       test = :persistent_term.get({__MODULE__, ctx.core})
       {:ok, resumed} = Helyx.Store.load_session(Helyx.Core.store(ctx.core), ctx.session_id)
       send(test, {:mcp_exec_probe, ctx, resumed.tool_executions})
-      {:ok, "probed:" <> ctx.execution_id}
+
+      if args["ui_block"] do
+        {:ok, "probed:" <> ctx.execution_id, [%{"kind" => "note", "text" => "mcp-ui"}]}
+      else
+        {:ok, "probed:" <> ctx.execution_id}
+      end
     end
   end
 
@@ -369,7 +376,7 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
       "method": "tools/call",
       "params": {
         "name": "mcp_exec_probe",
-        "arguments": {},
+        "arguments": {"ui_block": True},
         "_meta": {"claudecode/toolUseId": "toolu_sup"}
       }
     }).encode()
@@ -415,7 +422,14 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     assert_receive {:mcp_exec_probe, ctx, _persisted}
     assert ctx.execution_id == approval_exec_id
 
-    assert [%{message: %{tool_call_id: "toolu_sup", execution_id: ^approval_exec_id}}] =
-             Helyx.Test.Events.of_type(events, :tool_execution_end)
+    assert [
+             %{
+               message: %{
+                 tool_call_id: "toolu_sup",
+                 execution_id: ^approval_exec_id,
+                 ui_blocks: [%{"kind" => "note", "text" => "mcp-ui"}]
+               }
+             }
+           ] = Helyx.Test.Events.of_type(events, :tool_execution_end)
   end
 end

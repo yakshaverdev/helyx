@@ -125,14 +125,15 @@ defmodule Helyx.Session.Transcript do
          unjoined_slots
        )
        when is_binary(msg_id) do
-    case Map.fetch(bindings, {msg_id, place}) do
-      {:ok, exec_id} ->
-        %{result | execution_id: exec_id}
+    cond do
+      MapSet.member?(unjoined_slots, {msg_id, place}) ->
+        result
 
-      :error ->
-        if MapSet.member?(unjoined_slots, {msg_id, place}),
-          do: result,
-          else: %{result | execution_id: execution_id(msg_id, place)}
+      is_map_key(bindings, {msg_id, place}) ->
+        %{result | execution_id: Map.fetch!(bindings, {msg_id, place})}
+
+      true ->
+        %{result | execution_id: execution_id(msg_id, place)}
     end
   end
 
@@ -192,12 +193,10 @@ defmodule Helyx.Session.Transcript do
     derived = execution_id(id, place)
 
     exec_id =
-      case Map.fetch(bindings, {id, place}) do
-        {:ok, bound} ->
-          bound
-
-        :error ->
-          if MapSet.member?(unjoined_slots, {id, place}), do: nil, else: derived
+      cond do
+        MapSet.member?(unjoined_slots, {id, place}) -> nil
+        is_map_key(bindings, {id, place}) -> Map.fetch!(bindings, {id, place})
+        true -> derived
       end
 
     %{Message.tool_result(call, interrupted_result()) | id: derived, execution_id: exec_id}

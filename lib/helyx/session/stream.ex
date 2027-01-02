@@ -153,6 +153,9 @@ defmodule Helyx.Session.Stream do
     end
   end
 
+  def check({:mcp_call_open, call_id} = event) when is_binary(call_id) and call_id != "",
+    do: {:send, event}
+
   def check({:approval, approval_id, call_id} = event)
       when is_binary(approval_id) and is_binary(call_id) do
     if Message.approval_id?(approval_id), do: {:send, event}, else: {:bad, malformed(event)}

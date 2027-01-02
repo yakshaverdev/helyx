@@ -28,10 +28,7 @@ defmodule Helyx.Store.Fold do
 
     case Enum.reduce_while(rows, {:ok, init}, &fold_row/2) do
       {:ok, acc} ->
-        tool_executions =
-          acc.tool_execution_order
-          |> Enum.reverse()
-          |> Enum.map(&Map.fetch!(acc.tool_executions, &1))
+        tool_executions = collect_tool_executions(acc)
 
         {:ok,
          %Resumed{
@@ -284,19 +281,25 @@ defmodule Helyx.Store.Fold do
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}
 
+  defp collect_tool_executions(acc) do
+    acc.tool_execution_order
+    |> Enum.reverse()
+    |> Enum.flat_map(&fetch_execution_item(acc.tool_executions, &1))
+  end
+
+  defp fetch_execution_item(execs, key) do
+    case Map.fetch(execs, key) do
+      {:ok, item} -> [item]
+      :error -> []
+    end
+  end
+
   defp put_tool_execution(acc, %{execution_id: id} = item) do
+    acc = clear_joined_unjoined(acc, item)
+
     case Map.fetch(acc.tool_executions, id) do
       {:ok, existing} ->
-        merged = %{
-          existing
-          | tool: if(existing.tool == "", do: item.tool, else: existing.tool),
-            message_id: item.message_id || existing.message_id,
-            position: if(is_nil(item.position), do: existing.position, else: item.position),
-            parent_execution_id: item.parent_execution_id || existing.parent_execution_id,
-            parent_call_id: item.parent_call_id || existing.parent_call_id,
-            status: merge_status(existing.status, item.status)
-        }
-
+        merged = merge_tool_execution(existing, item)
         %{acc | tool_executions: Map.put(acc.tool_executions, id, merged)}
 
       :error ->
@@ -309,6 +312,24 @@ defmodule Helyx.Store.Fold do
     end
   end
 
+  defp clear_joined_unjoined(acc, %{status: :joined, message_id: msg_id, position: pos})
+       when is_binary(msg_id) and is_integer(pos),
+       do: %{acc | tool_executions: Map.delete(acc.tool_executions, {:unjoined, msg_id, pos})}
+
+  defp clear_joined_unjoined(acc, _item), do: acc
+
+  defp merge_tool_execution(existing, item) do
+    %{
+      existing
+      | tool: if(existing.tool == "", do: item.tool, else: existing.tool),
+        message_id: item.message_id || existing.message_id,
+        position: if(is_nil(item.position), do: existing.position, else: item.position),
+        parent_execution_id: item.parent_execution_id || existing.parent_execution_id,
+        parent_call_id: item.parent_call_id || existing.parent_call_id,
+        status: merge_status(existing.status, item.status)
+    }
+  end
+
   defp mark_result_execution(execs, %Message{role: :tool_result, execution_id: id, is_error: err?})
        when is_binary(id) and is_map_key(execs, id) do
     status = if err?, do: :error, else: :completed
@@ -318,9 +339,11 @@ defmodule Helyx.Store.Fold do
   defp mark_result_execution(execs, _message), do: execs
 
   defp initial_status(:bound), do: :started
+  defp initial_status(:joined), do: :started
   defp initial_status(status), do: status
 
   defp merge_status(prev, :bound), do: prev
+  defp merge_status(prev, :joined), do: prev
   defp merge_status(:completed, _next), do: :completed
   defp merge_status(prev, :started) when prev in [:completed, :error, :aborted], do: prev
   defp merge_status(_prev, next), do: next
@@ -341,6 +364,7 @@ defmodule Helyx.Store.Fold do
   defp checked_execution_status(nil), do: {:ok, :started}
   defp checked_execution_status("started"), do: {:ok, :started}
   defp checked_execution_status("bound"), do: {:ok, :bound}
+  defp checked_execution_status("joined"), do: {:ok, :joined}
   defp checked_execution_status("completed"), do: {:ok, :completed}
   defp checked_execution_status("error"), do: {:ok, :error}
   defp checked_execution_status("aborted"), do: {:ok, :aborted}

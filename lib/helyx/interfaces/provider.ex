@@ -24,6 +24,12 @@ defmodule Helyx.Provider do
       native call. The session answers each request at most once with
       `{:approval, turn_id, approval_id, :allow | {:deny, reason}}` unless the
       provider process is stopped first.
+    * Providers may pass an optional `origin_call_id` as the 5th element of
+      `{:tool_request, call_id, name, arguments, origin_call_id}` to join a
+      bridged `/mcp` call to its harness `tool_call` ID without colliding with
+      approval ownership, emit `{:mcp_call_open, call_id}` for open harness MCP
+      calls until joined, and echo `{:tool_result, call_id, execution_id, result}`
+      (or `:unjoined` for an unjoined harness MCP echo) for exact correlation.
   """
 
   @type stop_reason :: Helyx.Message.stop_reason()
@@ -47,6 +53,7 @@ defmodule Helyx.Provider do
              arguments :: map() | String.t()}
           | {:tool_request, call_id :: String.t(), name :: String.t(),
              arguments :: map() | String.t(), origin_call_id :: String.t()}
+          | {:mcp_call_open, call_id :: String.t()}
           | {:approval, approval_id :: String.t(), call_id :: String.t()}
           | :turn_start
 
@@ -59,6 +66,7 @@ defmodule Helyx.Provider do
           | {:steer, turn_id :: String.t(), steer_id :: String.t(), text :: String.t()}
           | {:interrupt, turn_id :: String.t()}
           | {:tool_result, turn_id :: String.t(), call_id :: String.t(),
+             execution_id :: String.t() | nil,
              {:ok | :error, String.t() | [Helyx.Message.content_block()]}}
           | {:context, turn_id :: String.t(), {:ok, Helyx.Context.t()} | {:error, term()}}
           | {:approval, turn_id :: String.t(), approval_id :: String.t(),

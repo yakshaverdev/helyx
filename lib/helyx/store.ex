@@ -313,17 +313,6 @@ defmodule Helyx.Store do
   def append_tool_execution(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "tool_execution", entry)
 
-  @doc false
-  @spec find_unmapped_tool_execution(GenServer.server(), String.t(), String.t(), String.t()) ::
-          String.t() | nil
-  def find_unmapped_tool_execution(store, session_id, turn_id, call_id)
-      when is_binary(session_id) and is_binary(turn_id) and is_binary(call_id) do
-    case DB.read(store, &do_find_unmapped_tool_execution(&1, session_id, turn_id, call_id)) do
-      {:ok, exec_id} -> exec_id
-      _other -> nil
-    end
-  end
-
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`
   struct. When `cwd` is not `:any`, verifies that the stored session matches `cwd`.
@@ -998,42 +987,6 @@ defmodule Helyx.Store do
       {:ok, entries}
     end
   end
-
-  defp do_find_unmapped_tool_execution(db, session_id, turn_id, call_id) do
-    sql = """
-    SELECT payload
-    FROM session_entries
-    WHERE session_id = ?1
-      AND type = 'tool_execution'
-      AND json_extract(payload, '$.turn_id') = ?2
-      AND json_extract(payload, '$.call_id') = ?3
-    ORDER BY seq ASC
-    """
-
-    with {:ok, rows} <- DB.all(db, sql, [session_id, turn_id, call_id]) do
-      entries = Enum.map(rows, fn [payload] -> decode_payload(payload) end)
-
-      bound =
-        for %{"execution_id" => id} = e <- entries,
-            is_binary(id) and (e["status"] == "bound" or is_binary(e["message_id"])),
-            into: MapSet.new(),
-            do: id
-
-      found = Enum.find_value(entries, &unbound_execution_id(&1, bound))
-
-      {:ok, found}
-    end
-  end
-
-  defp unbound_execution_id(%{"execution_id" => id} = e, bound) when is_binary(id) do
-    if Map.get(e, "parent_execution_id") == nil and
-         is_nil(e["message_id"]) and
-         not MapSet.member?(bound, id) and
-         Message.execution_id?(id),
-       do: id
-  end
-
-  defp unbound_execution_id(_entry, _bound), do: nil
 
   # Each word becomes an FTS5 string, so no input is parsed as query syntax.
   defp match_query(query) when is_binary(query) and byte_size(query) <= @max_query_bytes do

@@ -108,13 +108,13 @@ defmodule Helyx.Provider.Loop do
   end
 
   def request(
-        {:tool_result, turn_id, id, result},
+        {:tool_result, turn_id, id, exec_id, result},
         from,
         %{phase: {:results, turn_id, calls}} = state
       ) do
     calls =
       Enum.map(calls, fn
-        {%Message.ToolCall{id: ^id} = call, nil} -> {call, result}
+        {%Message.ToolCall{id: ^id} = call, nil} -> {call, {exec_id, result}}
         entry -> entry
       end)
 
@@ -139,7 +139,7 @@ defmodule Helyx.Provider.Loop do
     do: {:ok, [{:reply, from, :unsupported}], state}
 
   # In-flight answers arriving after the turn ended.
-  def request({:tool_result, _turn_id, _id, _result}, from, %{phase: :idle} = state),
+  def request({:tool_result, _turn_id, _id, _exec_id, _result}, from, %{phase: :idle} = state),
     do: {:ok, [{:reply, from, :ok}], state}
 
   def request({:context, _turn_id, _result}, from, %{phase: :idle} = state),
@@ -225,7 +225,7 @@ defmodule Helyx.Provider.Loop do
 
       stop == :max_tokens and calls != [] ->
         cut = {:error, Stream.not_run("the reply was cut at the token limit")}
-        calls = for {call, _} <- calls, do: {call, cut}
+        calls = for {call, _} <- calls, do: {call, {nil, cut}}
         send_ready([message_end], turn, calls, state)
 
       content? ->
@@ -257,7 +257,13 @@ defmodule Helyx.Provider.Loop do
   defp send_ready(actions, turn, calls, state) do
     {done, open} = Enum.split_while(calls, fn {_, result} -> result != nil end)
 
-    results = for {call, result} <- done, do: {:event, turn, {:tool_result, call.id, result}}
+    results =
+      for {call, {exec_id, result}} <- done do
+        if is_binary(exec_id),
+          do: {:event, turn, {:tool_result, call.id, exec_id, result}},
+          else: {:event, turn, {:tool_result, call.id, result}}
+      end
+
     state = %{state | phase: {:results, turn, open}}
 
     if open == [],

@@ -255,25 +255,33 @@ defmodule Helyx.Session.Runs do
         )
 
       {:ok, tool} ->
-        {execution, state} =
-          if execution,
-            do: {execution, state},
-            else: Helyx.Session.Server.Executions.resolve_for_tool_request(state, call)
-
-        case persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
-          {:error, state} ->
-            deliver_tool_result(
-              state,
-              turn_id,
-              call.id,
-              checked({:error, persistence_refusal()})
-            )
-
-          {:ok, state} ->
-            spawn_tool_call(state, turn_id, call, tool, context, snapshot, execution)
-        end
+        run_resolved_tool(state, turn_id, call, tool, context, snapshot, execution)
     end
   end
+
+  defp run_resolved_tool(state, turn_id, call, tool, context, snapshot, execution) do
+    with {:ok, execution, state} <- resolve_tool_execution(state, call, execution),
+         {:ok, state} <- persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
+      spawn_tool_call(state, turn_id, call, tool, context, snapshot, execution)
+    else
+      {:error, :too_many_unmapped} ->
+        deliver_tool_result(
+          state,
+          turn_id,
+          call.id,
+          checked({:error, "too many unbound tool executions in one turn"})
+        )
+
+      {:error, state} ->
+        deliver_tool_result(state, turn_id, call.id, checked({:error, persistence_refusal()}))
+    end
+  end
+
+  defp resolve_tool_execution(state, _call, execution) when is_map(execution),
+    do: {:ok, execution, state}
+
+  defp resolve_tool_execution(state, call, nil),
+    do: Helyx.Session.Server.Executions.resolve_for_tool_request(state, call)
 
   defp spawn_tool_call(state, turn_id, call, tool, context, snapshot, execution) do
     cwd = state.cwd
@@ -358,7 +366,7 @@ defmodule Helyx.Session.Runs do
       "position" => execution.position,
       "parent_execution_id" => parent_exec_id,
       "parent_call_id" => parent_call_id,
-      "status" => "started"
+      "status" => if(Map.get(execution, :joined?), do: "joined", else: "started")
     }
 
     Records.tool_execution(state, entry)
@@ -405,24 +413,26 @@ defmodule Helyx.Session.Runs do
         deliver_approval(state, turn_id, call.id, {:deny, "no approval hook is active"})
 
       hooks ->
-        {execution, state} = Helyx.Session.Server.Executions.fetch_or_claim(state, call)
+        run_approval_hooks(state, turn_id, call, context, snapshot, hooks, provider)
+    end
+  end
 
-        case persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
-          {:error, state} ->
-            deliver_approval(state, turn_id, call.id, {:deny, persistence_refusal()})
+  defp run_approval_hooks(state, turn_id, call, context, snapshot, hooks, provider) do
+    with {:ok, execution, state} <-
+           Helyx.Session.Server.Executions.claim_for_approval(state, call),
+         {:ok, state} <- persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
+      spawn_approval_call(state, turn_id, call, context, snapshot, hooks, provider, execution)
+    else
+      {:error, :too_many_unmapped} ->
+        deliver_approval(
+          state,
+          turn_id,
+          call.id,
+          {:deny, "too many unbound tool executions in one turn"}
+        )
 
-          {:ok, state} ->
-            spawn_approval_call(
-              state,
-              turn_id,
-              call,
-              context,
-              snapshot,
-              hooks,
-              provider,
-              execution
-            )
-        end
+      {:error, state} ->
+        deliver_approval(state, turn_id, call.id, {:deny, persistence_refusal()})
     end
   end
 

@@ -55,7 +55,7 @@ defmodule Helyx.Session.Server.Records do
     with {msg_id, open} <- Transcript.open_call_entries(state.transcript),
          {call, place} <- Enum.find(open, fn {call, _place} -> call.id == call_id end),
          {:ok, exec_id, state} <-
-           Executions.accept_result(state, call_id, explicit_exec_id, result, msg_id, place) do
+           Executions.accept_result(state, call_id, explicit_exec_id, msg_id, place) do
       record_result(call, exec_id, result, state, UIBlocks.result_blocks(state, call_id))
     else
       _other -> state

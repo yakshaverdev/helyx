@@ -206,7 +206,7 @@ defmodule Helyx.Session.BackgroundDeliveryTest do
     # The call starts while the turn is open: the provider does not end it.
     send(proc, {:tool_request, turn_id, "bg", "background", %{"gate" => gate}})
     assert_receive {:waiting, run}
-    assert_receive {:conn, :tool_result, ^proc, {:tool_result, _, "bg", {:ok, start}}}
+    assert_receive {:conn, :tool_result, ^proc, {:tool_result, _, "bg", _, {:ok, start}}}
     [_, id] = Regex.run(~r/\A<background id="(\S+)"/, start)
     assert queue(s) == counts(1, 0, 0)
 

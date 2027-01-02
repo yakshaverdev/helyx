@@ -32,16 +32,14 @@ defmodule Helyx.Provider.Codex.Items do
 
   def notification("item/started", %{"item" => %{"type" => type, "id" => id} = item}, items)
       when type in @tool_item_types do
-    entry =
-      case item do
-        %{"type" => "mcpToolCall", "server" => "helyx", "tool" => tool} when is_binary(tool) ->
-          {:helyx_mcp, tool}
+    case item do
+      %{"type" => "mcpToolCall", "server" => "helyx", "tool" => tool} when is_binary(tool) ->
+        entry = {:helyx_mcp, tool, item["arguments"]}
+        {[tool_call(item), {:mcp_call_open, id}], %{items | open: Map.put(items.open, id, entry)}}
 
-        _other ->
-          type
-      end
-
-    {[tool_call(item)], %{items | open: Map.put(items.open, id, entry)}}
+      _other ->
+        {[tool_call(item)], %{items | open: Map.put(items.open, id, type)}}
+    end
   end
 
   # Emit full text on completion only if no deltas were streamed for this item.
@@ -59,7 +57,7 @@ defmodule Helyx.Provider.Codex.Items do
   def notification("item/completed", %{"item" => %{"type" => type, "id" => id} = item}, items)
       when type in @tool_item_types do
     {entry, open} = Map.pop(items.open, id)
-    unjoined? = match?({:helyx_mcp, _}, entry) and not MapSet.member?(items.joined_mcp, id)
+    unjoined? = match?({:helyx_mcp, _, _}, entry) and not MapSet.member?(items.joined_mcp, id)
     joined_mcp = MapSet.delete(items.joined_mcp, id)
     res = tool_result(item)
     event = if unjoined?, do: {:tool_result, id, :unjoined, res}, else: {:tool_result, id, res}
@@ -72,11 +70,18 @@ defmodule Helyx.Provider.Codex.Items do
   def notification(_method, _params, items), do: {[], items}
 
   @doc false
-  def claim_helyx_mcp(%__MODULE__{open: open, joined_mcp: joined} = items, tool_name)
+  def mark_joined_mcp(%__MODULE__{joined_mcp: joined} = items, id) when is_binary(id),
+    do: %{items | joined_mcp: MapSet.put(joined, id)}
+
+  @doc false
+  def claim_helyx_mcp(items, tool_name, args \\ nil)
+
+  def claim_helyx_mcp(%__MODULE__{open: open, joined_mcp: joined} = items, tool_name, args)
       when is_binary(tool_name) do
     candidates =
-      for {id, {:helyx_mcp, ^tool_name}} <- open,
+      for {id, {:helyx_mcp, ^tool_name, item_args}} <- open,
           not MapSet.member?(joined, id),
+          args_match?(item_args, args),
           do: id
 
     case candidates do
@@ -84,6 +89,11 @@ defmodule Helyx.Provider.Codex.Items do
       _other -> {nil, items}
     end
   end
+
+  defp args_match?(item_args, req_args) when is_map(item_args) and is_map(req_args),
+    do: item_args == req_args
+
+  defp args_match?(_item_args, _req_args), do: true
 
   # Ignore child-thread usage; drop pricing if `cacheWriteInputTokens > 0` since `inputTokens` inclusion is unverified.
   def usage(

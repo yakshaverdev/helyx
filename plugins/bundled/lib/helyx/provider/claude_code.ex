@@ -120,7 +120,7 @@ defmodule Helyx.Provider.ClaudeCode do
     {:ok, [{:reply, from, :ok}], state}
   end
 
-  def request({:tool_result, _turn_id, call_id, result}, from, state),
+  def request({:tool_result, _turn_id, call_id, _exec_id, result}, from, state),
     do: {:ok, [{:reply, from, :ok}], %{state | mcp: MCPServer.result(state.mcp, call_id, result)}}
 
   @impl true

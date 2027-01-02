@@ -30,8 +30,11 @@ defmodule Helyx.Session.ExecutionIdTest do
        %{state | turn: turn_id, script: next_script}}
     end
 
-    def request({:tool_result, turn_id, call_id, result}, from, state) do
-      {events, next_script} = state.script.(:tool_result, turn_id, call_id, result)
+    def request({:tool_result, turn_id, call_id, exec_id, result}, from, state) do
+      {events, next_script} =
+        if is_function(state.script, 5),
+          do: state.script.(:tool_result, turn_id, call_id, exec_id, result),
+          else: state.script.(:tool_result, turn_id, call_id, result)
 
       {:ok, [{:reply, from, :ok} | Enum.map(events, &{:event, turn_id, &1})],
        %{state | script: next_script}}
@@ -803,7 +806,7 @@ defmodule Helyx.Session.ExecutionIdTest do
 
   @tag :tmp_dir
   @tag capture_log: true
-  test "fail-closed store persistence, partial approval, nested ask parent_execution_id, unmapped resume/fork, duplicate call_ids, delayed duplicate, overflow fallback, and codec/fold bounds",
+  test "fail-closed store persistence, partial approval, nested ask parent_execution_id, unmapped resume/fork, duplicate call_ids, explicit correlation, hard cap, concurrent origins, unjoined recovery, and codec/fold bounds",
        %{tmp_dir: dir} do
     dest = start_supervised!({Agent, fn -> %{drafts: %{}, dupes: 0} end}, id: :edge_dest)
     core = start_core([ScriptProvider, AuditHook, ProbeTool, MailDraftTool], sessions_dir: dir)
@@ -1009,8 +1012,9 @@ defmodule Helyx.Session.ExecutionIdTest do
     assert rd0.execution_id == ctx_d0.execution_id
     assert rd1.execution_id == ctx_d1.execution_id
 
-    # 5. Delayed duplicate reply through Core is rejected (both 3-tuple digest check and
-    #    explicit 4-tuple execution_id check) and never closes the newer open execution.
+    # 5. Explicit execution_id correlation: stale 4-tuple reply arriving BEFORE Call 2's
+    #    tool_request is rejected, while two approved native calls reusing an ID with identical
+    #    valid results BOTH succeed.
     seq_c1 = %Message.ToolCall{id: "reuse", name: "probe", arguments: %{"tag" => "first"}}
     seq_c2 = %Message.ToolCall{id: "reuse", name: "probe", arguments: %{"tag" => "second"}}
 
@@ -1022,20 +1026,21 @@ defmodule Helyx.Session.ExecutionIdTest do
            {:message_end, :tool_use, nil},
            {:tool_request, seq_c1.id, seq_c1.name, seq_c1.arguments}
          ],
-         fn :tool_result, _tid, "reuse", r1 ->
+         fn :tool_result, _tid, "reuse", exec_id_1, r1 ->
            {[
-              {:tool_result, "reuse", r1},
+              {:tool_result, "reuse", exec_id_1, r1},
               {:tool_call, seq_c2},
               {:message_end, :tool_use, nil},
+              # Stale duplicate carrying Call 1's execution_id BEFORE Call 2's tool_request!
+              {:tool_result, "reuse", exec_id_1, r1},
               {:tool_request, seq_c2.id, seq_c2.name, seq_c2.arguments}
             ],
-            fn :tool_result, _tid, "reuse", r2 ->
+            fn :tool_result, _tid, "reuse", exec_id_2, r2 ->
               {[
-                 # Stale 4-tuple with wrong execution_id AND stale 3-tuple duplicate of r1
-                 {:tool_result, "reuse", "wrong:0", r1},
-                 {:tool_result, "reuse", r1},
-                 # Genuine reply r2 must still close call 2
-                 {:tool_result, "reuse", r2},
+                 # Stale 4-tuple carrying Call 1's execution_id is rejected
+                 {:tool_result, "reuse", exec_id_1, r1},
+                 # Genuine 4-tuple carrying Call 2's execution_id closes Call 2
+                 {:tool_result, "reuse", exec_id_2, r2},
                  {:done, %{stop_reason: :end_turn, usage: nil}}
                ], nil}
             end}
@@ -1052,9 +1057,41 @@ defmodule Helyx.Session.ExecutionIdTest do
     assert Message.text(m_first) == "ok:first"
     assert Message.text(m_second) == "ok:second"
 
-    # 6. >256 sequential unmapped requests preserve original x:... ID via Store fallback
-    #    even for the evicted 1st call AND the 257th call.
-    n_unmapped = 258
+    # Two approved native calls reusing the same call_id and returning identical results.
+    nat1 = %Message.ToolCall{id: "nat_reuse", name: "Bash", arguments: %{"cmd" => "1"}}
+    nat2 = %Message.ToolCall{id: "nat_reuse", name: "Bash", arguments: %{"cmd" => "2"}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_call, nat1}, {:message_end, :tool_use, nil}, {:approval, "na1", "nat_reuse"}],
+         fn :approval, _tid, "na1", :allow ->
+           {[
+              {:tool_result, "nat_reuse", {:ok, "accepted"}},
+              {:tool_call, nat2},
+              {:message_end, :tool_use, nil},
+              {:approval, "na2", "nat_reuse"}
+            ],
+            fn :approval, _tid, "na2", :allow ->
+              {[
+                 {:tool_result, "nat_reuse", {:ok, "accepted"}},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "identical native results")
+    nat_events = collect_until(:turn_end)
+    assert [%{message: mn1}, %{message: mn2}] = of_type(nat_events, :tool_execution_end)
+    assert Message.text(mn1) == "accepted"
+    assert Message.text(mn2) == "accepted"
+    assert mn1.execution_id != mn2.execution_id
+
+    # 6. Hard per-turn cap (256) on outstanding unmapped requests: 256 succeed, 257th is
+    #    refused cleanly, and binding frees slots for subsequent unmapped requests.
+    cap = 256
 
     unmapped_step =
       fn step_fn, idx ->
@@ -1064,23 +1101,29 @@ defmodule Helyx.Session.ExecutionIdTest do
           arguments: %{"tag" => "u_#{idx}"}
         }
 
-        if idx < n_unmapped do
-          {[{:tool_request, call.id, call.name, call.arguments}],
-           fn :tool_result, _tid, _id, _res -> step_fn.(step_fn, idx + 1) end}
-        else
-          {[{:tool_request, call.id, call.name, call.arguments}],
-           fn :tool_result, _tid, _id, res ->
-             c1 = %Message.ToolCall{id: "um_1", name: "probe", arguments: %{"tag" => "u_1"}}
+        cond do
+          idx <= cap ->
+            {[{:tool_request, call.id, call.name, call.arguments}],
+             fn :tool_result, _tid, _id, _res -> step_fn.(step_fn, idx + 1) end}
 
-             {[
-                {:tool_call, c1},
-                {:tool_call, call},
-                {:message_end, :tool_use, nil},
-                {:tool_result, "um_1", {:ok, "ok:u_1"}},
-                {:tool_result, call.id, res},
-                {:done, %{stop_reason: :end_turn, usage: nil}}
-              ], nil}
-           end}
+          idx == cap + 1 ->
+            {[{:tool_request, call.id, call.name, call.arguments}],
+             fn :tool_result, _tid, _id, cap_res ->
+               send(elem(:persistent_term.get({ProbeTool, core}), 0), {:cap_res, cap_res})
+               c1 = %Message.ToolCall{id: "um_1", name: "probe", arguments: %{"tag" => "u_1"}}
+
+               {[
+                  {:tool_call, c1},
+                  {:message_end, :tool_use, nil},
+                  {:tool_result, "um_1", {:ok, "ok:u_1"}},
+                  # Binding um_1 freed 1 slot; next unmapped request must succeed.
+                  {:tool_request, "um_freed", "probe", %{"tag" => "freed"}}
+                ],
+                fn :tool_result, _tid, "um_freed", freed_res ->
+                  send(elem(:persistent_term.get({ProbeTool, core}), 0), {:freed_res, freed_res})
+                  {[{:done, %{stop_reason: :end_turn, usage: nil}}], nil}
+                end}
+             end}
         end
       end
 
@@ -1088,42 +1131,91 @@ defmodule Helyx.Session.ExecutionIdTest do
       unmapped_step.(unmapped_step, 1)
     end)
 
-    :ok = Session.prompt(s_dup, "many unmapped")
-    many_events = collect_until(:turn_end)
+    :ok = Session.prompt(s_dup, "unmapped hard cap")
+    cap_events = collect_until(:turn_end)
     assert_receive {:probe_ctx, "u_1", ctx_u1}
-    assert_receive {:probe_ctx, "u_258", ctx_u258}
-    [%{message: ru1}, %{message: ru258}] = of_type(many_events, :tool_execution_end)
+    assert_receive {:cap_res, {:error, "too many unbound tool executions in one turn"}}
+    assert_receive {:freed_res, {:ok, "ok:freed"}}
+    assert [%{message: ru1}] = of_type(cap_events, :tool_execution_end)
     assert ru1.execution_id == ctx_u1.execution_id
-    assert ru258.execution_id == ctx_u258.execution_id
 
-    # 6b. After overflow, reusing an already-bound call_id ("um_1") on a new message-backed call
-    #     must NOT restore the consumed old x:... ID.
-    reuse_um1 = %Message.ToolCall{
-      id: "um_1",
-      name: "probe",
-      arguments: %{"tag" => "reused_after_overflow"}
-    }
+    # 6a. Binding an unmapped request reserves {msg_id, 0} in claimed so a second identical
+    #     call_id in the same assistant message receives :1 in both tool context and result.
+    bind_c1 = %Message.ToolCall{id: "dup_bind", name: "probe", arguments: %{"tag" => "db0"}}
+    bind_c2 = %Message.ToolCall{id: "dup_bind", name: "probe", arguments: %{"tag" => "db1"}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_request, bind_c1.id, bind_c1.name, bind_c1.arguments}],
+         fn :tool_result, _tid, "dup_bind", r1 ->
+           {[
+              {:tool_call, bind_c1},
+              {:tool_call, bind_c2},
+              {:message_end, :tool_use, nil},
+              {:tool_request, bind_c2.id, bind_c2.name, bind_c2.arguments}
+            ],
+            fn :tool_result, _tid, "dup_bind", r2 ->
+              {[
+                 {:tool_result, "dup_bind", r1},
+                 {:tool_result, "dup_bind", r2},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "bind reserves claimed")
+    db_events = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "db0", ctx_db0}
+    assert_receive {:probe_ctx, "db1", ctx_db1}
+    assert String.starts_with?(ctx_db0.execution_id, "x:")
+    assert String.ends_with?(ctx_db1.execution_id, ":1")
+    assert [%{message: rdb0}, %{message: rdb1}] = of_type(db_events, :tool_execution_end)
+    assert rdb0.execution_id == ctx_db0.execution_id
+    assert rdb1.execution_id == ctx_db1.execution_id
+
+    # 6b. Two concurrent joined MCP requests sharing the same origin_call_id after one approval
+    #     must NOT share an execution_id: only the first consumes the approval.
+    orig_call = %Message.ToolCall{id: "orig_dup", name: "probe", arguments: %{}}
 
     register_pt(
       {ScriptProvider, core},
       fn :turn, _tid, _ctx, _st ->
         {[
-           {:tool_call, reuse_um1},
+           {:tool_call, orig_call},
            {:message_end, :tool_use, nil},
-           {:tool_request, reuse_um1.id, reuse_um1.name, reuse_um1.arguments}
+           {:approval, "ap_orig", "orig_dup"}
          ],
-         fn :tool_result, _tid, "um_1", res ->
-           {[{:tool_result, "um_1", res}, {:done, %{stop_reason: :end_turn, usage: nil}}], nil}
+         fn :approval, _tid, "ap_orig", :allow ->
+           {[
+              {:tool_request, "mcp_o1", "probe", %{"tag" => "o1", "block_until" => true},
+               "orig_dup"},
+              {:tool_request, "mcp_o2", "probe", %{"tag" => "o2"}, "orig_dup"}
+            ],
+            fn :tool_result, _tid, id1, _r1 ->
+              fn_next = fn :tool_result, _tid, _id2, _r2 ->
+                {[
+                   {:tool_result, "orig_dup", {:ok, "done"}},
+                   {:done, %{stop_reason: :end_turn, usage: nil}}
+                 ], nil}
+              end
+
+              if id1 in ["mcp_o1", "mcp_o2"], do: {[], fn_next}, else: {[], nil}
+            end}
          end}
       end
     )
 
-    :ok = Session.prompt(s_dup, "reuse um_1 after overflow")
-    reuse_events = collect_until(:turn_end)
-    assert_receive {:probe_ctx, "reused_after_overflow", ctx_reused}
-    refute ctx_reused.execution_id == ctx_u1.execution_id
-    [%{message: r_reused}] = of_type(reuse_events, :tool_execution_end)
-    assert r_reused.execution_id == ctx_reused.execution_id
+    :ok = Session.prompt(s_dup, "concurrent origin")
+    assert_receive {:probe_blocked, "o1", o1_pid}
+    send(o1_pid, :release)
+    _ = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "o1", ctx_o1}
+    assert_receive {:probe_ctx, "o2", ctx_o2}
+    assert String.ends_with?(ctx_o1.execution_id, ":0")
+    assert ctx_o2.execution_id != ctx_o1.execution_id
     stop_session(s_dup, fn _ -> Sessions.stop(s_dup) end)
 
     # 6c. Repeated unmapped call_ids before assistant message arrives preserve FIFO order;
@@ -1168,7 +1260,7 @@ defmodule Helyx.Session.ExecutionIdTest do
     assert mr1.execution_id == ctx_rep1.execution_id
     assert mr2.execution_id == ctx_rep2.execution_id
 
-    # Delayed duplicate arriving WHILE Call 2 is still running.
+    # Delayed duplicate carrying Call 1's execution_id arriving WHILE Call 2 is still running.
     run_c1 = %Message.ToolCall{id: "in_flight_dup", name: "probe", arguments: %{"tag" => "first"}}
 
     run_c2 = %Message.ToolCall{
@@ -1185,18 +1277,18 @@ defmodule Helyx.Session.ExecutionIdTest do
            {:message_end, :tool_use, nil},
            {:tool_request, run_c1.id, run_c1.name, run_c1.arguments}
          ],
-         fn :tool_result, _tid, "in_flight_dup", r1 ->
+         fn :tool_result, _tid, "in_flight_dup", exec_id_1, r1 ->
            {[
-              {:tool_result, "in_flight_dup", r1},
+              {:tool_result, "in_flight_dup", exec_id_1, r1},
               {:tool_call, run_c2},
               {:message_end, :tool_use, nil},
               {:tool_request, run_c2.id, run_c2.name, run_c2.arguments},
-              # Stale duplicate of r1 delivered WHILE run_c2 is still running!
-              {:tool_result, "in_flight_dup", r1}
+              # Stale duplicate of r1 with exec_id_1 delivered WHILE run_c2 is still running!
+              {:tool_result, "in_flight_dup", exec_id_1, r1}
             ],
-            fn :tool_result, _tid, "in_flight_dup", r2 ->
+            fn :tool_result, _tid, "in_flight_dup", exec_id_2, r2 ->
               {[
-                 {:tool_result, "in_flight_dup", r2},
+                 {:tool_result, "in_flight_dup", exec_id_2, r2},
                  {:done, %{stop_reason: :end_turn, usage: nil}}
                ], nil}
             end}
@@ -1314,11 +1406,48 @@ defmodule Helyx.Session.ExecutionIdTest do
              e.execution_id == ctx_lost.execution_id and e.status == :completed
            end)
 
+    # Unjoined :mcp_call_open with an approval and provider error stays nil live,
+    # on resume, AND on fork (unjoined_slots takes precedence over approval bindings).
+    ap_uj_call = %Message.ToolCall{id: "ap_uj_err", name: "mcp__helyx__probe", arguments: %{}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, ap_uj_call},
+           {:mcp_call_open, "ap_uj_err"},
+           {:message_end, :tool_use, nil},
+           {:approval, "ap_uj_1", "ap_uj_err"}
+         ],
+         fn :approval, _tid, "ap_uj_1", :allow ->
+           {[{:tool_request, "mcp_unjoined_1", "probe", %{"tag" => "uj_err"}}],
+            fn :tool_result, _tid, "mcp_unjoined_1", _r ->
+              # Provider exits with error before echoing tool_result -> consume_abort must emit nil!
+              {[{:error, "subprocess exited"}], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_r2, "approved unjoined abort")
+    ap_uj_events = collect_until(:turn_end)
+    assert [%{message: m_ap_uj}] = of_type(ap_uj_events, :tool_execution_end)
+    assert m_ap_uj.tool_call_id == "ap_uj_err"
+    assert is_nil(m_ap_uj.execution_id)
+
     # Nested child completion does NOT overwrite parent recovery ID after parent crashes!
+    # Also include an open unjoined :mcp_call_open call in the same crashed session to verify
+    # crash-before-echo recovery produces nil (not a fabricated message:position ID).
     nest_crash_call = %Message.ToolCall{
       id: "nest_parent_crash",
       name: "probe",
       arguments: %{"tag" => "parent_crash", "block_nested_parent" => true}
+    }
+
+    uj_crash_call = %Message.ToolCall{
+      id: "uj_crash_open",
+      name: "mcp__helyx__probe",
+      arguments: %{}
     }
 
     register_pt(
@@ -1326,6 +1455,8 @@ defmodule Helyx.Session.ExecutionIdTest do
       fn :turn, _tid, _ctx, _st ->
         {[
            {:tool_call, nest_crash_call},
+           {:tool_call, uj_crash_call},
+           {:mcp_call_open, "uj_crash_open"},
            {:message_end, :tool_use, nil},
            {:tool_request, nest_crash_call.id, nest_crash_call.name, nest_crash_call.arguments}
          ], fn :tool_result, _tid, _id, _r -> {[], nil} end}
@@ -1348,15 +1479,46 @@ defmodule Helyx.Session.ExecutionIdTest do
     assert parent_repaired.execution_id == crashed_parent_exec_id
     refute String.contains?(parent_repaired.execution_id, "/")
 
-    # Confirm the earlier unjoined slot stayed nil on resume, while joined slot kept its ID.
+    # Confirm unjoined slots (echoed, aborted, and crashed) stayed nil on resume and fork,
+    # while the joined slot kept its execution_id.
     resumed_uj =
       Enum.find(snap_r2.messages, &(&1.role == :tool_result and &1.tool_call_id == "uj_1"))
 
     resumed_joined =
       Enum.find(snap_r2.messages, &(&1.role == :tool_result and &1.tool_call_id == "uj_2"))
 
+    resumed_ap_uj =
+      Enum.find(snap_r2.messages, &(&1.role == :tool_result and &1.tool_call_id == "ap_uj_err"))
+
+    resumed_uj_crash =
+      Enum.find(
+        snap_r2.messages,
+        &(&1.role == :tool_result and &1.tool_call_id == "uj_crash_open")
+      )
+
     assert is_nil(resumed_uj.execution_id)
     assert resumed_joined.execution_id == m_joined.execution_id
+    assert is_nil(resumed_ap_uj.execution_id)
+    assert is_nil(resumed_uj_crash.execution_id)
+
+    {:ok, s_r2_forked} = Sessions.fork(core, s_r2.id)
+    {:ok, snap_r2_fork, _} = Session.subscribe(s_r2_forked)
+
+    forked_ap_uj =
+      Enum.find(
+        snap_r2_fork.messages,
+        &(&1.role == :tool_result and &1.tool_call_id == "ap_uj_err")
+      )
+
+    forked_uj_crash =
+      Enum.find(
+        snap_r2_fork.messages,
+        &(&1.role == :tool_result and &1.tool_call_id == "uj_crash_open")
+      )
+
+    assert is_nil(forked_ap_uj.execution_id)
+    assert is_nil(forked_uj_crash.execution_id)
+    stop_session(s_r2_forked, fn _ -> Sessions.stop(s_r2_forked) end)
     stop_session(s_r2_resumed, fn _ -> Sessions.stop(s_r2_resumed) end)
 
     # 7. Store.Codec & Store.Fold negative validation on malformed execution_ids/fields.
