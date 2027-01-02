@@ -522,14 +522,10 @@ defmodule Helyx.Session.Suspension do
     messages
     |> Enum.drop_while(&(&1.id != message_id))
     |> case do
-      [_assistant | tail] ->
-        tail
-        |> Enum.take_while(&match?(%Message{role: :tool_result}, &1))
-        |> MapSet.new(& &1.tool_call_id)
-
-      [] ->
-        MapSet.new()
+      [_assistant | tail] -> Enum.take_while(tail, &match?(%Message{role: :tool_result}, &1))
+      [] -> []
     end
+    |> MapSet.new(& &1.tool_call_id)
   end
 
   defp decode_permission_mode("supervised"), do: {:ok, :supervised}
