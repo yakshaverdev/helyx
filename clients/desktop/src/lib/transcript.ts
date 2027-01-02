@@ -1,3 +1,4 @@
+import { ownGet } from "../../../shared/wire";
 import type { ContentBlock, Message, ToolProgress, UiBlock } from "./types";
 
 export interface ToolCall {
@@ -77,7 +78,7 @@ export function transcriptRows(
     message.content.forEach((block, index) => {
       const id = `${message.id}:${index}`;
       if (block.type === "tool_call") {
-        const live = toolProgress[block.id];
+        const live = ownGet(toolProgress, block.id);
         const call: ToolCall = {
           id: block.id,
           name: block.name,
@@ -103,7 +104,22 @@ export function transcriptRows(
       }
     });
   }
-  return rows;
+  // Surface non-diff live UI blocks (e.g. running Codemode `code_trace`) right after their tool group.
+  const out: TranscriptRow[] = [];
+  for (const row of rows) {
+    out.push(row);
+    if (row.kind === "tools") {
+      for (const c of row.calls) {
+        if (c.state === "running" || c.state === "waiting") {
+          const liveShown = c.ui_blocks.filter((b) => b.kind !== "diff");
+          if (liveShown.length) {
+            out.push({ kind: "blocks", id: c.id + ":live-blocks", blocks: liveShown });
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /** A one-line summary of a call's arguments: its path, command, or pattern. */

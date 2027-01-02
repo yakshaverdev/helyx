@@ -2,18 +2,19 @@ defmodule Helyx.Session.Progress do
   @moduledoc false
   # Ephemeral, bounded, coalesced progress streaming for running tool calls.
   #
-  # Tool Tasks write their latest bounded snapshot into a per-session ETS slot
-  # and flip a 1-bit `:atomics` dirty flag so flooding progress updates from a
-  # fast tool never floods `Session.Server`'s mailbox. `Session.Server` emits
-  # `:tool_execution_update` immediately on the leading edge and coalesces
-  # bursts on a per-call cooldown timer, clearing all state when the call ends,
-  # detaches to background, or aborts.
+  # Tool Tasks copy at most a bounded raw tail (16 KiB + 3 UTF-8 boundary bytes)
+  # into a per-session ETS slot and flip a 1-bit `:atomics` dirty flag so fast
+  # tools never flood `Session.Server`'s mailbox or share giant parent binaries.
+  # `Session.Server` repairs UTF-8 on emission at most once per cooldown interval,
+  # deduplicates identical snapshots while preserving rate-limiting, and deletes
+  # ETS slots only after confirmed task shutdown.
 
   alias Helyx.Session.{Runs, Turn}
   alias Helyx.Session.Server.{Events, State, TurnInactivity}
   alias Helyx.UIBlock
 
   @max_text_bytes 16_384
+  @raw_tail_bytes @max_text_bytes + 3
   @coalesce_ms 150
   @allowed_keys [:text, :append, :ui_blocks]
 
@@ -80,24 +81,21 @@ defmodule Helyx.Session.Progress do
   @doc """
   Called from a running tool Task by `Helyx.Tool.progress/1`.
 
-  No-op outside a running tool call (or after `Helyx.Tool.started/1`). Validates
-  and bounds the update in the caller Task before writing the ETS slot.
+  Validates argument shape unconditionally (so standalone tool tests catch bad
+  calls), then no-ops when called outside a running tool call or after
+  `Helyx.Tool.started/1` detaches to background.
   """
   @spec emit_from_task(String.t() | keyword() | map()) :: :ok
   def emit_from_task(input) do
     case Process.get(:helyx_progress) do
       %{session: session, table: table, token: token, flag: flag} ->
         case normalize_input(input) do
-          :noop ->
-            :ok
-
-          {:ok, payload} ->
-            publish(session, table, token, flag, payload)
+          :noop -> :ok
+          {:ok, payload} -> publish(session, table, token, flag, payload)
         end
 
       nil ->
-        # Still validate shape when passed bad arguments? Only skip I/O outside a call
-        # so standalone tool unit tests calling `Bash.run/2` work cleanly with zero overhead.
+        validate_shape!(input)
         :ok
     end
   end
@@ -144,6 +142,7 @@ defmodule Helyx.Session.Progress do
       ) do
     case Map.pop(progress, token) do
       {nil, _progress} ->
+        delete_slot(table, token)
         state
 
       {entry, rest} ->
@@ -174,7 +173,10 @@ defmodule Helyx.Session.Progress do
     clear_tokens(state, tokens)
   end
 
-  @doc "Repairs UTF-8 and keeps at most the last `max_bytes` bytes on a clean UTF-8 boundary."
+  @doc """
+  Repairs UTF-8 and keeps at most the last `max_bytes` bytes on a clean UTF-8
+  boundary, returning an owned binary that does not retain any larger parent.
+  """
   @spec tail_utf8(binary(), pos_integer()) :: String.t()
   def tail_utf8(bin, max_bytes \\ @max_text_bytes) when is_binary(bin) and max_bytes > 0 do
     slice =
@@ -184,19 +186,74 @@ defmodule Helyx.Session.Progress do
 
     repaired = if String.valid?(slice), do: slice, else: String.replace_invalid(slice)
 
-    if byte_size(repaired) <= max_bytes do
-      repaired
-    else
-      repaired
-      |> binary_part(byte_size(repaired) - max_bytes, max_bytes)
-      |> drop_leading_cont()
-    end
+    trimmed =
+      if byte_size(repaired) <= max_bytes do
+        repaired
+      else
+        repaired
+        |> binary_part(byte_size(repaired) - max_bytes, max_bytes)
+        |> drop_leading_cont()
+      end
+
+    :binary.copy(trimmed)
   end
 
-  # Caller-side normalization
+  # Caller-side validation and fast raw-tail buffering (no UTF-8 scan per chunk)
+
+  defp validate_shape!(text) when is_binary(text), do: :ok
+
+  defp validate_shape!(opts) when is_list(opts) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "Helyx.Tool.progress/1 expects a binary, keyword list, or map")
+
+    validate_pairs!(opts)
+  end
+
+  defp validate_shape!(opts) when is_map(opts) and not is_struct(opts),
+    do: validate_pairs!(Map.to_list(opts))
+
+  defp validate_shape!(_other),
+    do: raise(ArgumentError, "Helyx.Tool.progress/1 expects a binary, keyword list, or map")
+
+  defp validate_pairs!(pairs) do
+    for {key, _val} <- pairs do
+      unless key in @allowed_keys do
+        raise ArgumentError,
+              "unknown Helyx.Tool.progress/1 key #{inspect(key)}; expected :text, :append, or :ui_blocks"
+      end
+    end
+
+    if Keyword.has_key?(pairs, :text) and Keyword.has_key?(pairs, :append) do
+      raise ArgumentError, "Helyx.Tool.progress/1 cannot specify both :text and :append"
+    end
+
+    validate_text_arg!(Keyword.get(pairs, :text), :text)
+    validate_append_arg!(Keyword.fetch(pairs, :append))
+    _ = resolve_ui_blocks(pairs)
+    :ok
+  end
+
+  defp validate_text_arg!(nil, _key), do: :ok
+  defp validate_text_arg!(bin, _key) when is_binary(bin), do: :ok
+
+  defp validate_text_arg!(_other, key),
+    do: raise(ArgumentError, "Helyx.Tool.progress/1 #{inspect(key)} must be a binary or nil")
+
+  defp validate_append_arg!(:error), do: :ok
+  defp validate_append_arg!({:ok, bin}) when is_binary(bin), do: :ok
+
+  defp validate_append_arg!(_other),
+    do: raise(ArgumentError, "Helyx.Tool.progress/1 :append must be a binary")
 
   defp normalize_input(text) when is_binary(text) do
-    normalize_opts(text: text)
+    if text == "" do
+      Process.put(:helyx_progress_tail, "")
+      :noop
+    else
+      raw = copy_raw_tail(text)
+      Process.put(:helyx_progress_tail, raw)
+      {:ok, %{raw_text: raw}}
+    end
   end
 
   defp normalize_input(opts) when is_list(opts) do
@@ -206,72 +263,71 @@ defmodule Helyx.Session.Progress do
     normalize_opts(opts)
   end
 
-  defp normalize_input(opts) when is_map(opts) and not is_struct(opts) do
-    normalize_opts(Map.to_list(opts))
-  end
+  defp normalize_input(opts) when is_map(opts) and not is_struct(opts),
+    do: normalize_opts(Map.to_list(opts))
 
-  defp normalize_input(_other) do
-    raise ArgumentError, "Helyx.Tool.progress/1 expects a binary, keyword list, or map"
-  end
+  defp normalize_input(_other),
+    do: raise(ArgumentError, "Helyx.Tool.progress/1 expects a binary, keyword list, or map")
 
   defp normalize_opts(pairs) do
-    for {key, _val} <- pairs do
-      unless key in @allowed_keys do
-        raise ArgumentError,
-              "unknown Helyx.Tool.progress/1 key #{inspect(key)}; expected :text, :append, or :ui_blocks"
-      end
-    end
-
-    has_text? = Keyword.has_key?(pairs, :text)
-    has_append? = Keyword.has_key?(pairs, :append)
-
-    if has_text? and has_append? do
-      raise ArgumentError, "Helyx.Tool.progress/1 cannot specify both :text and :append"
-    end
-
-    text = resolve_text(pairs, has_text?, has_append?)
+    validate_pairs!(pairs)
+    raw_text = resolve_raw_text(pairs)
     ui_blocks = resolve_ui_blocks(pairs)
 
     payload =
       %{}
-      |> maybe_put(:text, text)
+      |> maybe_put(:raw_text, raw_text)
       |> maybe_put(:ui_blocks, ui_blocks)
 
     if map_size(payload) == 0, do: :noop, else: {:ok, payload}
   end
 
-  defp resolve_text(pairs, true, false) do
-    case Keyword.fetch!(pairs, :text) do
-      nil ->
+  defp resolve_raw_text(pairs) do
+    cond do
+      Keyword.has_key?(pairs, :text) ->
+        case Keyword.fetch!(pairs, :text) do
+          nil ->
+            nil
+
+          "" ->
+            Process.put(:helyx_progress_tail, "")
+            nil
+
+          text ->
+            raw = copy_raw_tail(text)
+            Process.put(:helyx_progress_tail, raw)
+            raw
+        end
+
+      Keyword.has_key?(pairs, :append) ->
+        case Keyword.fetch!(pairs, :append) do
+          "" ->
+            nil
+
+          chunk ->
+            prev = Process.get(:helyx_progress_tail, "")
+            next = keep_raw_tail(prev <> chunk)
+            Process.put(:helyx_progress_tail, next)
+            copy_raw_tail(next)
+        end
+
+      true ->
         nil
-
-      text when is_binary(text) ->
-        trimmed = tail_utf8(text, @max_text_bytes)
-        Process.put(:helyx_progress_tail, trimmed)
-        if trimmed == "", do: nil, else: trimmed
-
-      _other ->
-        raise ArgumentError, "Helyx.Tool.progress/1 :text must be a binary or nil"
     end
   end
 
-  defp resolve_text(pairs, false, true) do
-    case Keyword.fetch!(pairs, :append) do
-      "" ->
-        nil
+  # Amortize raw tail trimming at 2x the raw window; keep raw bytes so multi-byte
+  # UTF-8 characters split across `:append` chunks reassemble cleanly before repair.
+  defp keep_raw_tail(bin) when byte_size(bin) <= 2 * @raw_tail_bytes, do: bin
 
-      chunk when is_binary(chunk) ->
-        prev = Process.get(:helyx_progress_tail, "")
-        next = tail_utf8(prev <> chunk, @max_text_bytes)
-        Process.put(:helyx_progress_tail, next)
-        if next == "", do: nil, else: next
+  defp keep_raw_tail(bin),
+    do: :binary.copy(binary_part(bin, byte_size(bin) - @raw_tail_bytes, @raw_tail_bytes))
 
-      _other ->
-        raise ArgumentError, "Helyx.Tool.progress/1 :append must be a binary"
-    end
-  end
+  # Always copy the published slice so ETS never pins a large caller binary (e.g. Bash's 400 KB tail).
+  defp copy_raw_tail(bin) when byte_size(bin) <= @raw_tail_bytes, do: :binary.copy(bin)
 
-  defp resolve_text(_pairs, false, false), do: nil
+  defp copy_raw_tail(bin),
+    do: :binary.copy(binary_part(bin, byte_size(bin) - @raw_tail_bytes, @raw_tail_bytes))
 
   defp resolve_ui_blocks(pairs) do
     case Keyword.fetch(pairs, :ui_blocks) do
@@ -315,14 +371,12 @@ defmodule Helyx.Session.Progress do
     ArgumentError -> :ok
   end
 
-  # Session.Server coalescing
+  # Session.Server coalescing and emission-time UTF-8 repair
 
   defp active_turn?(%State{phase: %{turn: %Turn{id: turn_id}}}, turn_id), do: true
   defp active_turn?(_state, _turn_id), do: false
 
-  defp dispatch_update(state, token, %{timer: nil} = entry) do
-    emit_and_arm(state, token, entry)
-  end
+  defp dispatch_update(state, token, %{timer: nil} = entry), do: emit_and_arm(state, token, entry)
 
   defp dispatch_update(%State{runs: runs} = state, token, entry) do
     %{state | runs: %{runs | progress: Map.put(runs.progress, token, %{entry | pending?: true})}}
@@ -343,7 +397,7 @@ defmodule Helyx.Session.Progress do
     # after our lookup flips 0 -> 1 and schedules the next flush.
     :atomics.put(entry.flag, 1, 0)
 
-    case lookup_payload(runs.progress_table, token) do
+    case lookup_and_prepare(runs.progress_table, token) do
       {:ok, payload} when payload != entry.last_emitted ->
         data = event_data(entry, payload)
 
@@ -355,9 +409,46 @@ defmodule Helyx.Session.Progress do
         timer = Process.send_after(self(), {:tool_progress_flush, token}, runs.progress_ms)
         put_entry(state, token, %{entry | timer: timer, pending?: false, last_emitted: payload})
 
-      _unchanged_or_missing ->
+      {:ok, _unchanged} ->
+        # Still arm cooldown so repeated identical updates cannot spam Session.Server.
+        timer = Process.send_after(self(), {:tool_progress_flush, token}, runs.progress_ms)
+        put_entry(state, token, %{entry | timer: timer, pending?: false})
+
+      :missing ->
         put_entry(state, token, %{entry | timer: nil, pending?: false})
     end
+  end
+
+  defp lookup_and_prepare(nil, _token), do: :missing
+
+  defp lookup_and_prepare(table, token) do
+    case :ets.lookup(table, token) do
+      [{^token, raw_payload}] -> prepare_payload(raw_payload)
+      [] -> :missing
+    end
+  rescue
+    ArgumentError -> :missing
+  end
+
+  defp prepare_payload(raw_payload) do
+    text =
+      case Map.get(raw_payload, :raw_text) do
+        bin when is_binary(bin) ->
+          repaired = tail_utf8(bin, @max_text_bytes)
+          if repaired == "", do: nil, else: repaired
+
+        nil ->
+          nil
+      end
+
+    ui_blocks = Map.get(raw_payload, :ui_blocks)
+
+    payload =
+      %{}
+      |> maybe_put(:text, text)
+      |> maybe_put(:ui_blocks, ui_blocks)
+
+    if map_size(payload) == 0, do: :missing, else: {:ok, payload}
   end
 
   defp event_data(entry, payload) do
@@ -371,30 +462,21 @@ defmodule Helyx.Session.Progress do
     Map.merge(base, payload)
   end
 
-  defp lookup_payload(nil, _token), do: :missing
-
-  defp lookup_payload(table, token) do
-    case :ets.lookup(table, token) do
-      [{^token, payload}] -> {:ok, payload}
-      [] -> :missing
-    end
-  rescue
-    ArgumentError -> :missing
-  end
-
   defp put_entry(%State{runs: runs} = state, token, entry),
     do: %{state | runs: %{runs | progress: Map.put(runs.progress, token, entry)}}
 
   defp cancel_entry(table, token, entry) do
     if entry.timer, do: Process.cancel_timer(entry.timer)
+    delete_slot(table, token)
+  end
 
-    if table do
-      try do
-        :ets.delete(table, token)
-      rescue
-        ArgumentError -> :ok
-      end
-    end
+  defp delete_slot(nil, _token), do: :ok
+
+  defp delete_slot(table, token) do
+    :ets.delete(table, token)
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   defp drop_leading_cont(<<2::2, _::6, rest::binary>>), do: drop_leading_cont(rest)

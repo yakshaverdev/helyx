@@ -518,9 +518,9 @@ defmodule Helyx.Session.Runs do
 
     state =
       state
-      |> Progress.clear_turn(turn_id)
       |> Nested.drop_for_turn(turn_id)
       |> kill_and_release(refs, turn_id)
+      |> Progress.clear_turn(turn_id)
 
     {releasing_turn?(state.runs, turn_id, :foreground), state}
   end
@@ -545,9 +545,9 @@ defmodule Helyx.Session.Runs do
 
     state =
       %{state | runs: %{runs | releases: releases, release_queue: release_queue}}
-      |> Progress.clear_turn(turn_id)
       |> Nested.drop_for_turn(turn_id)
       |> kill_and_release(refs, turn_id)
+      |> Progress.clear_turn(turn_id)
 
     {task_ids ++ release_ids, releasing_turn?(state.runs, turn_id, :all), state}
   end
@@ -745,6 +745,7 @@ defmodule Helyx.Session.Runs do
 
     state =
       state
+      |> Progress.clear_tokens(Enum.map(orphans, & &1.progress_token))
       |> pop_tasks([ref])
       |> drop_exits(Enum.map(orphans, & &1.task.pid))
       |> Asks.ended(entry.task.pid)
@@ -790,7 +791,6 @@ defmodule Helyx.Session.Runs do
         {gone, tasks} = Map.split(runs.tasks, nested_refs ++ hook_refs)
         orphans = Map.values(gone)
         state = %{state | runs: %{runs | tasks: tasks}}
-        state = Progress.clear_tokens(state, Enum.map(orphans, & &1.progress_token))
         state = if call_kind?(entry.kind), do: Nested.drop(state, chain_id), else: state
         {orphans, state}
     end

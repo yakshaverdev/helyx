@@ -255,8 +255,10 @@ defmodule Helyx.Tool do
     * `:append` – incremental chunk appended to a process-local rolling #{Helyx.Session.Progress.max_text_bytes()}-byte UTF-8 tail
     * `:ui_blocks` – replaceable list of up to #{Helyx.UIBlock.max_result_blocks()} validated `Helyx.UIBlock` maps
 
-  `:text` and `:append` are mutually exclusive. No-op when called outside a
-  running tool call or after `started/1` detaches to a background run.
+  `:text` and `:append` are mutually exclusive. Each update replaces the call's
+  current ephemeral progress snapshot. Argument shape is validated even outside
+  a running tool call; emission is a no-op outside a running call or after
+  `started/1` detaches to a background run.
   """
   @spec progress(String.t() | keyword() | map()) :: :ok
   def progress(update), do: Helyx.Session.Progress.emit_from_task(update)

@@ -456,5 +456,6 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
     });
     expect(() => parseServerFrame(mkUpdate("a".repeat(16_384)), () => null)).not.toThrow();
     expect(() => parseServerFrame(mkUpdate("a".repeat(16_385)), () => null)).toThrow(ProtocolBreakError);
+    expect(() => parseServerFrame(mkUpdate("\uD800"), () => null)).toThrow(ProtocolBreakError);
   });
 });

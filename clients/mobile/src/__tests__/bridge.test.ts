@@ -798,5 +798,38 @@ describe("createWireMobileBridge", () => {
       expect(callRow && callRow.type === "call" ? callRow.result?.id : null).toBe("r_live");
       expect(callRow && callRow.type === "call" ? callRow.progress : undefined).toBeUndefined();
     });
+
+    // Unresolved call with prototype-property id ("constructor") does not crash bridge projection.
+    emit(1, {
+      kind: "frames",
+      epoch: 1,
+      frames: [
+        JSON.stringify({
+          type: "event",
+          sub: "sub-s1",
+          event: {
+            type: "message_end",
+            session_id: "s1",
+            instance_id: "i1",
+            turn_id: "t1",
+            seq: 5,
+            data: {
+              message: {
+                id: "a2",
+                role: "assistant",
+                model: "openai/gpt-4o",
+                stop_reason: "tool_use",
+                content: [{ type: "tool_call", id: "constructor", name: "bash", arguments: { command: "pwd" } }],
+              },
+            },
+          },
+        }),
+      ],
+    });
+
+    await vi.waitFor(() => {
+      const ctorRow = latest?.session?.rows.find((r) => r.type === "call" && r.call.type === "toolCall" && r.call.id === "constructor");
+      expect(ctorRow && ctorRow.type === "call" ? ctorRow.progress : "missing").toBeUndefined();
+    });
   });
 });

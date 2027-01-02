@@ -67,9 +67,18 @@ defmodule Helyx.Session.ToolProgressTest do
         )
 
       Process.sleep(200)
-      :ok = Helyx.Tool.progress(append: "\nstep 2")
+      # Split multi-byte UTF-8 ("é" = <<0xC3, 0xA9>>) across two :append chunks.
+      :ok = Helyx.Tool.progress(append: <<"\nstep 2 ", 0xC3>>)
+      :ok = Helyx.Tool.progress(append: <<0xA9>>)
       Process.sleep(200)
       {:ok, "FINAL_RESULT"}
+    end
+
+    def run(%{"mode" => "large_binary"}, _cwd) do
+      huge = String.duplicate("a", 2 * 1_048_576) <> "TAIL_MARKER"
+      :ok = Helyx.Tool.progress(huge)
+      Process.sleep(50)
+      {:ok, "large_done"}
     end
 
     def run(%{"mode" => "flood"}, _cwd) do
@@ -102,7 +111,12 @@ defmodule Helyx.Session.ToolProgressTest do
       pid = :persistent_term.get({__MODULE__, key})
       :ok = Helyx.Tool.progress("before_abort")
       send(pid, :progress_sent)
-      Process.sleep(10_000)
+
+      Stream.iterate(1, &(&1 + 1))
+      |> Enum.each(fn i ->
+        :ok = Helyx.Tool.progress("spin-#{i}")
+      end)
+
       {:ok, "unreachable"}
     end
 
@@ -126,8 +140,10 @@ defmodule Helyx.Session.ToolProgressTest do
 
   test "emits coalesced bounded updates, supports nested parent_call_id, never persists or leaks to model, and ignores late/aborted/detached progress",
        %{tmp_dir: dir} do
-    # Calling Helyx.Tool.progress/1 outside a tool Task is a clean no-op.
+    # Calling Helyx.Tool.progress/1 outside a tool Task is a no-op for valid input,
+    # and still validates bad arguments.
     assert :ok = Helyx.Tool.progress("outside_call")
+    assert_raise ArgumentError, fn -> Helyx.Tool.progress(unknown: "x") end
 
     core = :"prog_core_#{System.unique_integer([:positive])}"
     model = "pm_#{System.unique_integer([:positive])}"
@@ -142,6 +158,8 @@ defmodule Helyx.Session.ToolProgressTest do
     CaptureProvider.script(core, model, [
       [%ToolCall{id: "c_steps", name: "stream_tool", arguments: %{"mode" => "steps"}}],
       ["Steps done."],
+      [%ToolCall{id: "c_large", name: "stream_tool", arguments: %{"mode" => "large_binary"}}],
+      ["Large done."],
       [%ToolCall{id: "c_flood", name: "stream_tool", arguments: %{"mode" => "flood"}}],
       ["Flood done."],
       [%ToolCall{id: "c_nested", name: "stream_tool", arguments: %{"mode" => "nested_parent"}}],
@@ -164,7 +182,8 @@ defmodule Helyx.Session.ToolProgressTest do
     assert Enum.all?(updates1, &(&1.call_id == "c_steps" and &1.tool == "stream_tool"))
     assert hd(updates1).text == "step 1"
     assert hd(updates1).ui_blocks == [%{"kind" => "note", "text" => "PHASE_1"}]
-    assert List.last(updates1).text == "step 1\nstep 2"
+    # Split multi-byte UTF-8 ("é") across two :append chunks reassembles without corruption.
+    assert List.last(updates1).text == "step 1\nstep 2 é"
 
     # Ordering: every update precedes tool_execution_end.
     end_idx = Enum.find_index(events1, &(&1.type == :tool_execution_end))
@@ -185,6 +204,17 @@ defmodule Helyx.Session.ToolProgressTest do
     assert Message.text(tool_msg) == "FINAL_RESULT"
     refute Message.text(tool_msg) =~ "step 1"
     refute Message.text(tool_msg) =~ "PHASE_1"
+
+    # 1a-ii. Emitted 16 KiB tail owns a compact binary and does NOT retain a 2 MiB parent binary.
+    assert :ok = Session.prompt(session, "run large")
+    events_large = collect_until(:turn_end)
+    assert_received {:provider_context, _}
+    assert_received {:provider_context, _}
+
+    [large_update | _] = of_type(events_large, :tool_execution_update)
+    assert String.ends_with?(large_update.text, "TAIL_MARKER")
+    assert byte_size(large_update.text) <= Progress.max_text_bytes()
+    assert :binary.referenced_byte_size(large_update.text) <= Progress.max_text_bytes()
 
     # 1b. Flood of 5,000 updates coalesces to a handful of bounded valid-UTF-8 tails keeping latest line.
     assert :ok = Session.prompt(session, "run flood")
@@ -221,13 +251,16 @@ defmodule Helyx.Session.ToolProgressTest do
     updates4 = of_type(events4, :tool_execution_update)
     refute Enum.any?(updates4, &(&1[:text] =~ "AFTER_DETACH_SHOULD_NOT_EMIT"))
 
-    # 1e. Invalid arguments raise inside running call.
+    # 1e. Invalid arguments raise inside running call and tool returns {:ok, "validated"}.
     assert :ok = Session.prompt(session, "run bad")
-    _events5 = collect_until(:turn_end)
+    events5 = collect_until(:turn_end)
     assert_received {:provider_context, _}
     assert_received {:provider_context, _}
+    [%{message: bad_msg}] = of_type(events5, :tool_execution_end)
+    assert bad_msg.is_error == false
+    assert Message.text(bad_msg) == "validated"
 
-    # 2. Abort stops progress immediately and ignores late ticks.
+    # 2. Aborting a continuously publishing tool stops progress immediately, leaves 0 ETS slots, and ignores late ticks.
     key = "abort_#{System.unique_integer([:positive])}"
     :persistent_term.put({StreamTool, key}, self())
     on_exit(fn -> :persistent_term.erase({StreamTool, key}) end)
@@ -246,9 +279,20 @@ defmodule Helyx.Session.ToolProgressTest do
     assert_receive :progress_sent, 5_000
     assert :ok = Session.abort(session)
     _abort_events = collect_until(:turn_end)
+    # Verify the session's progress ETS table has 0 leaked slots after abort.
+    server_pid = Session.pid(session)
+
+    owned_progress_tables =
+      Enum.filter(:ets.all(), fn tab ->
+        :ets.info(tab, :owner) == server_pid and :ets.info(tab, :name) == :helyx_tool_progress
+      end)
+
+    assert [progress_tab] = owned_progress_tables
+    assert :ets.info(progress_tab, :size) == 0
+
     # Sending stale internal messages after abort must never emit updates.
-    send(Session.pid(session), {:tool_progress, make_ref()})
-    send(Session.pid(session), {:tool_progress_flush, make_ref()})
+    send(server_pid, {:tool_progress, make_ref()})
+    send(server_pid, {:tool_progress_flush, make_ref()})
     refute_receive {:helyx_event, %Event{type: :tool_execution_update}}, 200
 
     # 3. Stop and resume from SQLite: zero progress events persisted in transcript.

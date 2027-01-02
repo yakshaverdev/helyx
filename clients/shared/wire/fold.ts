@@ -50,7 +50,7 @@ export function createSessionState(): SessionFoldState {
     messages: [],
     more: false,
     partial: null,
-    tool_progress: {},
+    tool_progress: emptyToolProgress(),
     notices: [],
     usage: emptyTotals(),
     context: null,
@@ -162,14 +162,27 @@ function pushNotice(notices: string[], text: string): string[] {
 
 const MAX_TOOL_PROGRESS_ENTRIES = 64;
 
+function emptyToolProgress(): Record<string, ToolProgress> {
+  return Object.create(null) as Record<string, ToolProgress>;
+}
+
+/** Prototype-safe own-property lookup for untrusted wire IDs (e.g. `call_id = "constructor"`). */
+export function ownGet<T>(record: Record<string, T> | undefined | null, key: string): T | undefined {
+  if (!record) return undefined;
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 function putToolProgress(
   prev: Record<string, ToolProgress>,
   progress: ToolProgress,
 ): Record<string, ToolProgress> {
-  const next: Record<string, ToolProgress> = { ...prev, [progress.call_id]: progress };
+  const next = Object.assign(emptyToolProgress(), prev);
+  next[progress.call_id] = progress;
   const keys = Object.keys(next);
   if (keys.length > MAX_TOOL_PROGRESS_ENTRIES) {
-    delete next[keys[0]];
+    // Prefer evicting an older nested entry before evicting a running top-level call.
+    const victim = keys.find((k) => next[k].parent_call_id !== null) ?? keys[0];
+    delete next[victim];
   }
   return next;
 }
@@ -180,7 +193,7 @@ function clearToolProgress(
 ): Record<string, ToolProgress> {
   if (!callId) return prev;
   let changed = false;
-  const next: Record<string, ToolProgress> = {};
+  const next = emptyToolProgress();
   for (const [key, entry] of Object.entries(prev)) {
     if (key === callId || entry.parent_call_id === callId) {
       changed = true;
@@ -244,7 +257,7 @@ export function applySubscribed(state: SessionFoldState, subscribed: Subscribed)
       messages: trimmed.messages,
       more: trimmed.more,
       partial: snap.turn ? snap.turn.partial : null,
-      tool_progress: {},
+      tool_progress: emptyToolProgress(),
       notices: [],
       usage: snap.usage,
       context: snap.context,
@@ -299,7 +312,7 @@ export function applyEvent(state: SessionFoldState, event: WireEvent): SessionFo
         ...base,
         running: false,
         partial: null,
-        tool_progress: {},
+        tool_progress: emptyToolProgress(),
         notices: data.outcome.kind === "error" ? pushNotice(base.notices, data.outcome.text) : base.notices,
         outcome: data.outcome,
       };

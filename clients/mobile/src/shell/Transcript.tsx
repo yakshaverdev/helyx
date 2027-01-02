@@ -71,14 +71,23 @@ function WorkGroup({ tools, running, ms }: { tools: ToolRow[]; running: boolean;
       {open ? (
         <View style={{ paddingLeft: 20, gap: 4, paddingBottom: 4 }}>
           {tools.map((t) => (
-            <View key={t.id} style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
-              {t.running ? <AgentRing size={8} /> : null}
-              <T variant="mono" tone={t.error ? "delInk" : "ink2"}>
-                {t.name}
-              </T>
-              <T variant="mono" tone="ink3" numberOfLines={1} style={{ flex: 1 }}>
-                {t.argument}
-              </T>
+            <View key={t.id} style={{ gap: 4 }}>
+              <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                {t.running ? <AgentRing size={8} /> : null}
+                <T variant="mono" tone={t.error ? "delInk" : "ink2"}>
+                  {t.name}
+                </T>
+                <T variant="mono" tone="ink3" numberOfLines={1} style={{ flex: 1 }}>
+                  {t.argument}
+                </T>
+              </View>
+              {t.running && t.progressText ? (
+                <View style={{ backgroundColor: c.block, borderRadius: radius.block, paddingHorizontal: 10, paddingVertical: 6 }}>
+                  <T variant="mono" tone="ink3" numberOfLines={6}>
+                    {t.progressText}
+                  </T>
+                </View>
+              ) : null}
             </View>
           ))}
         </View>

@@ -7,6 +7,7 @@ import {
   MAX_CODE_BYTES,
   MAX_RESULT_BLOCKS,
   SERVER_FRAME_BYTES,
+  hasLoneSurrogate,
   utf8ByteLength,
 } from "./bounds";
 import {
@@ -472,20 +473,24 @@ const MAX_PROGRESS_TEXT_BYTES = 16_384;
 function parseToolProgress(data: JsonObject): ToolProgress {
   const call_id = reqString(data, "call_id", "tool_execution_update");
   const tool = reqString(data, "tool", "tool_execution_update");
-  if (call_id.length === 0 || tool.length === 0) broken("tool_execution_update");
+  if (call_id.length === 0 || tool.length === 0 || hasLoneSurrogate(call_id) || hasLoneSurrogate(tool)) {
+    broken("tool_execution_update");
+  }
 
   const rawParent = optional(data, "parent_call_id");
   let parent_call_id: string | null = null;
   if (rawParent !== undefined) {
     parent_call_id = reqString(data, "parent_call_id", "tool_execution_update");
-    if (parent_call_id.length === 0) broken("tool_execution_update");
+    if (parent_call_id.length === 0 || hasLoneSurrogate(parent_call_id)) broken("tool_execution_update");
   }
 
   const rawText = optional(data, "text");
   let text: string | null = null;
   if (rawText !== undefined) {
     text = reqString(data, "text", "tool_execution_update");
-    if (text.length === 0 || utf8ByteLength(text) > MAX_PROGRESS_TEXT_BYTES) broken("tool_execution_update");
+    if (text.length === 0 || hasLoneSurrogate(text) || utf8ByteLength(text) > MAX_PROGRESS_TEXT_BYTES) {
+      broken("tool_execution_update");
+    }
   }
 
   const rawUiBlocks = optional(data, "ui_blocks");

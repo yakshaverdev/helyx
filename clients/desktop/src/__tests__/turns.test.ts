@@ -36,6 +36,9 @@ describe("turns and cites", () => {
       output: "running test 1/3",
       ui_blocks: [liveBlock],
     });
+    // Live non-diff UI blocks (e.g. Codemode code_trace) surface as a live blocks row while running.
+    const liveBlocksRow = runningTurn.rows.find((r) => r.kind === "blocks");
+    expect(liveBlocksRow && liveBlocksRow.kind === "blocks" ? liveBlocksRow.blocks : null).toEqual([liveBlock]);
 
     const finishedTurn = foldTurns(
       [user("u1", "Run"), call("a2", "bash", { command: "mix test" }), result("r2", "a2-c", "bash", "all passed")],
@@ -49,6 +52,7 @@ describe("turns and cites", () => {
       output: "all passed",
       ui_blocks: [],
     });
+    expect(finishedTurn.rows.find((r) => r.kind === "blocks")).toBeUndefined();
   });
 
   it("formats diff and file cites, deduplicates them, and composes messages", () => {

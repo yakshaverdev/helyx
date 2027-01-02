@@ -104,7 +104,18 @@ defmodule Helyx.Tool.ProgressE2ETest do
           }
         }
       ],
-      ["Codemode complete."]
+      ["Codemode complete."],
+      [
+        %ToolCall{
+          id: "c_burst",
+          name: "bash",
+          arguments: %{
+            "command" => "head -c 33554432 /dev/zero | tr '\\000' '\\377'; printf '\\nDONE\\n'",
+            "timeout" => 5
+          }
+        }
+      ],
+      ["Burst complete."]
     ])
 
     sock = Client.open(port)
@@ -142,6 +153,27 @@ defmodule Helyx.Tool.ProgressE2ETest do
 
     assert Enum.any?(cm_updates, fn d ->
              match?([%{"kind" => "code_trace", "total" => n} | _] when n >= 1, d["ui_blocks"])
+           end)
+
+    # 3. High-throughput invalid-UTF-8 Bash burst finishes promptly without timing out or corrupting UTF-8.
+    _ = req(sock, "5", "prompt", %{"session" => sid, "text" => "run burst"})
+    burst_events = collect_ws_until(sock, sub, "turn_end")
+
+    burst_end = Enum.find(burst_events, &(&1["type"] == "tool_execution_end"))
+    assert burst_end["data"]["message"]["tool_call_id"] == "c_burst"
+    assert burst_end["data"]["message"]["is_error"] == false
+
+    assert Enum.any?(burst_end["data"]["message"]["content"], fn block ->
+             is_binary(block["text"]) and block["text"] =~ "DONE"
+           end)
+
+    burst_updates =
+      for %{"type" => "tool_execution_update", "data" => d} <- burst_events,
+          d["call_id"] == "c_burst",
+          do: d
+
+    assert Enum.all?(burst_updates, fn d ->
+             is_binary(d["text"]) and String.valid?(d["text"]) and byte_size(d["text"]) <= 16_384
            end)
   end
 
