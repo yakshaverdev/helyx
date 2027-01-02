@@ -50,7 +50,7 @@ defmodule Helyx.Session.Runs.Chain do
           String.t() | nil,
           String.t(),
           map(),
-          [String.t()]
+          %{String.t() => map()}
         ) ::
           {:ok | :error, tool_content()}
           | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
@@ -63,7 +63,7 @@ defmodule Helyx.Session.Runs.Chain do
         cwd,
         turn_id,
         hooks,
-        approved_hooks \\ []
+        hook_answers \\ %{}
       ) do
     input = input(call, cwd, turn_id, nil, nil)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
@@ -71,10 +71,10 @@ defmodule Helyx.Session.Runs.Chain do
     with :ok <- check_tool_available(tool, call.name),
          :ok <- check_call_fresh(tool),
          {:ok, result} <-
-           execute_tool_resume(tool, call, token, delivery, cwd, input, hooks, approved_hooks) do
+           execute_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers) do
       case result do
         {:suspend_tool, spec} ->
-          {:suspend_tool, Map.put(spec, :approved_hooks, approved_hooks)}
+          {:suspend_tool, Map.put(spec, :hook_answers, hook_answers)}
 
         other ->
           after_tool(other)
@@ -85,10 +85,10 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  defp execute_tool_resume(tool, call, token, delivery, cwd, input, hooks, approved) do
+  defp execute_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers) do
     cond do
       function_exported?(tool, :resume, 3) ->
-        run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks, approved)
+        run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers)
 
       match?({:result, _}, delivery) ->
         {:ok, elem(delivery, 1)}
@@ -98,8 +98,8 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  defp run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks, approved) do
-    case before(Map.get(hooks, :before_tool, []), input, :first, false, approved) do
+  defp run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks, hook_answers) do
+    case before(Map.get(hooks, :before_tool, []), input, :first, false, hook_answers) do
       {:ok, _decided?} ->
         with :ok <- check_call_fresh(tool) do
           {:ok, run_tool_resume(tool, call, token, delivery, cwd)}
@@ -113,52 +113,30 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  @doc "Resumes a durably suspended `before_tool` hook ask and continues remaining hooks and tool."
+  @doc "Re-runs the `before_tool` chain with persisted hook answers, then runs the tool."
   @spec resume_approval(
-          {[{module(), pos_integer()}], {module(), pos_integer()}, [{module(), pos_integer()}]},
           module() | nil,
           ToolCall.t(),
           String.t() | nil,
           String.t(),
           map(),
-          map(),
-          [String.t()]
+          %{String.t() => map()}
         ) ::
           {:ok | :error, tool_content()}
           | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
           | suspend_return()
-  def resume_approval(
-        {prefix_before, {hook, ms}, suffix_before},
-        tool,
-        %ToolCall{} = call,
-        cwd,
-        turn_id,
-        hooks,
-        answer,
-        approved_hooks \\ []
-      ) do
+  def resume_approval(tool, %ToolCall{} = call, cwd, turn_id, hooks, hook_answers \\ %{}) do
     input = input(call, cwd, turn_id, nil, nil)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
-    next_approved_list = Enum.uniq(approved_hooks ++ [Atom.to_string(hook)])
+    before_hooks = Map.get(hooks, :before_tool, [])
 
-    with {:ok, decided?} <- before(prefix_before, input, :first, false, approved_hooks),
-         {:ok, _decided?} <-
-           resume_before(
-             hook,
-             ms,
-             suffix_before,
-             input,
-             answer,
-             decided?,
-             approved_hooks,
-             next_approved_list
-           ),
+    with {:ok, _decided?} <- before(before_hooks, input, :first, false, hook_answers),
          :ok <- check_tool_available(tool, call.name),
          :ok <- check_call_fresh(tool),
          :ok <- mark_executing(call.id) do
       case run_tool(tool, call, cwd) do
         {:suspend_tool, spec} ->
-          {:suspend_tool, Map.put(spec, :approved_hooks, next_approved_list)}
+          {:suspend_tool, Map.put(spec, :hook_answers, hook_answers)}
 
         result ->
           after_tool(result)
@@ -241,15 +219,8 @@ defmodule Helyx.Session.Runs.Chain do
   end
 
   @spec run_hook(module(), Helyx.Hook.point(), map()) :: {:answer, term()} | {:failed, String.t()}
-  def run_hook(module, point, input), do: run_hook(module, point, input, :none)
-
-  @spec run_hook(module(), Helyx.Hook.point(), map(), term()) ::
-          {:answer, term()} | {:failed, String.t()}
-  def run_hook(module, point, input, resume_answer) do
-    answer =
-      if resume_answer == :none,
-        do: apply(module, point, [input]),
-        else: module.resume_before_tool(input, resume_answer)
+  def run_hook(module, point, input) do
+    answer = apply(module, point, [input])
 
     if answer?(point, answer) do
       {:answer, answer}
@@ -389,60 +360,29 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  defp before(hooks, input, record, decided?, approved \\ [])
-  defp before([], _input, _record, decided?, _approved), do: {:ok, decided?}
+  defp before(hooks, input, record, decided?, hook_answers \\ %{})
+  defp before([], _input, _record, decided?, _hook_answers), do: {:ok, decided?}
 
-  defp before([{module, ms} | rest], input, record, decided?, approved) do
-    case step(module, ms, :before_tool, input, record) do
+  defp before([{module, ms} | rest], input, record, decided?, hook_answers) do
+    hook_input = Map.put(input, :answer, Map.get(hook_answers, Atom.to_string(module)))
+
+    case step(module, ms, :before_tool, hook_input, record) do
       {:answer, :allow} ->
-        before(rest, input, nil, true, approved)
+        before(rest, input, nil, true, hook_answers)
 
       {:answer, {:allow, _reason}} ->
-        before(rest, input, nil, true, approved)
+        before(rest, input, nil, true, hook_answers)
 
       {:answer, :pass} ->
-        before(rest, input, record, decided?, approved)
-
-      {:answer, {:suspend, request}} ->
-        handle_before_suspend(module, request, nil, rest, input, approved)
-
-      {:answer, {:suspend, request, opts}} ->
-        handle_before_suspend(module, request, opts[:ttl_ms], rest, input, approved)
-
-      {:answer, {:deny, reason}} ->
-        {:denied, "the hook #{inspect(module)} denied the call: " <> reason}
-
-      {:failed, how} ->
-        {:denied, "the hook #{inspect(module)} failed: #{how}; the call was not run"}
-    end
-  end
-
-  defp handle_before_suspend(module, request, ttl_ms, rest, input, approved) do
-    if Atom.to_string(module) in approved do
-      before(rest, input, nil, true, approved)
-    else
-      {:suspend_hook, %{hook: module, request: request, ttl_ms: ttl_ms, approved_hooks: approved}}
-    end
-  end
-
-  defp resume_before(module, ms, rest, input, answer, decided?, prev_approved, next_approved) do
-    case step(module, ms, :before_tool, input, nil, answer) do
-      {:answer, :allow} ->
-        before(rest, input, nil, true, next_approved)
-
-      {:answer, {:allow, _reason}} ->
-        before(rest, input, nil, true, next_approved)
-
-      {:answer, :pass} ->
-        before(rest, input, nil, decided?, next_approved)
+        before(rest, input, record, decided?, hook_answers)
 
       {:answer, {:suspend, request}} ->
         {:suspend_hook,
-         %{hook: module, request: request, ttl_ms: nil, approved_hooks: prev_approved}}
+         %{hook: module, request: request, ttl_ms: nil, hook_answers: hook_answers}}
 
       {:answer, {:suspend, request, opts}} ->
         {:suspend_hook,
-         %{hook: module, request: request, ttl_ms: opts[:ttl_ms], approved_hooks: prev_approved}}
+         %{hook: module, request: request, ttl_ms: opts[:ttl_ms], hook_answers: hook_answers}}
 
       {:answer, {:deny, reason}} ->
         {:denied, "the hook #{inspect(module)} denied the call: " <> reason}
@@ -484,15 +424,14 @@ defmodule Helyx.Session.Runs.Chain do
 
   defp text_result(result), do: result
 
-  defp step(module, ms, point, input, record, resume_answer \\ :none) do
+  defp step(module, ms, point, input, record) do
     request = %{
       module: module,
       ms: ms,
       point: point,
       input: input,
       record: if(record == :first, do: record_call(input)),
-      context: Helyx.Tool.context(),
-      resume_answer: resume_answer
+      context: Helyx.Tool.context()
     }
 
     GenServer.call(Process.get(:helyx_session), {:hook, request}, :infinity)

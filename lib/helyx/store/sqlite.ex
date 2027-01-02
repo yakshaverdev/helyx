@@ -4,8 +4,8 @@ defmodule Helyx.Store.Sqlite do
   alias Exqlite.Sqlite3
   alias Helyx.DB
 
-  @schema_version 3
-  @core_tables ~w(sessions session_entries session_search)
+  @schema_version 4
+  @core_tables ~w(sessions session_entries session_search suspensions suspended_calls suspension_tokens)
 
   @init_pragmas """
   PRAGMA busy_timeout = 5000;
@@ -73,6 +73,42 @@ defmodule Helyx.Store.Sqlite do
   BEGIN
     DELETE FROM session_search WHERE rowid = OLD.seq;
   END;
+
+  CREATE TABLE suspensions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    modes TEXT NOT NULL,
+    start_index INTEGER NOT NULL,
+    any_delivered INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE suspended_calls (
+    session_id TEXT NOT NULL REFERENCES suspensions(session_id) ON DELETE CASCADE,
+    call_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('tool', 'approval_ask')),
+    tool TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    token TEXT,
+    metadata TEXT NOT NULL,
+    ask_id TEXT,
+    request TEXT,
+    hook TEXT,
+    hook_answers TEXT NOT NULL DEFAULT '{}',
+    stage TEXT NOT NULL DEFAULT 'waiting' CHECK (stage IN ('waiting', 'accepted', 'executing')),
+    accepted TEXT,
+    expires_at INTEGER,
+    PRIMARY KEY (session_id, call_id)
+  );
+
+  CREATE TABLE suspension_tokens (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    token_hash BLOB NOT NULL,
+    PRIMARY KEY (session_id, token_hash)
+  );
 
   INSERT INTO _helyx_meta (component, version) VALUES ('core', #{@schema_version});
   """

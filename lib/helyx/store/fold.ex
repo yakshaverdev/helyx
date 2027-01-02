@@ -4,7 +4,7 @@ defmodule Helyx.Store.Fold do
   import Helyx.Usage, only: [wire_tokens?: 1]
 
   alias Helyx.Message
-  alias Helyx.Session.{Id, Suspension, ToolRegistry, Transcript}
+  alias Helyx.Session.{Id, ToolRegistry, Transcript}
   alias Helyx.Store
   alias Helyx.Store.{Codec, Resumed}
 
@@ -22,45 +22,35 @@ defmodule Helyx.Store.Fold do
       activated_order: [],
       tool_executions: %{},
       tool_execution_order: [],
-      suspension: nil,
-      accepted_deliveries: %{},
-      used_suspension_tokens: MapSet.new(),
       count: 0,
       system_hash: :unset
     }
 
     case Enum.reduce_while(rows, {:ok, init}, &fold_row/2) do
       {:ok, acc} ->
-        messages = Enum.reverse(acc.messages)
+        tool_executions = collect_tool_executions(acc)
 
-        with {:ok, suspension} <-
-               finalize_suspension(acc.suspension, acc.accepted_deliveries, messages) do
-          tool_executions = collect_tool_executions(acc)
-
-          {:ok,
-           %Resumed{
-             handle: %Store{
-               store: store,
-               dir: dir,
-               session_id: meta.id,
-               system_hash: acc.system_hash,
-               suspension_tokens: acc.used_suspension_tokens
-             },
-             id: meta.id,
-             cwd: cwd,
-             model: acc.model,
-             messages: messages,
-             parent: meta.parent,
-             tools: meta.tools,
-             summary: acc.summary,
-             compacted: acc.compacted,
-             resume_ids: acc.resume_ids,
-             activated: acc.activated,
-             activated_order: acc.activated_order,
-             tool_executions: tool_executions,
-             suspension: suspension
-           }}
-        end
+        {:ok,
+         %Resumed{
+           handle: %Store{
+             store: store,
+             dir: dir,
+             session_id: meta.id,
+             system_hash: acc.system_hash
+           },
+           id: meta.id,
+           cwd: cwd,
+           model: acc.model,
+           messages: Enum.reverse(acc.messages),
+           parent: meta.parent,
+           tools: meta.tools,
+           summary: acc.summary,
+           compacted: acc.compacted,
+           resume_ids: acc.resume_ids,
+           activated: acc.activated,
+           activated_order: acc.activated_order,
+           tool_executions: tool_executions
+         }}
 
       {:error, _reason} = error ->
         error
@@ -208,41 +198,6 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry("hook", _entry, acc), do: {:ok, acc}
 
-  defp fold_entry("suspension", entry, acc) do
-    case Suspension.decode_entry(entry) do
-      {:ok, {:suspended, susp}} ->
-        tokens =
-          Enum.reduce(
-            Suspension.token_hashes(susp),
-            acc.used_suspension_tokens,
-            &MapSet.put(&2, &1)
-          )
-
-        deliveries =
-          for %Suspension.Item{stage: :accepted, call_id: cid, accepted: del} <- susp.items,
-              del != nil,
-              into: acc.accepted_deliveries,
-              do: {cid, del}
-
-        {:ok,
-         %{
-           acc
-           | suspension: susp,
-             accepted_deliveries: deliveries,
-             used_suspension_tokens: tokens
-         }}
-
-      {:ok, {:accepted, turn_id, call_id, delivery}} ->
-        {:ok, apply_accepted_fold(acc, turn_id, call_id, delivery)}
-
-      {:ok, :cleared} ->
-        {:ok, %{acc | suspension: nil, accepted_deliveries: %{}}}
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
   defp fold_entry(
          "tool_execution",
          %{
@@ -325,28 +280,6 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}
-
-  defp finalize_suspension(nil, _deliveries, _messages), do: {:ok, nil}
-
-  defp finalize_suspension(%Suspension{} = susp, deliveries, messages) do
-    susp = Suspension.drop_answered(susp, messages)
-
-    with {:ok, attached} <- Suspension.attach_accepted(susp, deliveries) do
-      Suspension.hydrate_arguments(attached, messages)
-    end
-  end
-
-  defp apply_accepted_fold(acc, turn_id, call_id, delivery) do
-    deliveries = Map.put(acc.accepted_deliveries, call_id, delivery)
-
-    susp =
-      case acc.suspension do
-        %Suspension{turn_id: ^turn_id} = s -> Suspension.apply_accepted(s, call_id, delivery)
-        other -> other
-      end
-
-    %{acc | suspension: susp, accepted_deliveries: deliveries}
-  end
 
   defp collect_tool_executions(acc) do
     acc.tool_execution_order

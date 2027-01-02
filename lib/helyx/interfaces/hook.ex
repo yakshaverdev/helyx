@@ -29,6 +29,7 @@ defmodule Helyx.Hook do
           required(:execution_id) => String.t(),
           required(:message_id) => String.t() | nil,
           required(:provider) => String.t() | nil,
+          optional(:answer) => map() | nil,
           optional(:parent_call_id) => String.t() | nil,
           optional(:parent_execution_id) => String.t() | nil
         }
@@ -50,6 +51,21 @@ defmodule Helyx.Hook do
   chain runs the tool; for provider-owned tool approvals (`provider != nil`),
   at least one hook must explicitly return `:allow` or `{:allow, reason}` or
   the call is denied.
+
+  A hook may return `{:suspend, ask_request}` or `{:suspend, ask_request, ttl_ms: ms}`
+  to durably park the call awaiting `Helyx.Session.answer/3` (surviving `IdleStop`
+  unload and server restart). When answered, Core persists the answer for this hook
+  and re-runs `before_tool/1` from the top, passing each hook its own prior answer
+  in `input.answer` (`nil` if unanswered):
+
+      def before_tool(input) do
+        case input.answer do
+          %{"decision" => "allow"} -> :allow
+          %{"decision" => "deny", "reason" => r} -> {:deny, r}
+          nil -> {:suspend, %{"prompt" => "Approve \#{input.tool}?"}}
+          _other -> {:deny, "rejected"}
+        end
+      end
   """
   @type before_tool_result ::
           :allow
@@ -60,13 +76,6 @@ defmodule Helyx.Hook do
           | {:suspend, map(), [{:ttl_ms, pos_integer()}]}
 
   @callback before_tool(call()) :: before_tool_result()
-
-  @doc """
-  Optional. Called when a durable approval ask returned by `before_tool/1` via
-  `{:suspend, ask_request[, opts]}` is answered via `Helyx.Session.answer/3`
-  (including after `IdleStop` unload or server restart).
-  """
-  @callback resume_before_tool(call(), answer :: map()) :: before_tool_result()
 
   @doc """
   After a call. Each hook gets the result that the hook before it left. A
@@ -100,7 +109,6 @@ defmodule Helyx.Hook do
               [term()]
 
   @optional_callbacks before_tool: 1,
-                      resume_before_tool: 2,
                       after_tool: 1,
                       before_settle: 1,
                       limit: 1,

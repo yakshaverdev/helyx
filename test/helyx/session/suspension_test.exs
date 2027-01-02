@@ -287,18 +287,18 @@ defmodule Helyx.Session.SuspensionTest do
       core = Helyx.Tool.context().core
       {test, decision} = :persistent_term.get({__MODULE__, core}, {nil, :pass})
       if test, do: send(test, {:pre_before, input})
-      decision
-    end
 
-    @impl true
-    def resume_before_tool(input, answer) do
-      core = Helyx.Tool.context().core
-      {test, _decision} = :persistent_term.get({__MODULE__, core}, {nil, :pass})
-      if test, do: send(test, {:pre_resume_before, input, answer})
+      case decision do
+        {:suspend, _req} = susp ->
+          case Map.get(input, :answer) do
+            nil -> susp
+            %{"decision" => "allow"} -> :allow
+            %{"decision" => "deny", "reason" => reason} -> {:deny, reason}
+            _other -> {:deny, "pre rejected"}
+          end
 
-      case answer do
-        %{"decision" => "allow"} -> :allow
-        _other -> {:deny, "pre rejected"}
+        other ->
+          other
       end
     end
   end
@@ -330,10 +330,43 @@ defmodule Helyx.Session.SuspensionTest do
         )
 
       if test = :persistent_term.get({__MODULE__, info.core}, nil) do
-        send(test, {:dyn_source_ready, self()})
+        send(test, {:dyn_source_ready, info.core, self()})
       end
 
-      Process.sleep(:infinity)
+      source_loop(info)
+    end
+
+    defp source_loop(info) do
+      receive do
+        {:restart_source, delay_ms} ->
+          :ok = Helyx.Tool.put_tools("dyn", :starting)
+
+          if test = :persistent_term.get({__MODULE__, info.core}, nil) do
+            send(test, {:dyn_source_restarting, info.core, self()})
+          end
+
+          Process.sleep(delay_ms)
+
+          :ok =
+            Helyx.Tool.put_tools(
+              "dyn",
+              {:ok,
+               [
+                 %{
+                   name: "dyn_park",
+                   description: "dynamic tool that parks and resumes",
+                   parameters: %{"type" => "object"},
+                   exposure: :direct
+                 }
+               ]}
+            )
+
+          if test = :persistent_term.get({__MODULE__, info.core}, nil) do
+            send(test, {:dyn_source_ready, info.core, self()})
+          end
+
+          source_loop(info)
+      end
     end
 
     @impl true
@@ -422,23 +455,22 @@ defmodule Helyx.Session.SuspensionTest do
 
       case mode do
         :suspend ->
-          {:suspend, %{"prompt" => "Approve #{input.tool}?"}}
+          decide_or_suspend(input, {:suspend, %{"prompt" => "Approve #{input.tool}?"}})
 
         {:suspend_ttl, ttl_ms} ->
-          {:suspend, %{"prompt" => "Approve #{input.tool}?"}, ttl_ms: ttl_ms}
+          decide_or_suspend(
+            input,
+            {:suspend, %{"prompt" => "Approve #{input.tool}?"}, ttl_ms: ttl_ms}
+          )
 
         :pass ->
           :pass
       end
     end
 
-    @impl true
-    def resume_before_tool(input, answer) do
-      core = Helyx.Tool.context().core
-      {test, _mode} = :persistent_term.get({__MODULE__, core}, {nil, :pass})
-      if test, do: send(test, {:hook_resume_before, input, answer})
-
-      case answer do
+    defp decide_or_suspend(input, suspend_return) do
+      case Map.get(input, :answer) do
+        nil -> suspend_return
         %{"decision" => "allow"} -> :allow
         %{"decision" => "deny", "reason" => reason} -> {:deny, reason}
         _other -> {:deny, "rejected"}
@@ -771,7 +803,7 @@ defmodule Helyx.Session.SuspensionTest do
 
     done_events = collect_until(:turn_end)
     assert [%{outcome: :done}] = of_type(done_events, :turn_end)
-    assert_receive {:hook_resume_before, %{execution_id: ^exec_id}, %{"decision" => "allow"}}
+    assert_receive {:hook_before, %{execution_id: ^exec_id, answer: %{"decision" => "allow"}}}
     assert_receive {:secondary_before, %{execution_id: ^exec_id}}
     assert [%{message: ok_msg}] = of_type(done_events, :tool_execution_end)
     assert Message.text(ok_msg) == "ran:supervised:" <> exec_id
@@ -924,25 +956,56 @@ defmodule Helyx.Session.SuspensionTest do
     assert mem_msg.is_error == true
     assert Message.text(mem_msg) =~ "persisted session store"
 
-    # 4. Store.Fold fails closed on malformed suspension entries.
-    store = Helyx.Core.store(core)
-    meta = %{id: "S1", model: "loop_script/ok", parent: nil, tools: nil}
+    # 4. Suspension.decode_row fails closed on malformed SQLite rows.
+    valid_modes =
+      JSON.encode!(%{"permission_mode" => "supervised", "interaction_mode" => "default"})
 
-    for bad <- [
-          %{"status" => "suspended", "turn_id" => "", "items" => []},
-          %{"status" => "bogus", "turn_id" => "t1"},
-          %{
-            "status" => "suspended",
-            "turn_id" => "t1",
-            "message_id" => "BAD",
-            "model" => "loop_script/ok",
-            "modes" => %{"permission_mode" => "supervised", "interaction_mode" => "default"},
-            "start" => 0,
-            "items" => [%{"kind" => "tool"}]
-          }
+    for {susp_row, call_rows} <- [
+          {["", "M1", "loop_script/ok", valid_modes, 0, 0], []},
+          {["t1", "M1", "loop_script/ok", "not-json", 0, 0], []},
+          {["t1", "M1", "loop_script/ok", valid_modes, 0, 0],
+           [
+             [
+               "c1",
+               "bogus",
+               "park_tool",
+               "M1:0",
+               "M1",
+               0,
+               "tok",
+               "{}",
+               nil,
+               nil,
+               nil,
+               "{}",
+               "waiting",
+               nil,
+               nil
+             ]
+           ]},
+          {["t1", "M1", "loop_script/ok", valid_modes, 0, 0],
+           [
+             [
+               "c1",
+               "tool",
+               "park_tool",
+               "M1:0",
+               "M1",
+               0,
+               "tok",
+               "{}",
+               nil,
+               nil,
+               nil,
+               "{}",
+               "accepted",
+               nil,
+               nil
+             ]
+           ]}
         ] do
       assert {:error, {:invalid_entry, _}} =
-               Helyx.Store.Fold.rows([{"suspension", bad}], meta, store, dir, nil)
+               Helyx.Session.Suspension.decode_row(susp_row, call_rows)
     end
   end
 
@@ -1006,12 +1069,19 @@ defmodule Helyx.Session.SuspensionTest do
     :ok = Session.prompt(s, "run durable delivery")
     _ = collect_until(:turn_suspended)
 
-    {:ok, entries} = Helyx.Store.list_entries(Helyx.Core.store(core), session_id: s.id)
-    susp_entries = Enum.filter(entries, &(&1.type == "suspension"))
-    assert susp_entries != []
+    {:ok, call_rows} =
+      Helyx.DB.read(Helyx.Core.store(core), fn conn ->
+        Helyx.DB.all(
+          conn,
+          "SELECT metadata, request, hook_answers, accepted FROM suspended_calls WHERE session_id = ?1",
+          [s.id]
+        )
+      end)
 
-    assert Enum.all?(susp_entries, fn e ->
-             byte_size(JSON.encode!(e.payload)) < 4_096
+    assert length(call_rows) == 1
+
+    assert Enum.all?(call_rows, fn cols ->
+             cols |> Enum.reject(&is_nil/1) |> Enum.sum_by(&byte_size/1) < 4_096
            end)
 
     # Sessions.deliver_result works directly on an already-loaded session with custom provider_opts.
@@ -1710,19 +1780,26 @@ defmodule Helyx.Session.SuspensionTest do
     assert_receive {:sibling_started, sib_pid}
 
     Helyx.Test.Events.wait_until(fn ->
-      {:ok, es} = Helyx.Store.list_entries(Helyx.Core.store(core), session_id: s.id)
+      {:ok, rows} =
+        Helyx.DB.read(Helyx.Core.store(core), fn conn ->
+          Helyx.DB.all(
+            conn,
+            "SELECT call_id FROM suspended_calls WHERE session_id = ?1 AND call_id = 'c_ln'",
+            [s.id]
+          )
+        end)
 
-      Enum.any?(es, fn e ->
-        e.type == "suspension" and e.payload["status"] == "suspended" and
-          Enum.any?(e.payload["items"] || [], &(&1["call_id"] == "c_ln"))
-      end)
+      rows != []
     end)
 
     :ok = Session.set_mode(s, permission_mode: :supervised)
 
-    {:ok, narrowed_entries} = Helyx.Store.list_entries(Helyx.Core.store(core), session_id: s.id)
-    last_susp = narrowed_entries |> Enum.filter(&(&1.type == "suspension")) |> List.last()
-    assert last_susp.payload["modes"]["permission_mode"] == "supervised"
+    {:ok, [[modes_json]]} =
+      Helyx.DB.read(Helyx.Core.store(core), fn conn ->
+        Helyx.DB.all(conn, "SELECT modes FROM suspensions WHERE session_id = ?1", [s.id])
+      end)
+
+    assert JSON.decode!(modes_json)["permission_mode"] == "supervised"
 
     send(sib_pid, :release_sibling)
     _ = collect_until(:turn_suspended)
@@ -1804,15 +1881,17 @@ defmodule Helyx.Session.SuspensionTest do
       assert :ok == Session.deliver_result(s, "tok_many_#{i}", {:ok, chunk})
     end
 
-    # O(N) accepted storage: total suspension JSON bytes across 18 x 16 KiB deliveries << quadratic!
-    {:ok, entries} = Helyx.Store.list_entries(Helyx.Core.store(core), session_id: s.id)
+    # O(N) accepted storage: one mutable row per call in suspended_calls (never quadratic!).
+    {:ok, [[total_accepted_bytes]]} =
+      Helyx.DB.read(Helyx.Core.store(core), fn conn ->
+        Helyx.DB.all(
+          conn,
+          "SELECT COALESCE(SUM(LENGTH(accepted)), 0) FROM suspended_calls WHERE session_id = ?1",
+          [s.id]
+        )
+      end)
 
-    total_susp_bytes =
-      entries
-      |> Enum.filter(&(&1.type == "suspension"))
-      |> Enum.sum_by(&byte_size(JSON.encode!(&1.payload)))
-
-    assert total_susp_bytes < 450_000
+    assert total_accepted_bytes < 450_000
 
     # Release serial call -> all 18 overflowed items pump cleanly and turn finishes!
     send(ser_pid, :unblock)
@@ -1850,7 +1929,7 @@ defmodule Helyx.Session.SuspensionTest do
 
     register_pt({LoopScriptProvider, dyn_core}, {self(), dyn_turns})
     {:ok, sd} = Sessions.start(dyn_core, model: "loop_script/ok")
-    assert_receive {:dyn_source_ready, _}, 2_000
+    assert_receive {:dyn_source_ready, ^dyn_core, _}, 2_000
     {:ok, _snap_d, _ref_d} = Session.subscribe(sd)
     :ok = Session.prompt(sd, "run dynamic park")
     _ = collect_until(:turn_suspended)
@@ -1995,9 +2074,9 @@ defmodule Helyx.Session.SuspensionTest do
   end
 
   @tag :tmp_dir
-  test "earlier suspending hook, delayed dynamic source, read-only abort/open, and legacy inline fold",
+  test "earlier suspending hook preserves H2 deny, delayed dynamic source, per-item source timeout, and read-only abort/open",
        %{tmp_dir: dir} do
-    # 1. Newly suspending earlier hook must NOT add the original hook to approved_hooks!
+    # 1. Newly suspending earlier hook must preserve H2's recorded deny answer (never bypass H2)!
     core1 =
       start_core(
         [LoopScriptProvider, ParkTool, PrePolicyHook, DurableApprovalHook],
@@ -2035,7 +2114,7 @@ defmodule Helyx.Session.SuspensionTest do
     s1_susp = collect_until(:turn_suspended)
     assert [%{ask_id: h2_ask1}] = of_type(s1_susp, :ask)
 
-    # Now H1 starts suspending; deny H2 -> H1 runs first and suspends, H2 was NOT approved!
+    # Now H1 starts suspending; deny H2 -> H1 runs first and suspends, preserving H2's deny answer!
     :persistent_term.put({PrePolicyHook, core1}, {self(), {:suspend, %{"prompt" => "New H1?"}}})
     :ok = Session.answer(s1, h2_ask1, %{"decision" => "deny", "reason" => "nope"})
 
@@ -2049,21 +2128,11 @@ defmodule Helyx.Session.SuspensionTest do
 
     :ok = Session.answer(s1, h1_ask, %{"decision" => "allow"})
 
-    # H2 MUST ask again (NOT bypass via approved_hooks!) — deny it and confirm tool never ran!
-    h2_ask2 =
-      receive do
-        {:helyx_event,
-         %{type: :ask, data: %{ask_id: id, request: %{"prompt" => "Approve park_tool?"}}}} ->
-          id
-      after
-        2_000 -> flunk("H2 was bypassed instead of asking again")
-      end
-
-    refute_receive {:park_tool_run, _, _}, 50
-    :ok = Session.answer(s1, h2_ask2, %{"decision" => "deny", "reason" => "still denied"})
+    # After H1 allows, H2 re-runs with its persisted deny answer and immediately denies the tool!
     s1_end = collect_until(:turn_end)
+    refute_receive {:park_tool_run, _, _}, 50
     assert [%{message: s1_msg}] = of_type(s1_end, :tool_execution_end)
-    assert s1_msg.is_error == true and Message.text(s1_msg) =~ "still denied"
+    assert s1_msg.is_error == true and Message.text(s1_msg) =~ "nope"
     :ok = Sessions.stop(s1)
 
     # 2. Delayed dynamic source (200ms): first delivery after unload, mixed static+dynamic replay,
@@ -2124,7 +2193,7 @@ defmodule Helyx.Session.SuspensionTest do
 
     register_pt({LoopScriptProvider, dyn_core2}, {self(), dyn_turns2})
     {:ok, sd} = Sessions.start(dyn_core2, model: "loop_script/ok")
-    assert_receive {:dyn_source_ready, _}, 2_000
+    assert_receive {:dyn_source_ready, ^dyn_core2, _}, 2_000
     {:ok, _snap, _} = Session.subscribe(sd, answers: true)
 
     # 2a. First delivery after unload with 200ms source startup delay.
@@ -2230,8 +2299,12 @@ defmodule Helyx.Session.SuspensionTest do
     assert_receive {:sibling_started, _}, 2_000
 
     Helyx.Test.Events.wait_until(fn ->
-      {:ok, es} = Helyx.Store.list_entries(Helyx.Core.store(ro_core3), session_id: s_live_ab.id)
-      Enum.any?(es, &(&1.type == "suspension" and &1.payload["status"] == "suspended"))
+      {:ok, rows} =
+        Helyx.DB.read(Helyx.Core.store(ro_core3), fn conn ->
+          Helyx.DB.all(conn, "SELECT 1 FROM suspensions WHERE session_id = ?1", [s_live_ab.id])
+        end)
+
+      rows != []
     end)
 
     :ok = Helyx.Store.execute(Helyx.Core.store(ro_core3), "PRAGMA query_only = ON")
@@ -2275,62 +2348,85 @@ defmodule Helyx.Session.SuspensionTest do
     :ok = Sessions.stop(s_mod_ro2)
     :ok = Helyx.Store.execute(Helyx.Core.store(ro_core3), "PRAGMA query_only = OFF")
 
-    # 4. Legacy inline accepted delivery folds cleanly even after a subsequent non-inline suspended entry!
-    msg_id = Helyx.Session.Id.new()
-    exec_id = "#{msg_id}:0"
+    # 4. Per-item source timeout: a timed-out first delivery does NOT disable source deferral for
+    #    a later delivery on a second parked call after the source recovers and restarts!
+    to_dir = Path.join(dir, "to_src")
+    File.mkdir_p!(to_dir)
+    to_core = start_core([LoopScriptProvider, DynamicParkSource], sessions_dir: to_dir)
+    register_pt({DynamicParkSource, to_core}, self())
+    register_pt({DynamicParkSource, :gate, to_core}, :pass)
 
-    asst_msg =
-      Helyx.Store.Codec.encode(%Message{
-        id: msg_id,
-        role: :assistant,
-        content: [%Message.ToolCall{id: "leg_c", name: "park_tool", arguments: %{"a" => 1}}]
-      })
+    to_turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "d_to1",
+                  name: "dyn_park",
+                  arguments: %{"token" => "tok_to1"}
+                }},
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "d_to2",
+                  name: "dyn_park",
+                  arguments: %{"token" => "tok_to2"}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "to-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t10_to_turns
+      )
 
-    legacy_inline = %{
-      "status" => "suspended",
-      "turn_id" => "t_leg",
-      "message_id" => msg_id,
-      "model" => "loop_script/ok",
-      "modes" => %{"permission_mode" => "full_access", "interaction_mode" => "default"},
-      "start" => 0,
-      "any_delivered" => true,
-      "items" => [
-        %{
-          "kind" => "tool",
-          "call_id" => "leg_c",
-          "tool" => "park_tool",
-          "execution_id" => exec_id,
-          "message_id" => msg_id,
-          "position" => 0,
-          "token" => "tok_leg",
-          "metadata" => %{},
-          "stage" => "accepted",
-          "accepted" => %{"kind" => "result", "status" => "ok", "text" => "legacy-val"}
-        }
-      ]
-    }
+    register_pt({LoopScriptProvider, to_core}, {self(), to_turns})
+    {:ok, s_to} = Sessions.start(to_core, model: "loop_script/ok")
+    assert_receive {:dyn_source_ready, ^to_core, _}, 2_000
+    {:ok, _snap_to, _} = Session.subscribe(s_to)
+    :ok = Session.prompt(s_to, "two dyn calls")
+    _ = collect_until(:turn_suspended)
+    :ok = Sessions.stop(s_to)
 
-    narrowed_next =
-      legacy_inline
-      |> put_in(["modes", "permission_mode"], "supervised")
-      |> update_in(["items"], fn [item] -> [Map.delete(item, "accepted")] end)
+    Application.put_env(:helyx, :suspension_sources_wait_ms, 80)
+    on_exit(fn -> Application.delete_env(:helyx, :suspension_sources_wait_ms) end)
 
-    meta = %{id: "S_LEG", model: "loop_script/ok", parent: nil, tools: nil}
+    # First delivery hits the 80ms source wait timeout while source startup takes 250ms.
+    :persistent_term.put({DynamicParkSource, :delay_ms, to_core}, 250)
+    :ok = Sessions.deliver_result(to_core, s_to.id, "tok_to1", {:ok, "too-early"})
 
-    assert {:ok, %{suspension: %Helyx.Session.Suspension{items: [folded_item]}}} =
-             Helyx.Store.Fold.rows(
-               [
-                 ["message", asst_msg],
-                 ["suspension", legacy_inline],
-                 ["suspension", narrowed_next]
-               ],
-               meta,
-               Helyx.Core.store(ro_core3),
-               ro_dir3,
-               nil
-             )
+    Helyx.Test.Events.wait_until(fn ->
+      snap = Helyx.Test.Events.snapshot(s_to)
 
-    assert folded_item.accepted == {:result, {:ok, "legacy-val"}}
-    assert folded_item.arguments == %{"a" => 1}
+      Enum.any?(
+        snap.messages,
+        &(&1.tool_call_id == "d_to1" and &1.is_error == true and
+            Message.text(&1) =~ "is no longer available")
+      )
+    end)
+
+    # Wait for source to finish starting, then transition it back to :starting inside the SAME
+    # live session (no unload!): second delivery MUST still defer and succeed!
+    assert_receive {:dyn_source_ready, ^to_core, src_pid}, 2_000
+    Application.put_env(:helyx, :suspension_sources_wait_ms, 2_000)
+    send(src_pid, {:restart_source, 150})
+    assert_receive {:dyn_source_restarting, ^to_core, ^src_pid}, 2_000
+
+    :ok = Sessions.deliver_result(to_core, s_to.id, "tok_to2", {:ok, "after-restart"})
+
+    Helyx.Test.Events.wait_until(fn ->
+      snap = Helyx.Test.Events.snapshot(s_to)
+
+      snap.turn == nil and
+        Enum.any?(
+          snap.messages,
+          &(&1.tool_call_id == "d_to2" and Message.text(&1) == "dyn-resumed:after-restart")
+        )
+    end)
+
+    Application.delete_env(:helyx, :suspension_sources_wait_ms)
+    :ok = Sessions.stop(s_to)
   end
 end

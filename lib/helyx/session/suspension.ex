@@ -1,10 +1,8 @@
 defmodule Helyx.Session.Suspension do
   @moduledoc false
-  # Durable mid-turn suspension state persisted in `Helyx.Store` as `"suspension"`
-  # entries. Keeps parked tool calls (awaiting `Session.deliver_result/3` or
-  # `Session.answer/3`) and durable `before_tool` approval asks (awaiting
-  # `Session.answer/3`) across `IdleStop` unloads and server restarts without
-  # duplicating tool call arguments (hydrated from the persisted assistant message).
+  # Durable mid-turn suspension data model backed by SQLite (`Helyx.Store.Suspension`).
+  # Keeps parked tool calls (awaiting `Session.deliver_result/3` or `Session.answer/3`)
+  # and durable `before_tool` approval asks across `IdleStop` unloads and restarts.
 
   alias Helyx.{Message, ModelRef, UIBlock}
   alias Helyx.Message.{Content, ToolCall}
@@ -32,7 +30,8 @@ defmodule Helyx.Session.Suspension do
       :expires_at,
       :accepted,
       stage: :waiting,
-      approved_hooks: [],
+      hook_answers: %{},
+      source_timed_out?: false,
       arguments: %{},
       metadata: %{}
     ]
@@ -58,9 +57,10 @@ defmodule Helyx.Session.Suspension do
             ask_id: String.t() | nil,
             request: map() | nil,
             hook: String.t() | nil,
+            hook_answers: %{String.t() => map()},
             expires_at: integer() | nil,
             stage: stage(),
-            approved_hooks: [String.t()],
+            source_timed_out?: boolean(),
             accepted: delivery() | nil
           }
   end
@@ -87,7 +87,7 @@ defmodule Helyx.Session.Suspension do
           items: [Item.t()],
           any_delivered: boolean(),
           timer: reference() | nil,
-          sources_timer: reference() | :expired | nil
+          sources_timer: reference() | nil
         }
 
   @spec max_token_bytes() :: pos_integer()
@@ -183,11 +183,6 @@ defmodule Helyx.Session.Suspension do
 
   @spec token_hash(String.t()) :: binary()
   def token_hash(token) when is_binary(token), do: :crypto.hash(:sha256, token)
-
-  @spec token_hashes(t()) :: [binary()]
-  def token_hashes(%__MODULE__{items: items}) do
-    for %Item{token: token} <- items, is_binary(token), do: token_hash(token)
-  end
 
   @spec expires_at(pos_integer() | nil, integer()) :: integer() | nil
   def expires_at(nil, _now_ms), do: nil
@@ -313,121 +308,215 @@ defmodule Helyx.Session.Suspension do
   def snapshot_turn(%__MODULE__{turn_id: id}),
     do: %{id: id, partial: nil, elapsed_ms: 0, suspended: true}
 
-  @spec encode_entry(t(), :suspended | :resumed | :cancelled | :expired) :: map()
-  def encode_entry(%__MODULE__{} = susp, status)
-      when status in [:suspended, :resumed, :cancelled, :expired] do
+  @doc false
+  @spec encode_modes(map()) :: map()
+  def encode_modes(modes) do
     %{
-      "turn_id" => susp.turn_id,
-      "message_id" => susp.message_id,
-      "model" => ModelRef.to_string(susp.model),
-      "modes" => encode_modes(susp.modes),
-      "start" => susp.start,
-      "status" => Atom.to_string(status),
-      "any_delivered" => susp.any_delivered,
-      "items" => if(status == :suspended, do: Enum.map(susp.items, &encode_item/1), else: [])
+      "permission_mode" => Atom.to_string(modes.permission_mode),
+      "interaction_mode" => Atom.to_string(modes.interaction_mode),
+      "effort" => modes[:effort]
     }
   end
 
-  @spec encode_accepted_entry(String.t(), String.t(), Item.delivery()) :: map()
-  def encode_accepted_entry(turn_id, call_id, delivery)
-      when is_binary(turn_id) and is_binary(call_id) do
-    %{
-      "status" => "accepted",
-      "turn_id" => turn_id,
-      "call_id" => call_id,
-      "accepted" => encode_delivery(delivery)
-    }
-  end
-
-  @spec attach_accepted(t(), %{String.t() => Item.delivery()}) :: {:ok, t()} | {:error, term()}
-  def attach_accepted(%__MODULE__{items: items} = susp, deliveries) when is_map(deliveries) do
-    Enum.reduce_while(items, {:ok, []}, fn
-      %Item{stage: :accepted, call_id: cid, accepted: nil} = item, {:ok, acc} ->
-        case Map.fetch(deliveries, cid) do
-          {:ok, delivery} ->
-            {:cont, {:ok, [%{item | accepted: delivery} | acc]}}
-
-          :error ->
-            {:halt, {:error, {:invalid_entry, "an accepted suspension item has no delivery"}}}
-        end
-
-      item, {:ok, acc} ->
-        {:cont, {:ok, [item | acc]}}
-    end)
-    |> case do
-      {:ok, list} -> {:ok, %{susp | items: Enum.reverse(list)}}
-      {:error, _} = error -> error
+  @doc false
+  @spec decode_modes(term()) :: {:ok, map()} | :error
+  def decode_modes(%{"permission_mode" => pm, "interaction_mode" => im} = map) do
+    with {:ok, perm} <- decode_permission_mode(pm),
+         {:ok, inter} <- decode_interaction_mode(im),
+         {:ok, effort} <- decode_optional_string(map["effort"]) do
+      {:ok, %{permission_mode: perm, interaction_mode: inter, effort: effort}}
     end
   end
 
-  @spec apply_accepted(t(), String.t(), Item.delivery()) :: t()
-  def apply_accepted(%__MODULE__{items: items} = susp, call_id, delivery) do
-    updated =
-      Enum.map(items, fn
-        %Item{call_id: ^call_id} = item -> %{item | stage: :accepted, accepted: delivery}
-        other -> other
+  def decode_modes(_other), do: :error
+
+  @doc false
+  @spec encode_delivery(Item.delivery()) :: map()
+  def encode_delivery({:answer, answer}), do: %{"kind" => "answer", "answer" => answer}
+
+  def encode_delivery({:result, {status, content}}) do
+    Map.merge(%{"kind" => "result", "status" => Atom.to_string(status)}, encode_content(content))
+  end
+
+  def encode_delivery({:result, {status, content, ui_blocks}}) do
+    encode_delivery({:result, {status, content}})
+    |> Map.put("ui_blocks", ui_blocks)
+  end
+
+  @doc false
+  @spec decode_delivery(term()) :: {:ok, Item.delivery()} | :error
+  def decode_delivery(%{"kind" => "answer", "answer" => answer}) when is_map(answer) do
+    case Helyx.Session.check_answer(answer) do
+      :ok -> {:ok, {:answer, answer}}
+      _error -> :error
+    end
+  end
+
+  def decode_delivery(%{"kind" => "result", "status" => status_str} = map)
+      when status_str in ["ok", "error"] do
+    status = if status_str == "ok", do: :ok, else: :error
+
+    with {:ok, content} <- decode_delivery_content(map),
+         {:ok, result} <- build_decoded_result(status, content, map["ui_blocks"]) do
+      {:ok, {:result, result}}
+    end
+  end
+
+  def decode_delivery(_other), do: :error
+
+  @doc false
+  @spec decode_hook_answers(term()) :: {:ok, %{String.t() => map()}} | :error
+  def decode_hook_answers(nil), do: {:ok, %{}}
+
+  def decode_hook_answers(%{} = map) when map_size(map) <= 64 do
+    valid? =
+      Enum.all?(map, fn {k, v} ->
+        is_binary(k) and k != "" and Helyx.Session.check_answer(v) == :ok
       end)
 
-    %{susp | items: updated, any_delivered: true}
+    if valid?, do: {:ok, map}, else: :error
   end
 
-  @spec decode_entry(map()) ::
-          {:ok,
-           {:suspended, t()} | {:accepted, String.t(), String.t(), Item.delivery()} | :cleared}
-          | {:error, term()}
-  def decode_entry(%{"status" => status, "turn_id" => turn_id})
-      when status in ["resumed", "cancelled", "expired"] and is_binary(turn_id) and turn_id != "",
-      do: {:ok, :cleared}
+  def decode_hook_answers(_other), do: :error
 
-  def decode_entry(%{
-        "status" => "accepted",
-        "turn_id" => turn_id,
-        "call_id" => call_id,
-        "accepted" => %{} = raw
-      })
-      when is_binary(turn_id) and turn_id != "" and is_binary(call_id) and call_id != "" do
-    case decode_delivery(raw) do
-      {:ok, delivery} -> {:ok, {:accepted, turn_id, call_id, delivery}}
-      :error -> {:error, {:invalid_entry, "a suspension accepted entry is not valid"}}
-    end
-  end
-
-  def decode_entry(
-        %{
-          "status" => "suspended",
-          "turn_id" => turn_id,
-          "message_id" => msg_id,
-          "model" => model_str,
-          "modes" => %{} = modes_map,
-          "start" => start,
-          "items" => items_raw
-        } = entry
+  @doc false
+  @spec decode_row(list(), [list()]) :: {:ok, t()} | {:error, term()}
+  def decode_row(
+        [turn_id, msg_id, model_str, modes_json, start, any_delivered],
+        call_rows
       )
-      when is_binary(turn_id) and turn_id != "" and is_binary(msg_id) and is_binary(model_str) and
-             is_integer(start) and start >= 0 and is_list(items_raw) and items_raw != [] and
-             length(items_raw) <= @max_items do
+      when is_binary(turn_id) and turn_id != "" and is_binary(msg_id) and
+             is_binary(model_str) and is_binary(modes_json) and
+             is_integer(start) and start >= 0 and any_delivered in [0, 1] and
+             length(call_rows) <= @max_items do
     with true <- Id.valid?(msg_id),
          {:ok, model} <- ModelRef.parse(model_str),
+         {:ok, modes_map} <- Helyx.JSON.decode(modes_json),
          {:ok, modes} <- decode_modes(modes_map),
-         {:ok, any_delivered} <- decode_optional_bool(entry["any_delivered"], false),
-         {:ok, items} <- decode_items(items_raw) do
+         {:ok, items} <- decode_call_rows(call_rows) do
       {:ok,
-       {:suspended,
-        %__MODULE__{
-          turn_id: turn_id,
-          message_id: msg_id,
-          model: model,
-          modes: modes,
-          start: start,
-          any_delivered: any_delivered,
-          items: items
-        }}}
+       %__MODULE__{
+         turn_id: turn_id,
+         message_id: msg_id,
+         model: model,
+         modes: modes,
+         start: start,
+         any_delivered: any_delivered == 1,
+         items: items
+       }}
     else
-      _other -> {:error, {:invalid_entry, "a suspension entry is not valid"}}
+      _other -> {:error, {:invalid_entry, "a suspension row is not valid"}}
     end
   end
 
-  def decode_entry(_other), do: {:error, {:invalid_entry, "a suspension entry is not valid"}}
+  def decode_row(_row, _calls), do: {:error, {:invalid_entry, "a suspension row is not valid"}}
+
+  defp decode_call_rows(rows) do
+    Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+      case decode_call_row(row) do
+        {:ok, item} -> {:cont, {:ok, [item | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      :error -> :error
+    end
+  end
+
+  defp decode_call_row([
+         call_id,
+         kind_str,
+         tool,
+         exec_id,
+         msg_id,
+         pos,
+         token,
+         meta_json,
+         ask_id,
+         req_json,
+         hook,
+         answers_json,
+         stage_str,
+         accepted_json,
+         expires_at
+       ])
+       when is_binary(call_id) and call_id != "" and is_binary(tool) and tool != "" and
+              is_binary(msg_id) and is_integer(pos) and pos >= 0 and is_binary(meta_json) and
+              is_binary(answers_json) do
+    with {:ok, kind} <- decode_kind(kind_str),
+         true <- Message.execution_id?(exec_id),
+         true <- Id.valid?(msg_id),
+         {:ok, token} <- decode_item_token(kind, token),
+         {:ok, metadata} <- decode_metadata_json(meta_json),
+         {:ok, ask_id, request} <- decode_item_ask_json(kind, ask_id, req_json),
+         {:ok, hook} <- decode_item_hook(kind, hook),
+         {:ok, hook_answers} <- decode_answers_json(answers_json),
+         {:ok, expires_at} <- decode_optional_int(expires_at),
+         {:ok, stage, accepted} <- decode_stage_json(stage_str, accepted_json) do
+      {:ok,
+       %Item{
+         kind: kind,
+         call_id: call_id,
+         tool: tool,
+         execution_id: exec_id,
+         message_id: msg_id,
+         position: pos,
+         token: token,
+         metadata: metadata,
+         ask_id: ask_id,
+         request: request,
+         hook: hook,
+         hook_answers: hook_answers,
+         expires_at: expires_at,
+         stage: stage,
+         accepted: accepted
+       }}
+    else
+      _other -> :error
+    end
+  end
+
+  defp decode_call_row(_other), do: :error
+
+  defp decode_metadata_json(json) do
+    with {:ok, %{} = map} <- Helyx.JSON.decode(json),
+         true <- valid_metadata?(map),
+         do: {:ok, map},
+         else: (_ -> :error)
+  end
+
+  defp decode_item_ask_json(:tool, nil, nil), do: {:ok, nil, nil}
+
+  defp decode_item_ask_json(kind, ask_id, req_json)
+       when kind in [:tool, :approval_ask] and is_binary(ask_id) and ask_id != "" and
+              is_binary(req_json) do
+    with {:ok, %{} = req} <- Helyx.JSON.decode(req_json),
+         :ok <- Ask.check_request(req),
+         do: {:ok, ask_id, req},
+         else: (_ -> :error)
+  end
+
+  defp decode_item_ask_json(_kind, _ask_id, _req_json), do: :error
+
+  defp decode_answers_json(json) do
+    with {:ok, map} <- Helyx.JSON.decode(json),
+         {:ok, checked} <- decode_hook_answers(map),
+         do: {:ok, checked},
+         else: (_ -> :error)
+  end
+
+  defp decode_stage_json("waiting", nil), do: {:ok, :waiting, nil}
+  defp decode_stage_json("executing", nil), do: {:ok, :executing, nil}
+
+  defp decode_stage_json("accepted", json) when is_binary(json) do
+    with {:ok, raw} <- Helyx.JSON.decode(json),
+         {:ok, delivery} <- decode_delivery(raw),
+         do: {:ok, :accepted, delivery},
+         else: (_ -> :error)
+  end
+
+  defp decode_stage_json(_stage, _accepted), do: :error
 
   defp answered_call_ids_after(messages, message_id) do
     messages
@@ -443,24 +532,6 @@ defmodule Helyx.Session.Suspension do
     end
   end
 
-  defp encode_modes(modes) do
-    %{
-      "permission_mode" => Atom.to_string(modes.permission_mode),
-      "interaction_mode" => Atom.to_string(modes.interaction_mode),
-      "effort" => modes[:effort]
-    }
-  end
-
-  defp decode_modes(%{"permission_mode" => pm, "interaction_mode" => im} = map) do
-    with {:ok, perm} <- decode_permission_mode(pm),
-         {:ok, inter} <- decode_interaction_mode(im),
-         {:ok, effort} <- decode_optional_string(map["effort"]) do
-      {:ok, %{permission_mode: perm, interaction_mode: inter, effort: effort}}
-    end
-  end
-
-  defp decode_modes(_other), do: :error
-
   defp decode_permission_mode("supervised"), do: {:ok, :supervised}
   defp decode_permission_mode("auto_accept_edits"), do: {:ok, :auto_accept_edits}
   defp decode_permission_mode("auto"), do: {:ok, :auto}
@@ -471,141 +542,10 @@ defmodule Helyx.Session.Suspension do
   defp decode_interaction_mode("plan"), do: {:ok, :plan}
   defp decode_interaction_mode(_other), do: :error
 
-  defp encode_item(%Item{} = item) do
-    %{
-      "kind" => Atom.to_string(item.kind),
-      "call_id" => item.call_id,
-      "tool" => item.tool,
-      "execution_id" => item.execution_id,
-      "message_id" => item.message_id,
-      "position" => item.position,
-      "token" => item.token,
-      "metadata" => item.metadata,
-      "ask_id" => item.ask_id,
-      "request" => item.request,
-      "hook" => item.hook,
-      "approved_hooks" => item.approved_hooks,
-      "expires_at" => item.expires_at,
-      "stage" => Atom.to_string(item.stage)
-    }
-  end
-
-  defp encode_delivery({:answer, answer}), do: %{"kind" => "answer", "answer" => answer}
-
-  defp encode_delivery({:result, {status, content}}) do
-    Map.merge(%{"kind" => "result", "status" => Atom.to_string(status)}, encode_content(content))
-  end
-
-  defp encode_delivery({:result, {status, content, ui_blocks}}) do
-    encode_delivery({:result, {status, content}})
-    |> Map.put("ui_blocks", ui_blocks)
-  end
-
   defp encode_content(text) when is_binary(text), do: %{"text" => text}
 
   defp encode_content(blocks) when is_list(blocks),
     do: %{"blocks" => Enum.map(blocks, &Message.JSON.block_to_map/1)}
-
-  defp decode_items(raw) do
-    Enum.reduce_while(raw, {:ok, []}, fn entry, {:ok, acc} ->
-      case decode_item(entry) do
-        {:ok, item} -> {:cont, {:ok, [item | acc]}}
-        :error -> {:halt, :error}
-      end
-    end)
-    |> case do
-      {:ok, list} -> {:ok, Enum.reverse(list)}
-      :error -> :error
-    end
-  end
-
-  defp decode_item(
-         %{
-           "kind" => kind_str,
-           "call_id" => call_id,
-           "tool" => tool,
-           "execution_id" => exec_id,
-           "message_id" => msg_id,
-           "position" => pos
-         } = map
-       )
-       when is_binary(call_id) and call_id != "" and is_binary(tool) and tool != "" and
-              is_binary(msg_id) and is_integer(pos) and pos >= 0 do
-    with {:ok, kind} <- decode_kind(kind_str),
-         true <- Message.execution_id?(exec_id),
-         true <- Id.valid?(msg_id),
-         {:ok, token} <- decode_item_token(kind, map["token"]),
-         {:ok, metadata} <- decode_metadata(map["metadata"]),
-         {:ok, ask_id, request} <- decode_item_ask(kind, map["ask_id"], map["request"]),
-         {:ok, hook} <- decode_item_hook(kind, map["hook"]),
-         {:ok, approved_hooks} <- decode_approved_hooks(map["approved_hooks"]),
-         {:ok, expires_at} <- decode_optional_int(map["expires_at"]),
-         {:ok, stage, accepted} <- decode_stage_and_accepted(map["stage"], map["accepted"]) do
-      {:ok,
-       %Item{
-         kind: kind,
-         call_id: call_id,
-         tool: tool,
-         execution_id: exec_id,
-         message_id: msg_id,
-         position: pos,
-         token: token,
-         metadata: metadata,
-         ask_id: ask_id,
-         request: request,
-         hook: hook,
-         approved_hooks: approved_hooks,
-         expires_at: expires_at,
-         stage: stage,
-         accepted: accepted
-       }}
-    else
-      _other -> :error
-    end
-  end
-
-  defp decode_item(_other), do: :error
-
-  defp decode_stage_and_accepted(nil, nil), do: {:ok, :waiting, nil}
-  defp decode_stage_and_accepted("waiting", nil), do: {:ok, :waiting, nil}
-  defp decode_stage_and_accepted("executing", nil), do: {:ok, :executing, nil}
-  defp decode_stage_and_accepted("accepted", nil), do: {:ok, :accepted, nil}
-
-  defp decode_stage_and_accepted("accepted", %{} = raw) do
-    with {:ok, delivery} <- decode_delivery(raw),
-         do: {:ok, :accepted, delivery}
-  end
-
-  defp decode_stage_and_accepted(_stage, _accepted), do: :error
-
-  defp decode_approved_hooks(nil), do: {:ok, []}
-
-  defp decode_approved_hooks(list) when is_list(list) and length(list) <= 64 do
-    if Enum.all?(list, &(is_binary(&1) and &1 != "")),
-      do: {:ok, Enum.uniq(list)},
-      else: :error
-  end
-
-  defp decode_approved_hooks(_other), do: :error
-
-  defp decode_delivery(%{"kind" => "answer", "answer" => answer}) when is_map(answer) do
-    case Helyx.Session.check_answer(answer) do
-      :ok -> {:ok, {:answer, answer}}
-      _error -> :error
-    end
-  end
-
-  defp decode_delivery(%{"kind" => "result", "status" => status_str} = map)
-       when status_str in ["ok", "error"] do
-    status = if status_str == "ok", do: :ok, else: :error
-
-    with {:ok, content} <- decode_delivery_content(map),
-         {:ok, result} <- build_decoded_result(status, content, map["ui_blocks"]) do
-      {:ok, {:result, result}}
-    end
-  end
-
-  defp decode_delivery(_other), do: :error
 
   defp decode_delivery_content(%{"text" => text}) when is_binary(text), do: {:ok, text}
 
@@ -660,24 +600,6 @@ defmodule Helyx.Session.Suspension do
   defp decode_item_token(:approval_ask, nil), do: {:ok, nil}
   defp decode_item_token(_kind, _other), do: :error
 
-  defp decode_metadata(nil), do: {:ok, %{}}
-  defp decode_metadata(%{} = map), do: if(valid_metadata?(map), do: {:ok, map}, else: :error)
-  defp decode_metadata(_other), do: :error
-
-  defp decode_item_ask(:approval_ask, ask_id, request)
-       when is_binary(ask_id) and ask_id != "" and is_map(request) do
-    if Ask.check_request(request) == :ok, do: {:ok, ask_id, request}, else: :error
-  end
-
-  defp decode_item_ask(:tool, nil, nil), do: {:ok, nil, nil}
-
-  defp decode_item_ask(:tool, ask_id, request)
-       when is_binary(ask_id) and ask_id != "" and is_map(request) do
-    if Ask.check_request(request) == :ok, do: {:ok, ask_id, request}, else: :error
-  end
-
-  defp decode_item_ask(_kind, _ask_id, _request), do: :error
-
   defp decode_item_hook(:approval_ask, hook) when is_binary(hook) and hook != "", do: {:ok, hook}
   defp decode_item_hook(:tool, nil), do: {:ok, nil}
   defp decode_item_hook(_kind, _other), do: :error
@@ -689,10 +611,6 @@ defmodule Helyx.Session.Suspension do
   defp decode_optional_int(nil), do: {:ok, nil}
   defp decode_optional_int(v) when is_integer(v), do: {:ok, v}
   defp decode_optional_int(_other), do: :error
-
-  defp decode_optional_bool(nil, default), do: {:ok, default}
-  defp decode_optional_bool(v, _default) when is_boolean(v), do: {:ok, v}
-  defp decode_optional_bool(_other, _default), do: :error
 
   defp validate_ttl(nil), do: {:ok, nil}
   defp validate_ttl(ms) when is_integer(ms) and ms >= 1 and ms <= @max_ttl_ms, do: {:ok, ms}

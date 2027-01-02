@@ -9,6 +9,9 @@ defmodule Helyx.Session.Server.Records do
   alias Helyx.Session.{HookEntry, Id, Progress, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Executions, Settle, State, UIBlocks}
 
+  # Retry only confirmed :noproc exits (Store restarting; call never reached it).
+  @noproc_waits [20, 50, 100]
+
   def append_user(state, %Message{role: :user, id: id} = user) do
     state =
       case state.phase do
@@ -160,12 +163,48 @@ defmodule Helyx.Session.Server.Records do
   def tool_execution(state, entry) when is_map(entry),
     do: persist(state, &Store.append_tool_execution(&1, entry))
 
-  def suspension(state, entry) when is_map(entry),
-    do: persist(state, &Store.append_suspension(&1, entry))
+  def park_suspended_call(%State{} = state, susp, item),
+    do: persist_suspension_call(state, &Store.park_suspended_call(&1, susp, item))
+
+  def replace_suspended_call(%State{} = state, item),
+    do: persist_suspension_call(state, &Store.replace_suspended_call(&1, item))
+
+  defp persist_suspension_call(state, write, waits \\ @noproc_waits)
+
+  defp persist_suspension_call(%State{save: {:saving, handle}} = state, write, waits) do
+    case write.(handle) do
+      {:ok, handle} -> {:ok, %{state | save: {:saving, handle}}}
+      {:error, :duplicate_token} -> {:error, :duplicate_token, state}
+      {:error, reason} -> {:error, :persistence_failed, stop_on_error(state, reason)}
+    end
+  catch
+    :exit, {:noproc, {GenServer, :call, _}} when waits != [] ->
+      [wait_ms | rest] = waits
+      Process.sleep(wait_ms)
+      persist_suspension_call(state, write, rest)
+
+    :exit, reason ->
+      {:error, :persistence_failed,
+       stop_saving(state, "the session store could not be written", exit_summary(reason))}
+  end
+
+  defp persist_suspension_call(state, _write, _waits), do: {:error, :persistence_failed, state}
+
+  def accept_suspended_call(state, call_id, delivery),
+    do: persist(state, &Store.accept_suspended_call(&1, call_id, delivery))
+
+  def update_suspended_modes(state, modes),
+    do: persist(state, &Store.update_suspended_modes(&1, modes))
+
+  def mark_suspended_executing(state, call_id),
+    do: persist(state, &Store.mark_suspended_executing(&1, call_id))
+
+  def clear_suspension(state),
+    do: persist(state, &Store.clear_suspension(&1))
 
   @doc false
-  def record_suspended_results_and_suspension(state, turn_id, result_specs, suspension_entry)
-      when is_list(result_specs) and is_map(suspension_entry) do
+  def complete_suspended_calls(state, turn_id, result_specs, call_ids, clear?, any_delivered?)
+      when is_list(result_specs) and is_list(call_ids) do
     messages =
       Enum.map(result_specs, fn {call, exec_id, result, ui_blocks} ->
         {result, blocks} =
@@ -182,17 +221,21 @@ defmodule Helyx.Session.Server.Records do
         }
       end)
 
-    entries =
-      Enum.map(messages, &{"message", Store.Codec.encode(&1)}) ++
-        [{"suspension", suspension_entry}]
+    state =
+      persist(
+        state,
+        &Store.complete_suspended_calls(&1, messages, call_ids, clear?, any_delivered?)
+      )
 
-    state = persist(state, &Store.append_entries(&1, entries))
     state = %{state | transcript: state.transcript ++ messages}
 
     Enum.reduce(messages, state, fn message, acc ->
       emit(acc, turn_id, :tool_execution_end, %{message: message})
     end)
   end
+
+  defp stop_on_error(state, reason),
+    do: stop_saving(state, stop_cause(reason), Helyx.Reason.text(reason))
 
   defp persist_compaction(state, append, tokens_after) do
     last_id = with %Message{id: id} <- List.last(state.transcript), do: id
@@ -279,9 +322,6 @@ defmodule Helyx.Session.Server.Records do
     state = persist(state, &Store.append_message(&1, message))
     %{state | transcript: state.transcript ++ [message]}
   end
-
-  # Retry only confirmed :noproc exits (Store restarting; call never reached it).
-  @noproc_waits [20, 50, 100]
 
   defp persist(state, append, waits \\ @noproc_waits)
 

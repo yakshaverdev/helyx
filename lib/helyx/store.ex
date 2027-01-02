@@ -4,7 +4,7 @@ defmodule Helyx.Store do
 
   When `Helyx.Core` starts with `:sessions_dir`, it supervises one `Helyx.Store`
   process that opens `<sessions_dir>/helyx.db` in WAL mode (`_helyx_meta`
-  component `"core"`, version `3`).
+  component `"core"`, version `4`).
   Offline readers can read the same database concurrently via `with_db/2`.
 
   `sessions.cwd` is nullable for sessions without a filesystem working
@@ -20,6 +20,7 @@ defmodule Helyx.Store do
   alias Helyx.Session.{Id, Input, Transcript}
   alias Helyx.Sessions.Summary
   alias Helyx.Store.{Codec, Fold, Sqlite}
+  alias Helyx.Store.Suspension, as: StoreSuspension
 
   @default_search_limit 20
   @max_search_limit 100
@@ -27,14 +28,13 @@ defmodule Helyx.Store do
   @max_system_bytes 262_144
 
   @enforce_keys [:store, :dir, :session_id]
-  defstruct [:store, :dir, :session_id, system_hash: :unset, suspension_tokens: MapSet.new()]
+  defstruct [:store, :dir, :session_id, system_hash: :unset]
 
   @type t :: %__MODULE__{
           store: GenServer.server(),
           dir: Path.t() | nil,
           session_id: String.t(),
-          system_hash: binary() | nil | :unset,
-          suspension_tokens: MapSet.t(binary())
+          system_hash: binary() | nil | :unset
         }
 
   @type server_or_db :: GenServer.server() | Sqlite3.db()
@@ -316,27 +316,83 @@ defmodule Helyx.Store do
   def append_tool_execution(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "tool_execution", entry)
 
-  @doc "Appends a durable mid-turn suspension entry."
-  @spec append_suspension(t(), map()) :: {:ok, t()} | {:error, term()}
-  def append_suspension(%__MODULE__{} = handle, entry) when is_map(entry),
-    do: append_for(handle, "suspension", entry)
-
-  @doc "Appends multiple entries atomically inside a single SQLite transaction."
-  @spec append_entries(t(), [{String.t(), map()}], keyword()) :: {:ok, t()} | {:error, term()}
-  def append_entries(%__MODULE__{} = handle, entries, opts \\ []) when is_list(entries) do
-    encoded =
-      Enum.map(entries, fn {type, payload_map} ->
-        {type, JSON.encode!(payload_map), entry_meta_update(type, payload_map)}
-      end)
-
+  @doc false
+  @spec park_suspended_call(t(), Helyx.Session.Suspension.t(), Helyx.Session.Suspension.Item.t()) ::
+          {:ok, t()} | {:error, term()}
+  def park_suspended_call(%__MODULE__{} = handle, susp, item) do
     with :ok <-
            GenServer.call(
              handle.store,
-             {:append_entries, handle.session_id, encoded, opts},
+             {:suspension_park, handle.session_id, susp, item},
              :infinity
-           ) do
-      {:ok, handle}
-    end
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec replace_suspended_call(t(), Helyx.Session.Suspension.Item.t()) ::
+          {:ok, t()} | {:error, term()}
+  def replace_suspended_call(%__MODULE__{} = handle, item) do
+    with :ok <-
+           GenServer.call(handle.store, {:suspension_replace, handle.session_id, item}, :infinity),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec accept_suspended_call(t(), String.t(), Helyx.Session.Suspension.Item.delivery()) ::
+          {:ok, t()} | {:error, term()}
+  def accept_suspended_call(%__MODULE__{} = handle, call_id, delivery) do
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:suspension_accept, handle.session_id, call_id, delivery},
+             :infinity
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec update_suspended_modes(t(), map()) :: {:ok, t()} | {:error, term()}
+  def update_suspended_modes(%__MODULE__{} = handle, modes) do
+    with :ok <-
+           GenServer.call(handle.store, {:suspension_modes, handle.session_id, modes}, :infinity),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec mark_suspended_executing(t(), String.t()) :: {:ok, t()} | {:error, term()}
+  def mark_suspended_executing(%__MODULE__{} = handle, call_id) do
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:suspension_executing, handle.session_id, call_id},
+             :infinity
+           ),
+         do: {:ok, handle}
+  end
+
+  @doc false
+  @spec complete_suspended_calls(t(), [Message.t()], [String.t()], boolean(), boolean()) ::
+          {:ok, t()} | {:error, term()}
+  def complete_suspended_calls(
+        %__MODULE__{} = handle,
+        messages,
+        call_ids,
+        clear_suspension?,
+        any_delivered?
+      ) do
+    req =
+      {:suspension_complete, handle.session_id, messages, call_ids, clear_suspension?,
+       any_delivered?}
+
+    with :ok <- GenServer.call(handle.store, req, :infinity), do: {:ok, handle}
+  end
+
+  @doc false
+  @spec clear_suspension(t()) :: {:ok, t()} | {:error, term()}
+  def clear_suspension(%__MODULE__{} = handle) do
+    with :ok <- GenServer.call(handle.store, {:suspension_clear, handle.session_id}, :infinity),
+         do: {:ok, handle}
   end
 
   @doc """
@@ -473,9 +529,42 @@ defmodule Helyx.Store do
     {:reply, do_append_entry(state.db, state.stmts, session_id, type, payload, meta, opts), state}
   end
 
-  def handle_call({:append_entries, session_id, encoded, opts}, _from, state) do
-    {:reply, do_append_entries(state.db, state.stmts, session_id, encoded, opts), state}
+  def handle_call({:suspension_park, session_id, susp, item}, _from, state),
+    do: {:reply, StoreSuspension.park(state.db, session_id, susp, item), state}
+
+  def handle_call({:suspension_replace, session_id, item}, _from, state),
+    do: {:reply, StoreSuspension.replace_call(state.db, session_id, item), state}
+
+  def handle_call({:suspension_accept, session_id, call_id, delivery}, _from, state),
+    do: {:reply, StoreSuspension.accept_call(state.db, session_id, call_id, delivery), state}
+
+  def handle_call({:suspension_modes, session_id, modes}, _from, state),
+    do: {:reply, StoreSuspension.update_modes(state.db, session_id, modes), state}
+
+  def handle_call({:suspension_executing, session_id, call_id}, _from, state),
+    do: {:reply, StoreSuspension.mark_executing(state.db, session_id, call_id), state}
+
+  def handle_call(
+        {:suspension_complete, session_id, messages, call_ids, clear?, any_del?},
+        _from,
+        state
+      ) do
+    reply =
+      StoreSuspension.complete_calls(
+        state.db,
+        state.stmts,
+        session_id,
+        messages,
+        call_ids,
+        clear?,
+        any_del?
+      )
+
+    {:reply, reply, state}
   end
+
+  def handle_call({:suspension_clear, session_id}, _from, state),
+    do: {:reply, StoreSuspension.clear(state.db, session_id), state}
 
   def handle_call({:db_transaction, deadline, fun}, _from, state) do
     {:reply, DB.run_writer_transaction(state.db, deadline, fun), state}
@@ -551,7 +640,7 @@ defmodule Helyx.Store do
   defp encode_parent(%{session_id: session_id, call_id: call_id}),
     do: {"child", session_id, call_id, nil}
 
-  @fork_dropped_types ["resume_id", "compaction", "suspension"]
+  @fork_dropped_types ["resume_id", "compaction"]
 
   defp do_fork_session(state, store, source_id, new_id, opts, validate_model, caller_pid) do
     at = Keyword.get(opts, :at)
@@ -786,22 +875,6 @@ defmodule Helyx.Store do
 
     DB.transaction(db, fn conn ->
       insert_entry(conn, stmts, session_id, type, payload, meta, ts, now)
-    end)
-  end
-
-  defp do_append_entries(db, stmts, session_id, encoded, opts) do
-    ts = Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
-    now = Keyword.get_lazy(opts, :now, &now_unix/0)
-
-    DB.transaction(db, &insert_entries(&1, stmts, session_id, encoded, ts, now))
-  end
-
-  defp insert_entries(conn, stmts, session_id, encoded, ts, now) do
-    Enum.reduce_while(encoded, :ok, fn {type, payload, meta}, :ok ->
-      case insert_entry(conn, stmts, session_id, type, payload, meta, ts, now) do
-        :ok -> {:cont, :ok}
-        {:error, _reason} = error -> {:halt, error}
-      end
     end)
   end
 
@@ -1085,12 +1158,14 @@ defmodule Helyx.Store do
     end
   end
 
-  # Read metadata and entries in a single DEFERRED snapshot so concurrent writes
-  # never yield mismatched metadata and entries.
+  # Read metadata, entries, and active suspension in a single DEFERRED snapshot so
+  # concurrent writes never yield mismatched state.
   defp do_load_session(db, store, dir, id, cwd) do
-    with {:ok, {meta, checked_cwd, rows}} <-
-           DB.read_transaction(db, &load_session_rows(&1, id, cwd)) do
-      Fold.rows(rows, meta, store, dir, checked_cwd)
+    with {:ok, {meta, checked_cwd, rows, susp_data}} <-
+           DB.read_transaction(db, &load_session_rows(&1, id, cwd)),
+         {:ok, %Resumed{} = resumed} <- Fold.rows(rows, meta, store, dir, checked_cwd),
+         {:ok, suspension} <- StoreSuspension.decode(susp_data, resumed.messages) do
+      {:ok, %{resumed | suspension: suspension}}
     end
   end
 
@@ -1102,8 +1177,9 @@ defmodule Helyx.Store do
              db,
              "SELECT type, payload FROM session_entries WHERE session_id = ?1 ORDER BY seq ASC",
              [id]
-           ) do
-      {:ok, {meta, checked_cwd, rows}}
+           ),
+         {:ok, susp_data} <- StoreSuspension.load_rows(db, id) do
+      {:ok, {meta, checked_cwd, rows, susp_data}}
     end
   end
 

@@ -454,7 +454,7 @@ defmodule Helyx.Session.Runs do
   end
 
   defp resume_suspended_fun(
-         %Suspension.Item{kind: :tool, token: token, approved_hooks: approved},
+         %Suspension.Item{kind: :tool, token: token, hook_answers: answers},
          delivery,
          tool,
          call,
@@ -462,11 +462,11 @@ defmodule Helyx.Session.Runs do
          turn_id,
          hooks
        ) do
-    fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks, approved) end
+    fn -> Chain.resume_tool(tool, call, token, delivery, cwd, turn_id, hooks, answers) end
   end
 
   defp resume_suspended_fun(
-         %Suspension.Item{kind: :approval_ask, hook: hook_name, approved_hooks: approved},
+         %Suspension.Item{kind: :approval_ask, hook: hook_name, hook_answers: answers},
          {:answer, answer},
          tool,
          call,
@@ -476,39 +476,13 @@ defmodule Helyx.Session.Runs do
        ) do
     before_hooks = Map.get(hooks, :before_tool, [])
 
-    case split_around_hook(before_hooks, hook_name, []) do
-      {:ok, split} ->
-        build_approval_resume_fun(split, tool, call, cwd, turn_id, hooks, answer, approved)
-
-      :error ->
-        fn -> {:error, "approval hook #{hook_name} is no longer available"} end
-    end
-  end
-
-  defp build_approval_resume_fun(
-         {_prefix, {hook_mod, _ms}, _suffix} = split,
-         tool,
-         call,
-         cwd,
-         turn_id,
-         hooks,
-         answer,
-         approved
-       ) do
-    if function_exported?(hook_mod, :resume_before_tool, 2) do
-      fn -> Chain.resume_approval(split, tool, call, cwd, turn_id, hooks, answer, approved) end
+    if Enum.any?(before_hooks, fn {mod, _ms} -> Atom.to_string(mod) == hook_name end) do
+      next_answers = Map.put(answers, hook_name, answer)
+      fn -> Chain.resume_approval(tool, call, cwd, turn_id, hooks, next_answers) end
     else
-      fn -> {:error, "approval hook #{hook_mod} does not support durable resume"} end
+      fn -> {:error, "approval hook #{hook_name} is no longer available"} end
     end
   end
-
-  defp split_around_hook([{mod, _ms} = head | rest], hook_name, prefix) do
-    if Atom.to_string(mod) == hook_name,
-      do: {:ok, {Enum.reverse(prefix), head, rest}},
-      else: split_around_hook(rest, hook_name, [head | prefix])
-  end
-
-  defp split_around_hook([], _hook_name, _prefix), do: :error
 
   @spec start_nested(
           State.t(),
@@ -775,13 +749,7 @@ defmodule Helyx.Session.Runs do
           spawn_task(state, {:hook, call_id, run}, turn_id, request.module, fn ->
             {:ok, _tref} = :timer.kill_after(request.ms)
             Process.put(:helyx_call, request.context)
-
-            Chain.run_hook(
-              request.module,
-              request.point,
-              request.input,
-              Map.get(request, :resume_answer, :none)
-            )
+            Chain.run_hook(request.module, request.point, request.input)
           end)
 
         run = Map.put(run, :started_ms, System.monotonic_time(:millisecond))
