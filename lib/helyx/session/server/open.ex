@@ -41,35 +41,65 @@ defmodule Helyx.Session.Server.Open do
   defp origin(error, _origin), do: error
 
   def load(state, store, {tools, concurrent, sources}, requested_tools) do
-    with {:ok, resumed} <- Helyx.Store.load_session(store, state.id, state.cwd),
-         effective_only = Input.narrow_tools(resumed.tools, requested_tools),
-         {:ok, {ref, provider}} <-
+    with {:ok, resumed} <- Helyx.Store.load_session(store, state.id, state.cwd) do
+      finish_resumed(state, resumed, {tools, concurrent, sources}, requested_tools)
+    end
+  end
+
+  def fork(state, store, source_id, fork_opts, {tools, concurrent, sources}, effective_only) do
+    validate_model = fn model ->
+      Input.model(state.core, model,
+        max_output_tokens: state.init.max_output_tokens,
+        tools_restricted?: effective_only != nil
+      )
+    end
+
+    with {:ok, resumed} <-
+           Helyx.Store.fork_session(
+             store,
+             source_id,
+             state.id,
+             Keyword.put(fork_opts, :validate_model, validate_model)
+           ) do
+      finish_resumed(state, resumed, {tools, concurrent, sources}, effective_only)
+    end
+  end
+
+  defp finish_resumed(state, resumed, {tools, concurrent, sources}, requested_tools) do
+    effective_only = Input.narrow_tools(resumed.tools, requested_tools)
+
+    with {:ok, {ref, provider}} <-
            Input.model(state.core, resumed.model,
              max_output_tokens: state.init.max_output_tokens,
              tools_restricted?: effective_only != nil
            ) do
-      {effective_tools, effective_sources} = filter_tools(tools, sources, effective_only)
-      registry = ToolRegistry.new(effective_tools, concurrent, effective_sources, effective_only)
-
-      registry =
-        if effective_only == nil,
-          do: ToolRegistry.restore(registry, resumed.activated, resumed.activated_order),
-          else: registry
-
       {:ok,
-       %{
-         state
-         | model: ref,
-           provider: provider,
-           parent: resumed.parent,
-           save: {:saving, resumed.handle},
-           transcript: Transcript.repair(resumed.messages),
-           summary: resumed.summary,
-           resume_ids: resumed.resume_ids,
-           compacted: resumed.compacted,
-           registry: registry
-       }}
+       apply_resumed(state, resumed, ref, provider, {tools, concurrent, sources}, effective_only)}
     end
+  end
+
+  defp apply_resumed(state, resumed, ref, provider, {tools, concurrent, sources}, effective_only) do
+    {effective_tools, effective_sources} = filter_tools(tools, sources, effective_only)
+    registry = ToolRegistry.new(effective_tools, concurrent, effective_sources, effective_only)
+
+    registry =
+      if effective_only == nil,
+        do: ToolRegistry.restore(registry, resumed.activated, resumed.activated_order),
+        else: registry
+
+    %{
+      state
+      | model: ref,
+        provider: provider,
+        cwd: resumed.cwd,
+        parent: resumed.parent,
+        save: {:saving, resumed.handle},
+        transcript: Transcript.repair(resumed.messages),
+        summary: resumed.summary,
+        resume_ids: resumed.resume_ids,
+        compacted: resumed.compacted,
+        registry: registry
+    }
   end
 
   defp filter_tools(tools, sources, nil), do: {tools, sources}

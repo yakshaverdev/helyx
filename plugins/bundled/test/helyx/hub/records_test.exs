@@ -92,6 +92,15 @@ defmodule Helyx.Hub.RecordsTest do
       assert record(owner, child.id)["status"] == "idle"
       assert %{"ok" => true} = req(owner, "hub.records.delete", %{"session" => child.id})
       wait_rec(owner, child.id, &(&1["parent"] == expected))
+
+      # Forked session carries parent kind "fork" over wire and Hub records.
+      assert %{"ok" => true, "result" => %{"session" => forked_id}} =
+               req(owner, "fork", %{"session" => own})
+
+      fork_parent = %{"session" => own, "kind" => "fork"}
+      wait_rec(owner, forked_id, &(&1["parent"] == fork_parent))
+      assert record(owner, forked_id)["status"] == "idle"
+      assert record(owner, forked_id)["prompt"] == "first words"
     end
 
     test "status is running during a turn, idle after abort, and stopped after stop", context do

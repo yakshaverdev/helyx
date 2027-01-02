@@ -71,7 +71,7 @@ export interface Thread {
   /** The working directory of the session, or null. */
   cwd: string | null;
   /** `child`: a subagent. It shows inside its parent thread, never in the list. */
-  parent: { session: string; kind: "thread" | "child" } | null;
+  parent: { session: string; kind: "thread" | "child" | "fork" } | null;
   model: string;
   status: RecordStatus;
   /** Unix seconds. */

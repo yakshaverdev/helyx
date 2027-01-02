@@ -56,7 +56,7 @@ defmodule Helyx.Hub.Store.SQLiteTest do
     store = start_shared(dir)
 
     assert Query.all(store, "SELECT component, version FROM _helyx_meta ORDER BY component", []) ==
-             {:ok, [["core", 2], ["hub", 3]]}
+             {:ok, [["core", 3], ["hub", 3]]}
 
     :ok = SQLite.put_peer(store, peer("phone", "client"), 64, :infinity)
     assert :ok = SQLite.init(store)

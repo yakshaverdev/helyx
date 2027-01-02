@@ -192,6 +192,119 @@ defmodule Helyx.Session do
     end
   end
 
+  @doc """
+  Forks persisted session `source_id` from `:sessions_dir` into a new running
+  session with a fresh id and copied prefix entries up to `:at` (a message id,
+  or latest when omitted). Provider harness `resume_ids` and provider-side
+  compaction records are stripped on fork.
+
+  `:cwd` inherits the source session's working directory unless passed
+  explicitly (including `cwd: nil`). `:model` inherits the source session's
+  model at the fork point unless overridden. `:permission_mode` defaults to
+  `:supervised` and `:interaction_mode` defaults to `:default`. `:tools`
+  narrows any persisted `:tools` restriction on the source session without
+  widening it.
+  """
+  @spec fork(Helyx.Core.name(), String.t(), keyword()) ::
+          {:ok, t()} | {:error, model_error() | term()}
+  def fork(core \\ Helyx.Core, source_id, opts) when is_list(opts) do
+    _ = Keyword.fetch!(opts, :sessions_dir)
+
+    with {:ok, dir} <- Input.sessions_dir(core, opts),
+         {:ok, cwd_opt} <- fork_cwd_option(opts),
+         {:ok, provider_opts} <- Input.provider_opts(opts),
+         {:ok, modes} <-
+           Input.modes(opts, %{permission_mode: :supervised, interaction_mode: :default}),
+         {:ok, requested_tools} <- Input.tools_option(opts[:tools]),
+         {:ok, model_context} <- Input.model_context(core, opts[:model_context]),
+         {:ok, limit} <- Input.max_output_tokens_option(opts[:max_output_tokens]),
+         {:ok, at} <- fork_at_option(opts[:at]),
+         {:ok, override_model} <- fork_model_option(opts),
+         {:ok, store} <- fork_store(core, dir),
+         {:ok, source} <- Helyx.Store.find(store, source_id),
+         {:ok, final_cwd} <- resolve_fork_cwd(cwd_opt, source.cwd),
+         effective_only = Input.narrow_tools(source.tools, requested_tools),
+         :ok <- maybe_check_model(core, override_model, limit, effective_only),
+         plugin_generation = Helyx.Core.PluginState.snapshot!(core).generation,
+         {:ok, tools, sources} <- Input.tools(core, effective_only) do
+      concurrent = Helyx.Tool.concurrent(tools)
+
+      state = %State{
+        id: Id.new(),
+        core: core,
+        model: nil,
+        provider: nil,
+        cwd: final_cwd,
+        plugin_generation: plugin_generation,
+        deadline_ms: State.deadline_ms(core)
+      }
+
+      init = Map.merge(modes, %{provider_opts: provider_opts, max_output_tokens: limit})
+
+      fork_opts =
+        [at: at, cwd: final_cwd, model: override_model, tools: effective_only]
+
+      Server.create(
+        %{
+          state
+          | init: init,
+            plugins: %{
+              state.plugins
+              | model_context: model_context,
+                explicit_model_context: model_context
+            }
+        },
+        {tools, concurrent, sources, effective_only, []},
+        &Server.Open.fork(
+          &1,
+          store,
+          source_id,
+          fork_opts,
+          {tools, concurrent, sources},
+          effective_only
+        )
+      )
+    end
+  end
+
+  defp fork_store(_core, nil), do: {:error, :not_found}
+  defp fork_store(core, _dir), do: {:ok, Helyx.Core.store(core)}
+
+  defp fork_cwd_option(opts) do
+    if Keyword.has_key?(opts, :cwd) do
+      with {:ok, cwd} <- Input.optional_cwd(Keyword.get(opts, :cwd)),
+           do: {:ok, {:override, cwd}}
+    else
+      {:ok, :inherit}
+    end
+  end
+
+  defp resolve_fork_cwd(:inherit, source_cwd), do: Input.optional_cwd(source_cwd)
+  defp resolve_fork_cwd({:override, cwd}, _source_cwd), do: {:ok, cwd}
+
+  defp fork_at_option(nil), do: {:ok, nil}
+  defp fork_at_option(at), do: if(Id.valid?(at), do: {:ok, at}, else: {:error, :unknown_message})
+
+  defp fork_model_option(opts) do
+    case Keyword.fetch(opts, :model) do
+      :error -> {:ok, nil}
+      {:ok, nil} -> {:ok, nil}
+      {:ok, model} when is_binary(model) -> {:ok, model}
+      {:ok, other} -> {:error, {:invalid_model_ref, inspect(other)}}
+    end
+  end
+
+  defp maybe_check_model(_core, nil, _limit, _effective_only), do: :ok
+
+  defp maybe_check_model(core, model, limit, effective_only) do
+    with {:ok, _} <-
+           Input.model(core, model,
+             max_output_tokens: limit,
+             tools_restricted?: effective_only != nil
+           ),
+         do: :ok
+  end
+
   defp pick_with_tools(store, core, cwd, pick_opts, requested_tools) do
     case pick_session(store, cwd, pick_opts) do
       {:ok, id, found_cwd} ->

@@ -24,6 +24,11 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "interaction_mode" => {:optional, :interaction_mode}
   }
 
+  @fork_params Map.merge(@start_params, %{
+                 "session" => {:required, :string},
+                 "at" => {:optional, :string}
+               })
+
   @hub_ops ~w(hub.records.get hub.records.update hub.records.delete
               hub.records.search hub.projects.list hub.projects.create
               hub.projects.update hub.projects.delete
@@ -72,6 +77,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
          ],
          "start" => [params: @start_params, deadline: :infinity],
          "resume" => [params: nil, deadline: :infinity],
+         "fork" => [params: @fork_params, deadline: :infinity],
          "push.register" => [
            params: %{
              "device_id" => {:required, :string},
@@ -135,6 +141,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
     "answer" => :answer,
     "answers" => :answers,
     "ask_id" => :ask_id,
+    "at" => :at,
     "before" => :before,
     "cwd" => :cwd,
     "effort" => :effort,
@@ -406,6 +413,16 @@ defmodule Helyx.Transport.WebSocket.Ops do
     end
   end
 
+  defp call(core, "fork", values) do
+    {source_id, opts_map} = Map.pop!(values, "session")
+
+    fn ->
+      core
+      |> Helyx.Sessions.fork(source_id, keyword(opts_map))
+      |> forked()
+    end
+  end
+
   defp call(core, "sessions.saved", values),
     do: fn -> saved_page(Helyx.Sessions.list_saved(core, keyword(values))) end
 
@@ -637,6 +654,9 @@ defmodule Helyx.Transport.WebSocket.Ops do
 
   defp object(value) when is_map(value), do: {:ok, value}
   defp object(_value), do: :bad_params
+
+  defp forked({:error, :invalid_id}), do: {:error, :not_found}
+  defp forked(other), do: started(other)
 
   defp started({:ok, %Session{id: id}, _origin}), do: {:ok, %{"session" => id}}
   defp started({:ok, %Session{id: id}}), do: {:ok, %{"session" => id}}

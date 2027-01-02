@@ -88,6 +88,7 @@ export const OPS = [
   "sessions.saved",
   "start",
   "resume",
+  "fork",
   "subscribe",
   "unsubscribe",
   "history",
@@ -180,7 +181,7 @@ export const ERROR_CODES_SET: ReadonlySet<string> = new Set(ERROR_CODES);
  */
 export function deadlineMs(op: string, isCustom = false): number | null {
   if (isCustom) return MAX_CUSTOM_DEADLINE_MS;
-  if (op === "start" || op === "resume") return null;
+  if (op === "start" || op === "resume" || op === "fork") return null;
   return DEADLINES_MS[op] ?? DEADLINES_MS.default;
 }
 

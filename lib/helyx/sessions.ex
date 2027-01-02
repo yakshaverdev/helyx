@@ -29,12 +29,15 @@ defmodule Helyx.Sessions do
     `Helyx.Sessions.watch/2` sends. `model` is the current model ref.
     `status` is `:idle` when the session has no turn and no wait after a
     turn, else `:running`. `parent` is the link of a child to the tool call
-    that started it, or nil.
+    that started it, the link of a forked session to its source session and cut
+    message id, or nil.
     """
     @enforce_keys [:id, :instance_id, :cwd, :model, :status, :parent]
     defstruct @enforce_keys
 
-    @type parent :: %{session_id: String.t(), call_id: String.t()} | nil
+    @type child_parent :: %{session_id: String.t(), call_id: String.t()}
+    @type fork_parent :: %{kind: :fork, id: String.t(), at: String.t() | nil}
+    @type parent :: child_parent() | fork_parent() | nil
 
     @type t :: %__MODULE__{
             id: String.t(),
@@ -273,6 +276,27 @@ defmodule Helyx.Sessions do
     case Helyx.Core.config(core, :sessions_dir) do
       nil -> {:error, :not_found}
       dir -> Session.resume(core, [sessions_dir: dir] ++ opts)
+    end
+  end
+
+  @doc """
+  Forks a persisted session of `core` into a new running session with copied
+  history up to `:at` (a message id, or the latest committed entry when
+  omitted). Provider harness `resume_ids` and provider-side compaction records
+  are cleared so the fork starts a fresh harness session without reusing or
+  mutating the source session.
+
+  A Core with no `:sessions_dir` returns `{:error, :not_found}`. Supports
+  `:at`, `:cwd`, `:model`, `:effort`, `:permission_mode` (default
+  `:supervised`), `:interaction_mode` (default `:default`), `:tools` (narrows
+  the source session's restriction), `:model_context`, `:provider_opts`, and
+  `:max_output_tokens`.
+  """
+  @spec fork(Helyx.Core.name(), String.t(), keyword()) :: {:ok, Session.t()} | {:error, term()}
+  def fork(core, source_id, opts \\ []) when is_list(opts) do
+    case Helyx.Core.config(core, :sessions_dir) do
+      nil -> {:error, :not_found}
+      dir -> Session.fork(core, source_id, [sessions_dir: dir] ++ opts)
     end
   end
 

@@ -227,7 +227,7 @@ export type TranscriptRow =
 // Live records feed
 // ---------------------------------------------------------------------------
 
-export type ParentKind = "child" | "thread";
+export type ParentKind = "child" | "thread" | "fork";
 
 export interface RecordParent {
   session: string;

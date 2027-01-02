@@ -66,6 +66,10 @@ defmodule Helyx.Hub.Access do
     if Helyx.Session.Id.valid?(id), do: :ok, else: {:error, "not_found"}
   end
 
+  def check(_arg, :owner, "fork", %{"session" => id}) do
+    if Helyx.Session.Id.valid?(id), do: :ok, else: {:error, "not_found"}
+  end
+
   def check(_arg, :owner, op, _params) when is_binary(op), do: :ok
   def check(_arg, _auth, _target, _params), do: {:error, "forbidden"}
 

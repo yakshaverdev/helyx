@@ -203,9 +203,11 @@ defmodule Helyx.Session.Input do
     end
   end
 
-  defp model_context(_core, nil), do: {:ok, nil}
+  @spec model_context(Helyx.Core.name(), term()) ::
+          {:ok, module() | nil} | {:error, :invalid_model_context}
+  def model_context(_core, nil), do: {:ok, nil}
 
-  defp model_context(core, module) do
+  def model_context(core, module) do
     if module in Helyx.Core.plugins(core, Helyx.ModelContext),
       do: {:ok, module},
       else: {:error, :invalid_model_context}

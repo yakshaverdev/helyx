@@ -59,7 +59,7 @@ export interface Thread {
   title: string;
   project: string | null;
   cwd: string | null;
-  parent: { session: string; kind: "thread" | "child" } | null;
+  parent: { session: string; kind: "thread" | "child" | "fork" } | null;
   model: string;
   status: RecordStatus;
   active_at: number;

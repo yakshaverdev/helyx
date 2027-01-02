@@ -4,7 +4,7 @@ defmodule Helyx.Store.Sqlite do
   alias Exqlite.Sqlite3
   alias Helyx.DB
 
-  @schema_version 2
+  @schema_version 3
   @core_tables ~w(sessions session_entries session_search)
 
   @init_pragmas """
@@ -28,8 +28,11 @@ defmodule Helyx.Store.Sqlite do
     id TEXT PRIMARY KEY,
     cwd TEXT,
     model TEXT NOT NULL,
+    initial_model TEXT,
+    parent_kind TEXT CHECK (parent_kind IN ('child', 'fork')),
     parent_session_id TEXT,
     parent_call_id TEXT,
+    parent_at TEXT,
     prompt TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,

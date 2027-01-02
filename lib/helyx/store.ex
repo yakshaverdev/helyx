@@ -4,7 +4,7 @@ defmodule Helyx.Store do
 
   When `Helyx.Core` starts with `:sessions_dir`, it supervises one `Helyx.Store`
   process that opens `<sessions_dir>/helyx.db` in WAL mode (`_helyx_meta`
-  component `"core"`, version `2`).
+  component `"core"`, version `3`).
   Offline readers can read the same database concurrently via `with_db/2`.
 
   `sessions.cwd` is nullable for sessions without a filesystem working
@@ -147,6 +147,28 @@ defmodule Helyx.Store do
         ) :: {:ok, t()} | {:error, {:create_failed, term()}}
   def create_session(store, id, cwd, model, parent \\ nil, opts \\ []) do
     GenServer.call(store, {:create_session, store, id, cwd, model, parent, opts}, :infinity)
+  end
+
+  @doc """
+  Forks an existing session into `new_id` inside a single SQLite transaction,
+  copying entries up to `:at` (a message id, or the latest entry when omitted).
+
+  Provider-scoped harness state (`"resume_id"` and `"compaction"` entries) is
+  stripped so the forked session starts fresh without reusing or mutating the
+  source session's CLI harness state. Helyx `"summary"` entries within the
+  copied prefix are preserved.
+
+  Options:
+    * `:at` – optional message id cut point (inclusive); `nil` forks at latest
+    * `:cwd` – optional working directory override (`nil` clears it; omit to inherit)
+    * `:model` – optional model ref override (omit to inherit model at cut point)
+    * `:tools` – optional tool restriction list (narrows source restriction, never widens)
+    * `:now`, `:timestamp` – optional timestamp overrides (tests)
+  """
+  @spec fork_session(GenServer.server(), String.t(), String.t(), keyword()) ::
+          {:ok, Resumed.t()} | {:error, term()}
+  def fork_session(store, source_id, new_id, opts \\ []) when is_list(opts) do
+    GenServer.call(store, {:fork_session, store, source_id, new_id, opts}, :infinity)
   end
 
   @doc "Appends a raw entry map to `session_id` and updates session metadata."
@@ -360,6 +382,11 @@ defmodule Helyx.Store do
     {:reply, reply, state}
   end
 
+  def handle_call({:fork_session, store, source_id, new_id, opts}, _from, state) do
+    reply = do_fork_session(state.db, state.stmts, store, state.dir, source_id, new_id, opts)
+    {:reply, reply, state}
+  end
+
   def handle_call({:append_entry, session_id, type, payload, meta, opts}, _from, state) do
     {:reply, do_append_entry(state.db, state.stmts, session_id, type, payload, meta, opts), state}
   end
@@ -393,16 +420,31 @@ defmodule Helyx.Store do
     now = Keyword.get_lazy(opts, :now, &now_unix/0)
     created_at = Keyword.get(opts, :created_at, now)
     updated_at = Keyword.get(opts, :updated_at, now)
-    parent_session_id = parent && parent.session_id
-    parent_call_id = parent && parent.call_id
+    {parent_kind, parent_session_id, parent_call_id, parent_at} = encode_parent(parent)
     tools = encode_tools(Keyword.get(opts, :tools))
 
     sql = """
-    INSERT INTO sessions (id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, tools)
-    VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)
+    INSERT INTO sessions (
+      id, cwd, model, initial_model,
+      parent_kind, parent_session_id, parent_call_id, parent_at,
+      prompt, created_at, updated_at, tools
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)
     """
 
-    args = [id, cwd, model, parent_session_id, parent_call_id, created_at, updated_at, tools]
+    args = [
+      id,
+      cwd,
+      model,
+      model,
+      parent_kind,
+      parent_session_id,
+      parent_call_id,
+      parent_at,
+      created_at,
+      updated_at,
+      tools
+    ]
 
     case DB.run(db, sql, args) do
       :ok ->
@@ -413,6 +455,231 @@ defmodule Helyx.Store do
           do: {:error, {:create_failed, :eexist}},
           else: {:error, {:create_failed, reason}}
     end
+  end
+
+  defp encode_parent(nil), do: {nil, nil, nil, nil}
+
+  defp encode_parent(%{kind: :fork, id: session_id, at: at}),
+    do: {"fork", session_id, nil, at}
+
+  defp encode_parent(%{session_id: session_id, call_id: call_id}),
+    do: {"child", session_id, call_id, nil}
+
+  @fork_dropped_types ["resume_id", "compaction"]
+
+  defp do_fork_session(db, stmts, store, dir, source_id, new_id, opts) do
+    at = Keyword.get(opts, :at)
+    override_model = Keyword.get(opts, :model)
+    validate_model = Keyword.get(opts, :validate_model)
+
+    with :ok <- check_id(source_id),
+         :ok <- check_id(new_id),
+         :ok <- check_fork_at(at),
+         {:ok, cwd_opt} <- fork_cwd_opt(opts),
+         {:ok, req_tools} <- Input.tools_option(Keyword.get(opts, :tools)) do
+      now = Keyword.get_lazy(opts, :now, &now_unix/0)
+      ts = Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
+
+      DB.transaction(db, fn conn ->
+        fork_in_tx(conn, stmts, store, dir, %{
+          source_id: source_id,
+          new_id: new_id,
+          at: at,
+          cwd_opt: cwd_opt,
+          override_model: override_model,
+          req_tools: req_tools,
+          validate_model: validate_model,
+          now: now,
+          ts: ts
+        })
+      end)
+    end
+  end
+
+  defp fork_in_tx(conn, stmts, store, dir, ctx) do
+    with {:ok, source, initial_model} <- do_find_with_initial(conn, ctx.source_id),
+         {:ok, final_cwd} <- resolve_fork_cwd(ctx.cwd_opt, source.cwd),
+         {:ok, raw_entries} <- fetch_fork_entries(conn, ctx.source_id, ctx.at),
+         {:ok, kept, prefix_model, prompt, last_msg_id} <-
+           scan_fork_entries(raw_entries, initial_model),
+         final_model = ctx.override_model || prefix_model,
+         :ok <- run_model_validator(ctx.validate_model, final_model),
+         entries = maybe_append_model_override(kept, prefix_model, ctx.override_model, ctx.ts),
+         effective_tools = Input.narrow_tools(source.tools, ctx.req_tools),
+         fork_at = ctx.at || last_msg_id,
+         fork_meta = %{
+           id: ctx.new_id,
+           cwd: final_cwd,
+           model: final_model,
+           parent: %{kind: :fork, id: ctx.source_id, at: fork_at},
+           prompt: prompt || "",
+           created_at: ctx.now,
+           updated_at: ctx.now,
+           tools: effective_tools
+         },
+         fold_rows = Enum.map(entries, fn [type, _ts, payload] -> [type, payload] end),
+         {:ok, %Resumed{} = resumed} <- Fold.rows(fold_rows, fork_meta, store, dir, final_cwd),
+         :ok <- insert_fork_row(conn, fork_meta, initial_model, prompt),
+         :ok <- insert_fork_entries(conn, stmts, ctx.new_id, entries) do
+      {:ok, resumed}
+    end
+  end
+
+  defp check_id(id) do
+    if Id.valid?(id), do: :ok, else: {:error, :invalid_id}
+  end
+
+  defp check_fork_at(nil), do: :ok
+
+  defp check_fork_at(at) do
+    if Id.valid?(at), do: :ok, else: {:error, :unknown_message}
+  end
+
+  defp fork_cwd_opt(opts) do
+    if Keyword.has_key?(opts, :cwd) do
+      with {:ok, cwd} <- Input.optional_cwd(Keyword.get(opts, :cwd)),
+           do: {:ok, {:override, cwd}}
+    else
+      {:ok, :inherit}
+    end
+  end
+
+  defp resolve_fork_cwd(:inherit, source_cwd), do: Input.optional_cwd(source_cwd)
+  defp resolve_fork_cwd({:override, cwd}, _source_cwd), do: {:ok, cwd}
+
+  defp fetch_fork_entries(conn, source_id, nil) do
+    DB.all(
+      conn,
+      "SELECT type, timestamp, payload FROM session_entries WHERE session_id = ?1 ORDER BY seq ASC",
+      [source_id]
+    )
+  end
+
+  defp fetch_fork_entries(conn, source_id, at) do
+    sql = """
+    SELECT seq FROM session_entries
+    WHERE session_id = ?1 AND type = 'message' AND json_extract(payload, '$.id') = ?2
+    LIMIT 1
+    """
+
+    case DB.all(conn, sql, [source_id, at]) do
+      {:ok, [[cut_seq]]} ->
+        DB.all(
+          conn,
+          "SELECT type, timestamp, payload FROM session_entries " <>
+            "WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq ASC",
+          [source_id, cut_seq]
+        )
+
+      {:ok, []} ->
+        {:error, :unknown_message}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp scan_fork_entries(rows, initial_model) do
+    init = {[], initial_model, nil, nil}
+
+    case Enum.reduce_while(rows, {:ok, init}, &scan_fork_row/2) do
+      {:ok, {kept, model, prompt, last_msg_id}} ->
+        {:ok, Enum.reverse(kept), model, prompt, last_msg_id}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp scan_fork_row([type, _ts, _payload], {:ok, acc}) when type in @fork_dropped_types,
+    do: {:cont, {:ok, acc}}
+
+  defp scan_fork_row([type, _ts, payload] = row, {:ok, {kept, model, prompt, last_msg_id}}) do
+    case Helyx.JSON.decode(payload) do
+      {:ok, %{} = map} ->
+        {:cont,
+         {:ok,
+          {[row | kept], fork_model(type, map, model), fork_prompt(type, map, prompt),
+           fork_last_msg_id(type, map, last_msg_id)}}}
+
+      _other ->
+        {:halt, {:error, {:invalid_entry, "entry payload is not a JSON object"}}}
+    end
+  end
+
+  defp fork_model("model_change", %{"model" => model}, _cur) when is_binary(model), do: model
+  defp fork_model(_type, _map, cur), do: cur
+
+  defp fork_prompt("message", %{"role" => "user", "content" => content}, nil)
+       when is_list(content),
+       do: extract_prompt(content)
+
+  defp fork_prompt(_type, _map, prompt), do: prompt
+
+  defp fork_last_msg_id("message", %{"id" => id}, _cur) when is_binary(id), do: id
+  defp fork_last_msg_id(_type, _map, cur), do: cur
+
+  defp run_model_validator(nil, _model), do: :ok
+
+  defp run_model_validator(fun, model) when is_function(fun, 1) do
+    case fun.(model) do
+      :ok -> :ok
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp maybe_append_model_override(kept, _prefix_model, nil, _ts), do: kept
+  defp maybe_append_model_override(kept, same, same, _ts), do: kept
+
+  defp maybe_append_model_override(kept, _prefix_model, override_model, ts) do
+    payload = JSON.encode!(%{"type" => "model_change", "model" => override_model})
+    kept ++ [["model_change", ts, payload]]
+  end
+
+  defp insert_fork_row(conn, fork_meta, initial_model, prompt) do
+    %{kind: :fork, id: source_id, at: fork_at} = fork_meta.parent
+
+    sql = """
+    INSERT INTO sessions (
+      id, cwd, model, initial_model,
+      parent_kind, parent_session_id, parent_call_id, parent_at,
+      prompt, created_at, updated_at, tools
+    )
+    VALUES (?1, ?2, ?3, ?4, 'fork', ?5, NULL, ?6, ?7, ?8, ?9, ?10)
+    """
+
+    args = [
+      fork_meta.id,
+      fork_meta.cwd,
+      fork_meta.model,
+      initial_model,
+      source_id,
+      fork_at,
+      prompt,
+      fork_meta.created_at,
+      fork_meta.updated_at,
+      encode_tools(fork_meta.tools)
+    ]
+
+    case DB.run(conn, sql, args) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        if DB.constraint_error?(reason),
+          do: {:error, {:create_failed, :eexist}},
+          else: {:error, {:create_failed, reason}}
+    end
+  end
+
+  defp insert_fork_entries(conn, stmts, new_id, entries) do
+    Enum.reduce_while(entries, :ok, fn [type, ts, payload], :ok ->
+      case Sqlite.run_stmt(conn, stmts.insert_entry, [new_id, type, ts, payload]) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp do_append_entry(db, stmts, session_id, type, payload, meta, opts) do
@@ -485,15 +752,21 @@ defmodule Helyx.Store do
   # -- Read queries --
 
   defp do_find(db, id) do
+    with {:ok, meta, _initial_model} <- do_find_with_initial(db, id), do: {:ok, meta}
+  end
+
+  defp do_find_with_initial(db, id) do
     if Id.valid?(id) do
       sql = """
-      SELECT id, cwd, model, parent_session_id, parent_call_id, prompt, created_at, updated_at, tools
+      SELECT id, cwd, model, initial_model,
+             parent_kind, parent_session_id, parent_call_id, parent_at,
+             prompt, created_at, updated_at, tools
       FROM sessions
       WHERE id = ?1
       """
 
       case DB.all(db, sql, [id]) do
-        {:ok, [row]} -> row_to_meta(row)
+        {:ok, [row]} -> row_to_meta_with_initial(row)
         {:ok, []} -> {:error, :not_found}
         {:error, reason} -> {:error, reason}
       end
@@ -528,7 +801,7 @@ defmodule Helyx.Store do
     sql = """
     SELECT s.id, s.cwd
     FROM sessions s
-    WHERE #{cwd_sql}s.parent_session_id IS NULL
+    WHERE #{cwd_sql}(s.parent_session_id IS NULL OR s.parent_kind = 'fork')
       AND EXISTS (
         SELECT 1 FROM session_entries e
         WHERE e.session_id = s.id AND e.type = 'message'
@@ -584,7 +857,7 @@ defmodule Helyx.Store do
 
   defp build_saved_where(scope, cursor) do
     base = [
-      "s.parent_session_id IS NULL",
+      "(s.parent_session_id IS NULL OR s.parent_kind = 'fork')",
       "EXISTS (SELECT 1 FROM session_entries e WHERE e.session_id = s.id AND e.type = 'message')"
     ]
 
@@ -679,7 +952,7 @@ defmodule Helyx.Store do
     )
     SELECT s.id, s.cwd, s.model, h.snippet, s.updated_at
     FROM hits h JOIN sessions s ON s.id = h.session_id
-    WHERE h.n = 1 AND s.parent_session_id IS NULL #{cwd_sql}
+    WHERE h.n = 1 AND (s.parent_session_id IS NULL OR s.parent_kind = 'fork') #{cwd_sql}
     ORDER BY h.rank, s.updated_at DESC, s.id DESC
     LIMIT #{limit}
     """
@@ -720,12 +993,15 @@ defmodule Helyx.Store do
     end
   end
 
-  defp row_to_meta([
+  defp row_to_meta_with_initial([
          id,
          cwd,
          model,
+         initial_model,
+         parent_kind,
          parent_sid,
          parent_cid,
+         parent_at,
          prompt,
          created_at,
          updated_at,
@@ -733,12 +1009,18 @@ defmodule Helyx.Store do
        ]) do
     case decode_tools(tools) do
       {:ok, decoded} ->
-        {:ok,
-         Map.put(
-           base_meta([id, cwd, model, parent_sid, parent_cid, prompt, created_at, updated_at]),
-           :tools,
-           decoded
-         )}
+        meta = %{
+          id: id,
+          cwd: cwd,
+          model: model,
+          parent: parse_parent(parent_kind, parent_sid, parent_cid, parent_at),
+          prompt: prompt || "",
+          created_at: max(created_at, 0),
+          updated_at: max(updated_at, 0),
+          tools: decoded
+        }
+
+        {:ok, meta, initial_model || model}
 
       :error ->
         {:error, {:invalid_entry, "session tools are not valid"}}
@@ -762,27 +1044,21 @@ defmodule Helyx.Store do
 
   defp decode_tools(_other), do: :error
 
-  defp base_meta([id, cwd, model, parent_sid, parent_cid, prompt, created_at, updated_at]) do
-    %{
-      id: id,
-      cwd: cwd,
-      model: model,
-      parent: parse_parent(parent_sid, parent_cid),
-      prompt: prompt || "",
-      created_at: max(created_at, 0),
-      updated_at: max(updated_at, 0)
-    }
+  defp parse_parent("fork", session_id, _call_id, at) when is_binary(session_id) do
+    if Id.valid?(session_id) and (is_nil(at) or Id.valid?(at)),
+      do: %{kind: :fork, id: session_id, at: at},
+      else: nil
   end
 
-  defp parse_parent(nil, _call_id), do: nil
-  defp parse_parent(_session_id, nil), do: nil
-
-  defp parse_parent(session_id, call_id) do
+  defp parse_parent(kind, session_id, call_id, _at)
+       when kind in ["child", nil] and is_binary(session_id) and is_binary(call_id) do
     case Input.parent(%{session_id: session_id, call_id: call_id}) do
       {:ok, checked} -> checked
       {:error, :invalid_parent} -> nil
     end
   end
+
+  defp parse_parent(_kind, _session_id, _call_id, _at), do: nil
 
   defp decode_payload(payload) when is_binary(payload) do
     case Helyx.JSON.decode(payload) do

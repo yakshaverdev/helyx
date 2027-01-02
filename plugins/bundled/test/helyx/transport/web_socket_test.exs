@@ -46,6 +46,7 @@ defmodule Helyx.Transport.WebSocketTest do
       assert Ops.deadline("subscribe") == 5_000
       assert Ops.deadline("start") == :infinity
       assert Ops.deadline("resume") == :infinity
+      assert Ops.deadline("fork") == :infinity
       assert {:ok, _session, [tail: 200]} = Ops.subscribe_params(:core, %{"session" => "s"})
 
       # 45s idle closes 4408; outbound closes 4408 past 64 MiB; closed Gate rejects new callers.
