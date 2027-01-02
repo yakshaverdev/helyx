@@ -77,7 +77,11 @@ defmodule Helyx.Provider.Loop do
     do: %__MODULE__{
       provider: provider,
       model: model,
-      opts: Keyword.take(opts, ~w(core session_id cwd max_output_tokens provider_id)a)
+      opts:
+        Keyword.take(
+          opts,
+          ~w(core session_id cwd max_output_tokens provider_id content_resolver supports_images)a
+        )
     }
 
   @doc "The `request/3` callback of `Helyx.Provider`."

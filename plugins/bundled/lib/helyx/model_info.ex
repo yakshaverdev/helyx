@@ -18,9 +18,10 @@ defmodule Helyx.ModelInfo do
   @type t :: %__MODULE__{
           context_window: pos_integer() | nil,
           prices: prices() | nil,
-          name: String.t() | nil
+          name: String.t() | nil,
+          supports_images: boolean() | nil
         }
-  defstruct context_window: nil, prices: nil, name: nil
+  defstruct context_window: nil, prices: nil, name: nil, supports_images: nil
 
   # A provider with this many models or fewer shows them all.
   @max_short_list 4
@@ -72,7 +73,12 @@ defmodule Helyx.ModelInfo do
        %__MODULE__{
          context_window: entry[:context_window] || catalog.context_window,
          prices: entry[:prices] || catalog.prices,
-         name: catalog.name
+         name: catalog.name,
+         supports_images:
+           if(Keyword.has_key?(entry, :supports_images),
+             do: entry[:supports_images],
+             else: catalog.supports_images
+           )
        }}
     end
   end
@@ -318,6 +324,7 @@ defmodule Helyx.ModelInfo do
 
   defp entry_key(:context_window, window) when wire_window?(window), do: {:ok, window}
   defp entry_key(:prices, prices), do: check_prices(prices)
+  defp entry_key(:supports_images, value) when is_boolean(value), do: {:ok, value}
   defp entry_key(_key, _value), do: :error
 
   @doc false

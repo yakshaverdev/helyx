@@ -140,14 +140,27 @@ defmodule Helyx.Compaction.Summary do
       "\n</conversation>\n" <> previous <> instructions <> "\n" <> @sections
   end
 
-  defp serialize(%Message{role: :tool_result} = message),
-    do:
-      "[Tool result]: " <> Helyx.Text.cap(Message.render_text(message), @max_result_bytes, :head)
+  defp serialize(%Message{role: :tool_result, content: content}) do
+    rendered =
+      content
+      |> Enum.map(&serialize_result_block/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    "[Tool result]: " <> rendered
+  end
 
   defp serialize(%Message{role: role, content: content}) do
     label = if role == :user, do: "[User]", else: "[Assistant]"
     Enum.map_join(content, "\n", &block(label, &1))
   end
+
+  defp serialize_result_block(%Message.Text{text: text}),
+    do: Helyx.Text.cap(text, @max_result_bytes, :head)
+
+  defp serialize_result_block(%Message.Data{} = block), do: render_bounded_data(block)
+
+  defp serialize_result_block(other), do: Message.Content.render_block(other)
 
   defp block(label, %Message.Text{text: text}), do: "#{label}: #{text}"
   defp block(_label, %Message.Thinking{thinking: text}), do: "[Assistant thinking]: #{text}"
@@ -155,9 +168,26 @@ defmodule Helyx.Compaction.Summary do
   defp block(_label, %Message.ToolCall{name: name, arguments: args}),
     do: "[Assistant tool call]: #{name} #{JSON.encode!(args)}"
 
-  defp block(label, other),
-    do:
-      "#{label}: #{Helyx.Text.cap(Message.Content.render_block(other), @max_result_bytes, :head)}"
+  defp block(label, %Message.Data{} = block), do: "#{label}: #{render_bounded_data(block)}"
+
+  defp block(label, other), do: "#{label}: #{Message.Content.render_block(other)}"
+
+  defp render_bounded_data(%Message.Data{data: data, content_type: ct, id: id, revision: rev} = d) do
+    rendered = Message.Content.render_block(d)
+
+    if byte_size(rendered) <= @max_result_bytes do
+      rendered
+    else
+      json_bytes = byte_size(JSON.encode!(data))
+
+      Message.Content.omission_notice(
+        "data",
+        ct,
+        [id: id, revision: rev],
+        "#{json_bytes} bytes exceeds compaction summary limit"
+      )
+    end
+  end
 
   # With a summary present, stored message usages reflect pre-compaction context, so estimate from `sent`.
   defp estimate(context, sent, nil) do

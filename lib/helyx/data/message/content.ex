@@ -24,10 +24,11 @@ defmodule Helyx.Message.Content do
   @mime_regex ~r/\A[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}\z/
 
   @sensitive_query_keys MapSet.new(~w(
-    token access_token id_token refresh_token key api_key apikey secret
-    client_secret password passwd pwd auth authorization sig signature
-    x-amz-signature x-amz-credential x-amz-security-token x-goog-signature
-    x-goog-credential
+    token access_token id_token refresh_token session_token sas_token jwt bearer
+    key api_key apikey x_api_key secret client_secret private_key
+    password passwd pwd auth authorization credential sig signature
+    x_amz_signature x_amz_credential x_amz_security_token
+    x_goog_signature x_goog_credential
   ))
 
   @type user_block :: Text.t() | Data.t() | Image.t() | FileRef.t()
@@ -67,7 +68,7 @@ defmodule Helyx.Message.Content do
     if length(blocks) > @max_blocks do
       {:error, :text_too_large}
     else
-      init = %{text_bytes: 0, data_bytes: 0, image_bytes: 0, images: 0}
+      init = %{total_bytes: 0, data_bytes: 0, image_bytes: 0, images: 0}
 
       blocks
       |> Enum.reduce_while({:ok, [], init}, &validate_user_block/2)
@@ -83,34 +84,28 @@ defmodule Helyx.Message.Content do
   @doc """
   Validates and normalizes a non-empty list of tool result blocks.
 
-  Oversized `Data` or `Image` blocks (or excess inline images) and
-  credential-bearing `FileRef` blocks are converted into explicit omission
+  Oversized `Data` or `Image` blocks (or excess inline images, deep JSON,
+  mismatched image bytes, or total text past `Helyx.Message.max_result_bytes/0`)
+  and credential-bearing `FileRef` blocks are converted into explicit omission
   `%Helyx.Message.Text{}` notices rather than truncating JSON or leaking
   credentials. Malformed structs or invalid types return `:error`.
   """
   @spec normalize_tool_blocks(term()) :: {:ok, [result_block()]} | :error
   def normalize_tool_blocks(blocks) when is_list(blocks) and blocks != [] do
     {kept, dropped_count} = split_excess_blocks(blocks)
-    init = %{data_bytes: 0, image_bytes: 0, images: 0}
+    init = %{text_bytes: 0, text_omitted?: false, data_bytes: 0, image_bytes: 0, images: 0}
 
     kept
     |> Enum.reduce_while({:ok, [], init}, &normalize_tool_block/2)
     |> case do
-      {:ok, acc, _budget} ->
-        result = Enum.reverse(acc)
+      {:ok, acc, budget} ->
+        result =
+          acc
+          |> Enum.reverse()
+          |> maybe_append_text_omission(budget.text_omitted?)
+          |> maybe_append_block_omission(dropped_count)
 
-        if dropped_count > 0 do
-          {:ok,
-           result ++
-             [
-               %Text{
-                 text:
-                   "[omitted #{dropped_count} content block(s): exceeded #{@max_blocks} block limit]"
-               }
-             ]}
-        else
-          {:ok, result}
-        end
+        {:ok, result}
 
       :error ->
         :error
@@ -118,6 +113,50 @@ defmodule Helyx.Message.Content do
   end
 
   def normalize_tool_blocks(_other), do: :error
+
+  @doc """
+  Validates aggregate data/image limits for decoded blocks loaded from `Helyx.Store`.
+  Raises `ArgumentError` if limits are exceeded. Text-only messages pass untouched.
+  """
+  @spec check_stored_aggregates!([Message.block()]) :: :ok
+  def check_stored_aggregates!(blocks) when is_list(blocks) do
+    if Enum.any?(blocks, &match?(%mod{} when mod in [Data, Image, FileRef], &1)) do
+      {data_bytes, images, image_bytes} =
+        Enum.reduce(blocks, {0, 0, 0}, &accumulate_stored_block/2)
+
+      check_stored_totals!(data_bytes, images, image_bytes)
+    else
+      :ok
+    end
+  end
+
+  defp accumulate_stored_block(%Data{data: data}, {db, imgs, ib}) do
+    case Message.encoded_size(data) do
+      {:ok, bytes} -> {db + bytes, imgs, ib}
+      :error -> raise ArgumentError, "invalid stored data payload"
+    end
+  end
+
+  defp accumulate_stored_block(%Image{size: size, data: data}, {db, imgs, ib}) do
+    bytes = if is_integer(size), do: size, else: div(byte_size(data) * 3, 4)
+    {db, imgs + 1, ib + bytes}
+  end
+
+  defp accumulate_stored_block(_other, acc), do: acc
+
+  defp check_stored_totals!(data_bytes, _images, _image_bytes)
+       when data_bytes > @max_total_data_bytes,
+       do: raise(ArgumentError, "stored message exceeds total data byte limit")
+
+  defp check_stored_totals!(_data_bytes, images, _image_bytes)
+       when images > @max_inline_images,
+       do: raise(ArgumentError, "stored message exceeds inline image count limit")
+
+  defp check_stored_totals!(_data_bytes, _images, image_bytes)
+       when image_bytes > @max_total_inline_bytes,
+       do: raise(ArgumentError, "stored message exceeds inline image byte limit")
+
+  defp check_stored_totals!(_data_bytes, _images, _image_bytes), do: :ok
 
   @doc """
   Decodes a JSON map from the wire or store into a `%Text{}`, `%Data{}`,
@@ -182,16 +221,18 @@ defmodule Helyx.Message.Content do
 
   defp strict_check_data(block) do
     case check_data(block, %{data_bytes: 0}) do
-      {:ok, checked, _} -> {:ok, checked}
+      {:ok, checked, _next, _bytes} -> {:ok, checked}
       {:omitted, _msg} -> {:error, :text_too_large}
+      {:depth_exceeded, _msg} -> {:error, :invalid_content}
       {:error, reason} -> {:error, reason}
     end
   end
 
   defp strict_check_image(block) do
     case check_image(block, %{image_bytes: 0, images: 0}) do
-      {:ok, checked, _} -> {:ok, checked}
+      {:ok, checked, _next} -> {:ok, checked}
       {:omitted, _msg} -> {:error, :text_too_large}
+      {:bad_signature, _msg} -> {:error, :invalid_content}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -232,18 +273,52 @@ defmodule Helyx.Message.Content do
     end
   end
 
-  @doc "Whether `ref_id` contains URI userinfo or credential-like query/fragment parameters."
+  @doc "Whether `ref_id` contains URI userinfo, credential-like parameters, or a malformed URI."
   @spec suspicious_credentials?(String.t()) :: boolean()
   def suspicious_credentials?(id) when is_binary(id) do
+    cond do
+      Regex.match?(~r/\A[^\/\s]+:[^\/\s]+@[^\/\s]+/, id) ->
+        true
+
+      uri_like?(id) ->
+        check_uri_credentials(id)
+
+      true ->
+        false
+    end
+  end
+
+  defp uri_like?(s) do
+    String.contains?(s, "://") or
+      String.starts_with?(String.downcase(s), "mailto:") or
+      (String.contains?(s, "?") and String.contains?(s, "=")) or
+      (String.contains?(s, "#") and String.contains?(s, "="))
+  end
+
+  defp check_uri_credentials(id) do
     case URI.new(id) do
       {:ok, %URI{userinfo: userinfo}} when is_binary(userinfo) ->
         true
 
       {:ok, %URI{query: query, fragment: fragment}} ->
-        sensitive_kv?(query) or sensitive_kv?(fragment)
+        sensitive_kv?(query) or sensitive_fragment?(fragment)
 
-      _other ->
-        false
+      {:error, _} ->
+        true
+    end
+  end
+
+  defp sensitive_fragment?(nil), do: false
+  defp sensitive_fragment?(""), do: false
+
+  defp sensitive_fragment?(fragment) when is_binary(fragment) do
+    if sensitive_kv?(fragment) do
+      true
+    else
+      case String.split(fragment, "?", parts: 2) do
+        [_route, query] -> sensitive_kv?(query)
+        _ -> false
+      end
     end
   end
 
@@ -252,11 +327,41 @@ defmodule Helyx.Message.Content do
 
   defp sensitive_kv?(raw) when is_binary(raw) do
     raw
-    |> URI.query_decoder()
-    |> Enum.any?(fn {key, _val} ->
-      MapSet.member?(@sensitive_query_keys, String.downcase(key))
-    end)
+    |> String.split(["&", ";"], trim: true)
+    |> Enum.any?(&sensitive_pair?/1)
   end
+
+  defp sensitive_pair?(pair) do
+    key =
+      pair
+      |> String.split("=", parts: 2)
+      |> hd()
+      |> safe_decode_key()
+      |> String.downcase()
+      |> String.replace("-", "_")
+
+    MapSet.member?(@sensitive_query_keys, key)
+  end
+
+  defp safe_decode_key(key) do
+    URI.decode_www_form(key)
+  rescue
+    ArgumentError -> key
+  end
+
+  @doc "Checks whether decoded raster bytes match the declared image MIME type signature."
+  @spec matches_image_signature?(String.t(), binary()) :: boolean()
+  def matches_image_signature?("image/png", <<0x89, "PNG", 0x0D, 0x0A, 0x1A, 0x0A, _::binary>>),
+    do: true
+
+  def matches_image_signature?("image/jpeg", <<0xFF, 0xD8, 0xFF, _::binary>>), do: true
+  def matches_image_signature?("image/gif", <<"GIF87a", _::binary>>), do: true
+  def matches_image_signature?("image/gif", <<"GIF89a", _::binary>>), do: true
+
+  def matches_image_signature?("image/webp", <<"RIFF", _::binary-size(4), "WEBP", _::binary>>),
+    do: true
+
+  def matches_image_signature?(_mime, _bytes), do: false
 
   @doc """
   Renders content blocks into lossless plain text for text-only consumers
@@ -342,55 +447,121 @@ defmodule Helyx.Message.Content do
     end
   end
 
+  defp maybe_append_text_omission(blocks, false), do: blocks
+
+  defp maybe_append_text_omission(blocks, true),
+    do:
+      blocks ++
+        [
+          %Text{
+            text: "[omitted text: result exceeded #{Message.max_result_bytes()} byte text limit]"
+          }
+        ]
+
+  defp maybe_append_block_omission(blocks, 0), do: blocks
+
+  defp maybe_append_block_omission(blocks, dropped_count),
+    do:
+      blocks ++
+        [
+          %Text{
+            text:
+              "[omitted #{dropped_count} content block(s): exceeded #{@max_blocks} block limit]"
+          }
+        ]
+
   defp validate_user_block(%Text{text: text}, {:ok, acc, budget}) when is_binary(text) do
     cond do
       not String.valid?(text) ->
         {:halt, {:error, :invalid_utf8}}
 
-      budget.text_bytes + byte_size(text) > Input.max_text_bytes() ->
+      budget.total_bytes + byte_size(text) > Input.max_text_bytes() ->
         {:halt, {:error, :text_too_large}}
 
       true ->
         {:cont,
          {:ok, [%Text{text: text} | acc],
-          %{budget | text_bytes: budget.text_bytes + byte_size(text)}}}
+          %{budget | total_bytes: budget.total_bytes + byte_size(text)}}}
     end
   end
 
   defp validate_user_block(%Data{} = block, {:ok, acc, budget}) do
     case check_data(block, budget) do
-      {:ok, checked, next} -> {:cont, {:ok, [checked | acc], next}}
-      {:omitted, _msg} -> {:halt, {:error, :text_too_large}}
-      {:error, reason} -> {:halt, {:error, reason}}
+      {:ok, checked, next, encoded_bytes} ->
+        charge_user_total(checked, acc, next, encoded_bytes + block_meta_bytes(checked))
+
+      {:omitted, _msg} ->
+        {:halt, {:error, :text_too_large}}
+
+      {:depth_exceeded, _msg} ->
+        {:halt, {:error, :invalid_content}}
+
+      {:error, reason} ->
+        {:halt, {:error, reason}}
     end
   end
 
   defp validate_user_block(%Image{} = block, {:ok, acc, budget}) do
     case check_image(block, budget) do
-      {:ok, checked, next} -> {:cont, {:ok, [checked | acc], next}}
-      {:omitted, _msg} -> {:halt, {:error, :text_too_large}}
-      {:error, reason} -> {:halt, {:error, reason}}
+      {:ok, checked, next} ->
+        charge_user_total(checked, acc, next, byte_size(checked.data) + block_meta_bytes(checked))
+
+      {:omitted, _msg} ->
+        {:halt, {:error, :text_too_large}}
+
+      {:bad_signature, _msg} ->
+        {:halt, {:error, :invalid_content}}
+
+      {:error, reason} ->
+        {:halt, {:error, reason}}
     end
   end
 
   defp validate_user_block(%FileRef{} = block, {:ok, acc, budget}) do
     case check_file_ref(block) do
-      {:ok, checked} -> {:cont, {:ok, [checked | acc], budget}}
-      {:credentials, _msg} -> {:halt, {:error, :invalid_content}}
-      {:error, reason} -> {:halt, {:error, reason}}
+      {:ok, checked} ->
+        charge_user_total(checked, acc, budget, block_meta_bytes(checked))
+
+      {:credentials, _msg} ->
+        {:halt, {:error, :invalid_content}}
+
+      {:error, reason} ->
+        {:halt, {:error, reason}}
     end
   end
 
   defp validate_user_block(_other, _acc), do: {:halt, {:error, :invalid_content}}
 
+  defp charge_user_total(checked, acc, budget, delta) do
+    if budget.total_bytes + delta > Input.max_text_bytes() do
+      {:halt, {:error, :text_too_large}}
+    else
+      {:cont, {:ok, [checked | acc], %{budget | total_bytes: budget.total_bytes + delta}}}
+    end
+  end
+
+  defp block_meta_bytes(%Data{content_type: ct, id: id, revision: rev}),
+    do: byte_size(ct) + opt_bytes(id) + opt_bytes(rev)
+
+  defp block_meta_bytes(%Image{content_type: ct, id: id, revision: rev, alt: alt}),
+    do: byte_size(ct) + opt_bytes(id) + opt_bytes(rev) + opt_bytes(alt)
+
+  defp block_meta_bytes(%FileRef{id: id, content_type: ct, revision: rev, name: name}),
+    do: byte_size(id) + byte_size(ct) + opt_bytes(rev) + opt_bytes(name)
+
+  defp opt_bytes(nil), do: 0
+  defp opt_bytes(s) when is_binary(s), do: byte_size(s)
+
   defp normalize_tool_block(%Text{text: text}, {:ok, acc, budget}) when is_binary(text) do
-    {:cont, {:ok, [%Text{text: Message.cut_result(text)} | acc], budget}}
+    remaining = Message.max_result_bytes() - budget.text_bytes
+    normalize_tool_text(text, remaining, acc, budget)
   end
 
   defp normalize_tool_block(%Data{} = block, {:ok, acc, budget}) do
     case check_data(block, budget) do
-      {:ok, checked, next} -> {:cont, {:ok, [checked | acc], next}}
+      {:ok, checked, next, _bytes} -> {:cont, {:ok, [checked | acc], next}}
       {:omitted, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
+      {:depth_exceeded, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
       {:error, _reason} -> {:halt, :error}
     end
   end
@@ -399,6 +570,7 @@ defmodule Helyx.Message.Content do
     case check_image(block, budget) do
       {:ok, checked, next} -> {:cont, {:ok, [checked | acc], next}}
       {:omitted, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
+      {:bad_signature, msg} -> {:cont, {:ok, [%Text{text: msg} | acc], budget}}
       {:error, _reason} -> {:halt, :error}
     end
   end
@@ -413,11 +585,33 @@ defmodule Helyx.Message.Content do
 
   defp normalize_tool_block(_other, _acc), do: {:halt, :error}
 
+  defp normalize_tool_text("", _remaining, acc, budget),
+    do: {:cont, {:ok, [%Text{text: ""} | acc], budget}}
+
+  defp normalize_tool_text(_text, remaining, acc, budget) when remaining <= 0,
+    do: {:cont, {:ok, acc, %{budget | text_omitted?: true}}}
+
+  defp normalize_tool_text(text, remaining, acc, budget) do
+    cut = Message.cut_result(text)
+
+    if byte_size(cut) <= remaining do
+      {:cont,
+       {:ok, [%Text{text: cut} | acc], %{budget | text_bytes: budget.text_bytes + byte_size(cut)}}}
+    else
+      head = cut |> binary_part(0, remaining) |> String.replace_invalid("")
+
+      {:cont,
+       {:ok, [%Text{text: head} | acc],
+        %{budget | text_bytes: Message.max_result_bytes(), text_omitted?: true}}}
+    end
+  end
+
   defp check_data(%Data{data: data, content_type: ct, id: id, revision: rev}, budget) do
     with true <- valid_mime?(ct),
          true <- optional_meta?(id),
          true <- optional_meta?(rev),
-         false <- is_binary(id) and suspicious_credentials?(id) do
+         false <- optional_credentials?(id),
+         false <- optional_credentials?(rev) do
       check_data_payload(data, String.downcase(ct), id, rev, budget)
     else
       _ -> {:error, :invalid_content}
@@ -436,35 +630,65 @@ defmodule Helyx.Message.Content do
          )}
 
       not Input.json_value?(data, 0, @max_data_depth) ->
-        {:error, :invalid_content}
+        classify_invalid_json(data, ct, id, rev)
 
       true ->
-        case Message.encoded_size(data) do
-          {:ok, bytes} when bytes > @max_data_bytes ->
-            {:omitted,
-             omission_notice(
-               "data",
-               ct,
-               [id: id, revision: rev],
-               "#{bytes} bytes exceeds #{@max_data_bytes} byte limit"
-             )}
+        encode_and_budget_data(data, ct, id, rev, budget)
+    end
+  end
 
-          {:ok, bytes} when budget.data_bytes + bytes > @max_total_data_bytes ->
-            {:omitted,
-             omission_notice(
-               "data",
-               ct,
-               [id: id, revision: rev],
-               "message data budget of #{@max_total_data_bytes} bytes exceeded"
-             )}
+  defp classify_invalid_json(data, ct, id, rev) do
+    if json_types_only?(data) do
+      {:depth_exceeded,
+       omission_notice(
+         "data",
+         ct,
+         [id: id, revision: rev],
+         "nesting exceeds #{@max_data_depth} levels"
+       )}
+    else
+      {:error, :invalid_content}
+    end
+  end
 
-          {:ok, bytes} ->
-            {:ok, %Data{data: data, content_type: ct, id: id, revision: rev},
-             %{budget | data_bytes: budget.data_bytes + bytes}}
+  defp json_types_only?(nil), do: true
+  defp json_types_only?(v) when is_boolean(v) or is_integer(v) or is_float(v), do: true
+  defp json_types_only?(v) when is_binary(v), do: String.valid?(v)
+  defp json_types_only?(v) when is_list(v), do: Enum.all?(v, &json_types_only?/1)
+  defp json_types_only?(%_{}), do: false
 
-          :error ->
-            {:error, :invalid_content}
-        end
+  defp json_types_only?(v) when is_map(v),
+    do:
+      Enum.all?(v, fn {k, val} -> is_binary(k) and String.valid?(k) and json_types_only?(val) end)
+
+  defp json_types_only?(_other), do: false
+
+  defp encode_and_budget_data(data, ct, id, rev, budget) do
+    case Message.encoded_size(data) do
+      {:ok, bytes} when bytes > @max_data_bytes ->
+        {:omitted,
+         omission_notice(
+           "data",
+           ct,
+           [id: id, revision: rev],
+           "#{bytes} bytes exceeds #{@max_data_bytes} byte limit"
+         )}
+
+      {:ok, bytes} when budget.data_bytes + bytes > @max_total_data_bytes ->
+        {:omitted,
+         omission_notice(
+           "data",
+           ct,
+           [id: id, revision: rev],
+           "message data budget of #{@max_total_data_bytes} bytes exceeded"
+         )}
+
+      {:ok, bytes} ->
+        {:ok, %Data{data: data, content_type: ct, id: id, revision: rev},
+         %{budget | data_bytes: budget.data_bytes + bytes}, bytes}
+
+      :error ->
+        {:error, :invalid_content}
     end
   end
 
@@ -479,7 +703,8 @@ defmodule Helyx.Message.Content do
          true <- optional_meta?(id),
          true <- optional_meta?(rev),
          true <- optional_alt?(alt),
-         false <- is_binary(id) and suspicious_credentials?(id) do
+         false <- optional_credentials?(id),
+         false <- optional_credentials?(rev) do
       check_image_bytes(ct, data, size, id, rev, alt, budget)
     else
       _ -> {:error, :invalid_content}
@@ -505,7 +730,17 @@ defmodule Helyx.Message.Content do
   defp decode_and_budget_image(ct, data, size, id, rev, alt, budget) do
     case Base.decode64(data) do
       {:ok, raw} when byte_size(raw) > 0 ->
-        verify_image_budget(ct, data, byte_size(raw), size, id, rev, alt, budget)
+        if matches_image_signature?(ct, raw) do
+          verify_image_budget(ct, data, byte_size(raw), size, id, rev, alt, budget)
+        else
+          {:bad_signature,
+           omission_notice(
+             "image",
+             ct,
+             [id: id, revision: rev],
+             "image bytes do not match declared #{ct}"
+           )}
+        end
 
       _other ->
         {:error, :invalid_content}
@@ -572,7 +807,7 @@ defmodule Helyx.Message.Content do
          true <- is_nil(size) or (is_integer(size) and size in 0..@max_file_size),
          true <- optional_meta?(rev),
          true <- optional_meta?(name) do
-      if suspicious_credentials?(id) do
+      if suspicious_credentials?(id) or optional_credentials?(rev) or optional_credentials?(name) do
         {:credentials,
          "[omitted file_ref: reference rejected because it may contain credentials]"}
       else
@@ -589,6 +824,9 @@ defmodule Helyx.Message.Content do
       _ -> {:error, :invalid_content}
     end
   end
+
+  defp optional_credentials?(nil), do: false
+  defp optional_credentials?(s) when is_binary(s), do: suspicious_credentials?(s)
 
   defp valid_meta?(s) when is_binary(s) and byte_size(s) in 1..@max_meta_bytes do
     String.valid?(s) and not has_control?(s)

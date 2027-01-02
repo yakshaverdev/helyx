@@ -220,6 +220,41 @@ export function parseToolCall(map: JsonObject): Extract<ContentBlock, { type: "t
   };
 }
 
+const MAX_DATA_DEPTH = 64;
+const MAX_DATA_BYTES = 65_536;
+const MAX_IMAGE_B64_BYTES = Math.ceil(1_048_576 / 3) * 4;
+const MAX_META_BYTES = 256;
+const MAX_ALT_BYTES = 512;
+const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+/** Iterative depth check so deeply nested JSON cannot overflow the JS stack. */
+function checkJsonDepth(root: unknown, maxDepth: number, where: string): void {
+  const stack: Array<[unknown, number]> = [[root, 0]];
+  while (stack.length > 0) {
+    const [val, depth] = stack.pop()!;
+    if (depth > maxDepth) broken(where);
+    if (Array.isArray(val)) {
+      if (depth + 1 > maxDepth && val.length > 0) broken(where);
+      for (let i = 0; i < val.length; i++) {
+        const item = val[i];
+        if (item !== null && typeof item === "object") stack.push([item, depth + 1]);
+      }
+    } else if (val !== null && typeof val === "object") {
+      const entries = Object.values(val as Record<string, unknown>);
+      if (depth + 1 > maxDepth && entries.length > 0) broken(where);
+      for (let i = 0; i < entries.length; i++) {
+        const item = entries[i];
+        if (item !== null && typeof item === "object") stack.push([item, depth + 1]);
+      }
+    }
+  }
+}
+
+function checkBoundedString(val: string, maxBytes: number, where: string): string {
+  if (utf8ByteLength(val) > maxBytes) broken(where);
+  return val;
+}
+
 export function parseBlock(value: unknown): ContentBlock {
   const map = asObject(value, "block");
   const kind = reqString(map, "type", "block type");
@@ -232,11 +267,17 @@ export function parseBlock(value: unknown): ContentBlock {
       return parseToolCall(map);
     case "data": {
       const data = reqField(map, "data", "data block");
+      checkJsonDepth(data, MAX_DATA_DEPTH, "data block");
+      if (utf8ByteLength(JSON.stringify(data)) > MAX_DATA_BYTES) broken("data block");
       const content_type = optional(map, "content_type") !== undefined
-        ? reqString(map, "content_type", "data block")
+        ? checkBoundedString(reqString(map, "content_type", "data block"), MAX_META_BYTES, "data block")
         : "application/json";
-      const id = optional(map, "id") !== undefined ? reqString(map, "id", "data block") : undefined;
-      const revision = optional(map, "revision") !== undefined ? reqString(map, "revision", "data block") : undefined;
+      const id = optional(map, "id") !== undefined
+        ? checkBoundedString(reqString(map, "id", "data block"), MAX_META_BYTES, "data block")
+        : undefined;
+      const revision = optional(map, "revision") !== undefined
+        ? checkBoundedString(reqString(map, "revision", "data block"), MAX_META_BYTES, "data block")
+        : undefined;
       return {
         type: "data",
         content_type,
@@ -246,12 +287,21 @@ export function parseBlock(value: unknown): ContentBlock {
       };
     }
     case "image": {
-      const content_type = reqString(map, "content_type", "image block");
+      const content_type = reqString(map, "content_type", "image block").toLowerCase();
+      if (!ALLOWED_IMAGE_TYPES.has(content_type)) broken("image block");
       const data = reqString(map, "data", "image block");
+      if (data.length === 0 || utf8ByteLength(data) > MAX_IMAGE_B64_BYTES) broken("image block");
       const size = optional(map, "size") !== undefined ? reqInt(map, "size", "image block") : undefined;
-      const id = optional(map, "id") !== undefined ? reqString(map, "id", "image block") : undefined;
-      const revision = optional(map, "revision") !== undefined ? reqString(map, "revision", "image block") : undefined;
-      const alt = optional(map, "alt") !== undefined ? reqString(map, "alt", "image block") : undefined;
+      if (size !== undefined && (size < 1 || size > 1_048_576)) broken("image block");
+      const id = optional(map, "id") !== undefined
+        ? checkBoundedString(reqString(map, "id", "image block"), MAX_META_BYTES, "image block")
+        : undefined;
+      const revision = optional(map, "revision") !== undefined
+        ? checkBoundedString(reqString(map, "revision", "image block"), MAX_META_BYTES, "image block")
+        : undefined;
+      const alt = optional(map, "alt") !== undefined
+        ? checkBoundedString(reqString(map, "alt", "image block"), MAX_ALT_BYTES, "image block")
+        : undefined;
       return {
         type: "image",
         content_type,
@@ -263,11 +313,16 @@ export function parseBlock(value: unknown): ContentBlock {
       };
     }
     case "file_ref": {
-      const id = reqString(map, "id", "file_ref block");
-      const content_type = reqString(map, "content_type", "file_ref block");
+      const id = checkBoundedString(reqString(map, "id", "file_ref block"), MAX_META_BYTES, "file_ref block");
+      const content_type = checkBoundedString(reqString(map, "content_type", "file_ref block"), MAX_META_BYTES, "file_ref block");
       const size = optional(map, "size") !== undefined ? reqInt(map, "size", "file_ref block") : undefined;
-      const revision = optional(map, "revision") !== undefined ? reqString(map, "revision", "file_ref block") : undefined;
-      const name = optional(map, "name") !== undefined ? reqString(map, "name", "file_ref block") : undefined;
+      if (size !== undefined && size < 0) broken("file_ref block");
+      const revision = optional(map, "revision") !== undefined
+        ? checkBoundedString(reqString(map, "revision", "file_ref block"), MAX_META_BYTES, "file_ref block")
+        : undefined;
+      const name = optional(map, "name") !== undefined
+        ? checkBoundedString(reqString(map, "name", "file_ref block"), MAX_META_BYTES, "file_ref block")
+        : undefined;
       return {
         type: "file_ref",
         id,

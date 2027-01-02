@@ -130,7 +130,11 @@ defmodule Helyx.Tool.MCP.Result do
 
     case Base.decode64(cleaned) do
       {:ok, bytes} when byte_size(bytes) > 0 and byte_size(bytes) <= max_bytes ->
-        %Image{content_type: mime, data: cleaned, size: byte_size(bytes), id: id}
+        if Content.matches_image_signature?(mime, bytes) do
+          %Image{content_type: mime, data: cleaned, size: byte_size(bytes), id: id}
+        else
+          omitted_image(mime, id, "image bytes do not match declared #{mime}")
+        end
 
       {:ok, <<>>} ->
         omitted_image(mime, id, "empty image data")
@@ -167,13 +171,13 @@ defmodule Helyx.Tool.MCP.Result do
         %FileRef{id: uri, content_type: mime, name: name, size: size}
 
       true ->
-        %Text{text: "[resource #{string(block["name"])}: #{uri}]"}
+        %Text{text: "[resource #{name || "?"}: #{uri}]"}
     end
   end
 
   defp valid_ref_id?(s),
     do:
-      is_binary(s) and byte_size(s) in 1..256 and String.valid?(s) and
+      byte_size(s) in 1..256 and String.valid?(s) and
         not Regex.match?(~r/[\x00-\x1F\x7F]/, s)
 
   defp opt_safe_id(s) when is_binary(s) do
@@ -182,7 +186,10 @@ defmodule Helyx.Tool.MCP.Result do
 
   defp opt_safe_id(_), do: nil
 
-  defp opt_meta(s) when is_binary(s), do: if(valid_ref_id?(s), do: s, else: nil)
+  defp opt_meta(s) when is_binary(s) do
+    if valid_ref_id?(s) and not Content.suspicious_credentials?(s), do: s, else: nil
+  end
+
   defp opt_meta(_), do: nil
 
   defp opt_string(s) when is_binary(s) and s != "", do: s
@@ -193,9 +200,6 @@ defmodule Helyx.Tool.MCP.Result do
 
   defp structured(nil), do: ""
   defp structured(value), do: JSON.encode!(value)
-
-  defp string(value) when is_binary(value), do: value
-  defp string(_value), do: "?"
 
   defp decoded_size(data) do
     cleaned = String.replace(data, ~r/[\s\r\n]+/, "")

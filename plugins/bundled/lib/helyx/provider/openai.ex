@@ -241,7 +241,7 @@ defmodule Helyx.Provider.OpenAI do
     resolver = content_resolver(core, opts)
 
     msg_opts = [
-      supports_images?: endpoint.supports_images,
+      supports_images?: resolve_supports_images(endpoint, model, core, opts),
       content_resolver: resolver,
       resolver_ctx: %{core: core, session_id: opts[:session_id], cwd: opts[:cwd]}
     ]
@@ -254,6 +254,20 @@ defmodule Helyx.Provider.OpenAI do
     }
     |> put_tools(context.tools)
     |> put_limit(endpoint.max_tokens_field, opts[:max_output_tokens])
+  end
+
+  defp resolve_supports_images(endpoint, model, core, opts) do
+    case Keyword.get(opts, :supports_images) do
+      bool when is_boolean(bool) -> bool
+      _ -> model_supports_images(endpoint, model, core)
+    end
+  end
+
+  defp model_supports_images(endpoint, model, core) do
+    case Helyx.ModelInfo.lookup_for(core, endpoint.id, endpoint.catalog, model) do
+      {:ok, %Helyx.ModelInfo{supports_images: bool}} when is_boolean(bool) -> bool
+      _ -> endpoint.supports_images
+    end
   end
 
   defp content_resolver(core, opts) do

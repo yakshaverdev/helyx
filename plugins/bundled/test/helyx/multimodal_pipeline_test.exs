@@ -250,14 +250,6 @@ defmodule Helyx.MultimodalPipelineTest do
 
     m2 = %Message{role: :assistant, id: "m2", content: [call]}
 
-    m3 = %{
-      Message.tool_result(
-        call,
-        {:ok, [%Data{data: %{"rev" => "rev_b"}, id: "doc_1", revision: "rev_b"}]}
-      )
-      | id: "m3"
-    }
-
     m4 = %{Message.user("next step") | id: "m4"}
 
     m5 = %Message{
@@ -268,7 +260,29 @@ defmodule Helyx.MultimodalPipelineTest do
       content: [%Text{text: String.duplicate("x", 100_000)}]
     }
 
-    ctx = %Context{system: "sys", messages: [m1, m2, m3, m4, m5]}
+    # Compaction summary preserves revisions after >2000B prose and omits oversized Data cleanly.
+    long_prose = String.duplicate("p", 2_500)
+
+    big_data = %Data{
+      data: %{"items" => List.duplicate("abcdef", 500)},
+      id: "doc_big",
+      revision: "rev_big"
+    }
+
+    m3_long = %{
+      Message.tool_result(
+        call,
+        {:ok,
+         [
+           %Text{text: long_prose},
+           %Data{data: %{"rev" => "rev_b"}, id: "doc_1", revision: "rev_b"},
+           big_data
+         ]}
+      )
+      | id: "m3"
+    }
+
+    ctx = %Context{system: "sys", messages: [m1, m2, m3_long, m4, m5]}
 
     {:summarize, plan} =
       Compaction.Summary.compact(ctx,
@@ -280,7 +294,9 @@ defmodule Helyx.MultimodalPipelineTest do
     prompt_text = Message.text(hd(plan.context.messages))
     assert prompt_text =~ "art://1"
     assert prompt_text =~ "rev_a"
-    assert prompt_text =~ "rev_b"
+    assert prompt_text =~ ~s("rev":"rev_b")
+    assert prompt_text =~ "[omitted data application/json (id=doc_big, revision=rev_big):"
+    refute prompt_text =~ ~s("items":[)
 
     # 2. WebSocket Ops accepts text-only, content-only, and text+content prompts, and rejects invalid/credential blocks.
     assert {:ok, _fun} = Ops.check(:fake_core, "prompt", %{"session" => "s1", "text" => "hi"})
@@ -470,5 +486,195 @@ defmodule Helyx.MultimodalPipelineTest do
              _ ->
                false
            end)
+  end
+
+  test "OpenAI gives budget to newest screenshots, keeps distinct nil-revision images, caches/bounds/sanitizes resolver, joins multi-text blocks, and respects per-model supports_images" do
+    png_bytes = Base.decode64!(@png_b64)
+
+    pngs =
+      for i <- 1..10 do
+        b64 = Base.encode64(png_bytes <> <<i::16>>)
+
+        %Image{
+          content_type: "image/png",
+          data: b64,
+          size: byte_size(png_bytes) + 2,
+          id: "screen://current"
+        }
+      end
+
+    msgs =
+      Enum.map(pngs, fn img -> Message.user([%Text{text: "one"}, %Text{text: "two"}, img]) end)
+
+    wire = OpenAIMessages.encode(%Context{system: nil, messages: msgs}, supports_images?: true)
+    assert length(wire) == 10
+
+    for {m, idx} <- Enum.with_index(wire, 1) do
+      if idx <= 2 do
+        assert is_binary(m.content)
+        assert m.content =~ "one\ntwo"
+        assert m.content =~ "request image budget exceeded"
+      else
+        assert is_list(m.content)
+        assert Enum.any?(m.content, &(&1.type == "image_url"))
+      end
+    end
+
+    # Resolver caching, safe error sanitization, call/byte budgets, and supports_images?: false skip.
+    calls = :atomics.new(1, [])
+
+    resolver = fn
+      %FileRef{id: "blob://fail"}, _ctx ->
+        :atomics.add(calls, 1, 1)
+        {:error, "fetch https://secret.example/?token=TOP_SECRET_LEAK"}
+
+      %FileRef{id: "blob://img"}, _ctx ->
+        :atomics.add(calls, 1, 1)
+        {:ok, {:image, "image/png", @png_b64}}
+
+      %FileRef{id: "blob://txt-" <> _}, _ctx ->
+        :atomics.add(calls, 1, 1)
+        {:ok, {:text, String.duplicate("x", 60_000)}}
+    end
+
+    fail_refs = List.duplicate(%FileRef{id: "blob://fail", content_type: "text/plain"}, 10)
+
+    [fail_wire] =
+      OpenAIMessages.encode(%Context{messages: [Message.user(fail_refs)]},
+        content_resolver: resolver
+      )
+
+    assert :atomics.get(calls, 1) == 1
+    assert fail_wire.content =~ "could not resolve reference"
+    refute fail_wire.content =~ "TOP_SECRET_LEAK"
+
+    [no_img_wire] =
+      OpenAIMessages.encode(
+        %Context{
+          messages: [Message.user([%FileRef{id: "blob://img", content_type: "image/png"}])]
+        },
+        supports_images?: false,
+        content_resolver: resolver
+      )
+
+    assert :atomics.get(calls, 1) == 1
+    assert no_img_wire.content =~ "provider does not support image input"
+
+    txt_refs = for i <- 1..10, do: %FileRef{id: "blob://txt-#{i}", content_type: "text/plain"}
+
+    [txt_wire] =
+      OpenAIMessages.encode(%Context{messages: [Message.user(txt_refs)]},
+        content_resolver: resolver
+      )
+
+    assert txt_wire.content =~ "request resolved content budget exceeded"
+    assert byte_size(txt_wire.content) < 300_000
+
+    loop_state =
+      Helyx.Provider.Loop.new(TestOpenAI, "gpt-4o",
+        core: :c,
+        content_resolver: resolver,
+        supports_images: false
+      )
+
+    assert loop_state.opts[:content_resolver] == resolver
+    assert loop_state.opts[:supports_images] == false
+
+    # Per-model :models config `supports_images: false` disables image_url on an image-capable endpoint.
+    core = :"mm_model_cap_#{System.unique_integer([:positive])}"
+    test_pid = self()
+
+    Application.put_env(:helyx_plugins, :openai_req_options,
+      plug: fn conn ->
+        {:ok, body, conn} = Conn.read_body(conn)
+        send(test_pid, {:model_cap_req, JSON.decode!(body)})
+
+        conn
+        |> Conn.put_resp_content_type("text/event-stream")
+        |> Conn.send_resp(
+          200,
+          ~s(data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n)
+        )
+      end
+    )
+
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :openai_req_options) end)
+
+    start_supervised!(
+      {Core,
+       name: core,
+       plugins: [TestOpenAI],
+       plugin_config: %{models: %{"test-openai/text-only-model" => [supports_images: false]}}}
+    )
+
+    ctx = %Context{
+      messages: [
+        Message.user([
+          %Text{text: "look"},
+          %Image{content_type: "image/png", data: @png_b64, size: @png_size}
+        ])
+      ]
+    }
+
+    assert {:ok, stream} =
+             TestOpenAI.stream("text-only-model", ctx, core: core, session_id: "s1")
+
+    _ = Enum.to_list(stream)
+    assert_receive {:model_cap_req, req_json}, 5_000
+    [user_req] = req_json["messages"]
+    assert is_binary(user_req["content"])
+    assert user_req["content"] =~ "provider does not support image input"
+  end
+
+  test "MCPServer harness bridge encodes rich tool results (Text + Data + Image) over HTTP without crashing" do
+    core = :"mm_mcp_srv_#{System.unique_integer([:positive])}"
+    start_supervised!({Core, name: core, plugins: [Helyx.Provider.Fake]})
+    transport = start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0})
+    _port = Helyx.Transport.WebSocket.port(transport)
+
+    tools = [%{name: "inspect", description: "Inspects.", parameters: %{"type" => "object"}}]
+    {:ok, url, token} = Helyx.MCPServer.grant(core, tools)
+
+    call_task =
+      Task.async(fn ->
+        Req.post!(url,
+          json: %{
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: %{name: "inspect", arguments: %{}}
+          },
+          headers: [authorization: "Bearer " <> token],
+          retry: false,
+          receive_timeout: 5_000
+        )
+      end)
+
+    assert_receive {:mcp_call, _caller, _ref, "inspect", %{}} = msg, 5_000
+
+    {[{:event, "t1", {:tool_request, call_id, "inspect", %{}}}], calls} =
+      Helyx.MCPServer.request(%{}, "t1", msg)
+
+    rich_result =
+      {:ok,
+       [
+         %Text{text: "Inspected"},
+         %Data{data: %{"rev" => "r_bridge"}, id: "d1", revision: "r_bridge"},
+         %Image{content_type: "image/png", data: @png_b64, size: @png_size}
+       ]}
+
+    _calls = Helyx.MCPServer.result(calls, call_id, rich_result)
+    resp = Task.await(call_task, 5_000)
+
+    assert resp.status == 200
+    assert resp.body["result"]["isError"] == false
+
+    assert [
+             %{"type" => "text", "text" => "Inspected"},
+             %{"type" => "text", "text" => data_text},
+             %{"type" => "image", "mimeType" => "image/png", "data" => @png_b64}
+           ] = resp.body["result"]["content"]
+
+    assert data_text =~ "r_bridge"
   end
 end

@@ -309,6 +309,15 @@ O6 the records.subscribe res comes before every record, records, and
 ```
 <!-- wire-schema:end -->
 
+### Content block limits
+
+`prompt`, `steer`, and `follow_up` accept `"text"`, `"content"` (a non-empty list of `user_block` items), or both, subject to these bounds:
+
+- **Per message:** at most 32 blocks; combined user payload (`text` + encoded `data` + base64 `image` + metadata) at most 4 MiB (`4_194_304` bytes).
+- **`data`:** at most 64 KiB JSON-encoded per block, 128 KiB total per message, max JSON nesting depth 64. Use strings for large IDs and revisions so JavaScript clients preserve them losslessly.
+- **`image`:** `image/png`, `image/jpeg`, `image/webp`, or `image/gif` only (decoded bytes must match the declared raster header); at most 1 MiB decoded per image, 4 images and 2 MiB decoded total per message.
+- **`file_ref`:** metadata (`id`, `content_type`, `revision`, `name`) at most 256 bytes each; `alt` on `image` at most 512 bytes; URIs containing userinfo, sensitive query/fragment credentials, or malformed URI syntax are rejected.
+
 ### Optional extensions
 
 Optional product and server capabilities live outside the hashed core schema above, so adding or evolving an extension operation does not change `schema_sha256` or bump the global protocol number. When a server enables named `Helyx.Transport.WebSocket.Extension` modules (those implementing `id/0`) or optional server capabilities (`push`), `welcome` advertises their sorted names in `extensions` (omitted when none are enabled).

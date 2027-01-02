@@ -418,5 +418,24 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
     } else {
       throw new Error("expected tool_execution_end event");
     }
+
+    // Deeply nested JSON (> 64 levels) and oversized data (> 64 KiB) reject cleanly with ProtocolBreakError.
+    let deep: unknown = "leaf";
+    for (let i = 0; i < 500; i++) deep = [deep];
+    const deepFrame = structuredClone(frame);
+    (deepFrame.event.data.message.content as Record<string, unknown>[])[1] = {
+      type: "data",
+      content_type: "application/json",
+      data: deep,
+    };
+    expect(() => parseServerFrame(deepFrame, () => null)).toThrow(ProtocolBreakError);
+
+    const bigFrame = structuredClone(frame);
+    (bigFrame.event.data.message.content as Record<string, unknown>[])[1] = {
+      type: "data",
+      content_type: "application/json",
+      data: { payload: "x".repeat(66_000) },
+    };
+    expect(() => parseServerFrame(bigFrame, () => null)).toThrow(ProtocolBreakError);
   });
 });

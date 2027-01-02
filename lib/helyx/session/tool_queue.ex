@@ -17,9 +17,10 @@ defmodule Helyx.Session.ToolQueue do
           running: %{String.t() => {non_neg_integer(), boolean()}},
           waiting: [{ToolCall.t(), non_neg_integer(), boolean()}]
         }
+  @type result_content :: String.t() | [Helyx.Message.content_block()]
   @type effect ::
           {:run, ToolCall.t()}
-          | {:result, String.t(), {:ok | :error | :denied, String.t()}}
+          | {:result, String.t(), {:ok | :error | :denied, result_content()}}
   @type step :: {t(), [effect()]}
 
   @doc false
@@ -69,7 +70,7 @@ defmodule Helyx.Session.ToolQueue do
   @spec result(
           t(),
           String.t(),
-          {:ok | :error | :denied, String.t()},
+          {:ok | :error | :denied, result_content()},
           (String.t() -> boolean()) | nil
         ) ::
           step()

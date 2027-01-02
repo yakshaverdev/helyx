@@ -260,21 +260,94 @@ defmodule Helyx.Session.MultimodalContentTest do
              content: [%Image{content_type: "image/png", data: @png_b64, size: @png_size}]
            }) == 4_096
 
-    # 4. Strict user validation rejects credentials, unsupported MIME (SVG), bad base64, and oversized payloads.
+    # 4. Strict user validation rejects credentials (incl. routed fragments, malformed URIs,
+    #    hyphenated/extended keys, name/revision), disguised SVG raster mismatch, bad base64,
+    #    deep JSON, and combined payload overflow.
     for {bad, expected} <- [
           {[%Image{content_type: "image/svg+xml", data: Base.encode64("<svg/>")}],
            :invalid_content},
+          {[%Image{content_type: "image/png", data: Base.encode64("<svg/>")}], :invalid_content},
           {[%Image{content_type: "image/png", data: "!!!not-base64!!!"}], :invalid_content},
           {[%FileRef{id: "https://u:p@host/f", content_type: "application/pdf"}],
            :invalid_content},
-          {[%FileRef{id: "https://host/f?api_key=abc", content_type: "application/pdf"}],
+          {[%FileRef{id: "https://host/f?api-key=abc", content_type: "application/pdf"}],
            :invalid_content},
-          {[%FileRef{id: "https://host/f#access_token=abc", content_type: "application/pdf"}],
+          {[%FileRef{id: "https://host/f?session_token=abc", content_type: "application/pdf"}],
            :invalid_content},
+          {[
+             %FileRef{id: "https://host/#/view?access_token=abc", content_type: "application/pdf"}
+           ], :invalid_content},
+          {[
+             %FileRef{
+               id: "https://user:secret@host/a b?token=S",
+               content_type: "application/pdf"
+             }
+           ], :invalid_content},
+          {[
+             %FileRef{
+               id: "blob://clean",
+               content_type: "application/pdf",
+               name: "https://host/?jwt=leak"
+             }
+           ], :invalid_content},
           {[%Data{data: %{"k" => String.duplicate("a", Content.max_data_bytes() + 10)}}],
-           :text_too_large}
+           :text_too_large},
+          {[
+             %Text{text: String.duplicate("a", Helyx.Session.Input.max_text_bytes())},
+             %Data{data: %{"k" => "v"}}
+           ], :text_too_large}
         ] do
       assert {:error, ^expected} = Session.prompt(resumed, bad)
+    end
+
+    # 5. Tool normalization bounds total text across multiple blocks, omits deep JSON & disguised SVG
+    #    without discarding sibling text, and Background.end_message/2 renders rich blocks safely.
+    many_texts =
+      List.duplicate(%Text{text: String.duplicate("t", 10_000)}, 10) ++
+        [%Data{data: %{"rev" => "r1"}}]
+
+    assert {:ok, norm_texts} = Content.normalize_tool_blocks(many_texts)
+
+    total_text_bytes =
+      norm_texts
+      |> Enum.filter(&match?(%Text{}, &1))
+      |> Enum.reject(&String.starts_with?(&1.text, "[omitted text:"))
+      |> Enum.sum_by(&byte_size(&1.text))
+
+    assert total_text_bytes <= Message.max_result_bytes()
+    assert Enum.any?(norm_texts, &match?(%Data{data: %{"rev" => "r1"}}, &1))
+
+    deep = Enum.reduce(1..70, "leaf", fn _, acc -> [acc] end)
+
+    assert {:ok, [%Text{text: "kept"}, %Text{text: deep_notice}, %Text{text: svg_notice}]} =
+             Content.normalize_tool_blocks([
+               %Text{text: "kept"},
+               %Data{data: deep, id: "d_deep"},
+               %Image{content_type: "image/png", data: Base.encode64("<svg/>"), id: "fake_png"}
+             ])
+
+    assert deep_notice =~ "nesting exceeds 64 levels"
+    assert svg_notice =~ "image bytes do not match declared image/png"
+
+    bg_msg =
+      Helyx.Session.Background.end_message(
+        "bg_123456789",
+        {:ok, [%Text{text: "done"}, %Data{data: %{"ok" => true}, revision: "r_bg"}]}
+      )
+
+    assert Message.text(bg_msg) =~ "r_bg"
+
+    # 6. Store.Codec enforces aggregate limits on deserialization (e.g. rejects 5 PNGs).
+    five_pngs = %{
+      "role" => "user",
+      "id" => Helyx.Session.Id.new(),
+      "origin" => %{"kind" => "user", "id" => nil},
+      "content" =>
+        List.duplicate(%{"type" => "image", "content_type" => "image/png", "data" => @png_b64}, 5)
+    }
+
+    assert_raise ArgumentError, ~r/inline image count/, fn ->
+      Helyx.Store.Codec.decode(five_pngs)
     end
 
     :ok = Sessions.stop(resumed)

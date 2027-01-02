@@ -69,8 +69,11 @@ defmodule Helyx.Store.Codec do
           "a message has #{length(content)} content blocks, over the limit of #{@max_message_blocks}"
   end
 
-  defp decode_content(content, role),
-    do: Enum.map(content, &(&1 |> decode_block() |> cut_text(role)))
+  defp decode_content(content, role) do
+    blocks = Enum.map(content, &(&1 |> decode_block() |> cut_text(role)))
+    :ok = Message.Content.check_stored_aggregates!(blocks)
+    blocks
+  end
 
   defp cut_text(%Message.Text{text: text}, :tool_result),
     do: %Message.Text{text: Message.cut_result(text)}
