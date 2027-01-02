@@ -70,7 +70,7 @@ defmodule Helyx.UI.Extension do
         params: %{
           "screen" => {:required, &Schema.cast_id/1},
           "op" => {:required, &Schema.cast_op/1},
-          "params" => {:optional, &Schema.cast_params/1}
+          "params" => {:optional, &Schema.cast_surface_params/1}
         }
       }
     }
@@ -412,6 +412,9 @@ defmodule Helyx.UI.Extension do
   defp normalize_surface_op_result({:error, code}, target_op) when is_atom(code),
     do: {:error, Atom.to_string(code), "#{target_op} failed"}
 
+  defp normalize_surface_op_result({:error, code}, target_op) when is_binary(code),
+    do: {:error, code, "#{target_op} failed"}
+
   defp normalize_surface_auth_error(:bad_params, target_op),
     do: {:error, "bad_params", "invalid params for #{target_op}"}
 
@@ -420,6 +423,9 @@ defmodule Helyx.UI.Extension do
 
   defp normalize_surface_auth_error({:error, code}, target_op) when is_atom(code),
     do: {:error, Atom.to_string(code), "#{target_op} denied"}
+
+  defp normalize_surface_auth_error({:error, code}, target_op) when is_binary(code),
+    do: {:error, code, "#{target_op} denied"}
 
   defp normalize_surface_auth_error({:error, code, msg}, _target_op)
        when is_binary(code) and is_binary(msg),

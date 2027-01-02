@@ -100,6 +100,7 @@ export function MobileWebSurfaceScreen({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [surfaceError, setSurfaceError] = useState<string | null>(null);
+  const [processCrash, setProcessCrash] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
 
   const webViewRef = useRef<WebViewHandle | null>(null);
@@ -126,6 +127,7 @@ export function MobileWebSurfaceScreen({
       setLoading(true);
     }
     setError(null);
+    setProcessCrash(null);
 
     const fetchSurface = async () => {
       try {
@@ -290,6 +292,26 @@ export function MobileWebSurfaceScreen({
     );
   }
 
+  if (processCrash) {
+    return (
+      <View style={{ flex: 1, padding: 20, gap: 12, backgroundColor: c.stage }}>
+        <View style={{ padding: 14, borderRadius: radius.block, backgroundColor: c.youSoft, borderWidth: 1, borderColor: c.you }}>
+          <T variant="body" tone="youInk">
+            {processCrash}
+          </T>
+        </View>
+        <Button
+          label="Reload surface"
+          kind="quiet"
+          onPress={() => {
+            setProcessCrash(null);
+            setRetryTick((n) => n + 1);
+          }}
+        />
+      </View>
+    );
+  }
+
   if (!mountSpec) {
     return (
       <View style={{ flex: 1, padding: 20, gap: 12, backgroundColor: c.stage }}>
@@ -327,6 +349,8 @@ export function MobileWebSurfaceScreen({
         setSupportMultipleWindows={false}
         javaScriptCanOpenWindowsAutomatically={false}
         onShouldStartLoadWithRequest={(request: { url: string }) => frameMayLoad(request.url)}
+        onRenderProcessGone={() => setProcessCrash(`Web surface "${title}" stopped unexpectedly.`)}
+        onContentProcessDidTerminate={() => setProcessCrash(`Web surface "${title}" stopped unexpectedly.`)}
         onMessage={(event: { nativeEvent?: { data?: string } }) => {
           const raw = event?.nativeEvent?.data;
           if (typeof raw !== "string") return;

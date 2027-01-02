@@ -13,7 +13,7 @@ import {
 } from "../lib/declarativeUi";
 import { serverKeyOf, type AppState, type Store } from "../lib/store";
 import type { Product, ShellContext } from "./contributions";
-import { MobileDeclarativeScreenView } from "./DeclarativeScreen";
+import { MobileDeclarativeScreenView, type MobileWidgetRegistry } from "./DeclarativeScreen";
 import { MobileWebSurfaceScreen } from "./WebSurfaceScreen";
 
 export {
@@ -23,7 +23,12 @@ export {
   startMobileDeclarativeDiscovery,
 };
 
-export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean): Product | null {
+export function useDeclarativeUi(
+  store: Store,
+  state: AppState,
+  enabled: boolean,
+  widgets?: MobileWidgetRegistry,
+): Product | null {
   const [entry, setEntry] = useState<{ serverGen: number; reply: UiScreensReply | null }>({
     serverGen: state.serverGen,
     reply: null,
@@ -32,6 +37,8 @@ export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean
   const lastServerGenRef = useRef<number>(state.serverGen);
   const componentCacheRef = useRef<Map<string, ComponentType<{ ctx: ShellContext }>>>(new Map());
   const metaByIdRef = useRef<Record<string, UiScreenMeta>>({});
+  const widgetsRef = useRef<MobileWidgetRegistry | undefined>(widgets);
+  widgetsRef.current = widgets;
 
   const connected = enabled && state.phase === "ready" && state.snapshot.connected;
   const epoch = state.snapshot.epoch;
@@ -102,6 +109,7 @@ export function useDeclarativeUi(store: Store, state: AppState, enabled: boolean
             screenId,
             initialTopics: lookupTopics(screenId),
             getScreenTopics: lookupTopics,
+            widgets: widgetsRef.current,
             ctx,
           });
         };

@@ -1958,6 +1958,46 @@ defmodule Helyx.ProductSupervisorTest do
       File.ln_s!(outside, Path.join(symlink_proj, "clients/web"))
       assert [] == Helyx.ProductSupervisor.UiBuilder.find_entries(symlink_proj)
 
+      # Root `clients/web/index.ts` (with CSS) and `clients/web/default/index.ts` (without CSS)
+      # use distinct stage dirs so stylesheets never leak across surfaces.
+      dual_proj = Path.join(dir, "dual_default_proj")
+      File.mkdir_p!(Path.join(dual_proj, "clients/web/default"))
+      File.write!(Path.join(dual_proj, "clients/web/index.ts"), "console.log('root');\n")
+
+      File.write!(
+        Path.join(dual_proj, "clients/web/default/index.ts"),
+        "console.log('sub_default');\n"
+      )
+
+      css_selective_esbuild = Path.join(dir, "css-selective-esbuild")
+
+      File.write!(css_selective_esbuild, """
+      #!/bin/sh
+      set -eu
+      entry="$1"
+      outfile=""
+      for arg in "$@"; do
+        case "$arg" in --outfile=*) outfile="${arg#--outfile=}" ;; esac
+      done
+      cat "$entry" > "$outfile"
+      if grep -q "root" "$entry"; then
+        printf '.root-only{color:blue;}\\n' > "${outfile%.js}.css"
+      fi
+      """)
+
+      File.chmod!(css_selective_esbuild, 0o755)
+
+      assert {:ok, %{surfaces: dual_surfaces}} =
+               Helyx.ProductSupervisor.UiBuilder.build(%{
+                 project_dir: dual_proj,
+                 build_dir: Path.join(dir, "_dual_stage"),
+                 esbuild: css_selective_esbuild,
+                 install_esbuild: false
+               })
+
+      assert dual_surfaces["clients/web/index.ts"].css =~ ".root-only"
+      assert dual_surfaces["clients/web/default/index.ts"].css == ""
+
       # Server-only reload preserves initial ui_boot_worker; failed :all reload restarts it and cleans stage dirs.
       slow_esbuild = Path.join(dir, "slow-esbuild")
 

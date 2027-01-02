@@ -262,10 +262,22 @@ defmodule Helyx.Transport.WebSocket.Ops do
   defp bind_extension(state, op, params, spec, dynamic_gen) do
     with {:ok, values} <- typed(state.core, spec.params, params) do
       env = extension_env(state, op)
+      {slot?, deadline} = effective_extension_limits(state, op, values, spec)
       call = fn -> extension_call(spec, op, values, env, dynamic_gen) end
-      {:ok, %{call: call, access: spec.access, slot?: spec.slot?, deadline: spec.deadline}}
+      {:ok, %{call: call, access: spec.access, slot?: slot?, deadline: deadline}}
     end
   end
+
+  defp effective_extension_limits(state, "ui.surface_invoke", %{"op" => target_op}, spec)
+       when is_binary(target_op) do
+    case Extension.resolve_op(state, target_op) do
+      {:static, inner} -> {inner.slot?, inner.deadline}
+      {:dynamic, _gen, inner} -> {inner.slot?, inner.deadline}
+      _other -> {spec.slot?, spec.deadline}
+    end
+  end
+
+  defp effective_extension_limits(_state, _op, _values, spec), do: {spec.slot?, spec.deadline}
 
   defp extension_env(state, "ui.surface_invoke") do
     %{

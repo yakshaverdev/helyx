@@ -44,22 +44,20 @@ function FootProbe({ contribution, api, onTurnFoot }: { contribution: InspectorC
 interface ProbesProps {
   contributions: InspectorContribution[];
   api: ShellApi;
-  bundleKey?: string | null;
   onSummary: (id: string, summary: InspectorSummary | null) => void;
   onTurnFoot: (id: string, foot: TurnFoot | null) => void;
 }
 
-export function InspectorProbes({ contributions, api, bundleKey = null, onSummary, onTurnFoot }: ProbesProps) {
-  const bKey = bundleKey ?? "static";
+export function InspectorProbes({ contributions, api, onSummary, onTurnFoot }: ProbesProps) {
   return (
     <>
       {contributions.filter((c) => c.useTurnFoot).map((c) => (
-        <Guard key={`${bKey}:foot:${c.id}:${api.thread?.session}`} silent onError={() => onTurnFoot(c.id, null)}>
+        <Guard key={`foot:${c.id}:${api.thread?.session}`} silent onError={() => onTurnFoot(c.id, null)}>
           <FootProbe contribution={c} api={api} onTurnFoot={onTurnFoot} />
         </Guard>
       ))}
       {contributions.filter((c) => c.useSummary).map((c) => (
-        <Guard key={`${bKey}:${c.id}:${api.thread?.session}`} silent onError={() => onSummary(c.id, null)}>
+        <Guard key={`${c.id}:${api.thread?.session}`} silent onError={() => onSummary(c.id, null)}>
           <Probe contribution={c} api={api} onSummary={onSummary} />
         </Guard>
       ))}
@@ -228,7 +226,7 @@ function SchemaDetail({ schema, api }: { schema: DetailSchema; api: ShellApi }) 
 }
 
 /** The detail: a pane in the shell tone. Close, or Esc, goes back to the rail. */
-export function InspectorPane({ contribution, arg, summary, api, bundleKey = null, onClose }: { contribution: InspectorContribution; arg: unknown; summary: InspectorSummary | null; api: ShellApi; bundleKey?: string | null; onClose: () => void }) {
+export function InspectorPane({ contribution, arg, summary, api, onClose }: { contribution: InspectorContribution; arg: unknown; summary: InspectorSummary | null; api: ShellApi; onClose: () => void }) {
   const title = contribution.title ? safely(() => contribution.title!(arg), contribution.label) : contribution.label;
   const subtitle = contribution.subtitle ? safely(() => contribution.subtitle!(arg), null) : null;
   const Detail = contribution.detail;
@@ -240,7 +238,7 @@ export function InspectorPane({ contribution, arg, summary, api, bundleKey = nul
         <span className="sum">{subtitle ? <span className="mono">{subtitle}</span> : summary && <SummaryValue summary={summary} />}</span>
         <IconButton icon="x" label="Close" shortcut="esc" onClick={onClose} />
       </div>
-      <Guard key={`${bundleKey ?? "static"}:${contribution.id}:${api.thread?.session}`} fallback={<div className="pane-body"><div className="mp-empty">This view failed. The thread is not affected.</div></div>}>
+      <Guard key={`${contribution.id}:${api.thread?.session}`} fallback={<div className="pane-body"><div className="mp-empty">This view failed. The thread is not affected.</div></div>}>
         {"kind" in Detail ? <SchemaDetail schema={Detail} api={api} /> : <Detail api={api} arg={arg} />}
       </Guard>
     </aside>

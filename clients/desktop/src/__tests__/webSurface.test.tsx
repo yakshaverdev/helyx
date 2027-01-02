@@ -13,14 +13,17 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { frameDocument } from "../../../shared/htmlFrame";
+import { buildMvp, CUBE_EDGES, OCTA_EDGES } from "../../../../examples/web_surfaces/clients/web/scene/math";
 import {
   buildWebSurfaceDocument,
   createWebSurfaceHostController,
+  escapeInlineTag,
   SURFACE_MAX_IN_FLIGHT,
   WEB_SURFACE_CSP,
   type WebSurfaceHostMessage,
   type WebSurfaceTheme,
 } from "../../../shared/webSurface";
+import { App } from "../App";
 import { InvokeError } from "../lib/invoke";
 import { createMockBridge } from "../lib/mock";
 import {
@@ -189,6 +192,12 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
     expect(doc).not.toContain('"</script>');
     expect(doc).not.toContain('"</style>');
     expect(doc).toContain("Object.freeze(api)");
+
+    // HTML5 script-data escaped state (`<!--` followed by `<script>`) is neutralized cleanly and remains valid JS!
+    const commentPayload = `const a = "<!-- x"; const b = "<script>"; return a + "|" + b;`;
+    const escapedJs = escapeInlineTag(commentPayload, "script");
+    expect(escapedJs).not.toContain("<!--");
+    expect(new Function(escapedJs)()).toBe("<!-- x|<script>");
 
     // Inline chat HtmlBlock remains completely unprivileged with zero window.helyx bridge!
     const chatDoc = frameDocument("<p>Hello chart</p>", { stage: "#fff" }, "light");
@@ -460,7 +469,7 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
     });
     expect(surfaceCalls).toBeGreaterThanOrEqual(2);
 
-    // Pre-blocked crashing revision renders recovery banner + "Try again" button instead of iframe!
+    // Pre-blocked crashing revision IMMEDIATELY unmounts previous iframe and renders "Try again" recovery!
     const badRev = "rev-crash";
     recordSurfaceAttempt(localStorage, "local:/tmp/helyx-test", "scene", badRev);
     recordSurfaceAttempt(localStorage, "local:/tmp/helyx-test", "scene", badRev);
@@ -478,10 +487,153 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
         />,
       );
     });
-    // Server error/blocked state skips mounting badRev.
     await vi.waitFor(() => {
+      expect(host.querySelector("iframe.web-surface-frame")).toBeNull();
       expect(host.textContent).toContain("Skipped web surface scene");
+      expect(host.textContent).toContain("Try again");
     });
+
+    // Clicking "Try again" clears the ledger for `badRev` and remounts the iframe cleanly.
+    const retryBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Try again"),
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    await vi.waitFor(() => {
+      const el = host.querySelector("iframe.web-surface-frame") as HTMLIFrameElement | null;
+      expect(el?.getAttribute("srcdoc")).toContain(badRev);
+    });
+  });
+
+  it("projects every 3D scene example vertex into WebGL clip space [-1, 1] and wires widgets/safe_boot through App", async () => {
+    // 1. Verify every vertex of CUBE_EDGES and OCTA_EDGES falls strictly inside WebGL clip space [-1, 1].
+    for (const angle of [0, 0.7, 1.5, 2.8, 5.1]) {
+      const m = buildMvp(angle, 0.5, 16 / 9);
+      for (const verts of [CUBE_EDGES, OCTA_EDGES]) {
+        for (let i = 0; i < verts.length; i += 3) {
+          const x = verts[i];
+          const y = verts[i + 1];
+          const z = verts[i + 2];
+          const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+          const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+          const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+          const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+          expect(cw).toBeGreaterThan(0);
+          expect(cx / cw).toBeGreaterThanOrEqual(-1);
+          expect(cx / cw).toBeLessThanOrEqual(1);
+          expect(cy / cw).toBeGreaterThanOrEqual(-1);
+          expect(cy / cw).toBeLessThanOrEqual(1);
+          expect(cz / cw).toBeGreaterThanOrEqual(-1);
+          expect(cz / cw).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+
+    // 2. `App` forwards `widgets` registry through `useDeclarativeUi` into `DeclarativeScreenView`,
+    //    and `WidgetGuard` resets in-place (without remounting) when widget props recover!
+    let crashNow = false;
+    const base = createMockBridge();
+    const snap = await base.getSnapshot();
+    const state: DesktopState = {
+      ...snap,
+      server: { kind: "connected", remote: null, extensions: ["ui", "changes"] },
+      server_epoch: 1,
+      active_server: { kind: "local" },
+      data_dir: "/tmp/helyx-app-widgets",
+    };
+    const appBridge: ShellApi["bridge"] = {
+      ...base,
+      getSnapshot: async () => state,
+      onState: async (fn) => {
+        fn(state);
+        return () => {};
+      },
+      invoke: (async (op: string, params: Record<string, unknown> = {}) => {
+        if (op === "product.status") return { mode: "full", running: true };
+        if (op === "changes.wait") {
+          if (!("after" in params)) return { boot: "b1", revs: { "app.w": 1 }, changed: false };
+          return await new Promise(() => {});
+        }
+        if (op === "ui.screens") {
+          return {
+            version: 1,
+            title: "Widgets App",
+            workspace: "canvas",
+            chat: false,
+            screens: [{ id: "home", title: "Home", topics: ["app.w"] }],
+            errors: [],
+          };
+        }
+        if (op === "ui.render") {
+          return {
+            version: 1,
+            screen: "home",
+            topics: ["app.w"],
+            tree: {
+              type: "screen",
+              title: "Home",
+              children: [
+                {
+                  type: "widget",
+                  id: "w_app",
+                  name: "app_badge",
+                  props: { broken: crashNow, label: "App Widget OK" },
+                  fallback: { type: "callout", title: "Fallback Active", body: "recovered" },
+                },
+              ],
+            },
+          };
+        }
+        return {};
+      }) as ShellApi["bridge"]["invoke"],
+    };
+
+    const widgets: DesktopWidgetRegistry = {
+      app_badge: ({ props }) => {
+        if (props.broken) throw new Error("transient bad prop");
+        return <div>{String(props.label)}</div>;
+      },
+    };
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        root.render(<App bridge={appBridge} widgets={widgets} />);
+      });
+      await vi.waitFor(() => {
+        expect(host.textContent).toContain("App Widget OK");
+      });
+
+      // Verify WidgetGuard catches a crash and recovers in-place when server props become valid again!
+      let triggerChange: (() => void) | null = null;
+      crashNow = true;
+      const api = await makeShellApi({
+        invoke: async (op) => appBridge.invoke(op, {}),
+        subscribeChanges: (_topics, fn) => {
+          triggerChange = () => fn({ boot: "b1", revs: { "app.w": 2 }, changedTopics: ["app.w"], bootChanged: false });
+          return () => {
+            triggerChange = null;
+          };
+        },
+      });
+      await act(async () => {
+        root.render(<DeclarativeScreenView screenId="home" initialTopics={["app.w"]} api={api} widgets={widgets} />);
+      });
+      await vi.waitFor(() => {
+        expect(host.textContent).toContain("Fallback Active");
+      });
+      crashNow = false;
+      await act(async () => {
+        triggerChange?.();
+      });
+      await vi.waitFor(() => {
+        expect(host.textContent).toContain("App Widget OK");
+      });
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 
   it("propagates InvokeError codes cleanly on surface invoke failure", async () => {

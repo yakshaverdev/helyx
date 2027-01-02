@@ -64,6 +64,7 @@ export interface HostInfo {
   initialCwd: string | null;
   activeServer: ActiveServer;
   pairedServers: PairedServer[];
+  safeBoot?: boolean;
 }
 
 export interface HostAdapter {
@@ -529,6 +530,7 @@ export function mapWireState(input: WireBridgeViewInput, memory: ClientMemory, n
     followed,
     folders,
     initial_project: isRemote ? null : host.initialCwd,
+    ...(host.safeBoot ? { safe_boot: true } : {}),
   };
 }
 

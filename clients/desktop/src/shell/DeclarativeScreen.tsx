@@ -965,8 +965,10 @@ function RenderNode({
           ? ctx.widgets[widget.name]
           : undefined;
       if (Custom && ctx) {
+        const resetKey = `${widget.name}:${JSON.stringify(widget.props ?? {})}`;
         return (
           <WidgetGuard
+            resetKey={resetKey}
             fallback={
               widget.fallback ? (
                 <RenderNode node={widget.fallback} nodePath={`${nodePath}/fallback`} ctx={ctx} />
@@ -990,10 +992,22 @@ function RenderNode({
   }
 }
 
-class WidgetGuard extends Component<{ fallback: ReactNode; children: ReactNode }, { crashed: boolean }> {
-  state = { crashed: false };
+class WidgetGuard extends Component<
+  { resetKey: string; fallback: ReactNode; children: ReactNode },
+  { crashed: boolean; lastResetKey: string }
+> {
+  state = { crashed: false, lastResetKey: this.props.resetKey };
   static getDerivedStateFromError() {
     return { crashed: true };
+  }
+  static getDerivedStateFromProps(
+    props: { resetKey: string },
+    state: { crashed: boolean; lastResetKey: string },
+  ) {
+    if (props.resetKey !== state.lastResetKey) {
+      return { crashed: false, lastResetKey: props.resetKey };
+    }
+    return null;
   }
   render() {
     return this.state.crashed ? this.props.fallback : this.props.children;

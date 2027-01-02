@@ -31,6 +31,10 @@ defmodule Helyx.UI.Schema do
   @max_params_bytes @bounds["max_params_bytes"]
   @max_params_keys @bounds["max_params_keys"]
   @max_params_depth @bounds["max_params_depth"]
+  @max_surface_params_bytes 524_288
+  @max_surface_params_keys 2_048
+  @max_surface_params_depth 16
+  @max_surface_params_list_items 2_048
   @max_topics @bounds["max_topics"]
   @max_list_items @bounds["max_list_items"]
   @max_table_columns @bounds["max_table_columns"]
@@ -301,16 +305,38 @@ defmodule Helyx.UI.Schema do
   @doc "Casts wire params map with strict key, depth, JSON-value, and byte limits."
   @spec cast_params(term()) :: {:ok, map()} | :error
   def cast_params(params) when is_map(params) do
-    with {:ok, _count} <- check_json_map(params, 0, 0),
+    cast_json_params(params, %{
+      max_keys: @max_params_keys,
+      max_depth: @max_params_depth,
+      max_list: @max_list_items,
+      max_bytes: @max_params_bytes
+    })
+  end
+
+  def cast_params(_other), do: :error
+
+  @doc "Casts `ui.surface_invoke` params with Web Surface limits (512 KiB, 2,048 keys/items, depth 16)."
+  @spec cast_surface_params(term()) :: {:ok, map()} | :error
+  def cast_surface_params(params) when is_map(params) do
+    cast_json_params(params, %{
+      max_keys: @max_surface_params_keys,
+      max_depth: @max_surface_params_depth,
+      max_list: @max_surface_params_list_items,
+      max_bytes: @max_surface_params_bytes
+    })
+  end
+
+  def cast_surface_params(_other), do: :error
+
+  defp cast_json_params(params, limits) do
+    with {:ok, _count} <- check_json_map(params, 0, 0, limits),
          {:ok, size} <- safe_json_size(params),
-         true <- size <= @max_params_bytes do
+         true <- size <= limits.max_bytes do
       {:ok, params}
     else
       _ -> :error
     end
   end
-
-  def cast_params(_other), do: :error
 
   @doc "Casts optional `request_id` string for idempotent `ui.action` calls."
   @spec cast_request_id(term()) :: {:ok, String.t()} | :error
@@ -1635,45 +1661,57 @@ defmodule Helyx.UI.Schema do
       else: {:error, "unsafe or invalid URL at #{path}"}
   end
 
-  defp check_json_map(_map, depth, _count) when depth > @max_params_depth, do: :error
+  @default_json_limits %{
+    max_keys: @max_params_keys,
+    max_depth: @max_params_depth,
+    max_list: @max_list_items
+  }
 
-  defp check_json_map(%_{}, _depth, _count), do: :error
+  defp check_json_map(map, depth, count, limits \\ @default_json_limits)
 
-  defp check_json_map(map, depth, count) when is_map(map) do
-    Enum.reduce_while(map, {:ok, count}, &step_json_entry(&1, &2, depth))
+  defp check_json_map(_map, depth, _count, %{max_depth: max_depth}) when depth > max_depth,
+    do: :error
+
+  defp check_json_map(%_{}, _depth, _count, _limits), do: :error
+
+  defp check_json_map(map, depth, count, limits) when is_map(map) do
+    Enum.reduce_while(map, {:ok, count}, &step_json_entry(&1, &2, depth, limits))
   end
 
-  defp step_json_entry({k, v}, {:ok, acc}, depth) when is_binary(k) and acc < @max_params_keys do
+  defp step_json_entry({k, v}, {:ok, acc}, depth, %{max_keys: max_keys} = limits)
+       when is_binary(k) and acc < max_keys do
     with true <- String.valid?(k),
          false <- MapSet.member?(@reserved_ids, k),
-         {:ok, next} <- check_json_value(v, depth + 1, acc + 1) do
+         {:ok, next} <- check_json_value(v, depth + 1, acc + 1, limits) do
       {:cont, {:ok, next}}
     else
       _ -> {:halt, :error}
     end
   end
 
-  defp step_json_entry(_other, _state, _depth), do: {:halt, :error}
+  defp step_json_entry(_other, _state, _depth, _limits), do: {:halt, :error}
 
-  defp check_json_value(v, _depth, count)
+  defp check_json_value(v, _depth, count, _limits)
        when is_binary(v) or is_integer(v) or is_float(v) or is_boolean(v) or is_nil(v) do
     if is_binary(v) and not String.valid?(v), do: :error, else: {:ok, count}
   end
 
-  defp check_json_value(v, depth, count) when is_map(v), do: check_json_map(v, depth, count)
+  defp check_json_value(v, depth, count, limits) when is_map(v),
+    do: check_json_map(v, depth, count, limits)
 
-  defp check_json_value(list, depth, count) when is_list(list) and depth <= @max_params_depth do
-    if length(list) > @max_list_items do
+  defp check_json_value(list, depth, count, %{max_depth: max_depth, max_list: max_list} = limits)
+       when is_list(list) and depth <= max_depth do
+    if length(list) > max_list do
       :error
     else
-      Enum.reduce_while(list, {:ok, count}, &step_json_elem(&1, &2, depth))
+      Enum.reduce_while(list, {:ok, count}, &step_json_elem(&1, &2, depth, limits))
     end
   end
 
-  defp check_json_value(_other, _depth, _count), do: :error
+  defp check_json_value(_other, _depth, _count, _limits), do: :error
 
-  defp step_json_elem(elem, {:ok, acc}, depth) do
-    case check_json_value(elem, depth + 1, acc) do
+  defp step_json_elem(elem, {:ok, acc}, depth, limits) do
+    case check_json_value(elem, depth + 1, acc, limits) do
       {:ok, next} -> {:cont, {:ok, next}}
       :error -> {:halt, :error}
     end

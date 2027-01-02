@@ -235,7 +235,7 @@ When a screen needs rich interactivity beyond `Helyx.UI` (canvas, WebGL, drag-an
 
 - **Zero Node / zero Expo rebuild:** `esbuild` bundles `clients/web/` into self-contained browser ESM (`js` + `css`, up to 4 MiB per surface) on `product` `reload` (`scope: "ui"` skips Elixir restarts). Both Desktop (`<iframe sandbox="allow-scripts">` with no `allow-same-origin`) and paired Mobile (`react-native-webview` with navigation locked and `frame-src 'none'` CSP) hot-reload the surface immediately.
 - **Explicit allowlist (`ops` + `topics`):** Every Web Surface declares the exact product `wire_extensions` ops it may call (`ops: ["board.state", "board.move"]`) and change topics it may observe (`topics: ["app.board"]`). Both the client bridge and the server (`ui.surface_invoke`) enforce `connection Authority ∩ declared screen ops ∩ product policy` and reject all core/control ops (`prompt`, `answer`, `set_mode`, `product.*`, `pair.*`, `ui.*`, etc.).
-- **Safe-mode & hang recovery:** On Desktop, **Helyx → Reload Without Product** navigates directly from Rust into `#safe=1`, recovering even if surface JS hangs the WebView. Repeated surface crashes automatically trip a per-surface recovery fallback.
+- **Safe-mode & hang recovery:** On Desktop, **Helyx → Reload Without Product** writes a one-shot safe-boot marker in Rust and restarts the Desktop process into safe mode without depending on page JS, recovering even if surface JS hangs the WebView. Repeated surface crashes automatically trip a per-surface recovery fallback.
 
 Declare the screen in Elixir (`lib/my_product/screens/board.ex`):
 
@@ -313,7 +313,7 @@ helyx dev
 
 Every Web Surface runs inside an isolated WebView with a frozen `window.helyx` object:
 
-- `helyx.invoke<T>(op, params?)` — calls an allowlisted product wire op through `ui.surface_invoke` (max 4 in-flight calls per surface). Rejects with `{ code, message }` if the op is not declared in `meta/0`, fails server authorization, or the host disconnects/reloads.
+- `helyx.invoke<T>(op, params?)` — calls an allowlisted product wire op through `ui.surface_invoke` (max 4 in-flight calls per connection enforced client-side and server-side; params bounded to 512 KiB JSON, 2,048 keys/list items, depth 16). Rejects with `{ code, message }` if the op is not declared in `meta/0`, fails server authorization, or the host disconnects/reloads.
 - `helyx.onChange(topic, handler)` — subscribes to an allowlisted `Helyx.Changes` topic from `meta/0` and returns an unsubscribe function.
 - `helyx.theme` / `helyx.onTheme(handler)` — current shell theme `scheme` (`"light"` | `"dark"`), semantic color `tokens`, and mobile `safeArea` insets (also exposed as `--<token>` and `--safe-*` CSS custom properties). Updates live without reloading the surface.
 - `helyx.openChat({ prompt?, newThread? })` — opens the shell's agent chat panel with a draft prompt (never auto-submits).

@@ -9,7 +9,7 @@
 
 Helyx is an Elixir framework for stateful, agent-driven desktop and mobile apps. One OTP server owns sessions, tools, SQLite state, and product code; thin desktop (Tauri) and mobile (Expo) shells connect over WebSocket.
 
-- **Hot-reloaded Elixir and UI:** edit `lib/` or `clients/desktop/` and the running server compiles in a staging directory and swaps code without dropping open sessions. If product code crashes, `Helyx.ProductSupervisor` falls back to `:safe` mode so chat and recovery stay up.
+- **Hot-reloaded Elixir and UI:** edit `lib/` or `clients/web/` and the running server compiles in a staging directory and swaps code without dropping open sessions. If product code crashes, `Helyx.ProductSupervisor` falls back to `:safe` mode so chat and recovery stay up.
 - **One server, thin clients:** durable state lives in SQLite on the Elixir server. Prebuilt `Helyx.app` (macOS) and `helyx-desktop` (Linux) binaries download on demand — product repos need no Node.js or Rust toolchain.
 - **Direct APIs or CLI harnesses:** plug in direct model providers (`Helyx.Provider.OpenAI`) or local agent harnesses (Claude Code, Codex) behind `Helyx.Provider`.
 - **MCP out of the box:** `helyx mcp` exposes two tools (`helyx_discover`, `helyx_run`) so external coding agents can scaffold products, read live BEAM API docs, reload code, and call custom product ops.
@@ -34,7 +34,7 @@ cd my_app
 helyx dev
 ```
 
-`helyx dev` fetches deps on first run, boots the Elixir server, caches the matching Desktop binary in `~/.helyx/desktop/` (macOS arm64/Intel and Linux x86_64; pass `helyx dev --no-desktop` on Linux arm64), opens the app rendering `lib/my_app/screens/home.ex` (`Helyx.UI`), and reloads `lib/` (plus optional `clients/desktop/` when scaffolded with `--custom-ui`) on save. Pass `helyx dev --public` to pair Helyx Mobile over QR so the exact same `Helyx.UI` screens run natively on iOS/Android.
+`helyx dev` fetches deps on first run, boots the Elixir server, caches the matching Desktop binary in `~/.helyx/desktop/` (macOS arm64/Intel and Linux x86_64; pass `helyx dev --no-desktop` on Linux arm64), opens the app rendering `lib/my_app/screens/home.ex` (`Helyx.UI`), and reloads `lib/` and cross-platform Web Surfaces (`clients/web/`) on save. Pass `helyx dev --public` to pair Helyx Mobile over QR so the exact same `Helyx.UI` screens and Web Surfaces run on iOS/Android.
 
 ## Using with Claude Code / Codex
 
@@ -64,7 +64,7 @@ defmodule MyApp do
 end
 ```
 
-`lib/my_app/screens/home.ex` declares cross-platform screens rendered natively on both Desktop and Mobile (`helyx new --custom-ui` also scaffolds optional custom Desktop TSX / Mobile RN templates):
+`lib/my_app/screens/home.ex` declares cross-platform screens rendered natively on both Desktop and Mobile (or declare `renderer: :web` with source under `clients/web/` for isolated Web Surfaces):
 
 ```elixir
 defmodule MyApp.Screens.Home do

@@ -886,7 +886,7 @@ defmodule Helyx.UITest do
         icon: "chart",
         renderer: :web,
         entry: "clients/web/scene/index.ts",
-        ops: ["scene.get", "scene.update"],
+        ops: ["scene.get", "scene.update", "scene.slow", "scene.hold"],
         topics: ["app.scene"],
         chrome: :minimal
       }
@@ -903,7 +903,7 @@ defmodule Helyx.UITest do
         title: "Kanban",
         icon: "list",
         renderer: :web,
-        ops: ["kanban.list", "kanban.create"],
+        ops: ["kanban.list", "kanban.create", "kanban.move", "kanban.delete"],
         topics: ["app.kanban"]
       }
     end
@@ -965,6 +965,25 @@ defmodule Helyx.UITest do
         {cards, %{state | cards: cards}}
       end)
     end
+
+    def move_card(name, id, column) do
+      Agent.get_and_update(name, fn state ->
+        cards = Enum.map(state.cards, &replace_card_column(&1, id, column))
+        {cards, %{state | cards: cards}}
+      end)
+    end
+
+    defp replace_card_column(%{"id" => id} = card, id, column),
+      do: Map.put(card, "column", column)
+
+    defp replace_card_column(card, _id, _column), do: card
+
+    def delete_card(name, id) do
+      Agent.get_and_update(name, fn state ->
+        cards = Enum.reject(state.cards, &(&1["id"] == id))
+        {cards, %{state | cards: cards}}
+      end)
+    end
   end
 
   defmodule SceneTool do
@@ -1007,8 +1026,25 @@ defmodule Helyx.UITest do
                  v when is_number(v) -> {:ok, v}
                  _ -> :error
                end},
-            "color" => {:optional, :string}
+            "color" => {:optional, :string},
+            "cards" =>
+              {:optional,
+               fn
+                 v when is_list(v) -> {:ok, v}
+                 _ -> :error
+               end},
+            "blob" => {:optional, :string}
           }
+        },
+        "scene.slow" => %{
+          access: :credential,
+          deadline: 25,
+          params: %{}
+        },
+        "scene.hold" => %{
+          access: :credential,
+          deadline: 5_000,
+          params: %{}
         }
       }
     end
@@ -1022,6 +1058,26 @@ defmodule Helyx.UITest do
       next = SurfaceState.update_scene(Core.plugin_config(core, :surface_state), params)
       Helyx.Changes.touch(core, "app.scene")
       {:ok, next}
+    end
+
+    def run("scene.slow", _params, %{core: core}, _opts) do
+      Process.sleep(80)
+      if notify = Core.plugin_config(core, :hold_notify), do: send(notify, :slow_done)
+      {:ok, %{"done" => true}}
+    end
+
+    def run("scene.hold", _params, %{core: core}, _opts) do
+      if notify = Core.plugin_config(core, :hold_notify) do
+        send(notify, {:surface_holding, self()})
+
+        receive do
+          :release_hold -> {:ok, %{"released" => true}}
+        after
+          2_000 -> {:ok, %{"released" => false}}
+        end
+      else
+        {:ok, %{"released" => true}}
+      end
     end
   end
 
@@ -1041,6 +1097,19 @@ defmodule Helyx.UITest do
             "title" => {:required, :string},
             "column" => {:optional, :string}
           }
+        },
+        "kanban.move" => %{
+          access: :operator,
+          params: %{
+            "id" => {:required, :string},
+            "column" => {:required, :string}
+          }
+        },
+        "kanban.delete" => %{
+          access: :operator,
+          params: %{
+            "id" => {:required, :string}
+          }
         }
       }
     end
@@ -1053,6 +1122,18 @@ defmodule Helyx.UITest do
     def run("kanban.create", %{"title" => title} = params, %{core: core}, _opts) do
       card = %{"id" => "c1", "title" => title, "column" => Map.get(params, "column", "todo")}
       cards = SurfaceState.add_card(Core.plugin_config(core, :surface_state), card)
+      Helyx.Changes.touch(core, "app.kanban")
+      {:ok, %{"cards" => cards}}
+    end
+
+    def run("kanban.move", %{"id" => id, "column" => column}, %{core: core}, _opts) do
+      cards = SurfaceState.move_card(Core.plugin_config(core, :surface_state), id, column)
+      Helyx.Changes.touch(core, "app.kanban")
+      {:ok, %{"cards" => cards}}
+    end
+
+    def run("kanban.delete", %{"id" => id}, %{core: core}, _opts) do
+      cards = SurfaceState.delete_card(Core.plugin_config(core, :surface_state), id)
       Helyx.Changes.touch(core, "app.kanban")
       {:ok, %{"cards" => cards}}
     end
@@ -1168,7 +1249,8 @@ defmodule Helyx.UITest do
        plugins: [Helyx.Provider.Fake],
        plugin_config: %{
          product_tool: [supervisor: sup_name, app: :surface_demo, source_dir: dir],
-         surface_state: state_name
+         surface_state: state_name,
+         hold_notify: self()
        },
        model: "fake/echo"}
     )
@@ -1200,7 +1282,7 @@ defmodule Helyx.UITest do
     [scene_meta, kanban_meta] = screens
     assert scene_meta["renderer"] == "web"
     assert scene_meta["chrome"] == "minimal"
-    assert scene_meta["ops"] == ["scene.get", "scene.update"]
+    assert scene_meta["ops"] == ["scene.get", "scene.update", "scene.slow", "scene.hold"]
     assert is_binary(scene_meta["rev"]) and scene_meta["rev"] != ""
     assert kanban_meta["renderer"] == "web"
     assert is_binary(kanban_meta["rev"]) and kanban_meta["rev"] != ""
@@ -1225,12 +1307,84 @@ defmodule Helyx.UITest do
     %{"ok" => true, "result" => %{"shape" => "cube"}} =
       ws_call(sock, "i1", "ui.surface_invoke", %{"screen" => "scene", "op" => "scene.get"})
 
-    %{"ok" => true, "result" => %{"cards" => [%{"title" => "Ship #1226"}]}} =
+    %{"ok" => true, "result" => %{"cards" => [%{"id" => "c1", "title" => "Ship #1226"}]}} =
       ws_call(sock, "i2", "ui.surface_invoke", %{
         "screen" => "kanban",
         "op" => "kanban.create",
         "params" => %{"title" => "Ship #1226", "column" => "doing"}
       })
+
+    %{"ok" => true, "result" => %{"cards" => [%{"id" => "c1", "column" => "done"}]}} =
+      ws_call(sock, "i2m", "ui.surface_invoke", %{
+        "screen" => "kanban",
+        "op" => "kanban.move",
+        "params" => %{"id" => "c1", "column" => "done"}
+      })
+
+    %{"ok" => true, "result" => %{"cards" => []}} =
+      ws_call(sock, "i2d", "ui.surface_invoke", %{
+        "screen" => "kanban",
+        "op" => "kanban.delete",
+        "params" => %{"id" => "c1"}
+      })
+
+    # Surface params allow real interactive payloads (>64 nested keys, >200 list items, >32 KiB).
+    big_cards = Enum.map(1..30, &%{"id" => "k#{&1}", "title" => "Card #{&1}", "col" => "todo"})
+
+    %{"ok" => true} =
+      ws_call(sock, "i-big", "ui.surface_invoke", %{
+        "screen" => "scene",
+        "op" => "scene.update",
+        "params" => %{"cards" => big_cards, "blob" => String.duplicate("x", 40_000)}
+      })
+
+    assert {:ok, _} = Schema.cast_surface_params(%{"pts" => Enum.to_list(1..300)})
+
+    # Target operation deadline (25 ms) is enforced on `ui.surface_invoke`.
+    %{"ok" => false, "error" => %{"code" => "timeout"}} =
+      ws_call(sock, "i-slow", "ui.surface_invoke", %{"screen" => "scene", "op" => "scene.slow"})
+
+    assert_receive :slow_done, 1_000
+
+    # Wait for the timed-out worker's `:EXIT` to be processed by Connection so all 4 slots are free.
+    %{"ok" => true} =
+      ws_call(sock, "i-sync", "ui.surface_invoke", %{"screen" => "scene", "op" => "scene.get"})
+
+    # Server enforces max 4 concurrent `ui.surface_invoke` requests per connection.
+    for n <- 1..4 do
+      Client.send_frame(sock, %{
+        "type" => "req",
+        "id" => "hold-#{n}",
+        "op" => "ui.surface_invoke",
+        "params" => %{"screen" => "scene", "op" => "scene.hold"}
+      })
+    end
+
+    held_pids =
+      for _ <- 1..4 do
+        assert_receive {:surface_holding, pid}, 2_000
+        pid
+      end
+
+    Client.send_frame(sock, %{
+      "type" => "req",
+      "id" => "hold-5",
+      "op" => "ui.surface_invoke",
+      "params" => %{"screen" => "scene", "op" => "scene.hold"}
+    })
+
+    assert {:frame, %{"id" => "hold-5", "ok" => false, "error" => %{"code" => "busy"}}} =
+             Client.recv(sock)
+
+    Enum.each(held_pids, &send(&1, :release_hold))
+
+    hold_replies =
+      for _ <- 1..4 do
+        {:frame, frame} = Client.recv(sock)
+        frame
+      end
+
+    assert Enum.all?(hold_replies, &(&1["ok"] == true))
 
     for forbidden_op <- [
           "secret.admin",
@@ -1264,13 +1418,13 @@ defmodule Helyx.UITest do
     %{"ok" => true, "result" => %{"shape" => "octahedron", "speed" => 2.5}} =
       ws_call(sock, "i3", "ui.surface_invoke", %{"screen" => "scene", "op" => "scene.get"})
 
-    # 5. Server-side Authority enforcement: credential-only authority cannot call `:operator` ops.
+    # 5. Server-side Authority enforcement (including 2-tuple string codes from Authority.check/4).
     ro_env = %{
       core: core_name,
       extensions: %{ops: %{}},
       authorize: fn
         :credential, _params -> :ok
-        :operator, _params -> {:error, "forbidden", "operator authority required"}
+        :operator, _params -> {:error, "forbidden"}
       end
     }
 
@@ -1284,7 +1438,7 @@ defmodule Helyx.UITest do
                ext_opts
              )
 
-    assert {:error, "forbidden", "operator authority required"} =
+    assert {:error, "forbidden", _} =
              Extension.run(
                "ui.surface_invoke",
                %{"screen" => "scene", "op" => "scene.update", "params" => %{"speed" => 9}},

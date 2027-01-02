@@ -1,6 +1,7 @@
 // Zero-Node Example Web Surface 1: Live-editable procedural 3D WebGL scene.
 // Driven by Elixir state (`scene.get` / `scene.update` + agent tool) over `window.helyx`.
 
+import { buildMvp, CUBE_EDGES, OCTA_EDGES } from "./math";
 import "./style.css";
 
 interface SceneState {
@@ -33,42 +34,11 @@ void main() {
 }
 `;
 
-const CUBE_EDGES = new Float32Array([
-  -1, -1, -1, 1, -1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, -1, 1, -1, -1, 1, -1, -1, -1, -1,
-  -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, 1, -1, 1, 1, -1, 1, 1, -1, -1, 1,
-  -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, 1, 1, -1, 1, 1, 1, -1, 1, -1, -1, 1, 1,
-]);
-
-const OCTA_EDGES = new Float32Array([
-  0, 1.3, 0, 1, 0, 0, 0, 1.3, 0, -1, 0, 0, 0, 1.3, 0, 0, 0, 1, 0, 1.3, 0, 0, 0, -1,
-  0, -1.3, 0, 1, 0, 0, 0, -1.3, 0, -1, 0, 0, 0, -1.3, 0, 0, 0, 1, 0, -1.3, 0, 0, 0, -1,
-  1, 0, 0, 0, 0, 1, 0, 0, 1, -1, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0, -1, 1, 0, 0,
-]);
-
 function hexToRgba(hex: string): [number, number, number, number] {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return [0.36, 0.55, 1.0, 1.0];
   const n = parseInt(m[1], 16);
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1.0];
-}
-
-function buildMvp(angleY: number, angleX: number, aspect: number): Float32Array {
-  const cy = Math.cos(angleY);
-  const sy = Math.sin(angleY);
-  const cx = Math.cos(angleX);
-  const sx = Math.sin(angleX);
-  const fov = 1.0 / Math.tan(Math.PI / 6);
-  const near = 0.1;
-  const far = 50.0;
-  const nf = 1 / (near - far);
-  const z = -4.2;
-
-  return new Float32Array([
-    (fov / aspect) * cy, fov * sx * sy, -(far + near) * nf * (-cx * sy), -(-cx * sy),
-    0, fov * cx, -(far + near) * nf * sx, -sx,
-    (fov / aspect) * sy, -fov * sx * cy, -(far + near) * nf * (cx * cy), -(cx * cy),
-    0, 0, (2 * far * near) * nf - (far + near) * nf * z, -z,
-  ]);
 }
 
 function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
@@ -209,4 +179,6 @@ function mountScene(): void {
   requestAnimationFrame(drawFrame);
 }
 
-mountScene();
+if (typeof document !== "undefined" && typeof window !== "undefined" && window.helyx) {
+  mountScene();
+}

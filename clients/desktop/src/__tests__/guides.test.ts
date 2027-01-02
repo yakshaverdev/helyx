@@ -62,9 +62,9 @@ export {};
       fs.writeFileSync(path.join(tmpDir, "assets.d.ts"), `declare module "*.css";\n`, "utf8");
 
       // Also type-check both zero-Node example Web Surfaces (3D WebGL scene + interactive Kanban board).
-      for (const surface of ["scene", "kanban"]) {
-        const src = fs.readFileSync(path.join(EXAMPLES_WEB_DIR, surface, "index.ts"), "utf8");
-        const dest = path.join(tmpDir, "examples", surface, "index.ts");
+      for (const rel of ["scene/math.ts", "scene/index.ts", "kanban/index.ts"]) {
+        const src = fs.readFileSync(path.join(EXAMPLES_WEB_DIR, rel), "utf8");
+        const dest = path.join(tmpDir, "examples", rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, src, "utf8");
       }

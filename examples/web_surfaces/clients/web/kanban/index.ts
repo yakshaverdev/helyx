@@ -27,7 +27,7 @@ function mountKanban(): void {
 
   root.innerHTML = `
     <div class="kb-shell">
-      <form class="kb-composer" id="kb-form">
+      <div class="kb-composer" role="group" aria-label="Add card">
         <input
           id="kb-input"
           class="kb-input"
@@ -40,15 +40,15 @@ function mountKanban(): void {
           <option value="doing">In Progress</option>
           <option value="done">Done</option>
         </select>
-        <button type="submit" class="kb-add">Add</button>
-      </form>
+        <button type="button" id="kb-add" class="kb-add">Add</button>
+      </div>
       <div class="kb-board" id="kb-board"></div>
     </div>
   `;
 
-  const form = document.getElementById("kb-form") as HTMLFormElement;
   const input = document.getElementById("kb-input") as HTMLInputElement;
   const colSelect = document.getElementById("kb-col") as HTMLSelectElement;
+  const addBtn = document.getElementById("kb-add") as HTMLButtonElement;
   const board = document.getElementById("kb-board") as HTMLDivElement;
 
   let cards: KanbanCard[] = [];
@@ -130,8 +130,7 @@ function mountKanban(): void {
     await refresh();
   }
 
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
+  async function addCard(): Promise<void> {
     const title = input.value.trim();
     if (!title) return;
     const column = (colSelect.value as ColumnId) || "todo";
@@ -140,6 +139,17 @@ function mountKanban(): void {
     input.focus();
     window.helyx.toast(`Added "${title}"`);
     await refresh();
+  }
+
+  addBtn.onclick = () => {
+    void addCard();
+  };
+
+  input.onkeydown = (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void addCard();
+    }
   };
 
   window.helyx.onChange("app.kanban", () => {

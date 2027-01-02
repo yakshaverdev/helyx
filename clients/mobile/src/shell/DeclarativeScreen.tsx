@@ -1145,8 +1145,10 @@ function MobileRenderNode({
           ? handlers.widgets[widget.name]
           : undefined;
       if (Custom && handlers) {
+        const resetKey = `${widget.name}:${JSON.stringify(widget.props ?? {})}`;
         return (
           <MobileWidgetGuard
+            resetKey={resetKey}
             fallback={
               widget.fallback ? (
                 <MobileRenderNode node={widget.fallback} nodePath={`${nodePath}/fallback`} handlers={handlers} />
@@ -1186,10 +1188,22 @@ function MobileRenderNode({
   }
 }
 
-class MobileWidgetGuard extends Component<{ fallback: ReactNode; children: ReactNode }, { crashed: boolean }> {
-  state = { crashed: false };
+class MobileWidgetGuard extends Component<
+  { resetKey: string; fallback: ReactNode; children: ReactNode },
+  { crashed: boolean; lastResetKey: string }
+> {
+  state = { crashed: false, lastResetKey: this.props.resetKey };
   static getDerivedStateFromError() {
     return { crashed: true };
+  }
+  static getDerivedStateFromProps(
+    props: { resetKey: string },
+    state: { crashed: boolean; lastResetKey: string },
+  ) {
+    if (props.resetKey !== state.lastResetKey) {
+      return { crashed: false, lastResetKey: props.resetKey };
+    }
+    return null;
   }
   render() {
     return this.state.crashed ? this.props.fallback : this.props.children;

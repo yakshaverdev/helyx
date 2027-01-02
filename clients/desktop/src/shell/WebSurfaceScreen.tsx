@@ -181,6 +181,8 @@ export function WebSurfaceScreen({
         }
 
         if (isSurfaceBlocked(safeStorage(), serverScopeKey, screenId, effective.rev)) {
+          loadedRef.current = null;
+          setBundle(null);
           setBlockedRev(effective.rev);
           setError(
             `Skipped web surface ${screenId} (${effective.rev.slice(0, 8)}) after repeated hangs/crashes.`,

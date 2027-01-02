@@ -142,7 +142,7 @@ defmodule Helyx.ProductSupervisor.UiBuilder do
 
   defp compile_entries(exe, project_dir, entries, stage_dir, timeout_ms) do
     Enum.reduce_while(entries, {:ok, %{}}, fn {name, entry_path, rel_entry}, {:ok, acc} ->
-      out_dir = Path.join(stage_dir, safe_stage_name(name))
+      out_dir = Path.join(stage_dir, safe_stage_name(rel_entry))
 
       case compile_one(exe, project_dir, name, entry_path, rel_entry, out_dir, timeout_ms) do
         {:ok, bundle} -> {:cont, {:ok, Map.put(acc, rel_entry, bundle)}}

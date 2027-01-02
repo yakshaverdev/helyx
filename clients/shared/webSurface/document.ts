@@ -26,9 +26,10 @@ export function generateSurfaceToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Prevents inline `<script>` / `<style>` HTML tag breakout while keeping valid JS/CSS intact. */
+/** Prevents inline `<script>` / `<style>` HTML tag breakout and HTML5 script-escaped states. */
 export function escapeInlineTag(content: string, tag: "script" | "style"): string {
-  return content.replace(new RegExp(`<\\/(${tag})`, "gi"), "<\\/$1");
+  const escapedClose = content.replace(new RegExp(`<\\/(${tag})`, "gi"), "<\\/$1");
+  return tag === "script" ? escapedClose.replace(/<!--/g, "<\\!--") : escapedClose;
 }
 
 function sanitizeTheme(theme: WebSurfaceTheme): WebSurfaceTheme {

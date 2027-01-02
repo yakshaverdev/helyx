@@ -12,7 +12,7 @@ import {
 import type { Bridge } from "../lib/bridge";
 import type { DesktopState } from "../lib/types";
 import { desktopUiIcon } from "./declarativeIcons";
-import { DeclarativeScreenView } from "./DeclarativeScreen";
+import { DeclarativeScreenView, type DesktopWidgetRegistry } from "./DeclarativeScreen";
 import type { Product, ScreenContribution, ShellApi } from "./regions";
 import { WebSurfaceScreen } from "./WebSurfaceScreen";
 
@@ -20,6 +20,7 @@ export function buildDeclarativeDesktopProduct(
   reply: UiScreensReply,
   componentCache: Map<string, ComponentType<{ api: ShellApi }>>,
   metaByIdRef: { current: Record<string, UiScreenMeta> },
+  widgetsRef?: { current: DesktopWidgetRegistry | undefined },
 ): Product | null {
   if (reply.screens.length === 0) return null;
 
@@ -50,6 +51,7 @@ export function buildDeclarativeDesktopProduct(
             screenId,
             initialTopics: lookupTopics(screenId),
             getScreenTopics: lookupTopics,
+            widgets: widgetsRef?.current,
             api,
           });
         };
@@ -73,19 +75,6 @@ export function buildDeclarativeDesktopProduct(
     chat: reply.chat,
     screens,
   };
-}
-
-/**
- * Composes custom Desktop products with a discovered declarative `Helyx.UI` product.
- * Custom screens win on ID collision so products can progressively mix custom and declarative screens.
- */
-export function mergeDesktopProducts(customProducts: Product[], declarative: Product | null): Product[] {
-  if (!declarative) return customProducts;
-  if (customProducts.length === 0) return [declarative];
-  const customScreenIds = new Set(customProducts.flatMap((p) => (p.screens ?? []).map((s) => s.id)));
-  const extraScreens = (declarative.screens ?? []).filter((s) => !customScreenIds.has(s.id));
-  if (extraScreens.length === 0) return customProducts;
-  return [...customProducts, { ...declarative, screens: extraScreens }];
 }
 
 function activeServerKeyOf(state: DesktopState): string {
@@ -116,6 +105,7 @@ export function useDeclarativeUi(
   bridge: Bridge,
   enabled: boolean,
   changes: ChangesClient,
+  widgets?: DesktopWidgetRegistry,
 ): Product | null {
   const [entry, setEntry] = useState<{ serverKey: string; reply: UiScreensReply | null } | null>(
     null,
@@ -127,6 +117,8 @@ export function useDeclarativeUi(
   const replyRef = useRef<UiScreensReply | null>(null);
   const componentCacheRef = useRef<Map<string, ComponentType<{ api: ShellApi }>>>(new Map());
   const metaByIdRef = useRef<Record<string, UiScreenMeta>>({});
+  const widgetsRef = useRef<DesktopWidgetRegistry | undefined>(widgets);
+  widgetsRef.current = widgets;
 
   useEffect(() => {
     if (!enabled) {
@@ -226,6 +218,6 @@ export function useDeclarativeUi(
     const map: Record<string, UiScreenMeta> = {};
     for (const s of activeReply.screens) map[s.id] = s;
     metaByIdRef.current = map;
-    return buildDeclarativeDesktopProduct(activeReply, componentCacheRef.current, metaByIdRef);
+    return buildDeclarativeDesktopProduct(activeReply, componentCacheRef.current, metaByIdRef, widgetsRef);
   }, [activeReply]);
 }

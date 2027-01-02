@@ -22,6 +22,7 @@ import { Store, StoreProvider, useAppState, useStore } from "./lib/store";
 import { BrandMark } from "./shell/BrandMark";
 import { CanvasRoot } from "./shell/CanvasRoot";
 import { followTurnEnds, type Product, ProductsProvider, useProducts, workspaceOf } from "./shell/contributions";
+import type { MobileWidgetRegistry } from "./shell/DeclarativeScreen";
 import { HomeLauncherScreen } from "./shell/HomeLauncherScreen";
 import type { RootStack } from "./shell/navigation";
 import { PairingScreen } from "./shell/PairingScreen";
@@ -52,6 +53,7 @@ export type ProductLoader = (store: Store) => { products: Product[]; boot?: () =
 
 export interface AppProps {
   loadProducts?: ProductLoader;
+  widgets?: MobileWidgetRegistry;
 }
 
 const emptyProducts: ProductLoader = () => ({ products: NO_PRODUCTS });
@@ -60,7 +62,7 @@ export default function App() {
   return <HelyxApp />;
 }
 
-export function HelyxApp({ loadProducts = emptyProducts }: AppProps = {}) {
+export function HelyxApp({ loadProducts = emptyProducts, widgets }: AppProps = {}) {
   const [fontsLoaded] = useFonts({ HankenGrotesk_400Regular, HankenGrotesk_500Medium, HankenGrotesk_600SemiBold });
   const runtime = getAppRuntime();
   const [boot, setBoot] = useState<BootState | null>(null);
@@ -144,7 +146,7 @@ export function HelyxApp({ loadProducts = emptyProducts }: AppProps = {}) {
         <StoreProvider value={runtime.store}>
           <OtaProvider value={otaState}>
             <ProductsProvider value={products}>
-              <Themed ready={ready} initialUrl={initialUrl ?? null} />
+              <Themed ready={ready} initialUrl={initialUrl ?? null} widgets={widgets} />
             </ProductsProvider>
           </OtaProvider>
         </StoreProvider>
@@ -167,16 +169,32 @@ function NativeRequired() {
   );
 }
 
-function Themed({ ready, initialUrl }: { ready: boolean; initialUrl: string | null }) {
+function Themed({
+  ready,
+  initialUrl,
+  widgets,
+}: {
+  ready: boolean;
+  initialUrl: string | null;
+  widgets?: MobileWidgetRegistry;
+}) {
   const state = useAppState();
   return (
     <ThemeProvider appearance={state.appearance}>
-      <Root ready={ready} initialUrl={initialUrl} />
+      <Root ready={ready} initialUrl={initialUrl} widgets={widgets} />
     </ThemeProvider>
   );
 }
 
-export function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string | null }) {
+export function Root({
+  ready,
+  initialUrl,
+  widgets,
+}: {
+  ready: boolean;
+  initialUrl: string | null;
+  widgets?: MobileWidgetRegistry;
+}) {
   const { c, dark } = useTheme();
   const store = useStore();
   const state = useAppState();
@@ -185,7 +203,7 @@ export function Root({ ready, initialUrl }: { ready: boolean; initialUrl: string
   const reported = useRef(false);
   const reporting = useRef(false);
   const staticProducts = useProducts();
-  const declarativeProduct = useDeclarativeUi(store, state, !ota?.boot.safeMode);
+  const declarativeProduct = useDeclarativeUi(store, state, !ota?.boot.safeMode, widgets);
   const products = useMemo(
     () => (ota?.boot.safeMode ? staticProducts : mergeMobileProducts(staticProducts, declarativeProduct)),
     [ota?.boot.safeMode, staticProducts, declarativeProduct],

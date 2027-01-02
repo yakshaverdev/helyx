@@ -5,6 +5,7 @@ import { createBridge, type Bridge } from "./lib/bridge";
 import { InvokeError } from "./lib/invoke";
 import { beginLaunch, enterSafeMode, leaveSafeMode } from "./lib/safeMode";
 import type { DesktopState } from "./lib/types";
+import type { DesktopWidgetRegistry } from "./shell/DeclarativeScreen";
 import type { Product } from "./shell/regions";
 import { Shell } from "./shell/Shell";
 import { useDeclarativeUi } from "./shell/useDeclarativeUi";
@@ -206,7 +207,15 @@ function DynamicShell({
   );
 }
 
-export function App({ bridge: given, products }: { bridge?: Bridge; products?: Product[] } = {}) {
+export function App({
+  bridge: given,
+  products,
+  widgets,
+}: {
+  bridge?: Bridge;
+  products?: Product[];
+  widgets?: DesktopWidgetRegistry;
+} = {}) {
   const bridge = given ?? defaultBridge();
   const initialSafe = useMemo(() => {
     const asked =
@@ -236,8 +245,13 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     let live = true;
     let connected = false;
     let lastEpoch: number | null = null;
+    let hostSafeApplied = false;
     const syncConnection = (state: DesktopState) => {
       if (!live) return;
+      if (state.safe_boot && !hostSafeApplied) {
+        hostSafeApplied = true;
+        setSafe(true);
+      }
       if (state.server.kind !== "connected") {
         if (connected) {
           connected = false;
@@ -284,6 +298,7 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     bridge,
     !safe && !serverSafeMode && products === undefined,
     changes,
+    widgets,
   );
 
   const onEnterSafeMode = useCallback((showRecovery = false) => {

@@ -406,6 +406,8 @@ params.ui.surface           = {screen: string, have?: string}
 result.ui.surface           = {version: 1, screen: string, rev: string, unchanged: bool,
                                js?: string, css?: string, ops: [string], topics: [string],
                                error?: string}
+# ui.surface_invoke enforces Authority ∩ screen.ops, target op deadline/slot,
+# max 4 concurrent calls per connection, and params <= 512 KiB (2,048 keys/items, depth 16)
 params.ui.surface_invoke    = {screen: string, op: string, params?: object}
 result.ui.surface_invoke    = object
 
