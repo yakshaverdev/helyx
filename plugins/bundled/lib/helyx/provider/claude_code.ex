@@ -386,7 +386,7 @@ defmodule Helyx.Provider.ClaudeCode do
          %State{turn: turn} = state
        )
        when is_list(blocks),
-       do: emit(state, {Turn.results(blocks, turn), turn})
+       do: emit(state, Turn.consume_results(blocks, turn))
 
   defp translate(_object, state), do: {[], state}
 

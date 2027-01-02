@@ -448,14 +448,14 @@ defmodule Helyx.HarnessIO.ACP do
     {joined, unjoined} = mcp_tracking(state.calls)
 
     matching_title =
-      for {id, {_phase, info}} <- state.calls,
+      for {id, {phase, info}} <- state.calls,
           is_binary(id),
           not MapSet.member?(joined, id),
           acp_helyx_title?(info["title"], name),
-          do: {id, info}
+          do: {id, phase, info}
 
     candidates =
-      for {id, info} <- matching_title,
+      for {id, _phase, info} <- matching_title,
           acp_args_match?(info["rawInput"], args),
           do: id
 
@@ -466,7 +466,10 @@ defmodule Helyx.HarnessIO.ACP do
 
       _other ->
         calls = Map.put(state.calls, :__mcp__, {joined, MapSet.put(unjoined, name)})
-        open_events = for {id, _info} <- matching_title, do: {:event, tid, {:mcp_call_open, id}}
+
+        open_events =
+          for {id, :open, _info} <- matching_title, do: {:event, tid, {:mcp_call_open, id}}
+
         {call, open_events, %{state | calls: calls}}
     end
   end
@@ -1204,18 +1207,32 @@ defmodule Helyx.HarnessIO.ACP do
       {phase, info} ->
         info = merge_tool_info(info, fields)
 
-        {opened, phase} =
-          if phase == :pending and (force? or info["status"] != "pending"),
-            do: {[{:event, id, {:tool_call, build_call(call, info)}}], :open},
-            else: {[], phase}
-
+        {opened, phase} = maybe_open_tool(state, id, call, phase, force?, info)
         {closed, entry} = maybe_close_tool(state, id, call, phase, fields, info)
+        calls = maybe_clear_joined_mcp(state.calls, call, entry)
 
-        {opened ++ closed, %{state | calls: Map.put(state.calls, call, entry)}}
+        {opened ++ closed, %{state | calls: Map.put(calls, call, entry)}}
     end
   end
 
   defp tool(state, _fields, _id, _force?), do: {[], state}
+
+  defp maybe_open_tool(state, id, call, :pending, force?, info) do
+    if force? or info["status"] != "pending" do
+      evs = [{:event, id, {:tool_call, build_call(call, info)}}]
+
+      evs =
+        if unjoined_acp_mcp?(state, call, info),
+          do: evs ++ [{:event, id, {:mcp_call_open, call}}],
+          else: evs
+
+      {evs, :open}
+    else
+      {[], :pending}
+    end
+  end
+
+  defp maybe_open_tool(_state, _id, _call, phase, _force?, _info), do: {[], phase}
 
   defp maybe_close_tool(state, id, call, :open, fields, %{"status" => status} = info)
        when status in ["completed", "failed"] do
@@ -1230,6 +1247,18 @@ defmodule Helyx.HarnessIO.ACP do
   end
 
   defp maybe_close_tool(_state, _id, _call, phase, _fields, info), do: {[], {phase, info}}
+
+  defp maybe_clear_joined_mcp(calls, call, :done) do
+    case Map.fetch(calls, :__mcp__) do
+      {:ok, {joined, unjoined}} ->
+        Map.put(calls, :__mcp__, {MapSet.delete(joined, call), unjoined})
+
+      :error ->
+        calls
+    end
+  end
+
+  defp maybe_clear_joined_mcp(calls, _call, _entry), do: calls
 
   defp unjoined_acp_mcp?(state, call, info) do
     {joined, unjoined} = mcp_tracking(state.calls)

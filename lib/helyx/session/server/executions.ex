@@ -282,10 +282,16 @@ defmodule Helyx.Session.Server.Executions do
   defp bind_assistant_call({call, place}, acc, turn_id, msg_id) do
     execs = acc.phase.turn.executions
 
-    if MapSet.member?(execs.claimed, {msg_id, place}) do
-      acc
-    else
-      bind_unclaimed_assistant_call(call, place, acc, turn_id, msg_id)
+    cond do
+      MapSet.member?(execs.claimed, {msg_id, place}) and
+          MapSet.member?(execs.unjoined_call_ids, key(call.id)) ->
+        persist_unjoined_slot(acc, turn_id, call.id, msg_id, place)
+
+      MapSet.member?(execs.claimed, {msg_id, place}) ->
+        acc
+
+      true ->
+        bind_unclaimed_assistant_call(call, place, acc, turn_id, msg_id)
     end
   end
 

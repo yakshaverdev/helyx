@@ -539,5 +539,54 @@ defmodule Helyx.Provider.OpenCodeTest do
 
     assert Enum.sort(unjoined_ids) == ["acp_a", "acp_b"]
     close(state2)
+
+    # 3. Pending ACP call followed by unjoined /mcp emits :mcp_call_open right AFTER :tool_call when opened.
+    pending_call =
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "acp_pend",
+        title: "helyx_probe",
+        kind: "other",
+        status: "pending",
+        rawInput: %{}
+      })
+
+    open_pend =
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "acp_pend",
+        status: "in_progress",
+        rawInput: %{"n" => 1}
+      })
+
+    bin3 = fake(work, "acp_mcp_pending", [])
+    {_from, actions3, state3} = start_turn(bin3, work, [])
+
+    {_actions3, state3} =
+      pump(OpenCode, state3, actions3, fn a ->
+        Enum.any?(a, &match?({:event, "t1", {:resume_id, _, _}}, &1))
+      end)
+
+    {:ok, [], state3} =
+      OpenCode.info({state3.stream.port, {:data, JSON.encode!(pending_call) <> "\n"}}, state3)
+
+    ref_pend = make_ref()
+
+    {:ok, pend_req_actions, state3} =
+      OpenCode.info({:mcp_call, self(), ref_pend, "probe", %{"n" => 1}}, state3)
+
+    # While still pending, no premature :mcp_call_open is emitted.
+    refute Enum.any?(pend_req_actions, &match?({:event, "t1", {:mcp_call_open, _}}, &1))
+
+    # When the pending call opens, :mcp_call_open is emitted directly after :tool_call.
+    {:ok, open_pend_actions, state3} =
+      OpenCode.info({state3.stream.port, {:data, JSON.encode!(open_pend) <> "\n"}}, state3)
+
+    assert [
+             {:event, "t1", {:tool_call, %{id: "acp_pend"}}},
+             {:event, "t1", {:mcp_call_open, "acp_pend"}}
+           ] = open_pend_actions
+
+    close(state3)
   end
 end

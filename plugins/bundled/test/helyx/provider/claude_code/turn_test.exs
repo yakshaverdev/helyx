@@ -65,16 +65,37 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     results_of =
       &Turn.results([%{"type" => "tool_result", "tool_use_id" => "t", "content" => &1}])
 
-    # Already-joined Helyx MCP call_id does not emit :mcp_call_open when assistant arrives later.
+    # Already-joined Helyx MCP call_id does not emit :mcp_call_open when assistant arrives later,
+    # and consume_results clears the joined ID so a later unjoined reuse emits :mcp_call_open and :unjoined.
     joined_turn = Turn.note_joined_mcp(%Turn{}, "t_pre")
 
-    {pre_events, _} =
+    {pre_events, joined_turn} =
       Turn.assistant(
         [%{"type" => "tool_use", "id" => "t_pre", "name" => "mcp__helyx__probe", "input" => %{}}],
         joined_turn
       )
 
     assert [{:tool_call, %{id: "t_pre"}}] = pre_events
+
+    {[{:tool_result, "t_pre", {:ok, "done"}}], cleared_turn} =
+      Turn.consume_results(
+        [%{"type" => "tool_result", "tool_use_id" => "t_pre", "content" => "done"}],
+        joined_turn
+      )
+
+    {reuse_events, cleared_turn} =
+      Turn.assistant(
+        [%{"type" => "tool_use", "id" => "t_pre", "name" => "mcp__helyx__probe", "input" => %{}}],
+        cleared_turn
+      )
+
+    assert [{:tool_call, %{id: "t_pre"}}, {:mcp_call_open, "t_pre"}] = reuse_events
+
+    assert {[{:tool_result, "t_pre", :unjoined, {:ok, "second"}}], _} =
+             Turn.consume_results(
+               [%{"type" => "tool_result", "tool_use_id" => "t_pre", "content" => "second"}],
+               cleared_turn
+             )
 
     blocks = [%{"type" => "text", "text" => "alpha"}, %{"type" => "image", "source" => %{}}]
     assert [{:tool_result, "t", {:ok, "alpha\n[image]"}}] = results_of.(blocks)

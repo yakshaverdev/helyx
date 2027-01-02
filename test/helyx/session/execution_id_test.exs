@@ -1578,8 +1578,8 @@ defmodule Helyx.Session.ExecutionIdTest do
     assert is_nil(m_ap_uj.execution_id)
 
     # Nested child completion does NOT overwrite parent recovery ID after parent crashes!
-    # Also include an open unjoined :mcp_call_open call in the same crashed session to verify
-    # crash-before-echo recovery produces nil (not a fabricated message:position ID).
+    # Also include an approved-before-message_end unjoined :mcp_call_open call in the same
+    # crashed session to verify crash-before-echo recovery produces nil (not a fabricated :1 ID).
     nest_crash_call = %Message.ToolCall{
       id: "nest_parent_crash",
       name: "probe",
@@ -1599,9 +1599,14 @@ defmodule Helyx.Session.ExecutionIdTest do
            {:tool_call, nest_crash_call},
            {:tool_call, uj_crash_call},
            {:mcp_call_open, "uj_crash_open"},
-           {:message_end, :tool_use, nil},
-           {:tool_request, nest_crash_call.id, nest_crash_call.name, nest_crash_call.arguments}
-         ], fn :tool_result, _tid, _id, _r -> {[], nil} end}
+           {:approval, "ap_pre_end", "uj_crash_open"}
+         ],
+         fn :approval, _tid, "ap_pre_end", :allow ->
+           {[
+              {:message_end, :tool_use, nil},
+              {:tool_request, nest_crash_call.id, nest_crash_call.name, nest_crash_call.arguments}
+            ], fn :tool_result, _tid, _id, _r -> {[], nil} end}
+         end}
       end
     )
 

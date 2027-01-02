@@ -160,6 +160,21 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
     end
   end
 
+  def consume_results(blocks, %__MODULE__{helyx_mcp_ids: mcp, joined_mcp_ids: joined} = turn) do
+    events = results(blocks, turn)
+
+    {mcp, joined} =
+      Enum.reduce(blocks, {mcp, joined}, fn
+        %{"type" => "tool_result", "tool_use_id" => id}, {m, j} ->
+          {MapSet.delete(m, id), MapSet.delete(j, id)}
+
+        _other, acc ->
+          acc
+      end)
+
+    {events, %{turn | helyx_mcp_ids: mcp, joined_mcp_ids: joined}}
+  end
+
   defp unjoined_helyx_mcp?(%__MODULE__{helyx_mcp_ids: mcp, joined_mcp_ids: joined}, id),
     do: MapSet.member?(mcp, id) and not MapSet.member?(joined, id)
 
