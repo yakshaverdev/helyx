@@ -142,8 +142,8 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
 
     # The results arrive in the order of their runs.
     assert [
-             {:tool_result, ^turn_id, "c1", {:ok, "c1"}},
-             {:tool_result, ^turn_id, "c2", {:ok, "HI"}}
+             {:tool_result, ^turn_id, "c1", _, {:ok, "c1"}},
+             {:tool_result, ^turn_id, "c2", _, {:ok, "HI"}}
            ] = results(ctx, 2)
 
     send(proc, {:finish, turn_id})
@@ -153,7 +153,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
 
     # A request of a turn that is not live gets aborted and runs nothing.
     request(ctx, "late", "upcase", %{"text" => "x"})
-    assert {:tool_result, ^turn_id, "late", {:error, "aborted"}} = receive_result(ctx)
+    assert {:tool_result, ^turn_id, "late", _, {:error, "aborted"}} = receive_result(ctx)
     assert running(ctx) == 0
   end
 
@@ -170,18 +170,18 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
       together(ctx, "a3", gate)
       assert queue(ctx) == {~w(a1 a2), ~w(s a3)}
 
-      assert {:tool_result, _, first, {:ok, first}} = release(ctx, r1)
+      assert {:tool_result, _, first, _, {:ok, first}} = release(ctx, r1)
       assert first in ~w(a1 a2)
       [second] = ~w(a1 a2) -- [first]
       assert queue(ctx) == {[second], ~w(s a3)}
 
-      assert {:tool_result, _, ^second, {:ok, ^second}} = release(ctx, r2)
+      assert {:tool_result, _, ^second, _, {:ok, ^second}} = release(ctx, r2)
       [s] = waiting(1)
       assert queue(ctx) == {["s"], ["a3"]}
 
-      assert {:tool_result, _, "s", {:ok, "s"}} = release(ctx, s)
+      assert {:tool_result, _, "s", _, {:ok, "s"}} = release(ctx, s)
       [r3] = waiting(1)
-      assert {:tool_result, _, "a3", {:ok, "a3"}} = release(ctx, r3)
+      assert {:tool_result, _, "a3", _, {:ok, "a3"}} = release(ctx, r3)
     end
 
     test "at most 8 run at once, the 9th waits, and a failure does not stop peers", ctx do
@@ -191,18 +191,18 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
       {running, ["a9"]} = queue(ctx)
       assert length(running) == 8
 
-      assert {:tool_result, _, first_id, {:ok, first_id}} = release(ctx, first)
+      assert {:tool_result, _, first_id, _, {:ok, first_id}} = release(ctx, first)
       for run <- waiting(1) ++ runs, do: send(run, :go)
-      rest = for {:tool_result, _, id, {:ok, id}} <- results(ctx, 8), do: id
+      rest = for {:tool_result, _, id, _, {:ok, id}} <- results(ctx, 8), do: id
       assert Enum.sort([first_id | rest]) == Enum.map(1..9, &"a#{&1}")
 
       together(ctx, "f1", gate)
       request(ctx, "f2", "together", %{"fail" => "boom"})
       together(ctx, "f3", gate)
-      assert {:tool_result, _, "f2", {:error, "boom"}} = receive_result(ctx)
+      assert {:tool_result, _, "f2", _, {:error, "boom"}} = receive_result(ctx)
       for run <- waiting(2), do: send(run, :go)
 
-      assert [{:tool_result, _, "f1", {:ok, "f1"}}, {:tool_result, _, "f3", {:ok, "f3"}}] =
+      assert [{:tool_result, _, "f1", _, {:ok, "f1"}}, {:tool_result, _, "f3", _, {:ok, "f3"}}] =
                Enum.sort(results(ctx, 2))
     end
 
@@ -214,7 +214,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
       {aborted, [{:interrupt, ^turn_id}]} =
         ctx |> requests_until(:interrupt) |> Enum.take(-5) |> Enum.split(4)
 
-      ids = for {:tool_result, ^turn_id, id, {:error, "aborted"}} <- aborted, do: id
+      ids = for {:tool_result, ^turn_id, id, _, {:error, "aborted"}} <- aborted, do: id
       assert Enum.sort(ids) == ~w(a1 a2 a3 s)
 
       # One release of the tool module, with the handle of each call.
@@ -226,7 +226,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
 
       # A request arriving after the interrupt gets aborted after it and runs nothing.
       request(ctx, "late", "upcase", %{"text" => "x"})
-      assert {:tool_result, ^turn_id, "late", {:error, "aborted"}} = receive_result(ctx)
+      assert {:tool_result, ^turn_id, "late", _, {:error, "aborted"}} = receive_result(ctx)
       assert running(ctx) == 0
     end
 
@@ -242,7 +242,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
       # The session sends the next turn after the cleanup, so every result
       # of the ended turn comes before it.
       :ok = Session.prompt(session, "again")
-      got = for {:tool_result, ^turn_id, id, r} <- requests_until(ctx, :turn), do: {id, r}
+      got = for {:tool_result, ^turn_id, id, _, r} <- requests_until(ctx, :turn), do: {id, r}
       assert Enum.sort(got) == for(id <- ~w(a1 a2 a3 s), do: {id, {:error, "aborted"}})
       refute Enum.any?(runs, &Process.alive?/1)
       assert running(ctx) == 0
@@ -265,14 +265,14 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     request(ctx, "c4", "upcase", %{"text" => String.duplicate("x", 8 * 1_048_576)})
 
     assert [
-             {:tool_result, _, "c2", {:error, "Helyx tool calls too large" <> _}},
-             {:tool_result, _, "c4", {:error, "Helyx tool calls too large" <> _}}
+             {:tool_result, _, "c2", _, {:error, "Helyx tool calls too large" <> _}},
+             {:tool_result, _, "c4", _, {:error, "Helyx tool calls too large" <> _}}
            ] = results(ctx, 2)
 
     [run] = waiting(1)
     # The echo of 4 MiB is cut to the tool result limit.
-    assert {:tool_result, _, "c1", {:ok, cut}} = release(ctx, run)
-    assert {:tool_result, _, "c3", {:ok, "C"}} = receive_result(ctx)
+    assert {:tool_result, _, "c1", _, {:ok, cut}} = release(ctx, run)
+    assert {:tool_result, _, "c3", _, {:ok, "C"}} = receive_result(ctx)
     assert byte_size(cut) <= 65_536
     assert cut =~ ~r/^\[cut to \d+ of 4194304 bytes, start and end kept\]\nx+\n\[… cut …\]\nx+$/
   end
@@ -292,7 +292,7 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
   # the program calls the tool, and the program gets a plain `:ok` result.
   test "a background start counts as running until its end", %{turn_id: turn_id} = ctx do
     request(ctx, "c1", "background", %{"gate" => gate()})
-    assert {:tool_result, ^turn_id, "c1", {:ok, "<background " <> _}} = receive_result(ctx)
+    assert {:tool_result, ^turn_id, "c1", _, {:ok, "<background " <> _}} = receive_result(ctx)
     assert_receive {:helyx_event, %Event{type: :queue_update, data: %{running: 1}}}
 
     [run] = waiting(1)

@@ -5,6 +5,7 @@ import {
   ERROR_CODES_SET,
   EXTENSION_OPS,
   MAX_CODE_BYTES,
+  MAX_ID_BYTES,
   MAX_RESULT_BLOCKS,
   SERVER_FRAME_BYTES,
   hasLoneSurrogate,
@@ -337,6 +338,17 @@ export function parseBlock(value: unknown): ContentBlock {
   }
 }
 
+function parseOptExecutionId(map: JsonObject, key: string, what: string): string | undefined {
+  const raw = optional(map, key);
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") broken(what);
+  const len = utf8ByteLength(raw);
+  if (len < 1 || len > MAX_ID_BYTES || hasLoneSurrogate(raw) || raw.includes("\0")) {
+    broken(what);
+  }
+  return raw;
+}
+
 export function parseMessage(value: unknown): WireMessage {
   const map = asObject(value, "message");
   const role: Role = reqOneOf(map, "role", ROLES, "message role");
@@ -360,6 +372,8 @@ export function parseMessage(value: unknown): WireMessage {
     uiBlocks = rawUiBlocks.map(checkUiBlock);
   }
 
+  const execution_id = parseOptExecutionId(map, "execution_id", "message execution_id");
+
   return {
     id: reqString(map, "id", "message id"),
     role,
@@ -368,6 +382,7 @@ export function parseMessage(value: unknown): WireMessage {
     stop_reason: optOneOf(map, "stop_reason", STOP_REASONS, "stop_reason"),
     tool_call_id: optString(map, "tool_call_id", "message field"),
     tool_name: optString(map, "tool_name", "message field"),
+    ...(execution_id !== undefined ? { execution_id } : {}),
     is_error: optBool(map, "is_error", "is_error"),
     usage,
     ui_blocks: uiBlocks,
@@ -395,9 +410,13 @@ export function parseAsk(map: JsonObject): WireAsk {
   if (hasKey(request, "kind")) {
     checkUiBlockEnvelope(request);
   }
+  const execution_id = parseOptExecutionId(map, "execution_id", "ask execution_id");
+  const parent_execution_id = parseOptExecutionId(map, "parent_execution_id", "ask parent_execution_id");
   return {
     ask_id: reqString(map, "ask_id", "ask"),
     call_id: reqString(map, "call_id", "ask"),
+    ...(execution_id !== undefined ? { execution_id } : {}),
+    ...(parent_execution_id !== undefined ? { parent_execution_id } : {}),
     tool: reqString(map, "tool", "ask"),
     request,
   };
@@ -477,6 +496,13 @@ function parseToolProgress(data: JsonObject): ToolProgress {
     broken("tool_execution_update");
   }
 
+  const execution_id = parseOptExecutionId(data, "execution_id", "tool_execution_update");
+  const parent_execution_id = parseOptExecutionId(
+    data,
+    "parent_execution_id",
+    "tool_execution_update",
+  );
+
   const rawParent = optional(data, "parent_call_id");
   let parent_call_id: string | null = null;
   if (rawParent !== undefined) {
@@ -503,7 +529,15 @@ function parseToolProgress(data: JsonObject): ToolProgress {
   }
 
   if (text === null && ui_blocks.length === 0) broken("tool_execution_update");
-  return { call_id, tool, parent_call_id, text, ui_blocks };
+  return {
+    call_id,
+    tool,
+    ...(execution_id !== undefined ? { execution_id } : {}),
+    ...(parent_execution_id !== undefined ? { parent_execution_id } : {}),
+    parent_call_id,
+    text,
+    ui_blocks,
+  };
 }
 
 function parseEventData(kind: string, data: JsonObject): EventData | null {

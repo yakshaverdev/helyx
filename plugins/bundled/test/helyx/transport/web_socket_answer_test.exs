@@ -70,11 +70,13 @@ defmodule Helyx.Transport.WebSocketAnswerTest do
     {client, %{"sub" => sub}} = open_sub(port, session, %{"answers" => true})
     {watcher, %{"sub" => watch}} = open_sub(port, session)
     ok!(driver, "prompt", %{"session" => session, "text" => "go"})
-    assert %{"ask_id" => id} = ask = event(client, sub, "ask")["data"]
+    assert %{"ask_id" => id, "execution_id" => exec_id} = ask = event(client, sub, "ask")["data"]
+    assert is_binary(exec_id) and exec_id != ""
 
     assert ask == %{
              "ask_id" => id,
              "call_id" => "q1",
+             "execution_id" => exec_id,
              "tool" => "question",
              "request" => %{"kind" => "form", "text" => "1 question", "questions" => @questions}
            }

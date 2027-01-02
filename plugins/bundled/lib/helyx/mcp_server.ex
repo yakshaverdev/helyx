@@ -216,21 +216,38 @@ defmodule Helyx.MCPServer do
 
   defp answer("tools/call", %{"name" => name} = params, pid, tools) when is_binary(name) do
     arguments = Map.get(params, "arguments") || %{}
+    tool_use_id = extract_tool_use_id(params["_meta"])
 
     cond do
       not Enum.any?(tools, &(&1.name == name)) -> {:error, -32_602, "unknown tool: " <> name}
       not is_map(arguments) -> {:error, -32_602, "arguments are not an object"}
-      true -> {:ok, run(pid, name, arguments)}
+      true -> {:ok, run(pid, name, arguments, tool_use_id)}
     end
   end
 
   defp answer(_method, _params, _pid, _tools), do: {:error, -32_601, "method not found"}
 
+  defp extract_tool_use_id(%{} = meta) do
+    id = meta["claudecode/toolUseId"] || meta["toolUseId"] || meta["tool_use_id"]
+
+    if is_binary(id) and byte_size(id) in 1..256 and String.valid?(id) and
+         not String.contains?(id, <<0>>),
+       do: id
+  end
+
+  defp extract_tool_use_id(_meta), do: nil
+
   # The session gives each requested call exactly one result, so only the end of the
   # provider process ends the wait otherwise.
-  defp run(pid, name, arguments) do
+  defp run(pid, name, arguments, tool_use_id) do
     ref = Process.monitor(pid)
-    send(pid, {:mcp_call, self(), ref, name, arguments})
+
+    msg =
+      if is_binary(tool_use_id),
+        do: {:mcp_call, self(), ref, name, arguments, tool_use_id},
+        else: {:mcp_call, self(), ref, name, arguments}
+
+    send(pid, msg)
 
     {status, content} =
       receive do
@@ -274,15 +291,34 @@ defmodule Helyx.MCPServer do
   action asks the session to run the tool, and `calls` keeps the caller by the call id.
   """
   @spec request(map(), String.t() | nil, tuple()) :: {[Helyx.Provider.action()], map()}
-  def request(calls, nil, {:mcp_call, caller, ref, _name, _arguments}) do
+  def request(calls, nil, {:mcp_call, caller, ref, _name, _arguments}),
+    do: reject_no_turn(calls, caller, ref)
+
+  def request(calls, nil, {:mcp_call, caller, ref, _name, _arguments, _tool_use_id}),
+    do: reject_no_turn(calls, caller, ref)
+
+  def request(calls, turn_id, {:mcp_call, caller, ref, name, arguments}),
+    do: dispatch_call(calls, turn_id, caller, ref, name, arguments, nil)
+
+  def request(calls, turn_id, {:mcp_call, caller, ref, name, arguments, tool_use_id}),
+    do: dispatch_call(calls, turn_id, caller, ref, name, arguments, tool_use_id)
+
+  defp reject_no_turn(calls, caller, ref) do
     send(caller, {ref, {:error, "no turn of the harness is running"}})
     {[], calls}
   end
 
-  def request(calls, turn_id, {:mcp_call, caller, ref, name, arguments}) do
+  # Keep a distinct "mcp_..." call_id so ToolRuns never collides with harness approval
+  # ownership on `tool_use_id`; pass `tool_use_id` as origin_call_id for execution ID join.
+  defp dispatch_call(calls, turn_id, caller, ref, name, arguments, tool_use_id) do
     call_id = "mcp_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
-    event = {:event, turn_id, {:tool_request, call_id, name, arguments}}
-    {[event], Map.put(calls, call_id, {caller, ref})}
+
+    req =
+      if is_binary(tool_use_id),
+        do: {:tool_request, call_id, name, arguments, tool_use_id},
+        else: {:tool_request, call_id, name, arguments, :unjoined}
+
+    {[{:event, turn_id, req}], Map.put(calls, call_id, {caller, ref})}
   end
 
   @doc "Gives the result of the session for `call_id` to its caller, if it waits."

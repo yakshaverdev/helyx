@@ -1,6 +1,16 @@
 defmodule Helyx.Provider.ClaudeCode.Turn do
   @moduledoc false
-  defstruct [:id, :uuid, :interrupt, phase: :idle, steers: %{}, compact: nil, ephemeral: []]
+  defstruct [
+    :id,
+    :uuid,
+    :interrupt,
+    phase: :idle,
+    steers: %{},
+    compact: nil,
+    ephemeral: [],
+    helyx_mcp_ids: MapSet.new(),
+    joined_mcp_ids: MapSet.new()
+  ]
 
   alias Helyx.{Message, ProviderError}
   alias Helyx.Provider.ClaudeCode
@@ -110,18 +120,65 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
 
   def delta(_delta), do: []
 
+  def note_joined_mcp(%__MODULE__{joined_mcp_ids: joined} = turn, id) when is_binary(id),
+    do: %{turn | joined_mcp_ids: MapSet.put(joined, id)}
+
+  def note_joined_mcp(turn, _id), do: turn
+
   # Assistant text already arrived via deltas; extract only tool calls here.
   def assistant(blocks) do
     for %{"type" => "tool_use", "id" => id, "name" => name, "input" => %{} = input} <- blocks,
         do: {:tool_call, %Message.ToolCall{id: id, name: name, arguments: input}}
   end
 
-  def results(blocks) do
+  def assistant(blocks, %__MODULE__{helyx_mcp_ids: mcp_ids, joined_mcp_ids: joined} = turn) do
+    {events, mcp_ids} =
+      Enum.reduce(assistant(blocks), {[], mcp_ids}, fn
+        {:tool_call, %Message.ToolCall{id: id, name: "mcp__helyx__" <> _}} = ev, {evs, acc} ->
+          evs =
+            if MapSet.member?(joined, id), do: [ev | evs], else: [{:mcp_call_open, id}, ev | evs]
+
+          {evs, MapSet.put(acc, id)}
+
+        ev, {evs, acc} ->
+          {[ev | evs], acc}
+      end)
+
+    {Enum.reverse(events), %{turn | helyx_mcp_ids: mcp_ids}}
+  end
+
+  def results(blocks), do: results(blocks, nil)
+
+  def results(blocks, turn) do
     for %{"type" => "tool_result", "tool_use_id" => id} = block <- blocks do
       status = if block["is_error"] == true, do: :error, else: :ok
-      {:tool_result, id, {status, Helyx.Text.truncate(result_text(block["content"]), :tail)}}
+      res = {status, Helyx.Text.truncate(result_text(block["content"]), :tail)}
+
+      if unjoined_helyx_mcp?(turn, id),
+        do: {:tool_result, id, :unjoined, res},
+        else: {:tool_result, id, res}
     end
   end
+
+  def consume_results(blocks, %__MODULE__{helyx_mcp_ids: mcp, joined_mcp_ids: joined} = turn) do
+    events = results(blocks, turn)
+
+    {mcp, joined} =
+      Enum.reduce(blocks, {mcp, joined}, fn
+        %{"type" => "tool_result", "tool_use_id" => id}, {m, j} ->
+          {MapSet.delete(m, id), MapSet.delete(j, id)}
+
+        _other, acc ->
+          acc
+      end)
+
+    {events, %{turn | helyx_mcp_ids: mcp, joined_mcp_ids: joined}}
+  end
+
+  defp unjoined_helyx_mcp?(%__MODULE__{helyx_mcp_ids: mcp, joined_mcp_ids: joined}, id),
+    do: MapSet.member?(mcp, id) and not MapSet.member?(joined, id)
+
+  defp unjoined_helyx_mcp?(_turn, _id), do: false
 
   def errors(%{"errors" => errors}) when is_list(errors), do: Enum.filter(errors, &is_binary/1)
   def errors(_result), do: []

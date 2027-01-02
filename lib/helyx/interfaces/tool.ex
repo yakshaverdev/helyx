@@ -166,10 +166,22 @@ defmodule Helyx.Tool do
 
   @doc """
   Returns the context of the calling tool or hook Task: its Core, session id,
-  modes, `max_output_tokens`, tool names, active `tool` and `call_id` (`nil`
-  for `before_settle` hooks), turn `model` ref, `:provider_opts`,
-  `model_context` plugin, and `source` pid (or `nil`). Raises outside a tool or
-  hook Task.
+  modes, `max_output_tokens`, tool names, active `tool`, `call_id`, Core-owned
+  `execution_id`, `turn_id`, and originating assistant `message_id` (`tool`,
+  `call_id`, `execution_id`, and `message_id` are `nil` for `before_settle`
+  hooks while `turn_id` is the settled turn id; `message_id` is `nil` for
+  unmapped harness `/mcp` calls that lack a stored assistant message), turn
+  `model` ref, `:provider_opts`, `model_context` plugin, and `source` pid (or
+  `nil`). Raises outside a tool or hook Task.
+
+  In persisted sessions (`:sessions_dir` set), `execution_id` is written to
+  `Helyx.Store` before the tool or approval hook runs (refusing to execute if
+  persistence has failed) and is recoverable after a process crash
+  (`Helyx.Store.load_session/3` and `Helyx.Session.Transcript.repair/2`).
+  Note that SQLite runs in WAL mode with `synchronous = NORMAL` (OS power loss
+  can roll back recent commits), and forked sessions retain the execution IDs
+  of their copied prefix. Explicit in-memory sessions (`:sessions_dir` unset)
+  populate `execution_id` in-process without durability across restarts.
   """
   @spec context() :: %{
           required(:core) => Helyx.Core.name(),
@@ -181,7 +193,11 @@ defmodule Helyx.Tool do
           required(:tools) => [String.t()],
           required(:tool) => String.t() | nil,
           required(:call_id) => String.t() | nil,
+          required(:execution_id) => String.t() | nil,
+          required(:turn_id) => String.t() | nil,
+          required(:message_id) => String.t() | nil,
           optional(:parent_call_id) => String.t() | nil,
+          optional(:parent_execution_id) => String.t() | nil,
           required(:model) => String.t(),
           required(:provider_opts) => keyword(),
           required(:model_context) => module() | nil,

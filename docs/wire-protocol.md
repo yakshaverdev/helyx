@@ -241,7 +241,8 @@ snapshot = {instance_id: string, seq: int, messages: [message], older: int,
             permission_mode?: permission_mode, interaction_mode?: interaction_mode,
             usage: totals, context: context | null, asks: [ask],
             activated: [string]}
-ask      = {ask_id: string, call_id: string, tool: string, request: object}
+ask      = {ask_id: string, call_id: string, execution_id?: id,
+            parent_execution_id?: id, tool: string, request: object}
 turn     = {id: string, partial: message | null, elapsed_ms: int}
 queue    = {steers: int, follow_ups: int, running: int, held: int, waiting: int}
 totals   = {input: int, output: int, cache_read: int, cache_write: int,
@@ -262,6 +263,7 @@ data.message_update     = {text_delta: string} | {thinking_delta: string}
 data.message_end        = {message: message, error?: {kind: "aborted"}
                                                     | {kind: "failed", text: string}}
 data.tool_execution_update = {call_id: string, tool: string,
+                              execution_id?: id, parent_execution_id?: id,
                               parent_call_id?: string,
                               text?: string, ui_blocks?: [ui_block]}
 data.tool_execution_end = {message: message}
@@ -281,7 +283,7 @@ data.tools_change       = {activated: [string]}
 message = {id: string, role: "user" | "assistant" | "tool_result",
            content: [block], origin?: origin, model?: string,
            stop_reason?: stop_reason, tool_call_id?: string, tool_name?: string,
-           is_error?: bool, usage?: usage, ui_blocks?: [ui_block]}
+           execution_id?: id, is_error?: bool, usage?: usage, ui_blocks?: [ui_block]}
 block     = user_block | {type: "thinking", thinking: string} | tool_call
 user_block = {type: "text", text: string}
            | {type: "data", content_type?: string, data: json,

@@ -20,7 +20,7 @@ defmodule Helyx.Session.Runs do
   defmodule Entry do
     @moduledoc false
     @enforce_keys [:task, :kind]
-    defstruct [:task, :kind, :turn_id, :tool, :progress_token, handles: []]
+    defstruct [:task, :kind, :turn_id, :tool, :progress_token, :execution, handles: []]
 
     @type kind ::
             {:call, String.t()}
@@ -40,6 +40,7 @@ defmodule Helyx.Session.Runs do
             turn_id: String.t() | nil,
             tool: module() | nil,
             progress_token: reference() | nil,
+            execution: map() | nil,
             handles: [term()]
           }
   end
@@ -163,6 +164,30 @@ defmodule Helyx.Session.Runs do
     end)
   end
 
+  @spec execution_ids_for_task(t(), String.t(), pid()) :: {String.t() | nil, String.t() | nil}
+  def execution_ids_for_task(%__MODULE__{tasks: tasks}, turn_id, pid) do
+    Enum.find_value(tasks, {nil, nil}, fn
+      {_ref,
+       %Entry{
+         turn_id: ^turn_id,
+         task: %{pid: ^pid},
+         execution: %{execution_id: id} = execution
+       }} ->
+        {id, Map.get(execution, :parent_execution_id)}
+
+      {_ref,
+       %Entry{
+         turn_id: ^turn_id,
+         task: %{pid: ^pid},
+         kind: {:hook, _chain_id, %{context: %{execution_id: id} = ctx}}
+       }} ->
+        {id, Map.get(ctx, :parent_execution_id)}
+
+      _other ->
+        nil
+    end)
+  end
+
   @spec turn_task?(t(), String.t(), pid()) :: boolean()
   def turn_task?(%__MODULE__{tasks: tasks}, turn_id, pid) do
     Enum.any?(tasks, fn
@@ -200,24 +225,26 @@ defmodule Helyx.Session.Runs do
     MapSet.new(task_mods ++ job_mods)
   end
 
-  @spec run_tool(State.t(), String.t(), ToolCall.t(), map(), map() | nil) :: State.t()
-  def run_tool(state, turn_id, call, context, snapshot \\ nil)
+  @spec run_tool(State.t(), String.t(), ToolCall.t(), map(), map() | nil, map() | nil) ::
+          State.t()
+  def run_tool(state, turn_id, call, context, snapshot \\ nil, execution \\ nil)
 
   def run_tool(
         %State{runs: %__MODULE__{unconfirmed: [_ | _]}} = state,
         turn_id,
         call,
         _context,
-        _snapshot
+        _snapshot,
+        _execution
       ),
       do: deliver_tool_result(state, turn_id, call.id, checked({:error, refusal()}))
 
-  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, nil) do
+  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, nil, execution) do
     {state, snapshot} = Helyx.Session.Server.Calls.sync_plugins(state)
-    run_tool(state, turn_id, call, context, snapshot)
+    run_tool(state, turn_id, call, context, snapshot, execution)
   end
 
-  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, snapshot) do
+  def run_tool(%State{} = state, turn_id, %ToolCall{} = call, context, snapshot, execution) do
     case lookup_tool(state, call.name) do
       :error ->
         deliver_tool_result(
@@ -228,39 +255,121 @@ defmodule Helyx.Session.Runs do
         )
 
       {:ok, tool} ->
-        cwd = state.cwd
-        hooks = snapshot.hooks
-
-        context =
-          Map.merge(context, %{
-            core: state.core,
-            plugin_generation: snapshot.generation,
-            tool_md5: tool_md5(tool),
-            tools: live_tool_names(state),
-            source: source_pid(state.runs, tool),
-            tool: call.name,
-            call_id: call.id
-          })
-
-        {progress_token, progress_ctx, state} =
-          Progress.register(state, turn_id, call.id, nil, call.name)
-
-        {_task, state} =
-          spawn_task(
-            state,
-            {:call, call.id},
-            turn_id,
-            tool,
-            fn ->
-              Process.put(:helyx_call, context)
-              Process.put(:helyx_progress, progress_ctx)
-              Chain.run(tool, call, cwd, turn_id, hooks)
-            end,
-            progress_token
-          )
-
-        state
+        run_resolved_tool(state, turn_id, call, tool, context, snapshot, execution)
     end
+  end
+
+  defp run_resolved_tool(state, turn_id, call, tool, context, snapshot, execution) do
+    with {:ok, execution, state} <- resolve_tool_execution(state, call, execution),
+         {:ok, state} <- persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
+      spawn_tool_call(state, turn_id, call, tool, context, snapshot, execution)
+    else
+      {:error, :too_many_unmapped} ->
+        deliver_tool_result(
+          state,
+          turn_id,
+          call.id,
+          checked({:error, "too many unbound tool executions in one turn"})
+        )
+
+      {:error, state} ->
+        deliver_tool_result(state, turn_id, call.id, checked({:error, persistence_refusal()}))
+    end
+  end
+
+  defp resolve_tool_execution(state, _call, execution) when is_map(execution),
+    do: {:ok, execution, state}
+
+  defp resolve_tool_execution(state, call, nil),
+    do: Helyx.Session.Server.Executions.resolve_for_tool_request(state, call)
+
+  defp spawn_tool_call(state, turn_id, call, tool, context, snapshot, execution) do
+    cwd = state.cwd
+    hooks = snapshot.hooks
+
+    context =
+      Map.merge(context, %{
+        core: state.core,
+        plugin_generation: snapshot.generation,
+        tool_md5: tool_md5(tool),
+        tools: live_tool_names(state),
+        source: source_pid(state.runs, tool),
+        tool: call.name,
+        call_id: call.id,
+        execution_id: execution.execution_id,
+        turn_id: turn_id,
+        message_id: execution.message_id
+      })
+
+    {progress_token, progress_ctx, state} =
+      Progress.register(state, turn_id, call.id, nil, call.name,
+        execution_id: execution.execution_id
+      )
+
+    {_task, state} =
+      spawn_task(
+        state,
+        {:call, call.id},
+        turn_id,
+        tool,
+        fn ->
+          Process.put(:helyx_call, context)
+          Process.put(:helyx_progress, progress_ctx)
+          Chain.run(tool, call, cwd, turn_id, hooks)
+        end,
+        progress_token,
+        execution
+      )
+
+    state
+  end
+
+  @doc false
+  def persistence_refusal,
+    do:
+      "session store persistence failed; refusing to execute tool without a durable execution ID"
+
+  @doc false
+  def persist_and_require_durable(state, turn_id, call, execution, parent_exec_id, parent_call_id) do
+    state =
+      maybe_persist_execution(state, turn_id, call, execution, parent_exec_id, parent_call_id)
+
+    if state.save == :stopped do
+      {:error, state}
+    else
+      state =
+        if is_nil(parent_exec_id),
+          do:
+            Helyx.Session.Server.Executions.mark_persisted(
+              state,
+              call.id,
+              Map.get(execution, :origin_call_id)
+            ),
+          else: state
+
+      {:ok, state}
+    end
+  end
+
+  @doc false
+  def maybe_persist_execution(state, _turn_id, _call, %{persist?: false}, _p_exec, _p_call),
+    do: state
+
+  def maybe_persist_execution(state, turn_id, call, execution, parent_exec_id, parent_call_id) do
+    entry = %{
+      "type" => "tool_execution",
+      "execution_id" => execution.execution_id,
+      "turn_id" => turn_id,
+      "call_id" => Map.get(execution, :origin_call_id) || call.id,
+      "tool" => call.name,
+      "message_id" => execution.message_id,
+      "position" => execution.position,
+      "parent_execution_id" => parent_exec_id,
+      "parent_call_id" => parent_call_id,
+      "status" => if(Map.get(execution, :joined?), do: "joined", else: "started")
+    }
+
+    Records.tool_execution(state, entry)
   end
 
   @spec start_nested(
@@ -304,26 +413,60 @@ defmodule Helyx.Session.Runs do
         deliver_approval(state, turn_id, call.id, {:deny, "no approval hook is active"})
 
       hooks ->
-        cwd = state.cwd
-
-        extra = %{
-          core: state.core,
-          plugin_generation: snapshot.generation,
-          tools: Map.keys(ToolRegistry.modules(state.registry)),
-          tool: call.name,
-          call_id: call.id
-        }
-
-        context = Map.merge(context, extra)
-
-        {_task, state} =
-          spawn_task(state, {:approval, call.id}, turn_id, nil, fn ->
-            Process.put(:helyx_call, context)
-            Chain.approve(call, cwd, turn_id, hooks, provider)
-          end)
-
-        state
+        run_approval_hooks(state, turn_id, call, context, snapshot, hooks, provider)
     end
+  end
+
+  defp run_approval_hooks(state, turn_id, call, context, snapshot, hooks, provider) do
+    with {:ok, execution, state} <-
+           Helyx.Session.Server.Executions.claim_for_approval(state, call),
+         {:ok, state} <- persist_and_require_durable(state, turn_id, call, execution, nil, nil) do
+      spawn_approval_call(state, turn_id, call, context, snapshot, hooks, provider, execution)
+    else
+      {:error, :too_many_unmapped} ->
+        deliver_approval(
+          state,
+          turn_id,
+          call.id,
+          {:deny, "too many unbound tool executions in one turn"}
+        )
+
+      {:error, state} ->
+        deliver_approval(state, turn_id, call.id, {:deny, persistence_refusal()})
+    end
+  end
+
+  defp spawn_approval_call(state, turn_id, call, context, snapshot, hooks, provider, execution) do
+    cwd = state.cwd
+
+    extra = %{
+      core: state.core,
+      plugin_generation: snapshot.generation,
+      tools: Map.keys(ToolRegistry.modules(state.registry)),
+      tool: call.name,
+      call_id: call.id,
+      execution_id: execution.execution_id,
+      turn_id: turn_id,
+      message_id: execution.message_id
+    }
+
+    context = Map.merge(context, extra)
+
+    {_task, state} =
+      spawn_task(
+        state,
+        {:approval, call.id},
+        turn_id,
+        nil,
+        fn ->
+          Process.put(:helyx_call, context)
+          Chain.approve(call, cwd, turn_id, hooks, provider)
+        end,
+        nil,
+        execution
+      )
+
+    state
   end
 
   @spec start_settle(State.t(), reference(), String.t(), Helyx.Hook.settle(), map()) :: State.t()
@@ -337,6 +480,9 @@ defmodule Helyx.Session.Runs do
       tools: live_tool_names(state),
       tool: nil,
       call_id: nil,
+      execution_id: nil,
+      turn_id: turn_id,
+      message_id: nil,
       source: nil
     }
 
@@ -1009,7 +1155,10 @@ defmodule Helyx.Session.Runs do
         record = %{
           point: run.point,
           call_id: hook_call_id(run.call_id),
+          execution_id: Map.get(run.input, :execution_id),
+          message_id: Map.get(run.input, :message_id),
           parent_call_id: Map.get(run.input, :parent_call_id),
+          parent_execution_id: Map.get(run.input, :parent_execution_id),
           hook: run.module,
           outcome: outcome,
           call: run.record,
@@ -1049,7 +1198,15 @@ defmodule Helyx.Session.Runs do
   defp hook_outcome(answer, _run), do: answer
 
   @doc false
-  def spawn_task(%State{} = state, kind, turn_id, tool, fun, progress_token \\ nil) do
+  def spawn_task(
+        %State{} = state,
+        kind,
+        turn_id,
+        tool,
+        fun,
+        progress_token \\ nil,
+        execution \\ nil
+      ) do
     session = self()
     background_dir = state.background_dir
 
@@ -1065,7 +1222,8 @@ defmodule Helyx.Session.Runs do
       kind: kind,
       turn_id: turn_id,
       tool: tool,
-      progress_token: progress_token
+      progress_token: progress_token,
+      execution: execution
     }
 
     state = put_entry(state, task.ref, entry)

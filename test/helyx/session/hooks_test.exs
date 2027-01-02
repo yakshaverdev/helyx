@@ -87,14 +87,26 @@ defmodule Helyx.Session.HooksTest do
                tool: "upcase",
                arguments: %{"text" => "hi"},
                call_id: "c1",
+               execution_id: exec_id,
+               message_id: msg_id,
                turn_id: ^tid,
                provider: nil,
                session_id: ^sid1,
                cwd: cwd
              } = input
 
+      assert is_binary(msg_id) and exec_id == "#{msg_id}:0"
       assert is_nil(cwd)
-      base = %{"type" => "hook", "point" => "before_tool", "turn_id" => tid, "call_id" => "c1"}
+
+      base = %{
+        "type" => "hook",
+        "point" => "before_tool",
+        "turn_id" => tid,
+        "call_id" => "c1",
+        "execution_id" => exec_id,
+        "message_id" => msg_id
+      }
+
       assert [first, second | _] = hook_entries(dir)
 
       assert first ==

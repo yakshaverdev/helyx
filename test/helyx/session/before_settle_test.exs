@@ -73,7 +73,7 @@ defmodule Helyx.Session.BeforeSettleTest do
     args = %{"gate" => gate, "handles" => handles}
     send(proc, {:tool_request, turn_id, "bg", "background", args})
     assert_receive {:waiting, run}
-    assert_receive {:conn, :tool_result, ^proc, {:tool_result, ^turn_id, "bg", {:ok, start}}}
+    assert_receive {:conn, :tool_result, ^proc, {:tool_result, ^turn_id, "bg", _, {:ok, start}}}
     [_, id] = Regex.run(~r/\A<background id="(\S+)"/, start)
     {run, id}
   end

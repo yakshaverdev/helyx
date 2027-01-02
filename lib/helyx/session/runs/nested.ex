@@ -6,7 +6,7 @@ defmodule Helyx.Session.Runs.Nested do
   alias Helyx.Message.ToolCall
   alias Helyx.Session.{Id, Input, Progress, Runs, ToolQueue, ToolRegistry, Turn}
   alias Helyx.Session.Runs.{Chain, Entry}
-  alias Helyx.Session.Server.{Calls, Flow, State, TurnInactivity}
+  alias Helyx.Session.Server.{Calls, Executions, Flow, Records, State, TurnInactivity}
 
   @max_args_bytes 1_048_576
 
@@ -70,8 +70,17 @@ defmodule Helyx.Session.Runs.Nested do
         send(parent_pid, {ref, {:error, "nested tool calls cannot start another nested call"}})
         state
 
-      {_task_ref, %Entry{kind: {:call, root_id}, turn_id: turn_id}} ->
-        enqueue(state, root_id, turn_id, parent_pid, ref, name, arguments, expected_source)
+      {_task_ref, %Entry{kind: {:call, root_id}, turn_id: turn_id, execution: parent_exec}} ->
+        enqueue(state, %{
+          root_id: root_id,
+          parent_exec: parent_exec,
+          turn_id: turn_id,
+          parent_pid: parent_pid,
+          ref: ref,
+          name: name,
+          arguments: arguments,
+          expected_source: expected_source
+        })
 
       _other ->
         send(parent_pid, {ref, {:error, "only a running tool call can start nested calls"}})
@@ -123,13 +132,14 @@ defmodule Helyx.Session.Runs.Nested do
 
   defp enqueue(
          %State{phase: %{turn: %Turn{id: turn_id} = turn}, runs: runs} = state,
-         root_id,
-         turn_id,
-         parent_pid,
-         ref,
-         name,
-         arguments,
-         expected_source
+         %{
+           root_id: root_id,
+           turn_id: turn_id,
+           parent_pid: parent_pid,
+           ref: ref,
+           name: name,
+           arguments: arguments
+         } = req
        ) do
     cond do
       provider_dying?(state) ->
@@ -162,22 +172,11 @@ defmodule Helyx.Session.Runs.Nested do
 
       true ->
         {state, snapshot} = Calls.sync_plugins(state)
-
-        req = %{
-          root_id: root_id,
-          turn_id: turn_id,
-          parent_pid: parent_pid,
-          ref: ref,
-          name: name,
-          arguments: arguments,
-          expected_source: expected_source
-        }
-
         enqueue_lookup(state, snapshot, req)
     end
   end
 
-  defp enqueue(state, _root_id, _turn_id, parent_pid, ref, _name, _arguments, _expected_source) do
+  defp enqueue(state, %{parent_pid: parent_pid, ref: ref}) do
     send(parent_pid, {ref, {:error, "the parent turn is no longer running"}})
     state
   end
@@ -203,6 +202,7 @@ defmodule Helyx.Session.Runs.Nested do
          snapshot,
          %{
            root_id: root_id,
+           parent_exec: parent_exec,
            turn_id: turn_id,
            parent_pid: parent_pid,
            ref: ref,
@@ -220,6 +220,7 @@ defmodule Helyx.Session.Runs.Nested do
       Map.get(state.runs.nested, root_id, %{
         turn_id: turn_id,
         parent_pid: parent_pid,
+        parent_exec: parent_exec,
         queue: %ToolQueue{},
         refs: %{},
         sources: %{},
@@ -326,47 +327,98 @@ defmodule Helyx.Session.Runs.Nested do
 
       true ->
         {:ok, tool} = Runs.lookup_tool(state, call.name)
-        cwd = state.cwd
-        hooks = snapshot.hooks
+        parent_exec = get_in(state.runs.nested, [root_id, :parent_exec]) || %{}
+        parent_exec_id = Map.get(parent_exec, :execution_id)
 
-        context =
-          state
-          |> State.tool_context(turn)
-          |> Map.merge(%{
-            core: state.core,
-            plugin_generation: snapshot.generation,
-            tool_md5: Runs.tool_md5(tool),
-            tools: Runs.live_tool_names(state),
-            source: Runs.source_pid(state.runs, tool),
-            tool: call.name,
-            call_id: call.id,
-            parent_call_id: root_id
-          })
+        exec_id =
+          if is_binary(parent_exec_id),
+            do: parent_exec_id <> "/" <> call.id,
+            else: "x:" <> call.id
 
-        {progress_token, progress_ctx, state} =
-          Progress.register(state, turn_id, call.id, root_id, call.name)
+        execution = %{
+          execution_id: exec_id,
+          message_id: Map.get(parent_exec, :message_id),
+          position: Map.get(parent_exec, :position),
+          parent_execution_id: parent_exec_id,
+          persist?: true
+        }
 
-        {_task, state} =
-          Runs.spawn_task(
-            state,
-            {:nested, call.id, root_id, ref},
-            turn_id,
-            tool,
-            fn ->
-              Process.put(:helyx_call, context)
-              Process.put(:helyx_progress, progress_ctx)
-              Chain.run_nested(tool, call, cwd, turn_id, hooks, root_id)
-            end,
-            progress_token
-          )
+        case Runs.persist_and_require_durable(
+               state,
+               turn_id,
+               call,
+               execution,
+               parent_exec_id,
+               root_id
+             ) do
+          {:error, state} ->
+            do_finish(state, root_id, call.id, {:error, Runs.persistence_refusal()})
 
-        state
+          {:ok, state} ->
+            do_spawn_call(state, turn, root_id, ref, call, tool, snapshot, execution)
+        end
     end
+  end
+
+  defp do_spawn_call(
+         state,
+         %Turn{id: turn_id} = turn,
+         root_id,
+         ref,
+         call,
+         tool,
+         snapshot,
+         %{execution_id: exec_id, parent_execution_id: parent_exec_id} = execution
+       ) do
+    cwd = state.cwd
+    hooks = snapshot.hooks
+
+    context =
+      state
+      |> State.tool_context(turn)
+      |> Map.merge(%{
+        core: state.core,
+        plugin_generation: snapshot.generation,
+        tool_md5: Runs.tool_md5(tool),
+        tools: Runs.live_tool_names(state),
+        source: Runs.source_pid(state.runs, tool),
+        tool: call.name,
+        call_id: call.id,
+        execution_id: exec_id,
+        turn_id: turn_id,
+        message_id: execution.message_id,
+        parent_call_id: root_id,
+        parent_execution_id: parent_exec_id
+      })
+
+    {progress_token, progress_ctx, state} =
+      Progress.register(state, turn_id, call.id, root_id, call.name,
+        execution_id: exec_id,
+        parent_execution_id: parent_exec_id
+      )
+
+    {_task, state} =
+      Runs.spawn_task(
+        state,
+        {:nested, call.id, root_id, ref},
+        turn_id,
+        tool,
+        fn ->
+          Process.put(:helyx_call, context)
+          Process.put(:helyx_progress, progress_ctx)
+          Chain.run_nested(tool, call, cwd, turn_id, hooks, root_id)
+        end,
+        progress_token,
+        execution
+      )
+
+    state
   end
 
   defp do_finish(state, root_id, nested_id, {:denied, _reason} = result) do
     case state.runs.nested do
       %{^root_id => %{turn_id: turn_id, parent_pid: parent_pid, refs: refs} = entry} ->
+        state = persist_nested_completion(state, entry, root_id, nested_id, result)
         {denied_ref, other_refs} = Map.pop(refs, nested_id)
         if denied_ref, do: send(parent_pid, {denied_ref, result})
 
@@ -394,7 +446,8 @@ defmodule Helyx.Session.Runs.Nested do
 
   defp do_finish(state, root_id, nested_id, result) do
     case state.runs.nested do
-      %{^root_id => %{queue: queue}} when is_map_key(queue.running, nested_id) ->
+      %{^root_id => %{queue: queue} = entry} when is_map_key(queue.running, nested_id) ->
+        state = persist_nested_completion(state, entry, root_id, nested_id, result)
         {state, snapshot} = Calls.sync_plugins(state)
         concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
         step = ToolQueue.result(queue, nested_id, result, concurrent_fn)
@@ -439,6 +492,27 @@ defmodule Helyx.Session.Runs.Nested do
         grp == expected_group and (expected_source == :any or src == expected_source) and
           Enum.any?(entries, &(&1.name == name))
       end)
+  end
+
+  defp persist_nested_completion(state, entry, root_id, nested_id, result) do
+    parent_exec = Map.get(entry, :parent_exec) || %{}
+    parent_exec_id = Map.get(parent_exec, :execution_id)
+
+    exec_id =
+      if is_binary(parent_exec_id),
+        do: parent_exec_id <> "/" <> nested_id,
+        else: "x:" <> nested_id
+
+    Records.tool_execution(state, %{
+      "type" => "tool_execution",
+      "execution_id" => exec_id,
+      "turn_id" => entry.turn_id,
+      "call_id" => nested_id,
+      "tool" => "",
+      "parent_execution_id" => parent_exec_id,
+      "parent_call_id" => root_id,
+      "status" => Executions.result_status(result)
+    })
   end
 
   defp checked({:exit, reason}) do

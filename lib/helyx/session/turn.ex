@@ -28,7 +28,8 @@ defmodule Helyx.Session.Turn do
     owners: %{},
     asks: [],
     held_results: %{},
-    helyx_calls: %{}
+    helyx_calls: %{},
+    executions: Helyx.Session.Server.Executions.new()
   ]
 
   @type t :: %__MODULE__{
@@ -68,7 +69,8 @@ defmodule Helyx.Session.Turn do
           owners: %{String.t() => :tool | :approval},
           asks: [{String.t(), GenServer.from(), Helyx.Session.Snapshot.ask(), pid()}],
           held_results: %{String.t() => [Helyx.UIBlock.t()]},
-          helyx_calls: %{String.t() => true}
+          helyx_calls: %{String.t() => true},
+          executions: Helyx.Session.Server.Executions.t()
         }
 
   @max_message_bytes 8 * 1_048_576

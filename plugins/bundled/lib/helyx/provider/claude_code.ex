@@ -120,17 +120,25 @@ defmodule Helyx.Provider.ClaudeCode do
     {:ok, [{:reply, from, :ok}], state}
   end
 
-  def request({:tool_result, _turn_id, call_id, result}, from, state),
+  def request({:tool_result, _turn_id, call_id, _exec_id, result}, from, state),
     do: {:ok, [{:reply, from, :ok}], %{state | mcp: MCPServer.result(state.mcp, call_id, result)}}
 
   @impl true
   def info({:timeout, ref, :steer_wait}, %State{turn: %Turn{phase: {:steer_wait, ref}}} = state),
     do: {:stop, :steer_not_started, state}
 
-  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, %State{turn: turn} = state) do
+  def info(call, %State{turn: turn} = state)
+      when is_tuple(call) and tuple_size(call) in [5, 6] and elem(call, 0) == :mcp_call do
     turn_id = if started?(turn), do: turn.id
+    tool_use_id = if tuple_size(call) == 6, do: elem(call, 5)
+
+    turn =
+      if turn_id && is_binary(tool_use_id),
+        do: Turn.note_joined_mcp(turn, tool_use_id),
+        else: turn
+
     {actions, mcp} = MCPServer.request(state.mcp, turn_id, call)
-    {:ok, actions, %{state | mcp: mcp}}
+    {:ok, actions, %{state | mcp: mcp, turn: turn}}
   end
 
   def info(message, state) do
@@ -371,14 +379,14 @@ defmodule Helyx.Provider.ClaudeCode do
          %State{turn: turn, meter: meter} = state
        )
        when is_list(blocks),
-       do: emit(%{state | meter: Meter.line(meter, line)}, {Turn.assistant(blocks), turn})
+       do: emit(%{state | meter: Meter.line(meter, line)}, Turn.assistant(blocks, turn))
 
   defp translate(
          %{"type" => "user", "message" => %{"content" => blocks}},
          %State{turn: turn} = state
        )
        when is_list(blocks),
-       do: emit(state, {Turn.results(blocks), turn})
+       do: emit(state, Turn.consume_results(blocks, turn))
 
   defp translate(_object, state), do: {[], state}
 

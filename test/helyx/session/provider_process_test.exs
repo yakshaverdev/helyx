@@ -1070,7 +1070,7 @@ defmodule Helyx.Session.ProviderProcessTest do
       {_s, _pid, _h, proc, turn_id} = prompt_turn(core, "context")
       p1 = for e <- [:turn_start, {:text_delta, "bg"}, @done], do: {:event, "p1", e}
       send(proc, {:batch, [{:event, turn_id, @upcase_req} | p1]})
-      assert_receive {:conn, :tool_result, ^proc, {:tool_result, ^turn_id, "c1", {:ok, "HI"}}}
+      assert_receive {:conn, :tool_result, ^proc, {:tool_result, ^turn_id, "c1", _, {:ok, "HI"}}}
       send(proc, {:need_context, turn_id, "fresh"})
       assert_receive {:conn, :context, ^proc, {:context, ^turn_id, {:ok, _}}}
       events = collect_until(:turn_end)
@@ -1086,9 +1086,15 @@ defmodule Helyx.Session.ProviderProcessTest do
     test "dropped in a wait aborts tool requests and lets a later turn open", %{core: core} do
       {_session, pid, _hands, proc} = after_turn(core, "busy_turn")
       send(pid, {:timeout, state(pid).idle, :idle_close})
-      assert_receive {:conn, :tool_result, ^proc, {:tool_result, "p1", "c1", {:error, "aborted"}}}
+
+      assert_receive {:conn, :tool_result, ^proc,
+                      {:tool_result, "p1", "c1", _, {:error, "aborted"}}}
+
       send(proc, {:tool_request, "p1", "c2", "upcase", %{"text" => "hi"}})
-      assert_receive {:conn, :tool_result, ^proc, {:tool_result, "p1", "c2", {:error, "aborted"}}}
+
+      assert_receive {:conn, :tool_result, ^proc,
+                      {:tool_result, "p1", "c2", _, {:error, "aborted"}}}
+
       refute_received {:conn, :context, _, _}
       send(proc, {:batch, [{:event, "p2", :turn_start}, {:event, "p2", @done}]})
 
@@ -1102,7 +1108,9 @@ defmodule Helyx.Session.ProviderProcessTest do
       assert_receive {:conn, :close, ^proc, :close}
       assert_receive {:held, _from}
       send(proc, {:batch, [{:event, "p1", :turn_start}, {:event, "p1", @upcase_req}]})
-      assert_receive {:conn, :tool_result, ^proc, {:tool_result, "p1", "c1", {:error, "aborted"}}}
+
+      assert_receive {:conn, :tool_result, ^proc,
+                      {:tool_result, "p1", "c1", _, {:error, "aborted"}}}
     end
 
     test "with a turn id that is not a valid id stops the provider process", %{core: core} do

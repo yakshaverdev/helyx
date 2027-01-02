@@ -22,6 +22,8 @@ defmodule Helyx.Session.Progress do
           turn_id: String.t(),
           call_id: String.t(),
           parent_call_id: String.t() | nil,
+          execution_id: String.t() | nil,
+          parent_execution_id: String.t() | nil,
           tool: String.t(),
           flag: :atomics.atomics_ref(),
           timer: reference() | nil,
@@ -49,9 +51,16 @@ defmodule Helyx.Session.Progress do
   def new_table, do: :ets.new(:helyx_tool_progress, [:set, :public, write_concurrency: true])
 
   @doc "Registers a running tool call for progress streaming and returns `{token, task_ctx, state}`."
-  @spec register(State.t(), String.t(), String.t(), String.t() | nil, String.t()) ::
+  @spec register(State.t(), String.t(), String.t(), String.t() | nil, String.t(), keyword()) ::
           {reference(), task_ctx(), State.t()}
-  def register(%State{runs: runs} = state, turn_id, call_id, parent_call_id, tool_name) do
+  def register(
+        %State{runs: runs} = state,
+        turn_id,
+        call_id,
+        parent_call_id,
+        tool_name,
+        opts \\ []
+      ) do
     table = runs.progress_table || new_table()
     token = make_ref()
     flag = :atomics.new(1, signed: false)
@@ -60,6 +69,8 @@ defmodule Helyx.Session.Progress do
       turn_id: turn_id,
       call_id: call_id,
       parent_call_id: parent_call_id,
+      execution_id: Keyword.get(opts, :execution_id),
+      parent_execution_id: Keyword.get(opts, :parent_execution_id),
       tool: tool_name,
       flag: flag,
       timer: nil,
@@ -334,7 +345,9 @@ defmodule Helyx.Session.Progress do
       {:ok, payload} when payload != entry.last_emitted ->
         data =
           %{call_id: entry.call_id, tool: entry.tool}
+          |> maybe_put(:execution_id, entry.execution_id)
           |> maybe_put(:parent_call_id, entry.parent_call_id)
+          |> maybe_put(:parent_execution_id, entry.parent_execution_id)
           |> Map.merge(payload)
 
         state

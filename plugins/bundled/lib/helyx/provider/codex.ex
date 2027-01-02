@@ -124,14 +124,16 @@ defmodule Helyx.Provider.Codex do
 
   def request(:close, from, state), do: actions(HarnessIO.close(Approvals.settle(state), from))
 
-  def request({:tool_result, _turn_id, call_id, result}, from, state),
+  def request({:tool_result, _turn_id, call_id, _exec_id, result}, from, state),
     do: actions(reply(%{state | mcp: MCPServer.result(state.mcp, call_id, result)}, from, :ok))
 
   @impl true
-  def info({:mcp_call, _caller, _ref, _name, _arguments} = call, state) do
+  def info(call, state)
+      when is_tuple(call) and tuple_size(call) in [5, 6] and elem(call, 0) == :mcp_call do
     turn_id = if State.program(state), do: State.turn_id(state)
+    {call, items} = join_mcp_call(call, turn_id, state.items)
     {events, mcp} = MCPServer.request(state.mcp, turn_id, call)
-    {:ok, events, %{state | mcp: mcp}}
+    {:ok, events, %{state | mcp: mcp, items: items}}
   end
 
   def info(message, state) do
@@ -143,6 +145,23 @@ defmodule Helyx.Provider.Codex do
       :other -> actions(state)
     end
   end
+
+  defp join_mcp_call({:mcp_call, _, _, _, _, tool_use_id} = call, turn_id, items)
+       when is_binary(turn_id) and is_binary(tool_use_id),
+       do: {call, Items.mark_joined_mcp(items, tool_use_id)}
+
+  defp join_mcp_call({:mcp_call, caller, ref, name, args} = call, turn_id, items)
+       when is_binary(turn_id) do
+    case Items.claim_helyx_mcp(items, name, args) do
+      {item_id, items} when is_binary(item_id) ->
+        {{:mcp_call, caller, ref, name, args, item_id}, items}
+
+      {nil, items} ->
+        {call, items}
+    end
+  end
+
+  defp join_mcp_call(call, _turn_id, items), do: {call, items}
 
   # Stop the provider if a tool item or aborted child agent outlives `turn/completed` so release TERMs it.
   defp end_turn(%State{} = state, result) do

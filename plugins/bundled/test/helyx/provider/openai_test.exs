@@ -442,13 +442,13 @@ defmodule Helyx.Provider.OpenAITest do
            ] = events
 
     {:ok, [{:reply, :r3, :ok}], state} =
-      Gateway.request({:tool_result, "t1", "c3", {:ok, "three"}}, :r3, state)
+      Gateway.request({:tool_result, "t1", "c3", nil, {:ok, "three"}}, :r3, state)
 
     {:ok, [{:reply, :r2, :ok}], state} =
-      Gateway.request({:tool_result, "t1", "c2", {:error, "two"}}, :r2, state)
+      Gateway.request({:tool_result, "t1", "c2", nil, {:error, "two"}}, :r2, state)
 
     {:ok, [{:reply, :r1, :ok} | actions], _state} =
-      Gateway.request({:tool_result, "t1", "c1", {:ok, "one"}}, :r1, state)
+      Gateway.request({:tool_result, "t1", "c1", nil, {:ok, "one"}}, :r1, state)
 
     assert actions == [
              {:event, "t1", {:tool_result, "c1", {:ok, "one"}}},

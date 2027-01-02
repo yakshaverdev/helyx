@@ -67,7 +67,7 @@ defmodule Helyx.Session.UIBlocksTest do
   end
 
   defp tool_result(%{proc: proc, turn_id: turn_id}, id) do
-    assert_receive {:conn, :tool_result, ^proc, {:tool_result, ^turn_id, ^id, result}}
+    assert_receive {:conn, :tool_result, ^proc, {:tool_result, ^turn_id, ^id, _, result}}
     result
   end
 

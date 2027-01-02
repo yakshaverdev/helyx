@@ -425,4 +425,168 @@ defmodule Helyx.Provider.OpenCodeTest do
       assert env_config(bin) == %{"permission" => %{"*" => "ask"}}
     end
   end
+
+  test "ACP joins single matching Helyx MCP call and marks unjoined/incomplete parallel calls :unjoined",
+       %{tmp_dir: work} do
+    # 1. Single open call with matching rawInput joins cleanly to its toolCallId.
+    open1 =
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "acp_1",
+        title: "helyx_probe",
+        kind: "other",
+        status: "in_progress",
+        rawInput: %{"n" => 1}
+      })
+
+    done1 =
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "acp_1",
+        status: "completed",
+        rawOutput: "ok"
+      })
+
+    bin1 = fake(work, "acp_mcp_join", [{"session/prompt", [open1]}])
+    {_from, actions, state1} = start_turn(bin1, work, [])
+
+    {actions, state1} =
+      pump(OpenCode, state1, actions, fn a ->
+        Enum.any?(a, &match?({:event, "t1", {:tool_call, %{id: "acp_1"}}}, &1))
+      end)
+
+    assert Enum.any?(actions, &match?({:event, "t1", {:tool_call, %{id: "acp_1"}}}, &1))
+
+    # Mismatched args do not join; matching args join with origin_call_id "acp_1".
+    ref_bad = make_ref()
+
+    {:ok, bad_actions, _} =
+      OpenCode.info({:mcp_call, self(), ref_bad, "probe", %{"n" => 2}}, state1)
+
+    assert Enum.any?(bad_actions, &match?({:event, "t1", {:mcp_call_open, "acp_1"}}, &1))
+
+    ref_ok = make_ref()
+
+    {:ok, ok_actions, state1} =
+      OpenCode.info({:mcp_call, self(), ref_ok, "probe", %{"n" => 1}}, state1)
+
+    assert [{:event, "t1", {:tool_request, req_id, "probe", %{"n" => 1}, "acp_1"}}] = ok_actions
+
+    {_from, [{:reply, _, :ok}], state1} =
+      ask(state1, {:tool_result, "t1", req_id, "m:0", {:ok, "ok"}})
+
+    assert_received {^ref_ok, {:ok, "ok"}}
+
+    # Echoing completed update emits normal 3-tuple (joined, not :unjoined).
+    {:ok, close_actions, state1} =
+      OpenCode.info({state1.stream.port, {:data, JSON.encode!(done1) <> "\n"}}, state1)
+
+    assert [{:event, "t1", {:tool_result, "acp_1", {:ok, "ok"}}}] = close_actions
+    close(state1)
+
+    # 2. Two parallel open calls with identical args stay unjoined and emit :unjoined on "not completed".
+    open_a =
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "acp_a",
+        title: "helyx_probe",
+        kind: "other",
+        status: "in_progress",
+        rawInput: %{"n" => 1}
+      })
+
+    open_b =
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "acp_b",
+        title: "helyx_probe",
+        kind: "other",
+        status: "in_progress",
+        rawInput: %{"n" => 1}
+      })
+
+    bin2 = fake(work, "acp_mcp_parallel", [{"session/prompt", [open_a, open_b]}])
+    {_from, actions2, state2} = start_turn(bin2, work, [])
+
+    {_actions2, state2} =
+      pump(OpenCode, state2, actions2, fn a ->
+        Enum.any?(a, &match?({:event, "t1", {:tool_call, %{id: "acp_b"}}}, &1))
+      end)
+
+    ref_p = make_ref()
+
+    {:ok, p_actions, state2} =
+      OpenCode.info({:mcp_call, self(), ref_p, "probe", %{"n" => 1}}, state2)
+
+    assert Enum.any?(p_actions, &match?({:event, "t1", {:mcp_call_open, "acp_a"}}, &1))
+    assert Enum.any?(p_actions, &match?({:event, "t1", {:mcp_call_open, "acp_b"}}, &1))
+
+    assert Enum.any?(
+             p_actions,
+             &match?({:event, "t1", {:tool_request, _, "probe", %{"n" => 1}, :unjoined}}, &1)
+           )
+
+    # Prompt ends while both calls are still open -> both close as :unjoined!
+    prompt_rpc_id = elem(state2.phase, 2)
+    end_line = JSON.encode!(stop("end_turn", prompt_rpc_id)) <> "\n"
+
+    {:ok, end_actions, state2} =
+      OpenCode.info({state2.stream.port, {:data, end_line}}, state2)
+
+    unjoined_ids =
+      for {:event, "t1", {:tool_result, id, :unjoined, {:error, "not completed"}}} <- end_actions,
+          do: id
+
+    assert Enum.sort(unjoined_ids) == ["acp_a", "acp_b"]
+    close(state2)
+
+    # 3. Pending ACP call followed by unjoined /mcp emits :mcp_call_open right AFTER :tool_call when opened.
+    pending_call =
+      update(%{
+        sessionUpdate: "tool_call",
+        toolCallId: "acp_pend",
+        title: "helyx_probe",
+        kind: "other",
+        status: "pending",
+        rawInput: %{}
+      })
+
+    open_pend =
+      update(%{
+        sessionUpdate: "tool_call_update",
+        toolCallId: "acp_pend",
+        status: "in_progress",
+        rawInput: %{"n" => 1}
+      })
+
+    bin3 = fake(work, "acp_mcp_pending", [])
+    {_from, actions3, state3} = start_turn(bin3, work, [])
+
+    {_actions3, state3} =
+      pump(OpenCode, state3, actions3, fn a ->
+        Enum.any?(a, &match?({:event, "t1", {:resume_id, _, _}}, &1))
+      end)
+
+    {:ok, [], state3} =
+      OpenCode.info({state3.stream.port, {:data, JSON.encode!(pending_call) <> "\n"}}, state3)
+
+    ref_pend = make_ref()
+
+    {:ok, pend_req_actions, state3} =
+      OpenCode.info({:mcp_call, self(), ref_pend, "probe", %{"n" => 1}}, state3)
+
+    # While still pending, no premature :mcp_call_open is emitted.
+    refute Enum.any?(pend_req_actions, &match?({:event, "t1", {:mcp_call_open, _}}, &1))
+
+    # When the pending call opens, :mcp_call_open is emitted directly after :tool_call.
+    {:ok, open_pend_actions, state3} =
+      OpenCode.info({state3.stream.port, {:data, JSON.encode!(open_pend) <> "\n"}}, state3)
+
+    assert [
+             {:event, "t1", {:tool_call, %{id: "acp_pend"}}},
+             {:event, "t1", {:mcp_call_open, "acp_pend"}}
+           ] = open_pend_actions
+
+    close(state3)
+  end
 end

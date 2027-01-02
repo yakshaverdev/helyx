@@ -31,7 +31,9 @@ defmodule Helyx.Session.ProviderRequest do
   the request itself for `:close` and `:idle_close`.
   """
   @spec kind(t()) :: atom()
-  def kind({kind, _turn_id, _id, _value}) when kind in [:steer, :tool_result, :approval],
+  def kind({:tool_result, _turn_id, _id, _exec_id, _value}), do: :tool_result
+
+  def kind({kind, _turn_id, _id, _value}) when kind in [:steer, :approval],
     do: kind
 
   def kind({kind, _turn_id, _value}), do: kind

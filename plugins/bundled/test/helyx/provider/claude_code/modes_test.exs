@@ -132,10 +132,305 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     ref = make_ref()
     call = {:mcp_call, self(), ref, "read", %{"path" => "a"}}
 
-    assert {:ok, [{:event, "t1", {:tool_request, call_id, "read", %{"path" => "a"}}}], state} =
+    assert {:ok, [{:event, "t1", {:tool_request, call_id, "read", %{"path" => "a"}, :unjoined}}],
+            state} =
              ClaudeCode.info(call, state)
 
-    {_from, [{:reply, _, :ok}], _} = request(state, {:tool_result, "t1", call_id, {:ok, "x"}})
+    {_from, [{:reply, _, :ok}], _} =
+      request(state, {:tool_result, "t1", call_id, nil, {:ok, "x"}})
+
     assert_received {^ref, {:ok, "x"}}
+  end
+
+  defmodule McpExecProbe do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "mcp_exec_probe"
+
+    @impl true
+    def description, do: "records execution_id and Store persistence during /mcp calls"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(args, _cwd) do
+      ctx = Helyx.Tool.context()
+      test = :persistent_term.get({__MODULE__, ctx.core})
+      {:ok, resumed} = Helyx.Store.load_session(Helyx.Core.store(ctx.core), ctx.session_id)
+      send(test, {:mcp_exec_probe, ctx, resumed.tool_executions})
+
+      if args["ui_block"] do
+        {:ok, "probed:" <> ctx.execution_id, [%{"kind" => "note", "text" => "mcp-ui"}]}
+      else
+        {:ok, "probed:" <> ctx.execution_id}
+      end
+    end
+  end
+
+  @tag :integration
+  test "bridged /mcp tool calls join toolUseId execution_id and avoid conflicting IDs when unjoined",
+       %{bin: bin, work: work, sessions: sessions} do
+    core = :"core_mcp_exec_#{System.unique_integer([:positive])}"
+    mcp_sessions = Path.join(Path.dirname(sessions), "mcp_exec_sessions")
+
+    start_supervised!(
+      {Helyx.Core, name: core, sessions_dir: mcp_sessions, plugins: [ClaudeCode, McpExecProbe]},
+      id: core
+    )
+
+    start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0}, id: {:ws, core})
+    :persistent_term.put({McpExecProbe, core}, self())
+    on_exit(fn -> :persistent_term.erase({McpExecProbe, core}) end)
+
+    # Turn 1: joined via _meta["claudecode/toolUseId"] = "toolu_joined"
+    # Turn 2: unjoined (no _meta) -> synthetic "mcp_..." + unrelated stdout "toolu_unjoined"
+    joined_tool_use =
+      assistant(%{
+        type: "tool_use",
+        id: "toolu_joined",
+        name: "mcp__helyx__mcp_exec_probe",
+        input: %{}
+      })
+
+    joined_result_line = tool_result("toolu_joined", "ok")
+
+    unjoined_tool_use =
+      assistant(%{
+        type: "tool_use",
+        id: "toolu_unjoined",
+        name: "mcp__helyx__mcp_exec_probe",
+        input: %{}
+      })
+
+    unjoined_result_line = tool_result("toolu_unjoined", "ok")
+
+    mcp_call_py = fn meta_json ->
+      """
+      python3 - "$d/args.1" <<'PY'
+      import json, os, sys, urllib.request
+      url = None
+      with open(sys.argv[1]) as fh:
+        for line in fh:
+          line = line.strip()
+          if line.startswith("--mcp-config="):
+            url = json.loads(line.split("=", 1)[1])["mcpServers"]["helyx"]["url"]
+      assert url, "missing --mcp-config"
+      params = {"name": "mcp_exec_probe", "arguments": {}}
+      meta = #{meta_json}
+      if meta is not None:
+        params["_meta"] = meta
+      payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}).encode()
+      req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + os.environ["HELYX_MCP_TOKEN"],
+        },
+        method="POST",
+      )
+      with urllib.request.urlopen(req, timeout=5) as resp:
+        body = json.loads(resp.read().decode())
+        assert body["result"]["isError"] is False, body
+      PY
+      """
+    end
+
+    turn1_script =
+      mcp_call_py.(~s({"claudecode/toolUseId": "toolu_joined"})) <>
+        "printf '%s\\n' '#{joined_result_line}'\n" <>
+        "printf '%s\\n' '#{result("done1.", 1)}'\n"
+
+    turn2_script =
+      mcp_call_py.("None") <>
+        "printf '%s\\n' '#{unjoined_result_line}'\n" <>
+        "printf '%s\\n' '#{result("done2.", 1)}'\n"
+
+    turn(
+      bin,
+      1,
+      1,
+      [lifecycle("queued"), lifecycle("started"), init(), joined_tool_use],
+      turn1_script
+    )
+
+    turn(bin, 1, 2, [lifecycle("queued"), lifecycle("started"), unjoined_tool_use], turn2_script)
+
+    {:ok, session} = Helyx.Sessions.start(core, cwd: work, model: "claude-code/haiku")
+    {:ok, _snap, _ref} = Helyx.Session.subscribe(session)
+
+    # Joined turn: tool_ctx, Store tool_execution, and tool_execution_end share exact execution_id.
+    :ok = Helyx.Session.prompt(session, "call joined mcp tool")
+    events1 = Helyx.Test.Events.collect_until(:turn_end)
+
+    assert_receive {:mcp_exec_probe, ctx1, persisted1}
+    assert String.starts_with?(ctx1.call_id, "mcp_")
+    assert is_binary(ctx1.message_id)
+    assert ctx1.execution_id == "#{ctx1.message_id}:0"
+
+    assert Enum.any?(persisted1, fn entry ->
+             entry.execution_id == ctx1.execution_id and entry.tool == "mcp_exec_probe"
+           end)
+
+    [%{message: end1}] = Helyx.Test.Events.of_type(events1, :tool_execution_end)
+    assert end1.tool_call_id == "toolu_joined"
+    assert end1.execution_id == ctx1.execution_id
+
+    # Unjoined turn: tool_ctx gets x:... persisted with completion status; unjoined harness
+    # tool_execution_end does NOT fabricate a contradicting message:position ID.
+    :ok = Helyx.Session.prompt(session, "call unjoined mcp tool")
+    events2 = Helyx.Test.Events.collect_until(:turn_end)
+
+    assert_receive {:mcp_exec_probe, ctx2, persisted2}
+    assert String.starts_with?(ctx2.execution_id, "x:")
+    assert is_nil(ctx2.message_id)
+
+    assert Enum.any?(persisted2, fn entry ->
+             entry.execution_id == ctx2.execution_id and entry.tool == "mcp_exec_probe"
+           end)
+
+    [%{message: end2}] = Helyx.Test.Events.of_type(events2, :tool_execution_end)
+    assert end2.tool_call_id == "toolu_unjoined"
+    assert is_nil(end2.execution_id)
+
+    {:ok, loaded} = Helyx.Store.load_session(Helyx.Core.store(core), session.id)
+
+    assert Enum.any?(loaded.tool_executions, fn entry ->
+             entry.execution_id == ctx2.execution_id and entry.status == :completed
+           end)
+  end
+
+  defmodule AllowHook do
+    @behaviour Helyx.Hook
+
+    @impl true
+    def limit(_point), do: 5_000
+
+    @impl true
+    def before_tool(input) do
+      if test = :persistent_term.get({__MODULE__, Helyx.Tool.context().core}, nil) do
+        send(test, {:allow_hook, input.provider, input.call_id, input.execution_id})
+      end
+
+      :allow
+    end
+  end
+
+  @tag :integration
+  test "supervised Claude Code can_use_tool approval followed by joined /mcp completes with one execution_id",
+       %{bin: bin, work: work, sessions: sessions} do
+    core = :"core_mcp_sup_#{System.unique_integer([:positive])}"
+    sup_sessions = Path.join(Path.dirname(sessions), "mcp_sup_sessions")
+
+    start_supervised!(
+      {Helyx.Core,
+       name: core, sessions_dir: sup_sessions, plugins: [ClaudeCode, McpExecProbe, AllowHook]},
+      id: core
+    )
+
+    start_supervised!({Helyx.Transport.WebSocket, core: core, port: 0}, id: {:ws, core})
+    :persistent_term.put({McpExecProbe, core}, self())
+    :persistent_term.put({AllowHook, core}, self())
+
+    on_exit(fn ->
+      :persistent_term.erase({McpExecProbe, core})
+      :persistent_term.erase({AllowHook, core})
+    end)
+
+    sup_tool_use =
+      assistant(%{
+        type: "tool_use",
+        id: "toolu_sup",
+        name: "mcp__helyx__mcp_exec_probe",
+        input: %{}
+      })
+
+    sup_can_use =
+      j(%{
+        type: "control_request",
+        request_id: "req_sup",
+        request: %{
+          subtype: "can_use_tool",
+          tool_name: "mcp__helyx__mcp_exec_probe",
+          input: %{},
+          tool_use_id: "toolu_sup"
+        }
+      })
+
+    sup_result_line = tool_result("toolu_sup", "ok")
+
+    resp_script = """
+    python3 - "$d/args.1" <<'PY'
+    import json, os, sys, urllib.request
+    url = None
+    with open(sys.argv[1]) as fh:
+      for line in fh:
+        line = line.strip()
+        if line.startswith("--mcp-config="):
+          url = json.loads(line.split("=", 1)[1])["mcpServers"]["helyx"]["url"]
+    assert url, "missing --mcp-config"
+    payload = json.dumps({
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {
+        "name": "mcp_exec_probe",
+        "arguments": {"ui_block": True},
+        "_meta": {"claudecode/toolUseId": "toolu_sup"}
+      }
+    }).encode()
+    req = urllib.request.Request(
+      url,
+      data=payload,
+      headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["HELYX_MCP_TOKEN"],
+      },
+      method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      body = json.loads(resp.read().decode())
+      assert body["result"]["isError"] is False, body
+    PY
+    printf '%s\\n' '#{sup_result_line}'
+    printf '%s\\n' '#{result("done_sup.", 1)}'
+    """
+
+    turn(
+      bin,
+      1,
+      1,
+      [lifecycle("queued"), lifecycle("started"), init(), sup_tool_use, sup_can_use]
+    )
+
+    script(bin, "resp.1", [], resp_script)
+
+    {:ok, session} =
+      Helyx.Sessions.start(core,
+        cwd: work,
+        model: "claude-code/haiku",
+        permission_mode: :supervised
+      )
+
+    {:ok, _snap, _ref} = Helyx.Session.subscribe(session)
+    :ok = Helyx.Session.prompt(session, "run supervised mcp")
+    events = Helyx.Test.Events.collect_until(:turn_end)
+
+    assert [%{outcome: :done}] = Helyx.Test.Events.of_type(events, :turn_end)
+    assert_receive {:allow_hook, "claude-code", "toolu_sup", approval_exec_id}
+    assert_receive {:mcp_exec_probe, ctx, _persisted}
+    assert ctx.execution_id == approval_exec_id
+
+    assert [
+             %{
+               message: %{
+                 tool_call_id: "toolu_sup",
+                 execution_id: ^approval_exec_id,
+                 ui_blocks: [%{"kind" => "note", "text" => "mcp-ui"}]
+               }
+             }
+           ] = Helyx.Test.Events.of_type(events, :tool_execution_end)
   end
 end

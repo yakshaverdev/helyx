@@ -46,7 +46,14 @@ defmodule Helyx.Session.Snapshot do
                 interaction_mode: nil
               ]
 
-  @type ask :: %{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map()}
+  @type ask :: %{
+          required(:ask_id) => String.t(),
+          required(:call_id) => String.t(),
+          required(:tool) => String.t(),
+          required(:request) => map(),
+          optional(:execution_id) => String.t(),
+          optional(:parent_execution_id) => String.t()
+        }
 
   @type turn :: %{
           id: String.t(),

@@ -12,8 +12,8 @@ defmodule Helyx.Event do
     * `:message_start` – `%{message: Helyx.Message.t()}`, may be partial
     * `:message_update` – `%{text_delta: binary}`, `%{thinking_delta: binary}`, or `%{tool_call: Helyx.Message.ToolCall.t()}`
     * `:message_end` – `%{message: Helyx.Message.t()}`, with `error: String.t() | :aborted` on a failed or aborted turn
-    * `:tool_execution_update` – `%{call_id: String.t(), tool: String.t()}` with optional `parent_call_id: String.t()`, `text: String.t()`, and `ui_blocks: [Helyx.UIBlock.t()]`; ephemeral, never persisted or sent to the model
-    * `:tool_execution_end` – `%{message: Helyx.Message.t()}`, the tool result message
+    * `:tool_execution_update` – `%{call_id: String.t(), tool: String.t()}` with optional `execution_id: String.t()`, `parent_call_id: String.t()`, `parent_execution_id: String.t()`, `text: String.t()`, and `ui_blocks: [Helyx.UIBlock.t()]`; ephemeral, never persisted or sent to the model
+    * `:tool_execution_end` – `%{message: Helyx.Message.t()}`, the tool result message (carries `execution_id`)
     * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t()}`; once per turn
     * `:queue_update` – `%{steers: _, follow_ups: _, running: _, held: _, waiting: _}` counts;
       between turns it follows the drain, reflecting the next turn's queue
@@ -25,7 +25,7 @@ defmodule Helyx.Event do
     * `:steer_unconfirmed` – `%{message: Helyx.Message.t()}`
     * `:compaction` – `%{trigger: :manual | :auto, tokens_before: non_neg_integer | nil, tokens_after: non_neg_integer | nil}`
     * `:notice` – `%{text: String.t()}`, not stored in the transcript
-    * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}`
+    * `:ask` – `%{ask_id: String.t(), call_id: String.t(), tool: String.t(), request: map}` with optional `execution_id: String.t()`
     * `:ask_end` – `%{ask_id: String.t(), outcome: :answered | :ended}`
 
   On a failed turn, `error` is human-readable valid UTF-8 of at most 4,000

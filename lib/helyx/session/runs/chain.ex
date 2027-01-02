@@ -181,17 +181,27 @@ defmodule Helyx.Session.Runs.Chain do
   end
 
   defp input(call, cwd, turn_id, provider, parent_call_id) do
+    ctx = Helyx.Tool.context()
+
     base = %{
       tool: call.name,
       arguments: call.arguments,
       cwd: cwd,
-      session_id: Helyx.Tool.context().session_id,
+      session_id: ctx.session_id,
       turn_id: turn_id,
       call_id: call.id,
+      execution_id: ctx.execution_id,
+      message_id: ctx.message_id,
       provider: provider
     }
 
-    if parent_call_id, do: Map.put(base, :parent_call_id, parent_call_id), else: base
+    base =
+      if parent_call_id, do: Map.put(base, :parent_call_id, parent_call_id), else: base
+
+    case Map.get(ctx, :parent_execution_id) do
+      nil -> base
+      parent_exec_id -> Map.put(base, :parent_execution_id, parent_exec_id)
+    end
   end
 
   defp before([], _input, _record, decided?), do: {:ok, decided?}

@@ -65,9 +65,9 @@ defmodule Helyx.Provider.LoopTest do
     assert [{"slow", "1", id1}, {"slow", "2", id2}, {"slow", "3", id3}] =
              for({:tool_request, id, name, %{"text" => t}} <- events(actions), do: {name, t, id})
 
-    {:ok, [], state} = request({:tool_result, "t1", id3, {:ok, "3"}}, state)
-    {:ok, [], state} = request({:tool_result, "t1", id2, {:ok, "2"}}, state)
-    {:ok, actions, state} = request({:tool_result, "t1", id1, {:ok, "1"}}, state)
+    {:ok, [], state} = request({:tool_result, "t1", id3, nil, {:ok, "3"}}, state)
+    {:ok, [], state} = request({:tool_result, "t1", id2, nil, {:ok, "2"}}, state)
+    {:ok, actions, state} = request({:tool_result, "t1", id1, nil, {:ok, "1"}}, state)
 
     expected =
       for(i <- ~w(1 2 3), do: {:event, "t1", {:tool_result, i, {:ok, i}}}) ++
@@ -199,7 +199,7 @@ defmodule Helyx.Provider.LoopTest do
       for {:tool_request, id, _, _} <- events(actions), reduce: tool_state do
         acc ->
           assert {:ok, _actions, next} =
-                   request({:tool_result, "t1", id, {:error, "aborted"}}, acc)
+                   request({:tool_result, "t1", id, nil, {:error, "aborted"}}, acc)
 
           next
       end
