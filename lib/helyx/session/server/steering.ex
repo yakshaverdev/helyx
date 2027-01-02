@@ -117,7 +117,7 @@ defmodule Helyx.Session.Server.Steering do
 
   defp send_steer(entry, %State{phase: %{turn: turn, provider: %{pid: pid}}} = state) do
     steer_id = Id.new()
-    text = Message.text(Queue.plain(entry))
+    text = Message.render_text(Queue.plain(entry))
     from = ask(state, pid, {:steer, turn.id, steer_id, text}, :reply)
     TurnInactivity.touch(%{state | queue: Queue.sent(state.queue, from, steer_id, entry)})
   end

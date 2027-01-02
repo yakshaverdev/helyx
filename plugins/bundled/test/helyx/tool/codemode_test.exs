@@ -456,7 +456,13 @@ defmodule Helyx.Tool.CodemodeTest do
       "structuredContent" => %{"n" => 42}
     }
 
-    assert Helyx.Tool.MCP.Result.text(raw) == {:ok, "summary text"}
+    assert Helyx.Tool.MCP.Result.text(raw) ==
+             {:ok,
+              [
+                %Helyx.Message.Text{text: "summary text"},
+                %Helyx.Message.Data{data: %{"n" => 42}}
+              ]}
+
     assert Helyx.Tool.MCP.Result.text(raw, prefer_structured?: true) == {:ok, ~s({"n":42})}
   end
 

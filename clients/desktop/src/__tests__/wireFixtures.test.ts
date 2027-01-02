@@ -31,6 +31,7 @@ import {
   parseRecord,
   parseServerFrame,
   subscribeParams,
+  updateContext,
   type JsonObject,
   type RecordStatus,
   type RecordsFeedState,
@@ -376,5 +377,46 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
     const overLimit = { kind: "note", text: "a".repeat(65_536 - overhead + 1) };
     expect(JSON.stringify(overLimit).length).toBe(65_537);
     expect(() => parseServerFrame(wrapBlock(overLimit), () => null)).toThrow(ProtocolBreakError);
+  });
+
+  it("parses data, image, and file_ref content blocks and bounds image context bytes", () => {
+    const frame = {
+      type: "event",
+      sub: "0",
+      event: {
+        type: "tool_execution_end",
+        session_id: "s1",
+        instance_id: "i1",
+        turn_id: "t1",
+        seq: 1,
+        data: {
+          message: {
+            id: "m1",
+            role: "tool_result",
+            tool_call_id: "c1",
+            tool_name: "publish",
+            is_error: false,
+            content: [
+              { type: "text", text: "ok" },
+              { type: "data", content_type: "application/json", data: { rev: "r9" }, id: "d1", revision: "r9" },
+              { type: "image", content_type: "image/png", data: "iVBORw==", size: 4, alt: "shot" },
+              { type: "file_ref", id: "blob://1", content_type: "application/pdf", size: 50000, revision: "r9", name: "a.pdf" },
+            ],
+          },
+        },
+      },
+    };
+    const parsed = parseServerFrame(frame, () => null);
+    expect(parsed.type).toBe("event");
+    if (parsed.type === "event" && parsed.event.data?.type === "tool_execution_end") {
+      const msg = parsed.event.data.message;
+      expect(msg.content.map((b) => b.type)).toEqual(["text", "data", "image", "file_ref"]);
+      // Context estimate matches Elixir: image = 4096, file_ref = metadata bytes only (not 50000).
+      const ctx = updateContext({ tokens: 0, window: 128_000, model: null, bytes: 0 }, msg);
+      expect(ctx?.bytes).toBeGreaterThan(4096);
+      expect(ctx?.bytes).toBeLessThan(4300);
+    } else {
+      throw new Error("expected tool_execution_end event");
+    }
   });
 });

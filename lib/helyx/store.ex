@@ -455,8 +455,30 @@ defmodule Helyx.Store do
     do: Sqlite.run_stmt(db, stmts.update_touch, [now, session_id])
 
   defp extract_prompt(content) do
-    Enum.join(for(%{"type" => "text", "text" => t} when is_binary(t) <- content, do: t), " ")
+    text =
+      Enum.join(for(%{"type" => "text", "text" => t} when is_binary(t) <- content, do: t), " ")
+
+    if text != "", do: text, else: fallback_prompt(content)
   end
+
+  defp fallback_prompt([%{"type" => "image", "alt" => alt} | _])
+       when is_binary(alt) and alt != "",
+       do: alt
+
+  defp fallback_prompt([%{"type" => "image", "content_type" => ct} | _]) when is_binary(ct),
+    do: "[image #{ct}]"
+
+  defp fallback_prompt([%{"type" => "file_ref", "name" => name} | _])
+       when is_binary(name) and name != "",
+       do: "[file #{name}]"
+
+  defp fallback_prompt([%{"type" => "file_ref", "id" => id} | _]) when is_binary(id),
+    do: "[file #{id}]"
+
+  defp fallback_prompt([%{"type" => "data", "content_type" => ct} | _]) when is_binary(ct),
+    do: "[data #{ct}]"
+
+  defp fallback_prompt(_content), do: ""
 
   # -- Read queries --
 

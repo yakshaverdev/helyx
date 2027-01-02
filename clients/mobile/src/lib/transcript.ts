@@ -37,10 +37,32 @@ export interface TurnSummary {
   ms: number | null;
 }
 
+function blockSummary(b: Block): string | null {
+  switch (b.type) {
+    case "text":
+      return b.text;
+    case "data": {
+      const meta = [b.id ? `id=${b.id}` : "", b.revision ? `revision=${b.revision}` : ""].filter(Boolean).join(", ");
+      return `[data ${b.contentType}${meta ? ` (${meta})` : ""}]\n${JSON.stringify(b.data)}`;
+    }
+    case "image": {
+      const size = b.size !== null ? `, ${b.size} bytes` : "";
+      const alt = b.alt ? ` — ${b.alt}` : "";
+      return `[image ${b.contentType}${size}${alt}]`;
+    }
+    case "fileRef": {
+      const parts = [b.contentType, b.name ? `name=${b.name}` : "", b.revision ? `revision=${b.revision}` : ""].filter(Boolean).join(", ");
+      return `[file ${b.id} (${parts})]`;
+    }
+    default:
+      return null;
+  }
+}
+
 const textOf = (blocks: Block[]) =>
   blocks
-    .filter((b): b is Extract<Block, { type: "text" }> => b.type === "text")
-    .map((b) => b.text)
+    .map(blockSummary)
+    .filter((s): s is string => s !== null && s.length > 0)
     .join("\n\n")
     .trim();
 

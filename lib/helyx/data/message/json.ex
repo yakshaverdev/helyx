@@ -54,6 +54,55 @@ defmodule Helyx.Message.JSON do
   def block_to_map(%Message.ToolCall{id: id, name: name, arguments: arguments}),
     do: %{"type" => "tool_call", "id" => id, "name" => name, "arguments" => arguments}
 
+  def block_to_map(%Message.Data{data: data, content_type: ct, id: id, revision: rev}) do
+    %{
+      "type" => "data",
+      "content_type" => ct,
+      "data" => data,
+      "id" => id,
+      "revision" => rev
+    }
+    |> Map.reject(fn {k, v} -> k in ["id", "revision"] and is_nil(v) end)
+  end
+
+  def block_to_map(%Message.Image{
+        content_type: ct,
+        data: data,
+        size: size,
+        id: id,
+        revision: rev,
+        alt: alt
+      }) do
+    %{
+      "type" => "image",
+      "content_type" => ct,
+      "data" => data,
+      "size" => size,
+      "id" => id,
+      "revision" => rev,
+      "alt" => alt
+    }
+    |> Map.reject(fn {k, v} -> k in ["size", "id", "revision", "alt"] and is_nil(v) end)
+  end
+
+  def block_to_map(%Message.FileRef{
+        id: id,
+        content_type: ct,
+        size: size,
+        revision: rev,
+        name: name
+      }) do
+    %{
+      "type" => "file_ref",
+      "id" => id,
+      "content_type" => ct,
+      "size" => size,
+      "revision" => rev,
+      "name" => name
+    }
+    |> Map.reject(fn {k, v} -> k in ["size", "revision", "name"] and is_nil(v) end)
+  end
+
   # Compile-time clauses intern stop_reason atoms; raise on unknown reasons rather than silently dropping them.
   defp check_stop_reason(nil), do: :ok
   for reason <- Message.stop_reasons(), do: defp(check_stop_reason(unquote(reason)), do: :ok)

@@ -16,7 +16,7 @@ defmodule Helyx.Session do
 
   require Logger
 
-  alias Helyx.ModelRef
+  alias Helyx.{Message, ModelRef}
   alias Helyx.Session.{Call, History, Id, Input, Server, Snapshot}
   alias Helyx.Session.Server.State
 
@@ -31,6 +31,7 @@ defmodule Helyx.Session do
   @type send_error ::
           :text_too_large
           | :invalid_utf8
+          | :invalid_content
           | :invalid_origin
           | :invalid_mode
           | :mode_exceeded
@@ -335,30 +336,36 @@ defmodule Helyx.Session do
   The ModelContext plugin of the session can replace a text of the user
   origin (`Helyx.ModelContext.user_text/2`).
   """
-  @spec prompt(t(), String.t(), keyword()) :: :ok | {:error, :turn_running | send_error()}
-  def prompt(%__MODULE__{} = session, text, opts \\ []) when is_binary(text) and is_list(opts),
-    do: send_user(session, :prompt, text, opts)
+  @spec prompt(t(), String.t() | [Message.content_block()], keyword()) ::
+          :ok | {:error, :turn_running | send_error()}
+  def prompt(%__MODULE__{} = session, content, opts \\ [])
+      when (is_binary(content) or is_list(content)) and is_list(opts),
+      do: send_user(session, :prompt, content, opts)
 
   @doc """
   Steers the running turn; with no turn running it starts a turn, like a
   prompt. `:ok` means that the session accepted the steer, which counts with
-  the open sent steers to 32 (`{:error, :queue_full}`). The text takes the
-  checks of `prompt/3`. An abort or a failure gives a queued steer back in a
-  `:queue_dropped` event, and an unconfirmed one gets a `:steer_unconfirmed`
-  event.
+  the open sent steers to 32 (`{:error, :queue_full}`). The text or content
+  blocks take the checks of `prompt/3`. An abort or a failure gives a queued
+  steer back in a `:queue_dropped` event, and an unconfirmed one gets a
+  `:steer_unconfirmed` event.
   """
-  @spec steer(t(), String.t(), keyword()) :: :ok | {:error, send_error()}
-  def steer(%__MODULE__{} = session, text, opts \\ []) when is_binary(text) and is_list(opts),
-    do: send_user(session, :steer, text, opts)
+  @spec steer(t(), String.t() | [Message.content_block()], keyword()) ::
+          :ok | {:error, send_error()}
+  def steer(%__MODULE__{} = session, content, opts \\ [])
+      when (is_binary(content) or is_list(content)) and is_list(opts),
+      do: send_user(session, :steer, content, opts)
 
   @doc """
   Queues a follow-up prompt to open its own turn after the current turn ends
   normally, or starts a turn immediately when idle. Applies `prompt/3` checks
   and returns `{:error, :queue_full}` when full.
   """
-  @spec follow_up(t(), String.t(), keyword()) :: :ok | {:error, send_error()}
-  def follow_up(%__MODULE__{} = session, text, opts \\ []) when is_binary(text) and is_list(opts),
-    do: send_user(session, :follow_up, text, opts)
+  @spec follow_up(t(), String.t() | [Message.content_block()], keyword()) ::
+          :ok | {:error, send_error()}
+  def follow_up(%__MODULE__{} = session, content, opts \\ [])
+      when (is_binary(content) or is_list(content)) and is_list(opts),
+      do: send_user(session, :follow_up, content, opts)
 
   @doc """
   Compacts the context as a turn with no user message via the provider or
@@ -370,19 +377,44 @@ defmodule Helyx.Session do
   def compact(%__MODULE__{} = session, instructions \\ "") when is_binary(instructions),
     do: send_text(session, {:compact, instructions}, instructions)
 
-  defp send_user(session, op, text, opts),
+  defp send_user(session, op, content, opts),
     do:
       with(
         {:ok, origin} <- Input.origin(opts),
         {:ok, at_most} <- Input.at_most(opts),
-        :ok <- Input.text(text),
-        {:ok, text} <- user_text(session, origin, text, &Call.call/3),
-        do: send_text(session, {op, text, origin, at_most}, text)
+        {:ok, content} <- validate_user_content(content),
+        {:ok, content} <- user_content(session, origin, content, &Call.call/3),
+        {:ok, content} <- validate_user_content(content),
+        do: call(session, {op, content, origin, at_most})
       )
 
-  defp user_text(_session, %{kind: :product}, text, _call), do: {:ok, text}
+  defp validate_user_content(text) when is_binary(text) do
+    with :ok <- Input.text(text), do: {:ok, text}
+  end
 
-  defp user_text(session, %{kind: :user}, text, call) do
+  defp validate_user_content(blocks) when is_list(blocks),
+    do: Message.Content.validate_user_blocks(blocks)
+
+  defp user_content(_session, %{kind: :product}, content, _call), do: {:ok, content}
+
+  defp user_content(session, %{kind: :user}, text, call) when is_binary(text),
+    do: user_text(session, text, call)
+
+  defp user_content(session, %{kind: :user}, blocks, call) when is_list(blocks) do
+    case Enum.find_index(blocks, &match?(%Message.Text{}, &1)) do
+      nil ->
+        {:ok, blocks}
+
+      idx ->
+        %Message.Text{text: text} = Enum.at(blocks, idx)
+
+        with {:ok, expanded} <- user_text(session, text, call) do
+          {:ok, List.replace_at(blocks, idx, %Message.Text{text: expanded})}
+        end
+    end
+  end
+
+  defp user_text(session, text, call) do
     with {:ok, module, cwd, gen, product?} <- call.(session, :user_text_context, @call_timeout_ms) do
       expand_user_text(session, module, cwd, gen, product?, text)
     end
@@ -440,16 +472,22 @@ defmodule Helyx.Session do
 
   @doc false
   # Like prompt/steer/follow_up, but returns {:error, {:stopped, reason}} so Helyx.Send can retry.
-  @spec send_text(t(), :prompt | :steer | :follow_up, String.t(), keyword()) ::
+  @spec send_text(
+          t(),
+          :prompt | :steer | :follow_up,
+          String.t() | [Message.content_block()],
+          keyword()
+        ) ::
           :ok | {:error, {:stopped, term()}} | {:error, send_error()}
-  def send_text(%__MODULE__{} = session, op, text, opts)
-      when op in [:prompt, :steer, :follow_up] and is_binary(text) and is_list(opts) do
+  def send_text(%__MODULE__{} = session, op, content, opts)
+      when op in [:prompt, :steer, :follow_up] and (is_binary(content) or is_list(content)) and
+             is_list(opts) do
     with {:ok, origin} <- Input.origin(opts),
          {:ok, at_most} <- Input.at_most(opts),
-         :ok <- Input.text(text),
-         {:ok, text} <- user_text(session, origin, text, &Call.send/3),
-         :ok <- Input.text(text) do
-      Call.send(session, {op, text, origin, at_most}, @call_timeout_ms)
+         {:ok, content} <- validate_user_content(content),
+         {:ok, content} <- user_content(session, origin, content, &Call.send/3),
+         {:ok, content} <- validate_user_content(content) do
+      Call.send(session, {op, content, origin, at_most}, @call_timeout_ms)
     end
   end
 

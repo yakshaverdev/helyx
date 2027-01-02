@@ -613,4 +613,106 @@ describe("createWireMobileBridge", () => {
       text: "Metric",
     });
   });
+
+  it("maps data, image, and file_ref blocks through subscribe snapshots without degrading to unknown", async () => {
+    const listeners = new Set<(connId: number, ev: TunnelEvent) => void>();
+    const emit = (connId: number, ev: TunnelEvent) => {
+      for (const l of listeners) l(connId, ev);
+    };
+    const transport: MobileTunnelTransport = {
+      connectLocal: async (connId) => {
+        emit(connId, {
+          kind: "status",
+          epoch: 1,
+          status: { kind: "connected", extensions: [], remote: null },
+        });
+      },
+      connectPair: async () => "phone",
+      connectPaired: async () => {},
+      disconnect: async () => {},
+      forgetPairing: async () => {},
+      pairingName: async () => "phone",
+      becameActive: async () => {},
+      breakConnection: () => {},
+      addEventListener: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      send: (connId, epoch, frames) => {
+        const out: string[] = [];
+        for (const raw of frames) {
+          const req = JSON.parse(raw) as { id: string; op: string };
+          if (req.op === "records.subscribe") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { records: [], more: false } }));
+          } else if (req.op === "providers.list") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { providers: [] } }));
+          } else if (req.op === "sessions.saved") {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { items: [], next: null } }));
+          } else if (req.op === "subscribe") {
+            out.push(
+              JSON.stringify({
+                type: "res",
+                id: req.id,
+                ok: true,
+                result: {
+                  sub: "sub-s1",
+                  snapshot: {
+                    instance_id: "i1",
+                    seq: 1,
+                    model: "openai/gpt-4o",
+                    queue: { steers: 0, follow_ups: 0, running: 0, held: 0, waiting: 0 },
+                    persisting: true,
+                    asks: [],
+                    activated: [],
+                    turn: null,
+                    older: 0,
+                    messages: [
+                      {
+                        id: "m1",
+                        role: "tool_result",
+                        tool_call_id: "c1",
+                        tool_name: "inspect",
+                        is_error: false,
+                        content: [
+                          { type: "text", text: "ok" },
+                          { type: "data", content_type: "application/json", data: { rev: "r1" }, id: "d1", revision: "r1" },
+                          { type: "image", content_type: "image/png", data: "iVBORw==", size: 4, alt: "shot" },
+                          { type: "file_ref", id: "blob://1", content_type: "application/pdf", size: 123, revision: "r1", name: "doc.pdf" },
+                        ],
+                      },
+                    ],
+                    usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: null, unknown: false, list: false },
+                    context: null,
+                  },
+                },
+              }),
+            );
+          } else {
+            out.push(JSON.stringify({ type: "res", id: req.id, ok: true, result: { ok: true } }));
+          }
+        }
+        if (out.length > 0) queueMicrotask(() => emit(connId, { kind: "frames", epoch, frames: out }));
+      },
+    };
+
+    const bridge = createWireMobileBridge(transport);
+    let latest: Snapshot | null = null;
+    bridge.addSnapshotListener((s) => {
+      latest = s;
+    });
+    await bridge.connectLocal("127.0.0.1", 4000, "tok", []);
+    await vi.waitFor(() => expect(latest?.connected).toBe(true));
+    await bridge.follow("s1");
+    await vi.waitFor(() => expect(latest?.session?.rows).toHaveLength(1));
+
+    const row = latest!.session!.rows[0];
+    expect(row.type).toBe("orphan");
+    const blocks = row.type === "orphan" ? row.message.content : [];
+    expect(blocks).toEqual([
+      { type: "text", text: "ok" },
+      { type: "data", contentType: "application/json", data: { rev: "r1" }, id: "d1", revision: "r1" },
+      { type: "image", contentType: "image/png", data: "iVBORw==", size: 4, id: null, revision: null, alt: "shot" },
+      { type: "fileRef", id: "blob://1", contentType: "application/pdf", size: 123, revision: "r1", name: "doc.pdf" },
+    ]);
+  });
 });

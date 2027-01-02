@@ -26,16 +26,20 @@ defmodule Helyx.Tool do
 
   @doc """
   Runs a call with the decoded argument map and working directory, returning
-  the text the model sees. `{:error, text}` marks an error result; raises are
-  reported the same way. `{:ok, text, ui_blocks}` and
-  `{:error, text, ui_blocks}` attach up to #{Helyx.UIBlock.max_result_blocks()}
-  client-only UI blocks (`Helyx.UIBlock`) that must pass
-  `Helyx.UIBlock.check_list/1`. The session normalizes result text to valid
-  UTF-8 and truncates over `Helyx.Message.max_result_bytes/0`
-  (`Helyx.Message.cut_result/1`).
+  text or a non-empty list of portable `Helyx.Message` content blocks
+  (`Text`, `Data`, `Image`, `FileRef`) that the model sees. `{:error, content}`
+  marks an error result; raises are reported the same way.
+  `{:ok, content, ui_blocks}` and `{:error, content, ui_blocks}` attach up to
+  #{Helyx.UIBlock.max_result_blocks()} client-only UI blocks (`Helyx.UIBlock`)
+  that must pass `Helyx.UIBlock.check_list/1`. The session normalizes result
+  text to valid UTF-8 and truncates over `Helyx.Message.max_result_bytes/0`
+  (`Helyx.Message.cut_result/1`), and turns oversized `Data`/`Image` or
+  credential-bearing `FileRef` blocks into explicit omission notices without
+  truncating JSON.
   """
   @callback run(arguments :: map(), cwd :: String.t() | nil) ::
-              {:ok | :error, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
+              {:ok | :error, String.t() | [Helyx.Message.content_block()]}
+              | {:ok | :error, String.t() | [Helyx.Message.content_block()], [Helyx.UIBlock.t()]}
 
   @doc """
   Optional. Runs once per session start or resume, in the caller, before

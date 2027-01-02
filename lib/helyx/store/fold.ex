@@ -186,7 +186,7 @@ defmodule Helyx.Store.Fold do
   defp compacted(_entry), do: nil
 
   defp format_markdown_message(%Message{role: :user} = m),
-    do: ["\n## User\n\n", Message.text(m), "\n"]
+    do: ["\n## User\n\n", Message.render_text(m), "\n"]
 
   defp format_markdown_message(%Message{role: :assistant, content: content}) do
     parts =
@@ -199,11 +199,14 @@ defmodule Helyx.Store.Fold do
 
         %Message.ToolCall{name: name, arguments: args} ->
           "**Tool call:** `#{name}`\n```json\n#{JSON.encode!(args)}\n```"
+
+        other ->
+          Message.Content.render_block(other)
       end)
 
     ["\n## Assistant\n\n", Enum.intersperse(parts, "\n\n"), "\n"]
   end
 
   defp format_markdown_message(%Message{role: :tool_result} = m),
-    do: ["\n## Tool Result (", m.tool_name || "tool", ")\n\n", Message.text(m), "\n"]
+    do: ["\n## Tool Result (", m.tool_name || "tool", ")\n\n", Message.render_text(m), "\n"]
 end

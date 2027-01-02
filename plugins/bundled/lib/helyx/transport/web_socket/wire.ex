@@ -37,6 +37,9 @@ defmodule Helyx.Transport.WebSocket.Wire do
   def value(%Message.Text{} = block), do: Message.JSON.block_to_map(block)
   def value(%Message.Thinking{} = block), do: Message.JSON.block_to_map(block)
   def value(%Message.ToolCall{} = block), do: Message.JSON.block_to_map(block)
+  def value(%Message.Data{} = block), do: Message.JSON.block_to_map(block)
+  def value(%Message.Image{} = block), do: Message.JSON.block_to_map(block)
+  def value(%Message.FileRef{} = block), do: Message.JSON.block_to_map(block)
 
   def value(%Helyx.Usage{} = usage), do: Message.JSON.usage_to_map(usage)
 

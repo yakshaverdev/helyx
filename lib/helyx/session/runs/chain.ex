@@ -1,11 +1,14 @@
 defmodule Helyx.Session.Runs.Chain do
   @moduledoc false
 
-  alias Helyx.Message.ToolCall
+  alias Helyx.Message.{Content, ToolCall}
   alias Helyx.Session.HookEntry
 
+  @type tool_content :: String.t() | [Helyx.Message.content_block()]
+
   @spec run(module(), ToolCall.t(), String.t() | nil, String.t(), map()) ::
-          {:ok | :error, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
+          {:ok | :error, tool_content()}
+          | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
   def run(tool, %ToolCall{} = call, cwd, _turn_id, hooks)
       when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool) do
     case check_call_fresh(tool) do
@@ -22,7 +25,8 @@ defmodule Helyx.Session.Runs.Chain do
   end
 
   @spec run_nested(module(), ToolCall.t(), String.t() | nil, String.t(), map(), String.t()) ::
-          {:ok | :error | :denied, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
+          {:ok | :error | :denied, tool_content()}
+          | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
   def run_nested(tool, %ToolCall{} = call, cwd, _turn_id, hooks, _parent_call_id)
       when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool) do
     case check_call_fresh(tool) do
@@ -131,25 +135,49 @@ defmodule Helyx.Session.Runs.Chain do
   end
 
   defp run_tool(tool, %ToolCall{} = call, cwd) do
-    case tool.run(call.arguments, cwd) do
-      {status, text} = result when status in [:ok, :error] and is_binary(text) ->
-        result
-
-      {status, text, blocks} = other when status in [:ok, :error] and is_binary(text) ->
-        case Helyx.UIBlock.check_list(blocks) do
-          {:ok, []} -> {status, text}
-          {:ok, blocks} -> {status, text, blocks}
-          :error -> outside(call, other)
-        end
-
-      other ->
-        outside(call, other)
-    end
+    check_tool_return(call, tool.run(call.arguments, cwd))
   catch
     kind, reason ->
       caught = caught(kind, reason, __STACKTRACE__)
       Helyx.Reason.log("tool #{call.name} failed", caught)
       {:error, Helyx.Reason.text(caught)}
+  end
+
+  defp check_tool_return(_call, {status, text} = result)
+       when status in [:ok, :error] and is_binary(text),
+       do: result
+
+  defp check_tool_return(call, {status, blocks})
+       when status in [:ok, :error] and is_list(blocks),
+       do: check_tool_blocks(call, status, blocks, [])
+
+  defp check_tool_return(call, {status, text, ui_blocks} = other)
+       when status in [:ok, :error] and is_binary(text),
+       do: check_ui_blocks(call, status, text, ui_blocks, other)
+
+  defp check_tool_return(call, {status, blocks, ui_blocks} = other)
+       when status in [:ok, :error] and is_list(blocks) do
+    case Content.normalize_tool_blocks(blocks) do
+      {:ok, normalized} -> check_ui_blocks(call, status, normalized, ui_blocks, other)
+      :error -> outside(call, other)
+    end
+  end
+
+  defp check_tool_return(call, other), do: outside(call, other)
+
+  defp check_tool_blocks(call, status, blocks, _ui_blocks) do
+    case Content.normalize_tool_blocks(blocks) do
+      {:ok, normalized} -> {status, normalized}
+      :error -> outside(call, {status, blocks})
+    end
+  end
+
+  defp check_ui_blocks(call, status, content, ui_blocks, raw) do
+    case Helyx.UIBlock.check_list(ui_blocks) do
+      {:ok, []} -> {status, content}
+      {:ok, valid} -> {status, content, valid}
+      :error -> outside(call, raw)
+    end
   end
 
   defp input(call, cwd, turn_id, provider, parent_call_id) do
@@ -212,7 +240,11 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  defp text_result({status, text, _blocks}), do: {status, text}
+  defp text_result({status, content, _blocks}), do: text_result({status, content})
+
+  defp text_result({status, blocks}) when is_list(blocks),
+    do: {status, Content.render_blocks(blocks)}
+
   defp text_result(result), do: result
 
   defp step(module, ms, point, input, record) do

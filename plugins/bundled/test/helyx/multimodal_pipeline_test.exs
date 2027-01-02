@@ -1,0 +1,474 @@
+defmodule Helyx.MultimodalPipelineTest do
+  # Not async: end-to-end OpenAI HTTP inspection sets :openai_req_options.
+  use ExUnit.Case, async: false
+
+  alias Helyx.{Compaction, Context, Core, Event, Message, Session}
+  alias Helyx.Message.{Data, FileRef, Image, Text, ToolCall}
+  alias Helyx.Provider.OpenAI.Messages, as: OpenAIMessages
+  alias Helyx.Tool.MCP.Result, as: MCPResult
+  alias Helyx.Transport.WebSocket.{Ops, Wire}
+  alias Plug.Conn
+
+  # Valid 1x1 transparent PNG (67 bytes).
+  @png_b64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+  @png_size byte_size(Base.decode64!(@png_b64))
+
+  defmodule TestOpenAI do
+    @moduledoc false
+    use Helyx.Provider.OpenAI, id: "test-openai", base_url: "http://localhost:11434/v1"
+  end
+
+  defmodule RichSnapshotTool do
+    @moduledoc false
+    @behaviour Helyx.Tool
+
+    @png "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+    @impl true
+    def name, do: "snapshot"
+    @impl true
+    def description, do: "Returns structured revision, screenshot PNG, and client-only UI block."
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(_args, _cwd) do
+      {:ok,
+       [
+         %Text{text: "Captured viewport"},
+         %Data{
+           data: %{"doc_id" => "d42", "revision" => "rev_e2e"},
+           id: "d42",
+           revision: "rev_e2e"
+         },
+         %Image{
+           content_type: "image/png",
+           data: @png,
+           size: byte_size(Base.decode64!(@png)),
+           alt: "page"
+         }
+       ], [%{"kind" => "note", "text" => "CLIENT_ONLY_UI_BLOCK_SECRET"}]}
+    end
+  end
+
+  test "MCP Result preserves mixed text + structuredContent, decodes PNG screenshots and FileRefs, and explicitly omits unsupported/credential payloads" do
+    # 1. Mixed text + structuredContent preserves BOTH text summary and exact revision ID.
+    mixed = %{
+      "content" => [%{"type" => "text", "text" => "Published document"}],
+      "structuredContent" => %{"doc_id" => "d42", "revision" => "rev_9911"}
+    }
+
+    assert {:ok,
+            [
+              %Text{text: "Published document"},
+              %Data{data: %{"doc_id" => "d42", "revision" => "rev_9911"}}
+            ]} = MCPResult.text(mixed)
+
+    # Codemode `prefer_structured?: true` stays exact JSON string.
+    assert {:ok, json} = MCPResult.text(mixed, prefer_structured?: true)
+    assert JSON.decode!(json) == %{"doc_id" => "d42", "revision" => "rev_9911"}
+
+    # 2. Valid screenshot + resource_link + audio/SVG/credential-bearing link.
+    rich = %{
+      "content" => [
+        %{"type" => "text", "text" => "Captured screen"},
+        %{"type" => "image", "mimeType" => "image/png", "data" => @png_b64},
+        %{"type" => "image", "mimeType" => "image/svg+xml", "data" => Base.encode64("<svg/>")},
+        %{"type" => "audio", "mimeType" => "audio/mpeg", "data" => Base.encode64("abc")},
+        %{
+          "type" => "resource_link",
+          "uri" => "artifact://build/report.pdf",
+          "mimeType" => "application/pdf",
+          "name" => "report.pdf",
+          "size" => 2048
+        },
+        %{
+          "type" => "resource_link",
+          "uri" => "https://user:secret@host/file.pdf?token=leak"
+        }
+      ]
+    }
+
+    assert {:ok, [t1, img, svg_note, audio_note, ref, cred_note]} = MCPResult.text(rich)
+    assert %Text{text: "Captured screen"} = t1
+    assert %Image{content_type: "image/png", data: @png_b64, size: @png_size} = img
+    assert %Text{text: "[omitted image image/svg+xml: unsupported image content type]"} = svg_note
+
+    assert %Text{text: "[omitted audio audio/mpeg: 3 bytes; inline audio not supported]"} =
+             audio_note
+
+    assert %FileRef{
+             id: "artifact://build/report.pdf",
+             content_type: "application/pdf",
+             name: "report.pdf",
+             size: 2048
+           } = ref
+
+    assert %Text{
+             text: "[omitted file_ref: reference rejected because it may contain credentials]"
+           } =
+             cred_note
+
+    refute cred_note.text =~ "secret"
+    refute cred_note.text =~ "leak"
+  end
+
+  test "OpenAI encoder sends MCP screenshots + exact revisions, deduplicates repeated refs, and makes unsupported/expired/revoked/oversized content explicit" do
+    call1 = %ToolCall{id: "call_pub", name: "mcp__publish", arguments: %{"doc" => "d42"}}
+    call2 = %ToolCall{id: "call_shot", name: "mcp__screenshot", arguments: %{}}
+
+    {:ok, pub_blocks} =
+      MCPResult.text(%{
+        "content" => [%{"type" => "text", "text" => "Published"}],
+        "structuredContent" => %{"doc_id" => "d42", "revision" => "rev_9911"}
+      })
+
+    {:ok, shot_blocks} =
+      MCPResult.text(%{
+        "content" => [
+          %{"type" => "text", "text" => "Viewport captured"},
+          %{"type" => "image", "mimeType" => "image/png", "data" => @png_b64}
+        ]
+      })
+
+    repeated_ref = %FileRef{
+      id: "blob://diagram-1",
+      content_type: "image/png",
+      size: @png_size,
+      revision: "rev_d1",
+      name: "diagram.png"
+    }
+
+    messages = [
+      Message.user([%Text{text: "Inspect"}, repeated_ref]),
+      %Message{role: :assistant, content: [call1, call2]},
+      Message.tool_result(call1, {:ok, pub_blocks}),
+      Message.tool_result(call2, {:ok, shot_blocks}),
+      Message.user([
+        %Text{text: "Check again"},
+        repeated_ref,
+        %FileRef{id: "blob://old", content_type: "image/png", revision: "rev_exp"},
+        %FileRef{id: "blob://private", content_type: "application/pdf", revision: "rev_priv"},
+        %FileRef{id: "blob://huge", content_type: "image/png", revision: "rev_huge"}
+      ])
+    ]
+
+    ctx = %Context{system: "sys", messages: messages}
+
+    resolve_calls = :atomics.new(1, [])
+
+    resolver = fn
+      %FileRef{id: "blob://diagram-1"}, _rctx ->
+        :atomics.add(resolve_calls, 1, 1)
+        {:ok, {:image, "image/png", @png_b64}}
+
+      %FileRef{id: "blob://old"}, _rctx ->
+        {:error, :expired}
+
+      %FileRef{id: "blob://private"}, _rctx ->
+        {:error, :revoked}
+
+      %FileRef{id: "blob://huge"}, _rctx ->
+        {:error, :too_large}
+    end
+
+    wire = OpenAIMessages.encode(ctx, supports_images?: true, content_resolver: resolver)
+
+    # Repeated reference resolved only ONCE (first occurrence inlined; second occurrence stubbed).
+    assert :atomics.get(resolve_calls, 1) == 1
+
+    # Contiguous tool batch keeps BOTH role: "tool" messages before the attached-image user message.
+    roles = Enum.map(wire, & &1.role)
+    assert roles == ["system", "user", "assistant", "tool", "tool", "user", "user"]
+
+    # First user message received the resolved diagram PNG as image_url.
+    [_, first_user, _, tool_pub, tool_shot, tool_img_user, second_user] = wire
+    assert is_list(first_user.content)
+
+    assert Enum.any?(first_user.content, fn
+             %{type: "image_url", image_url: %{url: "data:image/png;base64," <> @png_b64}} -> true
+             _ -> false
+           end)
+
+    # Mixed text + structuredContent preserves BOTH text and exact revision ID.
+    assert tool_pub.tool_call_id == "call_pub"
+    assert tool_pub.content =~ "Published"
+    assert tool_pub.content =~ ~s("revision":"rev_9911")
+
+    # Tool screenshot follows the tool batch as a valid OpenAI image_url part.
+    assert tool_shot.tool_call_id == "call_shot"
+    assert tool_shot.content =~ "Viewport captured"
+    assert tool_shot.content =~ "attached in following user message"
+
+    assert Enum.any?(tool_img_user.content, fn
+             %{type: "image_url", image_url: %{url: "data:image/png;base64," <> @png_b64}} -> true
+             _ -> false
+           end)
+
+    # Second user message stubs the repeated ref and emits explicit expired/revoked/too_large omissions.
+    assert is_binary(second_user.content)
+    assert second_user.content =~ "blob://diagram-1"
+    assert second_user.content =~ "already included earlier in conversation"
+
+    assert second_user.content =~
+             "[omitted file_ref image/png (id=blob://old, revision=rev_exp): reference expired]"
+
+    assert second_user.content =~
+             "[omitted file_ref application/pdf (id=blob://private, revision=rev_priv): access revoked]"
+
+    assert second_user.content =~
+             "[omitted file_ref image/png (id=blob://huge, revision=rev_huge): payload exceeds limit]"
+
+    # When endpoint has supports_images?: false, NO image_url is emitted and omissions are explicit.
+    text_only_wire =
+      OpenAIMessages.encode(ctx, supports_images?: false, content_resolver: resolver)
+
+    assert Enum.map(text_only_wire, & &1.role) == [
+             "system",
+             "user",
+             "assistant",
+             "tool",
+             "tool",
+             "user"
+           ]
+
+    refute Enum.any?(text_only_wire, fn m -> is_list(m.content) end)
+    assert Enum.at(text_only_wire, 4).content =~ "provider does not support image input"
+  end
+
+  test "Compaction.Summary preserves structured revisions and FileRefs, and WebSocket Ops validates multimodal prompts" do
+    # 1. Compaction summary prompt retains exact Data revision and FileRef metadata.
+    call = %ToolCall{id: "c1", name: "publish", arguments: %{}}
+
+    m1 = %{
+      Message.user([
+        %Text{text: "Publish"},
+        %FileRef{id: "art://1", content_type: "application/pdf", revision: "rev_a"}
+      ])
+      | id: "m1"
+    }
+
+    m2 = %Message{role: :assistant, id: "m2", content: [call]}
+
+    m3 = %{
+      Message.tool_result(
+        call,
+        {:ok, [%Data{data: %{"rev" => "rev_b"}, id: "doc_1", revision: "rev_b"}]}
+      )
+      | id: "m3"
+    }
+
+    m4 = %{Message.user("next step") | id: "m4"}
+
+    m5 = %Message{
+      role: :assistant,
+      id: "m5",
+      model: "openai/gpt-4o",
+      usage: %Helyx.Usage{context_tokens: 50_000, context_window: 100_000},
+      content: [%Text{text: String.duplicate("x", 100_000)}]
+    }
+
+    ctx = %Context{system: "sys", messages: [m1, m2, m3, m4, m5]}
+
+    {:summarize, plan} =
+      Compaction.Summary.compact(ctx,
+        trigger: :manual,
+        model: %Helyx.ModelRef{provider: "openai", model: "gpt-4o"},
+        instructions: ""
+      )
+
+    prompt_text = Message.text(hd(plan.context.messages))
+    assert prompt_text =~ "art://1"
+    assert prompt_text =~ "rev_a"
+    assert prompt_text =~ "rev_b"
+
+    # 2. WebSocket Ops accepts text-only, content-only, and text+content prompts, and rejects invalid/credential blocks.
+    assert {:ok, _fun} = Ops.check(:fake_core, "prompt", %{"session" => "s1", "text" => "hi"})
+
+    assert {:ok, _fun} =
+             Ops.check(:fake_core, "prompt", %{
+               "session" => "s1",
+               "text" => "look",
+               "content" => [
+                 %{"type" => "image", "content_type" => "image/png", "data" => @png_b64},
+                 %{
+                   "type" => "file_ref",
+                   "id" => "blob://1",
+                   "content_type" => "application/pdf",
+                   "revision" => "r1"
+                 }
+               ]
+             })
+
+    assert {:ok, _fun} =
+             Ops.check(:fake_core, "prompt", %{
+               "session" => "s1",
+               "content" => [%{"type" => "data", "data" => %{"k" => 1}}]
+             })
+
+    assert :bad_params = Ops.check(:fake_core, "prompt", %{"session" => "s1"})
+    assert :bad_params = Ops.check(:fake_core, "prompt", %{"session" => "s1", "content" => []})
+
+    assert :bad_params =
+             Ops.check(:fake_core, "prompt", %{
+               "session" => "s1",
+               "content" => [
+                 %{
+                   "type" => "file_ref",
+                   "id" => "https://u:p@host/x",
+                   "content_type" => "text/plain"
+                 }
+               ]
+             })
+
+    # 3. Wire.event/1 encodes Data, Image, and FileRef blocks cleanly for clients.
+    wire_ev =
+      Wire.event(%Event{
+        type: :tool_execution_end,
+        session_id: "s1",
+        instance_id: "i1",
+        turn_id: "t1",
+        seq: 1,
+        data: %{
+          message:
+            Message.tool_result(
+              call,
+              {:ok,
+               [
+                 %Data{data: %{"rev" => "r1"}, id: "d1", revision: "r1"},
+                 %Image{content_type: "image/png", data: @png_b64, size: @png_size, alt: "shot"},
+                 %FileRef{
+                   id: "blob://1",
+                   content_type: "application/pdf",
+                   size: 99,
+                   revision: "r1",
+                   name: "a.pdf"
+                 }
+               ]}
+            )
+        }
+      })
+
+    assert [
+             %{
+               "type" => "data",
+               "content_type" => "application/json",
+               "data" => %{"rev" => "r1"},
+               "id" => "d1",
+               "revision" => "r1"
+             },
+             %{
+               "type" => "image",
+               "content_type" => "image/png",
+               "data" => @png_b64,
+               "size" => @png_size,
+               "alt" => "shot"
+             },
+             %{
+               "type" => "file_ref",
+               "id" => "blob://1",
+               "content_type" => "application/pdf",
+               "size" => 99,
+               "revision" => "r1",
+               "name" => "a.pdf"
+             }
+           ] = wire_ev["data"]["message"]["content"]
+  end
+
+  test "end-to-end Session + OpenAI HTTP request delivers tool PNG and exact revision while omitting client ui_blocks" do
+    test_pid = self()
+    req_counter = :atomics.new(1, [])
+
+    sse = fn chunks ->
+      Enum.map_join(chunks, fn
+        "[DONE]" -> "data: [DONE]\n\n"
+        chunk -> "data: #{JSON.encode!(chunk)}\n\n"
+      end)
+    end
+
+    Application.put_env(:helyx_plugins, :openai_req_options,
+      plug: fn conn ->
+        {:ok, body, conn} = Conn.read_body(conn)
+        n = :atomics.add_get(req_counter, 1, 1)
+        send(test_pid, {:http_request, n, body, JSON.decode!(body)})
+
+        chunks =
+          if n == 1 do
+            [
+              %{
+                choices: [
+                  %{
+                    delta: %{
+                      tool_calls: [
+                        %{
+                          index: 0,
+                          id: "call_snap",
+                          function: %{name: "snapshot", arguments: "{}"}
+                        }
+                      ]
+                    },
+                    finish_reason: nil
+                  }
+                ]
+              },
+              %{choices: [%{delta: %{}, finish_reason: "tool_calls"}]},
+              "[DONE]"
+            ]
+          else
+            [
+              %{
+                choices: [%{delta: %{content: "Saw screenshot and rev_e2e"}, finish_reason: nil}]
+              },
+              %{choices: [%{delta: %{}, finish_reason: "stop"}]},
+              "[DONE]"
+            ]
+          end
+
+        conn
+        |> Conn.put_resp_content_type("text/event-stream")
+        |> Conn.send_resp(200, sse.(chunks))
+      end
+    )
+
+    on_exit(fn -> Application.delete_env(:helyx_plugins, :openai_req_options) end)
+
+    core = :"multimodal_e2e_#{System.unique_integer([:positive])}"
+    start_supervised!({Core, name: core, plugins: [TestOpenAI, RichSnapshotTool]})
+
+    {:ok, session} = Session.start(core, model: "test-openai/gpt-4o", cwd: ".")
+    {:ok, _snap, _ref} = Session.subscribe(session)
+    :ok = Session.prompt(session, "Take a screenshot")
+
+    assert_receive {:http_request, 1, _raw1, _json1}, 5_000
+
+    assert_receive {:helyx_event,
+                    %Event{type: :tool_execution_end, data: %{message: tool_record}}},
+                   5_000
+
+    assert tool_record.ui_blocks == [%{"kind" => "note", "text" => "CLIENT_ONLY_UI_BLOCK_SECRET"}]
+    assert_receive {:http_request, 2, raw2, json2}, 5_000
+    assert_receive {:helyx_event, %Event{type: :turn_end}}, 5_000
+
+    # Client-only ui_blocks NEVER enter the model HTTP request.
+    refute raw2 =~ "CLIENT_ONLY_UI_BLOCK_SECRET"
+
+    # Model receives exact revision JSON in role: "tool" and PNG data URI in the following user message.
+    tool_msg = Enum.find(json2["messages"], &(&1["role"] == "tool"))
+    assert tool_msg["tool_call_id"] == "call_snap"
+    assert tool_msg["content"] =~ "rev_e2e"
+
+    img_msg = List.last(json2["messages"])
+    assert img_msg["role"] == "user"
+
+    assert Enum.any?(img_msg["content"], fn
+             %{
+               "type" => "image_url",
+               "image_url" => %{"url" => "data:image/png;base64," <> @png_b64}
+             } ->
+               true
+
+             _ ->
+               false
+           end)
+  end
+end

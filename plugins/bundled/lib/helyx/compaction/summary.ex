@@ -141,7 +141,8 @@ defmodule Helyx.Compaction.Summary do
   end
 
   defp serialize(%Message{role: :tool_result} = message),
-    do: "[Tool result]: " <> Helyx.Text.cap(Message.text(message), @max_result_bytes, :head)
+    do:
+      "[Tool result]: " <> Helyx.Text.cap(Message.render_text(message), @max_result_bytes, :head)
 
   defp serialize(%Message{role: role, content: content}) do
     label = if role == :user, do: "[User]", else: "[Assistant]"
@@ -153,6 +154,10 @@ defmodule Helyx.Compaction.Summary do
 
   defp block(_label, %Message.ToolCall{name: name, arguments: args}),
     do: "[Assistant tool call]: #{name} #{JSON.encode!(args)}"
+
+  defp block(label, other),
+    do:
+      "#{label}: #{Helyx.Text.cap(Message.Content.render_block(other), @max_result_bytes, :head)}"
 
   # With a summary present, stored message usages reflect pre-compaction context, so estimate from `sent`.
   defp estimate(context, sent, nil) do

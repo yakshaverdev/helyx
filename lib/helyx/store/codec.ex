@@ -143,4 +143,11 @@ defmodule Helyx.Store.Codec do
        when is_binary(id) and is_binary(name) and is_map(args) do
     %Message.ToolCall{id: id, name: name, arguments: args}
   end
+
+  defp decode_block(%{"type" => type} = raw) when type in ["data", "image", "file_ref"] do
+    case Message.Content.decode_user_block(raw) do
+      {:ok, block} -> block
+      {:error, reason} -> raise ArgumentError, "invalid stored #{type} block: #{inspect(reason)}"
+    end
+  end
 end

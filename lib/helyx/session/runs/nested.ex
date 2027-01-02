@@ -435,7 +435,11 @@ defmodule Helyx.Session.Runs.Nested do
     {:error, "tool crashed: " <> Helyx.Reason.text(reason)}
   end
 
-  defp checked({status, text, _blocks}), do: checked({status, text})
+  defp checked({status, content, _blocks}), do: checked({status, content})
+
+  defp checked({status, blocks}) when status in [:ok, :error] and is_list(blocks) do
+    checked({status, Helyx.Message.Content.nested_text(blocks)})
+  end
 
   defp checked({:denied, text}) when is_binary(text) do
     text = if String.valid?(text), do: text, else: String.replace_invalid(text)

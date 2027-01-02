@@ -58,6 +58,9 @@ export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
   | { type: "tool_call"; id: string; name: string; arguments: JsonObject }
+  | { type: "data"; content_type: string; data: JsonValue; id?: string; revision?: string }
+  | { type: "image"; content_type: string; data: string; size?: number; id?: string; revision?: string; alt?: string }
+  | { type: "file_ref"; id: string; content_type: string; size?: number; revision?: string; name?: string }
   | { type: "unknown"; kind: string };
 
 export interface Usage {

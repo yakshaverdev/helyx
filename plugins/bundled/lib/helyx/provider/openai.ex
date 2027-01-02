@@ -28,7 +28,7 @@ defmodule Helyx.Provider.OpenAI do
 
   use Helyx.Provider.Loop
 
-  alias Helyx.Provider.OpenAI.{Endpoint, ErrorText, Events}
+  alias Helyx.Provider.OpenAI.{Endpoint, ErrorText, Events, Messages}
   alias Helyx.ProviderError
 
   @default_endpoints [
@@ -217,7 +217,7 @@ defmodule Helyx.Provider.OpenAI do
         url: "/chat/completions",
         headers: headers(endpoint.headers, opts),
         user_agent: "helyx/#{Application.spec(:helyx, :vsn)}",
-        json: body(endpoint, model, context, opts[:max_output_tokens]),
+        json: body(endpoint, model, context, opts),
         into: :self,
         receive_timeout: @chunk_idle_ms,
         # Override Req defaults; `post/3` owns retries, redirects, and error responses.
@@ -236,15 +236,31 @@ defmodule Helyx.Provider.OpenAI do
   defp value(:session_id, opts), do: Keyword.fetch!(opts, :session_id)
   defp value(value, _opts), do: value
 
-  defp body(endpoint, model, context, limit) do
+  defp body(endpoint, model, context, opts) do
+    core = Keyword.get(opts, :core)
+    resolver = content_resolver(core, opts)
+
+    msg_opts = [
+      supports_images?: endpoint.supports_images,
+      content_resolver: resolver,
+      resolver_ctx: %{core: core, session_id: opts[:session_id], cwd: opts[:cwd]}
+    ]
+
     %{
       model: model,
       stream: true,
       stream_options: %{include_usage: true},
-      messages: messages(context)
+      messages: Messages.encode(context, msg_opts)
     }
     |> put_tools(context.tools)
-    |> put_limit(endpoint.max_tokens_field, limit)
+    |> put_limit(endpoint.max_tokens_field, opts[:max_output_tokens])
+  end
+
+  defp content_resolver(core, opts) do
+    case Keyword.get(opts, :content_resolver) || Helyx.PluginConfig.get(core, :content_resolver) do
+      fun when is_function(fun, 2) -> fun
+      _other -> nil
+    end
   end
 
   defp put_tools(body, []), do: body
@@ -257,49 +273,6 @@ defmodule Helyx.Provider.OpenAI do
     %{
       type: "function",
       function: %{name: spec.name, description: spec.description, parameters: spec.parameters}
-    }
-  end
-
-  defp messages(%Helyx.Context{system: system, messages: messages}) do
-    system_message = if system, do: [%{role: "system", content: system}], else: []
-    system_message ++ Enum.map(messages, &message/1)
-  end
-
-  defp message(%Helyx.Message{role: :user} = message),
-    do: %{role: "user", content: Helyx.Message.text(message)}
-
-  defp message(%Helyx.Message{role: :tool_result} = message) do
-    %{role: "tool", tool_call_id: message.tool_call_id, content: Helyx.Message.text(message)}
-  end
-
-  # Replay thinking as `reasoning_content` for thinking models (e.g. Kimi) across tool-call turns.
-  defp message(%Helyx.Message{role: :assistant} = message) do
-    %{role: "assistant", content: Helyx.Message.text(message)}
-    |> put_reasoning(message)
-    |> put_tool_calls(message)
-  end
-
-  defp put_reasoning(wire, message) do
-    case for %Helyx.Message.Thinking{thinking: thinking} <- message.content,
-             into: "",
-             do: thinking do
-      "" -> wire
-      reasoning -> Map.put(wire, :reasoning_content, reasoning)
-    end
-  end
-
-  defp put_tool_calls(wire, message) do
-    case for %Helyx.Message.ToolCall{} = call <- message.content, do: wire_call(call) do
-      [] -> wire
-      calls -> Map.put(wire, :tool_calls, calls)
-    end
-  end
-
-  defp wire_call(call) do
-    %{
-      id: call.id,
-      type: "function",
-      function: %{name: call.name, arguments: JSON.encode!(call.arguments)}
     }
   end
 

@@ -112,7 +112,9 @@ params.subscribe       = {session: string, tail?: int,
 params.unsubscribe     = {sub: string}
 params.history         = {session: string, instance_id: string,
                           before: string, limit?: int}
-params.prompt          = {session: string, text: string, origin?: product_origin}
+# at least one of text or non-empty content is required
+params.prompt          = {session: string, text?: string, content?: [user_block],
+                          origin?: product_origin}
 params.steer           = params.prompt
 params.follow_up       = params.prompt
 params.abort           = {session: string}
@@ -271,8 +273,14 @@ message = {id: string, role: "user" | "assistant" | "tool_result",
            content: [block], origin?: origin, model?: string,
            stop_reason?: stop_reason, tool_call_id?: string, tool_name?: string,
            is_error?: bool, usage?: usage, ui_blocks?: [ui_block]}
-block     = {type: "text", text: string} | {type: "thinking", thinking: string}
-          | tool_call
+block     = user_block | {type: "thinking", thinking: string} | tool_call
+user_block = {type: "text", text: string}
+           | {type: "data", content_type?: string, data: json,
+              id?: string, revision?: string}
+           | {type: "image", content_type: string, data: string, size?: int,
+              id?: string, revision?: string, alt?: string}
+           | {type: "file_ref", id: string, content_type: string, size?: int,
+              revision?: string, name?: string}
 tool_call = {type: "tool_call", id: string, name: string, arguments: object}
 origin    = {kind: "user" | "background" | "product" | "hook",
              id: string | null}

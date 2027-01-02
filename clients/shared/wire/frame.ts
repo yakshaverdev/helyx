@@ -41,6 +41,7 @@ import type {
   EventData,
   InboxState,
   JsonObject,
+  JsonValue,
   LiveSession,
   MessageError,
   ProviderReason,
@@ -229,6 +230,53 @@ export function parseBlock(value: unknown): ContentBlock {
       return { type: "thinking", thinking: reqString(map, "thinking", "thinking block") };
     case "tool_call":
       return parseToolCall(map);
+    case "data": {
+      const data = reqField(map, "data", "data block");
+      const content_type = optional(map, "content_type") !== undefined
+        ? reqString(map, "content_type", "data block")
+        : "application/json";
+      const id = optional(map, "id") !== undefined ? reqString(map, "id", "data block") : undefined;
+      const revision = optional(map, "revision") !== undefined ? reqString(map, "revision", "data block") : undefined;
+      return {
+        type: "data",
+        content_type,
+        data: data as JsonValue,
+        ...(id !== undefined ? { id } : {}),
+        ...(revision !== undefined ? { revision } : {}),
+      };
+    }
+    case "image": {
+      const content_type = reqString(map, "content_type", "image block");
+      const data = reqString(map, "data", "image block");
+      const size = optional(map, "size") !== undefined ? reqInt(map, "size", "image block") : undefined;
+      const id = optional(map, "id") !== undefined ? reqString(map, "id", "image block") : undefined;
+      const revision = optional(map, "revision") !== undefined ? reqString(map, "revision", "image block") : undefined;
+      const alt = optional(map, "alt") !== undefined ? reqString(map, "alt", "image block") : undefined;
+      return {
+        type: "image",
+        content_type,
+        data,
+        ...(size !== undefined ? { size } : {}),
+        ...(id !== undefined ? { id } : {}),
+        ...(revision !== undefined ? { revision } : {}),
+        ...(alt !== undefined ? { alt } : {}),
+      };
+    }
+    case "file_ref": {
+      const id = reqString(map, "id", "file_ref block");
+      const content_type = reqString(map, "content_type", "file_ref block");
+      const size = optional(map, "size") !== undefined ? reqInt(map, "size", "file_ref block") : undefined;
+      const revision = optional(map, "revision") !== undefined ? reqString(map, "revision", "file_ref block") : undefined;
+      const name = optional(map, "name") !== undefined ? reqString(map, "name", "file_ref block") : undefined;
+      return {
+        type: "file_ref",
+        id,
+        content_type,
+        ...(size !== undefined ? { size } : {}),
+        ...(revision !== undefined ? { revision } : {}),
+        ...(name !== undefined ? { name } : {}),
+      };
+    }
     default:
       return { type: "unknown", kind };
   }

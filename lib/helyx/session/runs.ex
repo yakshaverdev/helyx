@@ -1181,8 +1181,14 @@ defmodule Helyx.Session.Runs do
     checked({:error, "tool crashed: " <> Helyx.Reason.text(reason)})
   end
 
-  defp checked({status, text}), do: {status, Helyx.Message.cut_result(text)}
-  defp checked({status, text, blocks}), do: {status, Helyx.Message.cut_result(text), blocks}
+  defp checked({status, text}) when is_binary(text), do: {status, Helyx.Message.cut_result(text)}
+
+  defp checked({status, text, blocks}) when is_binary(text),
+    do: {status, Helyx.Message.cut_result(text), blocks}
+
+  defp checked({status, content}) when is_list(content), do: {status, content}
+
+  defp checked({status, content, blocks}) when is_list(content), do: {status, content, blocks}
 
   defp nop(state, _a, _b), do: state
 end

@@ -25,7 +25,7 @@ defmodule Helyx.Provider.Codex.Replay do
       item(%{
         type: "function_call_output",
         call_id: HarnessIO.wire_id(message.tool_call_id),
-        output: Message.text(message)
+        output: Message.render_text(message)
       })
     ]
   end
@@ -36,6 +36,14 @@ defmodule Helyx.Provider.Codex.Replay do
 
   defp block_item(:user, %Message.Text{text: text}) when text != "",
     do: %{type: "message", role: "user", content: [%{type: "input_text", text: text}]}
+
+  defp block_item(:user, %mod{} = block)
+       when mod in [Message.Data, Message.Image, Message.FileRef] do
+    text = Message.Content.render_block(block)
+
+    if text != "",
+      do: %{type: "message", role: "user", content: [%{type: "input_text", text: text}]}
+  end
 
   defp block_item(:assistant, %Message.Text{text: text}) when text != "",
     do: %{type: "message", role: "assistant", content: [%{type: "output_text", text: text}]}

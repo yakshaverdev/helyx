@@ -35,7 +35,8 @@ defmodule Helyx.Provider do
           | {:done, %{stop_reason: stop_reason(), usage: Helyx.Usage.t() | nil}}
           | {:error, term()}
           | {:message_end, stop_reason(), Helyx.Usage.t() | nil}
-          | {:tool_result, String.t(), {:ok | :error, String.t()}}
+          | {:tool_result, String.t(),
+             {:ok | :error, String.t() | [Helyx.Message.content_block()]}}
           | {:resume_id, String.t(), non_neg_integer()}
           | {:user_message, String.t()}
           | {:compaction, tokens_before :: non_neg_integer() | nil,
@@ -54,7 +55,7 @@ defmodule Helyx.Provider do
           | {:steer, turn_id :: String.t(), steer_id :: String.t(), text :: String.t()}
           | {:interrupt, turn_id :: String.t()}
           | {:tool_result, turn_id :: String.t(), call_id :: String.t(),
-             {:ok | :error, String.t()}}
+             {:ok | :error, String.t() | [Helyx.Message.content_block()]}}
           | {:context, turn_id :: String.t(), {:ok, Helyx.Context.t()} | {:error, term()}}
           | {:approval, turn_id :: String.t(), approval_id :: String.t(),
              :allow | {:deny, reason :: String.t()}}
