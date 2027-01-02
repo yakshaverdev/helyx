@@ -60,10 +60,14 @@ defmodule Helyx.Session.Server.Flow do
 
   defmodule Suspended do
     @moduledoc false
-    @enforce_keys [:suspension]
-    defstruct [:suspension]
+    @enforce_keys [:suspension, :turn]
+    defstruct [:suspension, :turn, provider: :none]
 
-    @type t :: %__MODULE__{suspension: Helyx.Session.Suspension.t()}
+    @type t :: %__MODULE__{
+            suspension: Helyx.Session.Suspension.t(),
+            turn: Helyx.Session.Turn.t(),
+            provider: :none
+          }
   end
 
   @type provider :: :none | Provider.t()

@@ -387,7 +387,8 @@ defmodule Helyx.Session do
   `{:error, :not_waiting}`.
   """
   @spec answer(t(), String.t(), map()) ::
-          :ok | {:error, :invalid_answer | :not_waiting | :session_not_found}
+          :ok
+          | {:error, :invalid_answer | :not_waiting | :persistence_failed | :session_not_found}
   def answer(%__MODULE__{} = session, ask_id, answer) when is_binary(ask_id) do
     with :ok <- check_answer(answer),
          do: call(session, {:answer, ask_id, answer})
@@ -665,6 +666,7 @@ defmodule Helyx.Session do
              | :unknown_token
              | :expired
              | :invalid_result
+             | :persistence_failed
              | :session_not_found}
   def deliver_result(%__MODULE__{} = session, token, result) when is_binary(token) do
     with {:ok, normalized} <- Helyx.Session.Suspension.validate_delivery_result(result) do

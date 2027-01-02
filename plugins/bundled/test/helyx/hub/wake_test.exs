@@ -278,4 +278,65 @@ defmodule Helyx.Hub.WakeTest do
 
     assert Events.snapshot(full).permission_mode == :full_access
   end
+
+  defmodule SuspendedProvider do
+    use Helyx.Provider.Loop
+
+    @impl Helyx.Provider
+    def id, do: "hub_susp"
+
+    @impl Helyx.Provider.Loop
+    def stream(_model, context, _opts) do
+      if Enum.any?(context.messages, &(&1.role == :tool_result)) do
+        {:ok, [{:text_delta, "resumed"}, {:done, %{stop_reason: :end_turn, usage: nil}}]}
+      else
+        call = %ToolCall{id: "hc1", name: "hub_park", arguments: %{"token" => "tok_hub_wake"}}
+        {:ok, [{:tool_call, call}, {:done, %{stop_reason: :tool_use, usage: nil}}]}
+      end
+    end
+  end
+
+  defmodule HubParkTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "hub_park"
+
+    @impl true
+    def description, do: "parks durably for hub wake test"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(args, _cwd), do: {:suspend, args["token"], %{}}
+  end
+
+  @tag plugins: [SuspendedProvider, HubParkTool]
+  test "a wake-up to a durably suspended session defers cleanly and delivers after resume",
+       context do
+    {:ok, s} =
+      Sessions.start(context.core,
+        cwd: File.cwd!(),
+        model: "hub_susp/ok",
+        permission_mode: :supervised
+      )
+
+    {:ok, _snap, _ref} = Session.subscribe(s)
+    :ok = Session.prompt(s, "park first")
+    _ = Events.collect_until(:turn_suspended)
+
+    id = due(context, s.id)
+    poll(context.hub)
+    deferred = wait_row(context.hub, id, &(&1.next_try_at in (now() + 20)..(now() + 31)))
+    assert deferred.last_outcome == nil
+    Events.wait_until(fn -> idle?(context.hub) end)
+
+    :ok = Session.deliver_result(s, "tok_hub_wake", {:ok, "done"})
+    _ = Events.collect_until(:turn_end)
+
+    set(context.hub, id, next_try_at: now() - 1)
+    deliver(context, id)
+    Events.wait_until(fn -> idle?(context.hub) and settled?(context.core, s.id) end)
+  end
 end

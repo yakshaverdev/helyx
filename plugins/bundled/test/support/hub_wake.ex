@@ -18,10 +18,15 @@ defmodule Helyx.Test.HubWake do
 
     core_opts = if ms = context[:idle_stop_ms], do: [idle_stop_ms: ms], else: []
 
+    extra_plugins = List.wrap(context[:plugins])
+
     ExUnit.Callbacks.start_supervised!(
       {Helyx.Core,
-       [name: core, plugins: [Helyx.Provider.Fake, Helyx.Test.Tool.Block], sessions_dir: data] ++
-         core_opts},
+       [
+         name: core,
+         plugins: [Helyx.Provider.Fake, Helyx.Test.Tool.Block | extra_plugins],
+         sessions_dir: data
+       ] ++ core_opts},
       id: :core
     )
 

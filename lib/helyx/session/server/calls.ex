@@ -61,6 +61,11 @@ defmodule Helyx.Session.Server.Calls do
     {:reply, reply, IdleStop.arm(state)}
   end
 
+  def handle({:suspension_executing, call_id}, {pid, _tag}, %State{} = state) do
+    {reply, state} = Suspended.mark_executing(state, call_id, pid)
+    {:reply, reply, state}
+  end
+
   def handle({:history, instance_id, _before, _limit}, _from, %State{instance_id: id} = state)
       when instance_id != id,
       do: {:reply, {:error, :instance_changed}, state}
@@ -169,6 +174,9 @@ defmodule Helyx.Session.Server.Calls do
   def handle(:prepare_stop, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
+
+  defp narrow_active_turn_modes(%State{phase: %Flow.Suspended{}} = state),
+    do: Suspended.narrow_modes(state)
 
   defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
     strictest = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))

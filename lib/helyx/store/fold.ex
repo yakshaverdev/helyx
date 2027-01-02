@@ -23,36 +23,42 @@ defmodule Helyx.Store.Fold do
       tool_executions: %{},
       tool_execution_order: [],
       suspension: nil,
+      used_suspension_tokens: MapSet.new(),
       count: 0,
       system_hash: :unset
     }
 
     case Enum.reduce_while(rows, {:ok, init}, &fold_row/2) do
       {:ok, acc} ->
-        tool_executions = collect_tool_executions(acc)
+        messages = Enum.reverse(acc.messages)
 
-        {:ok,
-         %Resumed{
-           handle: %Store{
-             store: store,
-             dir: dir,
-             session_id: meta.id,
-             system_hash: acc.system_hash
-           },
-           id: meta.id,
-           cwd: cwd,
-           model: acc.model,
-           messages: Enum.reverse(acc.messages),
-           parent: meta.parent,
-           tools: meta.tools,
-           summary: acc.summary,
-           compacted: acc.compacted,
-           resume_ids: acc.resume_ids,
-           activated: acc.activated,
-           activated_order: acc.activated_order,
-           tool_executions: tool_executions,
-           suspension: acc.suspension
-         }}
+        with {:ok, suspension} <- finalize_suspension(acc.suspension, messages) do
+          tool_executions = collect_tool_executions(acc)
+
+          {:ok,
+           %Resumed{
+             handle: %Store{
+               store: store,
+               dir: dir,
+               session_id: meta.id,
+               system_hash: acc.system_hash,
+               suspension_tokens: acc.used_suspension_tokens
+             },
+             id: meta.id,
+             cwd: cwd,
+             model: acc.model,
+             messages: messages,
+             parent: meta.parent,
+             tools: meta.tools,
+             summary: acc.summary,
+             compacted: acc.compacted,
+             resume_ids: acc.resume_ids,
+             activated: acc.activated,
+             activated_order: acc.activated_order,
+             tool_executions: tool_executions,
+             suspension: suspension
+           }}
+        end
 
       {:error, _reason} = error ->
         error
@@ -202,9 +208,21 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry("suspension", entry, acc) do
     case Suspension.decode_entry(entry) do
-      {:ok, {:suspended, susp}} -> {:ok, %{acc | suspension: susp}}
-      {:ok, :cleared} -> {:ok, %{acc | suspension: nil}}
-      {:error, _reason} = error -> error
+      {:ok, {:suspended, susp}} ->
+        tokens =
+          Enum.reduce(
+            Suspension.token_hashes(susp),
+            acc.used_suspension_tokens,
+            &MapSet.put(&2, &1)
+          )
+
+        {:ok, %{acc | suspension: susp, used_suspension_tokens: tokens}}
+
+      {:ok, :cleared} ->
+        {:ok, %{acc | suspension: nil}}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -290,6 +308,13 @@ defmodule Helyx.Store.Fold do
 
   defp fold_entry(type, _entry, _acc),
     do: {:error, {:invalid_entry, "entry the writer never produces: #{inspect(type)}"}}
+
+  defp finalize_suspension(nil, _messages), do: {:ok, nil}
+
+  defp finalize_suspension(%Suspension{} = susp, messages) do
+    susp = Suspension.drop_answered(susp, messages)
+    Suspension.hydrate_arguments(susp, messages)
+  end
 
   defp collect_tool_executions(acc) do
     acc.tool_execution_order

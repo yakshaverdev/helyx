@@ -58,28 +58,50 @@ defmodule Helyx.Session.Runs.Chain do
     input = input(call, cwd, turn_id, nil, nil)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
 
-    result =
-      cond do
-        tool != nil and function_exported?(tool, :resume, 3) ->
-          run_tool_resume(tool, call, token, delivery, cwd)
-
-        match?({:result, _}, delivery) ->
-          elem(delivery, 1)
-
-        match?({:answer, _}, delivery) ->
-          {:ok, JSON.encode!(elem(delivery, 1))}
+    with :ok <- check_tool_available(tool, call.name),
+         :ok <- check_call_fresh(tool),
+         {:ok, result} <- execute_tool_resume(tool, call, token, delivery, cwd, input, hooks) do
+      case result do
+        {:suspend_tool, _} = suspended -> suspended
+        other -> after_tool(other)
       end
+    else
+      {:denied, text} -> {:error, text}
+      {:error, _} = err -> err
+    end
+  end
 
-    case result do
-      {:suspend_tool, _} = suspended -> suspended
-      other -> after_tool(other)
+  defp execute_tool_resume(tool, call, token, delivery, cwd, input, hooks) do
+    cond do
+      function_exported?(tool, :resume, 3) ->
+        run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks)
+
+      match?({:result, _}, delivery) ->
+        {:ok, elem(delivery, 1)}
+
+      match?({:answer, _}, delivery) ->
+        {:ok, {:ok, JSON.encode!(elem(delivery, 1))}}
+    end
+  end
+
+  defp run_authorized_tool_resume(tool, call, token, delivery, cwd, input, hooks) do
+    case before(Map.get(hooks, :before_tool, []), input, :first, false) do
+      {:ok, _decided?} ->
+        with :ok <- check_call_fresh(tool) do
+          {:ok, run_tool_resume(tool, call, token, delivery, cwd)}
+        end
+
+      {:suspend_hook, %{hook: mod}} ->
+        {:denied, "hook #{inspect(mod)} cannot suspend during tool resume"}
+
+      {:denied, _} = denied ->
+        denied
     end
   end
 
   @doc "Resumes a durably suspended `before_tool` hook ask and continues remaining hooks and tool."
   @spec resume_approval(
-          {module(), pos_integer()},
-          [{module(), pos_integer()}],
+          {[{module(), pos_integer()}], {module(), pos_integer()}, [{module(), pos_integer()}]},
           module() | nil,
           ToolCall.t(),
           String.t() | nil,
@@ -91,8 +113,7 @@ defmodule Helyx.Session.Runs.Chain do
           | {:ok | :error, tool_content(), [Helyx.UIBlock.t()]}
           | suspend_return()
   def resume_approval(
-        {hook, ms},
-        rest_before,
+        {prefix_before, {hook, ms}, suffix_before},
         tool,
         %ToolCall{} = call,
         cwd,
@@ -103,9 +124,11 @@ defmodule Helyx.Session.Runs.Chain do
     input = input(call, cwd, turn_id, nil, nil)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
 
-    with {:ok, _decided?} <- resume_before(hook, ms, rest_before, input, answer),
+    with {:ok, decided?} <- before(prefix_before, input, :first, false),
+         {:ok, _decided?} <- resume_before(hook, ms, suffix_before, input, answer, decided?),
          :ok <- check_tool_available(tool, call.name),
-         :ok <- check_call_fresh(tool) do
+         :ok <- check_call_fresh(tool),
+         :ok <- mark_executing(call.id) do
       case run_tool(tool, call, cwd) do
         {:suspend_tool, _} = suspended -> suspended
         result -> after_tool(result)
@@ -115,6 +138,10 @@ defmodule Helyx.Session.Runs.Chain do
       {:suspend_hook, _} = suspended -> suspended
       {:error, _} = err -> err
     end
+  end
+
+  defp mark_executing(call_id) do
+    GenServer.call(Process.get(:helyx_session), {:suspension_executing, call_id}, :infinity)
   end
 
   defp reject_nested_suspend({kind, _}) when kind in [:suspend_tool, :suspend_hook],
@@ -359,7 +386,7 @@ defmodule Helyx.Session.Runs.Chain do
     end
   end
 
-  defp resume_before(module, ms, rest, input, answer) do
+  defp resume_before(module, ms, rest, input, answer, decided?) do
     case step(module, ms, :before_tool, input, nil, answer) do
       {:answer, :allow} ->
         before(rest, input, nil, true)
@@ -368,7 +395,7 @@ defmodule Helyx.Session.Runs.Chain do
         before(rest, input, nil, true)
 
       {:answer, :pass} ->
-        before(rest, input, nil, false)
+        before(rest, input, nil, decided?)
 
       {:answer, {:suspend, request}} ->
         {:suspend_hook, %{hook: module, request: request, ttl_ms: nil}}

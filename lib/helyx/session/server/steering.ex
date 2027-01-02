@@ -6,8 +6,11 @@ defmodule Helyx.Session.Server.Steering do
 
   alias Helyx.Message
   alias Helyx.Session.{Id, Input, Queue, Runs, Turn}
+  alias Helyx.Session.Server.Flow
   alias Helyx.Session.Server.Flow.Live
   alias Helyx.Session.Server.{Records, State, TurnInactivity}
+
+  require Flow
 
   def queue(%State{} = state, key, message, at_most \\ nil) do
     case Queue.push(state.queue, key, message, at_most) do
@@ -140,7 +143,10 @@ defmodule Helyx.Session.Server.Steering do
 
   def provider_down(state), do: put(state, Queue.provider_down(state.queue, open?(state)))
 
-  defp open?(%State{phase: phase}), do: match?(%{turn: %Turn{compact: nil}}, phase)
+  def suspend(state), do: put(state, Queue.suspend(state.queue))
+
+  defp open?(%State{phase: phase}),
+    do: Flow.is_turn(phase) and match?(%{turn: %Turn{compact: nil}}, phase)
 
   defp put(%State{queue: old} = state, {queue, effects}) do
     state = Enum.reduce(effects, %{state | queue: queue}, &effect/2)

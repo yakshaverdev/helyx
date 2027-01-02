@@ -44,15 +44,19 @@ defmodule Helyx.Session.Server.IdleStop do
 
   def quiet?(
         %State{
-          phase: %Flow.Suspended{suspension: %{resolving: resolving}},
+          phase: %Flow.Suspended{
+            suspension: %{turn_id: turn_id, items: items},
+            turn: %{tool_queue: %{running: running, waiting: waiting}}
+          },
           subscribers: subscribers,
           save: {:saving, _},
           runs: %Runs{} = runs
         } = state
       )
-      when map_size(subscribers) == 0 and map_size(resolving) == 0 do
+      when map_size(subscribers) == 0 and map_size(running) == 0 and waiting == [] do
     Queue.empty?(state.queue) and Runs.live_runs(runs) == 0 and not Runs.has_releases?(runs) and
-      map_size(runs.tasks) == 0
+      not Runs.has_turn_tasks?(runs, turn_id) and
+      Enum.all?(items, &(&1.stage == :waiting))
   end
 
   def quiet?(_state), do: false

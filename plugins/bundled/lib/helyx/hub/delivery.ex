@@ -102,7 +102,7 @@ defmodule Helyx.Hub.Delivery do
           notify_feed(hub, &RecordFeed.notify_changed(&1, row.session_id))
         end
 
-      {:error, busy} when busy in [:turn_running, :queue_full, :mode_exceeded] ->
+      {:error, busy} when busy in [:turn_running, :turn_suspended, :queue_full, :mode_exceeded] ->
         answered(db, row, :back)
 
       {:error, {:load, reason}} ->

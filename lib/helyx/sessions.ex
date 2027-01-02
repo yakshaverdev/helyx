@@ -341,9 +341,8 @@ defmodule Helyx.Sessions do
           :ok | {:error, term()}
   def deliver_result(core, session_id, token, result, opts \\ [])
       when is_binary(session_id) and is_binary(token) and is_list(opts) do
-    with {:ok, normalized} <- Helyx.Session.Suspension.validate_delivery_result(result),
-         {:ok, session, _origin} <- resume(core, Keyword.merge(opts, id: session_id)) do
-      Session.deliver_result(session, token, normalized)
+    with {:ok, normalized} <- Helyx.Session.Suspension.validate_delivery_result(result) do
+      with_live_or_resumed(core, session_id, opts, &Session.deliver_result(&1, token, normalized))
     end
   end
 
@@ -355,9 +354,20 @@ defmodule Helyx.Sessions do
           :ok | {:error, term()}
   def answer(core, session_id, ask_id, answer, opts \\ [])
       when is_binary(session_id) and is_binary(ask_id) and is_map(answer) and is_list(opts) do
-    with :ok <- Session.check_answer(answer),
-         {:ok, session, _origin} <- resume(core, Keyword.merge(opts, id: session_id)) do
-      Session.answer(session, ask_id, answer)
+    with :ok <- Session.check_answer(answer) do
+      with_live_or_resumed(core, session_id, opts, &Session.answer(&1, ask_id, answer))
+    end
+  end
+
+  defp with_live_or_resumed(core, session_id, opts, fun) do
+    case fun.(%Session{id: session_id, core: core}) do
+      {:error, :session_not_found} ->
+        with {:ok, session, _origin} <- resume(core, Keyword.merge(opts, id: session_id)) do
+          fun.(session)
+        end
+
+      other ->
+        other
     end
   end
 

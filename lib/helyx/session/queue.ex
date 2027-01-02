@@ -293,6 +293,34 @@ defmodule Helyx.Session.Queue do
     {drop_at_most(%{queue | sent: []}, sent_steers), effects}
   end
 
+  @doc false
+  # Requeues in-flight steers and ends when a turn suspends before provider context request.
+  @spec suspend(t()) :: {t(), [effect()]}
+  def suspend(%__MODULE__{sent: []} = queue), do: {queue, []}
+
+  def suspend(%__MODULE__{sent: sent} = queue) do
+    {steers, ends} =
+      Enum.reduce(sent, {[], []}, fn
+        %Sent{status: status, item: {:steer, msg}}, {s, e} when status in [:pending, :accepted] ->
+          {[msg | s], e}
+
+        %Sent{status: status, item: {:end, msg}}, {s, e} when status in [:pending, :accepted] ->
+          {s, [msg | e]}
+
+        _other, acc ->
+          acc
+      end)
+
+    next = %{
+      queue
+      | sent: [],
+        steers: Enum.reverse(steers) ++ queue.steers,
+        ends: %{queue.ends | items: Enum.reverse(ends) ++ queue.ends.items}
+    }
+
+    {next, []}
+  end
+
   defp return_ends(%__MODULE__{} = queue, which, open?) do
     {queue, texts} =
       map(queue, fn

@@ -74,8 +74,8 @@ defmodule Helyx.Session.Server.Events do
     }
   end
 
-  defp turn(%{turn: %Turn{} = turn}), do: Turn.snapshot(turn)
   defp turn(%Flow.Suspended{suspension: susp}), do: Suspension.snapshot_turn(susp)
+  defp turn(%{turn: %Turn{} = turn}), do: Turn.snapshot(turn)
   defp turn(%Flow.Waiting{wait: wait}), do: Wait.snapshot_turn(wait)
   defp turn(_phase), do: nil
 

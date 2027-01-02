@@ -131,6 +131,10 @@ defmodule Helyx.Session.Server.TurnLoop do
   def handle({:stream_event, _id, :turn_start}, state), do: state
   def handle({:stream_end, _turn_id, _terminal}, state), do: state
   def handle({:provider_ready, _pid}, state), do: state
+
+  def handle({:provider_down, _pid, _reason}, %State{phase: %Suspended{}} = state),
+    do: IdleStop.arm(state)
+
   def handle({:provider_down, _pid, _reason}, state), do: state
   def handle({_ref, {:prepared, _result}}, state), do: state
   def handle({:need_context, _turn_id}, state), do: state
@@ -405,7 +409,11 @@ defmodule Helyx.Session.Server.Connect do
              turn.model.provider
            ) do
       turn = %{turn | provider: info.module}
-      state = %{state | provider: info.module, phase: %{phase | turn: turn}}
+
+      state_provider =
+        if turn.model.provider == state.model.provider, do: info.module, else: state.provider
+
+      state = %{state | provider: state_provider, phase: %{phase | turn: turn}}
       connect_or_reuse(state, mode)
     else
       {:error, reason} ->

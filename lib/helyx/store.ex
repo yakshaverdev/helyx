@@ -27,13 +27,14 @@ defmodule Helyx.Store do
   @max_system_bytes 262_144
 
   @enforce_keys [:store, :dir, :session_id]
-  defstruct [:store, :dir, :session_id, system_hash: :unset]
+  defstruct [:store, :dir, :session_id, system_hash: :unset, suspension_tokens: MapSet.new()]
 
   @type t :: %__MODULE__{
           store: GenServer.server(),
           dir: Path.t() | nil,
           session_id: String.t(),
-          system_hash: binary() | nil | :unset
+          system_hash: binary() | nil | :unset,
+          suspension_tokens: MapSet.t(binary())
         }
 
   @type server_or_db :: GenServer.server() | Sqlite3.db()
@@ -320,6 +321,24 @@ defmodule Helyx.Store do
   def append_suspension(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "suspension", entry)
 
+  @doc "Appends multiple entries atomically inside a single SQLite transaction."
+  @spec append_entries(t(), [{String.t(), map()}], keyword()) :: {:ok, t()} | {:error, term()}
+  def append_entries(%__MODULE__{} = handle, entries, opts \\ []) when is_list(entries) do
+    encoded =
+      Enum.map(entries, fn {type, payload_map} ->
+        {type, JSON.encode!(payload_map), entry_meta_update(type, payload_map)}
+      end)
+
+    with :ok <-
+           GenServer.call(
+             handle.store,
+             {:append_entries, handle.session_id, encoded, opts},
+             :infinity
+           ) do
+      {:ok, handle}
+    end
+  end
+
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`
   struct. When `cwd` is not `:any`, verifies that the stored session matches `cwd`.
@@ -452,6 +471,10 @@ defmodule Helyx.Store do
 
   def handle_call({:append_entry, session_id, type, payload, meta, opts}, _from, state) do
     {:reply, do_append_entry(state.db, state.stmts, session_id, type, payload, meta, opts), state}
+  end
+
+  def handle_call({:append_entries, session_id, encoded, opts}, _from, state) do
+    {:reply, do_append_entries(state.db, state.stmts, session_id, encoded, opts), state}
   end
 
   def handle_call({:db_transaction, deadline, fun}, _from, state) do
@@ -763,6 +786,22 @@ defmodule Helyx.Store do
 
     DB.transaction(db, fn conn ->
       insert_entry(conn, stmts, session_id, type, payload, meta, ts, now)
+    end)
+  end
+
+  defp do_append_entries(db, stmts, session_id, encoded, opts) do
+    ts = Keyword.get_lazy(opts, :timestamp, fn -> DateTime.to_iso8601(DateTime.utc_now()) end)
+    now = Keyword.get_lazy(opts, :now, &now_unix/0)
+
+    DB.transaction(db, &insert_entries(&1, stmts, session_id, encoded, ts, now))
+  end
+
+  defp insert_entries(conn, stmts, session_id, encoded, ts, now) do
+    Enum.reduce_while(encoded, :ok, fn {type, payload, meta}, :ok ->
+      case insert_entry(conn, stmts, session_id, type, payload, meta, ts, now) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
     end)
   end
 

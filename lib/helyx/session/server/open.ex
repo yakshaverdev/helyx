@@ -108,9 +108,14 @@ defmodule Helyx.Session.Server.Open do
     suspended_slots = Suspension.suspended_slots(resumed.suspension)
 
     phase =
-      if resumed.suspension,
-        do: %Flow.Suspended{suspension: resumed.suspension},
-        else: state.phase
+      if resumed.suspension do
+        %Flow.Suspended{
+          suspension: resumed.suspension,
+          turn: Suspended.build_turn(state, resumed.suspension)
+        }
+      else
+        state.phase
+      end
 
     %{
       state

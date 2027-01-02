@@ -290,13 +290,12 @@ defmodule Helyx.Provider.Loop do
   end
 
   defp send_ready_suspended(actions, turn, calls, state) do
-    if Enum.any?(calls, &match?({_, nil}, &1)) do
-      {:ok, actions, %{state | phase: {:results, turn, calls}}}
-    else
-      results =
-        for {call, {exec_id, result}} <- calls,
-            do: result_event(turn, {call, {exec_id, result}})
+    {done, rest} = Enum.split_with(calls, &match?({_, {_exec_id, _result}}, &1))
+    results = Enum.map(done, &result_event(turn, &1))
 
+    if Enum.any?(rest, &match?({_, nil}, &1)) do
+      {:ok, actions ++ results, %{state | phase: {:results, turn, rest}}}
+    else
       {:ok, actions ++ results ++ [{:event, turn, :suspended}], end_turn(state)}
     end
   end

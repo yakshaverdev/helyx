@@ -8,6 +8,10 @@ defmodule Helyx.Session.Transcript do
                  "Check its effects before you repeat it."
 
   @doc false
+  @spec interrupted_text() :: String.t()
+  def interrupted_text, do: @interrupted
+
+  @doc false
   @spec execution_id(String.t(), non_neg_integer()) :: String.t()
   def execution_id(message_id, place)
       when is_binary(message_id) and is_integer(place) and place >= 0,

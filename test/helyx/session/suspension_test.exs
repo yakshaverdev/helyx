@@ -96,29 +96,58 @@ defmodule Helyx.Session.SuspensionTest do
         send(test, {:park_tool_run, args, ctx})
       end
 
-      cond do
-        args["nest_park"] ->
-          ref = Helyx.Tool.start_call("park_tool", %{"token" => "tok_nested"})
+      dispatch_run(args, ctx)
+    end
+
+    defp dispatch_run(%{"nest_park" => true}, _ctx) do
+      ref = Helyx.Tool.start_call("park_tool", %{"token" => "tok_nested"})
+
+      receive do
+        {^ref, {:ok, text}} -> {:ok, "nested:" <> text}
+        {^ref, {:error, err}} -> {:error, err}
+      end
+    end
+
+    defp dispatch_run(%{"sibling" => true}, _ctx),
+      do: {:ok, "sibling-ok", [%{"kind" => "note", "text" => "sib-ui"}]}
+
+    defp dispatch_run(%{"block_sibling" => true}, ctx),
+      do: block_for(ctx, {:sibling_started, self()}, :release_sibling, "sibling-released")
+
+    defp dispatch_run(%{"block_exec" => true}, ctx),
+      do: block_for(ctx, {:exec_started, self(), ctx.execution_id}, :finish_exec, "exec-done")
+
+    defp dispatch_run(%{"bg_suspend" => true}, _ctx) do
+      {:ok, _bg} = Helyx.Tool.background()
+      :ok = Helyx.Tool.started("bg-will-suspend")
+      {:suspend, "tok_bg_illegal", %{}}
+    end
+
+    defp dispatch_run(%{"plain_ok" => true}, ctx),
+      do: {:ok, "ran:" <> to_string(ctx.permission_mode) <> ":" <> ctx.execution_id}
+
+    defp dispatch_run(args, _ctx) do
+      opts =
+        []
+        |> then(&if(args["ttl_ms"], do: [{:ttl_ms, args["ttl_ms"]} | &1], else: &1))
+        |> then(&if(args["ask"], do: [{:ask, args["ask"]} | &1], else: &1))
+
+      {:suspend, args["token"], Map.get(args, "meta", %{"step" => 1}), opts}
+    end
+
+    defp block_for(ctx, notice, release, ok_text) do
+      case :persistent_term.get({__MODULE__, ctx.core}, nil) do
+        nil ->
+          {:ok, ok_text}
+
+        test ->
+          send(test, notice)
 
           receive do
-            {^ref, {:ok, text}} -> {:ok, "nested:" <> text}
-            {^ref, {:error, err}} -> {:error, err}
+            ^release -> {:ok, ok_text}
+          after
+            5_000 -> {:error, "timed out"}
           end
-
-        args["sibling"] ->
-          {:ok, "sibling-ok", [%{"kind" => "note", "text" => "sib-ui"}]}
-
-        args["plain_ok"] ->
-          {:ok, "ran:" <> to_string(ctx.permission_mode) <> ":" <> ctx.execution_id}
-
-        true ->
-          opts =
-            []
-            |> then(&if(args["ttl_ms"], do: [{:ttl_ms, args["ttl_ms"]} | &1], else: &1))
-            |> then(&if(args["ask"], do: [{:ask, args["ask"]} | &1], else: &1))
-
-          meta = Map.get(args, "meta", %{"step" => 1})
-          {:suspend, args["token"], meta, opts}
       end
     end
 
@@ -130,22 +159,100 @@ defmodule Helyx.Session.SuspensionTest do
         send(test, {:park_tool_resume, token, delivery, ctx})
       end
 
-      case {token, delivery} do
-        {"tok_two_step", {:answer, %{"step" => 1}}} ->
-          {:suspend, "tok_step_2", %{"step" => 2}, ask: %{"prompt" => "Confirm step 2?"}}
+      dispatch_resume(token, delivery, ctx)
+    end
 
-        {"tok_step_2", {:answer, %{"step" => 2}}} ->
-          {:ok, "completed-two-step:" <> ctx.execution_id}
-
-        {_token, {:result, {:ok, text}}} ->
-          {:ok, "resumed:" <> text}
-
-        {_token, {:result, {:error, err}}} ->
-          {:error, "resumed-err:" <> err}
-
-        {_token, {:answer, answer}} ->
-          {:ok, "answered:" <> JSON.encode!(answer)}
+    defp dispatch_resume("tok_block_resume", {:result, {:ok, text}}, ctx) do
+      case :persistent_term.get({__MODULE__, :resume_gate, ctx.core}, :pass) do
+        :block -> block_for(ctx, {:resume_blocked, self()}, :unblock, "unblocked:" <> text)
+        :pass -> {:ok, "replayed:" <> text}
       end
+    end
+
+    defp dispatch_resume("tok_two_step", {:answer, %{"step" => 1}}, _ctx),
+      do: {:suspend, "tok_step_2", %{"step" => 2}, ask: %{"prompt" => "Confirm step 2?"}}
+
+    defp dispatch_resume("tok_step_2", {:answer, %{"step" => 2}}, ctx),
+      do: {:ok, "completed-two-step:" <> ctx.execution_id}
+
+    defp dispatch_resume(_token, {:result, {:ok, text}}, _ctx), do: {:ok, "resumed:" <> text}
+
+    defp dispatch_resume(_token, {:result, {:error, err}}, _ctx),
+      do: {:error, "resumed-err:" <> err}
+
+    defp dispatch_resume(_token, {:answer, answer}, _ctx),
+      do: {:ok, "answered:" <> JSON.encode!(answer)}
+  end
+
+  # Non-concurrent tool used to verify ToolQueue enforces serial execution after approval.
+  defmodule SerialProbeTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "serial_probe"
+
+    @impl true
+    def description, do: "serial tool that records concurrent overlap"
+
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def concurrent?, do: false
+
+    @impl true
+    def run(args, _cwd) do
+      ctx = Helyx.Tool.context()
+
+      if args["rich_api"] do
+        {:ok, ans} = Helyx.Tool.ask(%{"prompt" => "Nested tool ask?"})
+        ref = Helyx.Tool.start_call("park_tool", %{"plain_ok" => true})
+
+        nested_text =
+          receive do
+            {^ref, {:ok, text}} -> text
+            {^ref, {:error, err}} -> "err:" <> err
+          end
+
+        {:ok, %{id: bg_id}} = Helyx.Tool.background()
+        :ok = Helyx.Tool.started("bg-started:" <> ans["v"] <> ":" <> nested_text)
+        {:ok, "bg-finished:" <> bg_id}
+      else
+        counter = :persistent_term.get({__MODULE__, ctx.core})
+        active = :atomics.add_get(counter, 1, 1)
+        max_prev = :atomics.get(counter, 2)
+        if active > max_prev, do: :atomics.put(counter, 2, active)
+        Process.sleep(40)
+        :atomics.sub_get(counter, 1, 1)
+        {:ok, "serial:" <> to_string(args["n"]) <> ":" <> ctx.model}
+      end
+    end
+  end
+
+  # Long-lived tool source to prove IdleStop unloads suspended sessions with active sources.
+  defmodule IdleSourceTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def source(_info), do: Process.sleep(:infinity)
+
+    @impl true
+    def run(_args, _cwd), do: {:ok, "ok"}
+  end
+
+  # Hook registered BEFORE DurableApprovalHook to prove earlier policy changes deny on resume.
+  defmodule PrePolicyHook do
+    @behaviour Helyx.Hook
+
+    @impl true
+    def limit(_point), do: 5_000
+
+    @impl true
+    def before_tool(input) do
+      core = Helyx.Tool.context().core
+      {test, decision} = :persistent_term.get({__MODULE__, core}, {nil, :pass})
+      if test, do: send(test, {:pre_before, input})
+      decision
     end
   end
 
@@ -732,5 +839,646 @@ defmodule Helyx.Session.SuspensionTest do
       assert {:error, {:invalid_entry, _}} =
                Helyx.Store.Fold.rows([{"suspension", bad}], meta, store, dir, nil)
     end
+  end
+
+  @tag :tmp_dir
+  test "durable delivery acceptance replays on restart, crashed executing approval interrupts once, compact storage omits arguments, and tokens are session-unique",
+       %{tmp_dir: dir} do
+    core = start_core([LoopScriptProvider, ParkTool, DurableApprovalHook], sessions_dir: dir)
+    big_blob = String.duplicate("x", 32_768)
+
+    c_delivery = %Message.ToolCall{
+      id: "c_del",
+      name: "park_tool",
+      arguments: %{"token" => "tok_block_resume", "payload" => big_blob}
+    }
+
+    c_exec = %Message.ToolCall{
+      id: "c_exec",
+      name: "park_tool",
+      arguments: %{"block_exec" => true}
+    }
+
+    c_reuse1 = %Message.ToolCall{
+      id: "c_r1",
+      name: "park_tool",
+      arguments: %{"token" => "tok_reused"}
+    }
+
+    c_reuse2 = %Message.ToolCall{
+      id: "c_r2",
+      name: "park_tool",
+      arguments: %{"token" => "tok_reused"}
+    }
+
+    turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [{:tool_call, c_delivery}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "delivery-replayed"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_exec}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "exec-interrupted"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_reuse1}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:tool_call, c_reuse2}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "reuse-rejected"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t5_turns
+      )
+
+    register_pt({LoopScriptProvider, core}, {self(), turns})
+    register_pt({ParkTool, core}, self())
+    register_pt({ParkTool, :resume_gate, core}, :block)
+    register_pt({DurableApprovalHook, core}, {self(), :pass})
+
+    {:ok, s} = Sessions.start(core, model: "loop_script/ok", provider_opts: [tag: :custom])
+    {:ok, _snap, _ref} = Session.subscribe(s, answers: true)
+
+    # 1. deliver_result persists acceptance before :ok; Sessions.stop mid-resume replays on reload
+    #    and rejects duplicate delivery; suspension entries do NOT duplicate 32 KiB arguments.
+    :ok = Session.prompt(s, "run durable delivery")
+    _ = collect_until(:turn_suspended)
+
+    {:ok, entries} = Helyx.Store.list_entries(Helyx.Core.store(core), session_id: s.id)
+    susp_entries = Enum.filter(entries, &(&1.type == "suspension"))
+    assert susp_entries != []
+
+    assert Enum.all?(susp_entries, fn e ->
+             byte_size(JSON.encode!(e.payload)) < 4_096
+           end)
+
+    # Sessions.deliver_result works directly on an already-loaded session with custom provider_opts.
+    :ok = Sessions.deliver_result(core, s.id, "tok_block_resume", {:ok, "webhook-42"})
+    assert_receive {:resume_blocked, _pid}
+    assert {:error, :unknown_token} = Session.deliver_result(s, "tok_block_resume", {:ok, "dup"})
+
+    # Kill session while resume/3 is blocked; unblock gate and reload -> replays accepted delivery!
+    :ok = Sessions.stop(s)
+    :persistent_term.put({ParkTool, :resume_gate, core}, :pass)
+    {:ok, s2, :started} = Sessions.resume(core, id: s.id, provider_opts: [tag: :custom])
+    {:ok, snap2, _ref2} = Session.subscribe(s2, answers: true)
+
+    if snap2.turn != nil do
+      _ = collect_until(:turn_end)
+    end
+
+    assert_receive {:loop_stream, _first}
+    assert_receive {:loop_stream, replayed_msgs}
+
+    assert Enum.any?(replayed_msgs, fn m ->
+             m.role == :tool_result and m.tool_call_id == "c_del" and
+               Message.text(m) == "replayed:webhook-42"
+           end)
+
+    assert {:error, :not_suspended} = Session.deliver_result(s2, "tok_block_resume", {:ok, "dup"})
+
+    # 2. Approved tool killed mid-execution (:executing) recovers as interrupted; never re-asks or re-runs.
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :suspend})
+    :ok = Session.prompt(s2, "run executing tool")
+    ap_events = collect_until(:turn_suspended)
+    assert [%{ask_id: ap_ask_id, execution_id: ap_exec_id}] = of_type(ap_events, :ask)
+
+    :ok = Sessions.answer(core, s2.id, ap_ask_id, %{"decision" => "allow"})
+    assert_receive {:exec_started, _tool_pid, ^ap_exec_id}
+
+    :ok = Sessions.stop(s2)
+    {:ok, s3, :started} = Sessions.resume(core, id: s.id, provider_opts: [tag: :custom])
+    {:ok, snap3, _ref3} = Session.subscribe(s3, answers: true)
+
+    if snap3.turn != nil do
+      _ = collect_until(:turn_end)
+    end
+
+    refute_receive {:exec_started, _, _}, 50
+    assert {:error, :not_waiting} = Session.answer(s3, ap_ask_id, %{"decision" => "allow"})
+
+    {:ok, final_snap3, _} = Session.subscribe(s3)
+
+    assert Enum.any?(final_snap3.messages, fn m ->
+             m.role == :tool_result and m.tool_call_id == "c_exec" and m.is_error == true and
+               Message.text(m) =~ "session stopped while this tool call ran"
+           end)
+
+    # 3. Reusing a token from an earlier aborted turn is rejected durably across the session.
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :pass})
+    :ok = Session.prompt(s3, "first token")
+    _ = collect_until(:turn_suspended)
+    :ok = Session.abort(s3)
+    _ = collect_until(:turn_end)
+
+    :ok = Session.prompt(s3, "reuse token")
+    reuse_events = collect_until(:turn_end)
+    assert [%{message: reuse_msg}] = of_type(reuse_events, :tool_execution_end)
+    assert reuse_msg.is_error == true
+    assert Message.text(reuse_msg) =~ "duplicate suspension token"
+
+    # 4. Defense-in-depth: an already-recorded tool_result deduplicates its suspension item on reload.
+    {:ok, s4} = Sessions.start(core, model: "loop_script/ok")
+    {:ok, _snap4, _ref4} = Session.subscribe(s4)
+
+    turns4 =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "c_dedup",
+                  name: "park_tool",
+                  arguments: %{"token" => "tok_dedup"}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "dedup-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t5_dedup_turns
+      )
+
+    :persistent_term.put({LoopScriptProvider, core}, {self(), turns4})
+    :ok = Session.prompt(s4, "dedup check")
+    dedup_susp = collect_until(:turn_suspended)
+    assert [%{calls: [%{execution_id: dedup_exec}]}] = of_type(dedup_susp, :turn_suspended)
+    :ok = Sessions.stop(s4)
+
+    # Simulate a crash between writing tool_result and clearing suspension by inserting tool_result directly.
+    manual_msg = %{
+      Message.tool_result(
+        %Message.ToolCall{id: "c_dedup", name: "park_tool", arguments: %{}},
+        {:ok, "already-saved"}
+      )
+      | id: Helyx.Session.Id.new(),
+        execution_id: dedup_exec
+    }
+
+    :ok =
+      Helyx.Store.append_entry(
+        Helyx.Core.store(core),
+        s4.id,
+        "message",
+        Helyx.Store.Codec.encode(manual_msg)
+      )
+
+    {:ok, s4_reloaded, :started} = Sessions.resume(core, id: s4.id)
+    {:ok, snap4_r, _} = Session.subscribe(s4_reloaded)
+    if snap4_r.turn != nil, do: _ = collect_until(:turn_end)
+
+    assert {:error, :not_suspended} =
+             Session.deliver_result(s4_reloaded, "tok_dedup", {:ok, "dup"})
+  end
+
+  @tag :tmp_dir
+  test "early answer/delivery while sibling runs, immediate sibling flush, full tool API after approval, ToolQueue serial order, and background suspend refusal",
+       %{tmp_dir: dir} do
+    core =
+      start_core(
+        [LoopScriptProvider, ParkTool, SerialProbeTool, DurableApprovalHook],
+        sessions_dir: dir
+      )
+
+    counter = :atomics.new(2, [])
+    register_pt({SerialProbeTool, core}, counter)
+    register_pt({ParkTool, core}, self())
+    register_pt({DurableApprovalHook, core}, {self(), :pass})
+
+    c_early = %Message.ToolCall{
+      id: "c_early",
+      name: "park_tool",
+      arguments: %{"token" => "tok_early", "ask" => %{"prompt" => "Early ask?"}}
+    }
+
+    c_fast_sib = %Message.ToolCall{
+      id: "c_fast_sib",
+      name: "park_tool",
+      arguments: %{"sibling" => true}
+    }
+
+    c_slow_sib = %Message.ToolCall{
+      id: "c_slow_sib",
+      name: "park_tool",
+      arguments: %{"block_sibling" => true}
+    }
+
+    c_rich = %Message.ToolCall{
+      id: "c_rich",
+      name: "serial_probe",
+      arguments: %{"rich_api" => true}
+    }
+
+    c_ser1 = %Message.ToolCall{id: "c_ser1", name: "serial_probe", arguments: %{"n" => 1}}
+    c_ser2 = %Message.ToolCall{id: "c_ser2", name: "serial_probe", arguments: %{"n" => 2}}
+
+    c_bg_susp = %Message.ToolCall{
+      id: "c_bgs",
+      name: "park_tool",
+      arguments: %{"bg_suspend" => true}
+    }
+
+    turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               {:tool_call, c_early},
+               {:tool_call, c_fast_sib},
+               {:tool_call, c_slow_sib},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "early-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_rich}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "rich-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [
+               {:tool_call, c_ser1},
+               {:tool_call, c_ser2},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "serial-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_bg_susp}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "bg-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t6_turns
+      )
+
+    register_pt({LoopScriptProvider, core}, {self(), turns})
+
+    {:ok, s} = Sessions.start(core, model: "loop_script/ok")
+    {:ok, _snap, _ref} = Session.subscribe(s, answers: true)
+
+    # 1. Early answer while slow sibling is STILL running + immediate fast sibling flush!
+    :ok = Session.prompt(s, "early answer test")
+    assert_receive {:sibling_started, sib_pid}
+
+    # Wait for c_early :ask and c_fast_sib :tool_execution_end BEFORE slow sibling is released!
+    early_ask_id =
+      receive do
+        {:helyx_event, %{type: :ask, data: %{call_id: "c_early", ask_id: id}}} -> id
+      after
+        2_000 -> flunk("did not receive early ask")
+      end
+
+    # Fast sibling result is flushed immediately while slow sibling is still blocked!
+    assert_receive {:helyx_event,
+                    %{type: :tool_execution_end, data: %{message: %{tool_call_id: "c_fast_sib"}}}},
+                   2_000
+
+    # Answering the advertised ask succeeds immediately while slow sibling is still running!
+    :ok = Session.answer(s, early_ask_id, %{"ok" => true})
+    send(sib_pid, :release_sibling)
+
+    early_end = collect_until(:turn_end)
+    assert [%{outcome: :done}] = of_type(early_end, :turn_end)
+
+    # 2. Full tool API (Tool.ask, Tool.start_call, Tool.background) inside a durably approved tool!
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :suspend})
+    :ok = Session.prompt(s, "rich api test")
+    rich_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: rich_ap_ask}] = of_type(rich_susp, :ask)
+    :ok = Session.answer(s, rich_ap_ask, %{"decision" => "allow"})
+
+    # Tool itself issues a live Tool.ask while running inside %Flow.Suspended{}!
+    inner_ask_id =
+      receive do
+        {:helyx_event,
+         %{type: :ask, data: %{request: %{"prompt" => "Nested tool ask?"}, ask_id: id}}} ->
+          id
+      after
+        2_000 -> flunk("approved tool could not issue live Tool.ask")
+      end
+
+    # Disable hook suspension for the nested start_call child.
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :pass})
+    :ok = Session.answer(s, inner_ask_id, %{"v" => "yes"})
+    rich_end = collect_until(:turn_end)
+    assert [%{outcome: :done}] = of_type(rich_end, :turn_end)
+    assert [%{message: rich_msg}] = of_type(rich_end, :tool_execution_end)
+    assert Message.text(rich_msg) =~ "bg-started:yes:ran:"
+
+    # Wait for background run turn to finish cleanly before next prompt.
+    receive do
+      {:helyx_event, %{type: :turn_end}} -> :ok
+    after
+      500 -> :ok
+    end
+
+    # 3. Two non-concurrent approved tools execute strictly serially via ToolQueue (never concurrently!).
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :suspend})
+    :ok = Session.prompt(s, "two serial tools")
+    ser_susp = collect_until(:turn_suspended)
+    ser_asks = of_type(ser_susp, :ask)
+    assert length(ser_asks) == 2
+
+    # Switch model to non-suspendable harness while suspended: original turn MUST keep loop_script/ok!
+    :ok = Session.set_model(s, "loop_script/ok")
+
+    for %{ask_id: aid} <- ser_asks do
+      :ok = Session.answer(s, aid, %{"decision" => "allow"})
+    end
+
+    ser_end = collect_until(:turn_end)
+    assert [%{outcome: :done}] = of_type(ser_end, :turn_end)
+    assert :atomics.get(counter, 2) == 1
+
+    # 4. Background run returning {:suspend, ...} fails cleanly without crashing the session!
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :pass})
+    :ok = Session.prompt(s, "bg suspend")
+    _ = collect_until(:turn_end)
+
+    Helyx.Test.Events.wait_until(fn ->
+      snap = Helyx.Test.Events.snapshot(s)
+
+      snap.turn == nil and
+        Enum.any?(snap.messages, fn m ->
+          m.role == :user and
+            Message.render_text(m) =~
+              "durable suspension is not supported in background tool runs"
+        end)
+    end)
+
+    assert Process.alive?(Session.pid(s))
+  end
+
+  @tag :tmp_dir
+  test "security hooks (pre-hook & before tool.resume), removed tool refusal, persisted mode narrowing, set_model preservation, IdleStop with source, queue/timer hygiene, order-independent expiry, and store failure seq monotonicity",
+       %{tmp_dir: dir} do
+    core =
+      start_core(
+        [
+          LoopScriptProvider,
+          HarnessStubProvider,
+          ParkTool,
+          SerialProbeTool,
+          IdleSourceTool,
+          PrePolicyHook,
+          DurableApprovalHook
+        ],
+        sessions_dir: dir,
+        idle_stop_ms: 40
+      )
+
+    counter = :atomics.new(2, [])
+    register_pt({SerialProbeTool, core}, counter)
+    register_pt({ParkTool, core}, self())
+    register_pt({PrePolicyHook, core}, {self(), :pass})
+    register_pt({DurableApprovalHook, core}, {self(), :suspend})
+
+    c_pre = %Message.ToolCall{id: "c_pre", name: "park_tool", arguments: %{"plain_ok" => true}}
+
+    c_res_hook = %Message.ToolCall{
+      id: "c_rh",
+      name: "park_tool",
+      arguments: %{"token" => "tok_rh"}
+    }
+
+    c_mode = %Message.ToolCall{id: "c_mode", name: "park_tool", arguments: %{"plain_ok" => true}}
+
+    c_model = %Message.ToolCall{id: "c_mod", name: "serial_probe", arguments: %{"n" => 9}}
+
+    c_ord_a = %Message.ToolCall{
+      id: "c_oa",
+      name: "park_tool",
+      arguments: %{"token" => "tok_oa"}
+    }
+
+    c_ord_b = %Message.ToolCall{
+      id: "c_ob",
+      name: "park_tool",
+      arguments: %{"token" => "tok_ob", "ttl_ms" => 50}
+    }
+
+    c_ab_q = %Message.ToolCall{
+      id: "c_abq",
+      name: "park_tool",
+      arguments: %{"token" => "tok_abq"}
+    }
+
+    c_ab_sib = %Message.ToolCall{
+      id: "c_absib",
+      name: "park_tool",
+      arguments: %{"block_sibling" => true}
+    }
+
+    turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [{:tool_call, c_pre}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "pre-denied"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_res_hook}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "rh-denied"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_mode}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "mode-kept"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [{:tool_call, c_model}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+             [{:text_delta, "model-kept"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [
+               {:tool_call, c_ord_a},
+               {:tool_call, c_ord_b},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "order-resumed"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+             [
+               {:tool_call, c_ab_q},
+               {:tool_call, c_ab_sib},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ]
+           ]
+         end},
+        id: :t7_turns
+      )
+
+    register_pt({LoopScriptProvider, core}, {self(), turns})
+
+    {:ok, s} = Sessions.start(core, model: "loop_script/ok", permission_mode: :full_access)
+    {:ok, _snap, _ref} = Session.subscribe(s, answers: true)
+
+    # 1. Hook BEFORE the suspending hook changes from :pass to {:deny, "pre-revoked"} -> tool denied!
+    :ok = Session.prompt(s, "pre hook check")
+    pre_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: pre_ask}] = of_type(pre_susp, :ask)
+    :persistent_term.put({PrePolicyHook, core}, {self(), {:deny, "pre-revoked"}})
+    :ok = Session.answer(s, pre_ask, %{"decision" => "allow"})
+    pre_end = collect_until(:turn_end)
+    assert [%{message: pre_msg}] = of_type(pre_end, :tool_execution_end)
+    assert pre_msg.is_error == true and Message.text(pre_msg) =~ "pre-revoked"
+
+    # 2. Policy before_tool hook denies tool.resume/3 when policy revokes permission!
+    :persistent_term.put({PrePolicyHook, core}, {self(), :pass})
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :pass})
+    :ok = Session.prompt(s, "resume hook check")
+    _ = collect_until(:turn_suspended)
+    :persistent_term.put({PrePolicyHook, core}, {self(), {:deny, "resume-revoked"}})
+    :ok = Session.deliver_result(s, "tok_rh", {:ok, "payload"})
+    rh_end = collect_until(:turn_end)
+    assert [%{message: rh_msg}] = of_type(rh_end, :tool_execution_end)
+    assert rh_msg.is_error == true and Message.text(rh_msg) =~ "resume-revoked"
+
+    # 3. Mode narrowing while suspended (full_access -> supervised -> full_access) persists :supervised!
+    :persistent_term.put({PrePolicyHook, core}, {self(), :pass})
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :suspend})
+    :ok = Session.prompt(s, "mode narrowing check")
+    mode_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: mode_ask}] = of_type(mode_susp, :ask)
+    :ok = Session.set_mode(s, permission_mode: :supervised)
+    :ok = Session.set_mode(s, permission_mode: :full_access)
+    :ok = Session.answer(s, mode_ask, %{"decision" => "allow"})
+    mode_end = collect_until(:turn_end)
+    assert [%{message: mode_msg}] = of_type(mode_end, :tool_execution_end)
+    assert Message.text(mode_msg) =~ "ran:supervised:"
+
+    # 4. set_model to non-suspendable harness while suspended preserves susp.model for original turn!
+    :ok = Session.prompt(s, "model preservation check")
+    mod_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: mod_ask}] = of_type(mod_susp, :ask)
+    :ok = Session.set_model(s, "harness_stub/ok")
+    :ok = Session.answer(s, mod_ask, %{"decision" => "allow"})
+    mod_end = collect_until(:turn_end)
+    assert [%{outcome: :done}] = of_type(mod_end, :turn_end)
+    assert [%{message: mod_msg}] = of_type(mod_end, :tool_execution_end)
+    assert Message.text(mod_msg) == "serial:9:loop_script/ok"
+    :ok = Session.set_model(s, "loop_script/ok")
+
+    # 5. Order-independent expiry: A delivered then B expires -> turn RESUMES so model sees A + B!
+    :persistent_term.put({DurableApprovalHook, core}, {self(), :pass})
+    :ok = Session.prompt(s, "order independent expiry")
+    _ = collect_until(:turn_suspended)
+    :ok = Session.deliver_result(s, "tok_oa", {:ok, "A-delivered"})
+    ord_end = collect_until(:turn_end)
+    assert [%{outcome: :done}] = of_type(ord_end, :turn_end)
+
+    assert Enum.any?(
+             of_type(ord_end, :tool_execution_end),
+             &(Message.text(&1.message) =~ "A-delivered")
+           )
+
+    assert Enum.any?(
+             of_type(ord_end, :tool_execution_end),
+             &(Message.text(&1.message) =~ "expired")
+           )
+
+    # 6. Queued follow-up & steer before suspension: dropped on abort with :queue_dropped
+    #    (never starts a new turn) + stale expiry timer ignored in Idle!
+    :ok = Session.prompt(s, "abort queue check")
+    assert_receive {:sibling_started, ab_sib_pid}
+    :ok = Session.follow_up(s, "queued before suspend")
+    :ok = Session.steer(s, "steer before suspend")
+    send(ab_sib_pid, :release_sibling)
+    ab_susp = collect_until(:turn_suspended)
+    assert of_type(ab_susp, :steer_unconfirmed) == []
+
+    :ok = Session.abort(s)
+    ab_end = collect_until(:turn_end)
+    assert [%{messages: dropped_msgs}] = of_type(ab_end, :queue_dropped)
+    assert length(dropped_msgs) == 2
+    refute_receive {:helyx_event, %{type: :turn_start}}, 60
+    send(Session.pid(s), {:timeout, make_ref(), :suspension_expiry})
+    assert Process.alive?(Session.pid(s))
+    :ok = Sessions.stop(s)
+
+    # 7. Removed tool (tools: []) on reload fails closed (never returns raw JSON) + IdleStop unloads
+    #    even with long-lived IdleSourceTool running!
+    turns_rm =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "c_rm",
+                  name: "park_tool",
+                  arguments: %{"token" => "tok_rm", "ask" => %{"prompt" => "Answer?"}}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "removed-handled"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t7_rm_turns
+      )
+
+    :persistent_term.put({LoopScriptProvider, core}, {self(), turns_rm})
+    {:ok, s_rm} = Sessions.start(core, model: "loop_script/ok")
+
+    test_pid = self()
+
+    sub_pid =
+      spawn_link(fn ->
+        {:ok, _snap, _r} = Session.subscribe(s_rm, answers: true)
+        send(test_pid, {:sub_rm_ready, self()})
+
+        Stream.repeatedly(fn ->
+          receive do
+            {:helyx_event, _} = msg -> send(test_pid, msg)
+            :leave -> :stop
+          end
+        end)
+        |> Enum.take_while(&(&1 != :stop))
+      end)
+
+    assert_receive {:sub_rm_ready, ^sub_pid}
+    :ok = Session.prompt(s_rm, "park with source")
+    rm_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: rm_ask}] = of_type(rm_susp, :ask)
+
+    # Detach subscriber -> IdleStop unloads cleanly despite IdleSourceTool running!
+    sub_ref = Process.monitor(sub_pid)
+    send(sub_pid, :leave)
+    assert_receive {:DOWN, ^sub_ref, :process, ^sub_pid, :normal}
+    :ok = wait_until_gone(s_rm)
+
+    # Reload with tools: [] -> answering must reject unavailable tool (never return raw JSON)!
+    {:ok, s_rm2, :started} = Sessions.resume(core, id: s_rm.id, tools: [])
+    {:ok, _snap, _r2} = Session.subscribe(s_rm2, answers: true)
+    :ok = Session.answer(s_rm2, rm_ask, %{"ok" => true})
+    rm_end = collect_until(:turn_end)
+    assert [%{message: rm_msg}] = of_type(rm_end, :tool_execution_end)
+    assert rm_msg.is_error == true and Message.text(rm_msg) =~ "is no longer available"
+    :ok = Sessions.stop(s_rm2)
+
+    # 8. Store write failure at park_call flips persisting: false and preserves monotonic event seq!
+    ro_dir = Path.join(dir, "ro")
+    File.mkdir_p!(ro_dir)
+    ro_core = start_core([LoopScriptProvider, ParkTool], sessions_dir: ro_dir)
+
+    ro_turns =
+      start_supervised!(
+        {Agent,
+         fn ->
+           [
+             [
+               {:tool_call,
+                %Message.ToolCall{
+                  id: "c_ro",
+                  name: "park_tool",
+                  arguments: %{"token" => "tok_ro"}
+                }},
+               {:done, %{stop_reason: :tool_use, usage: nil}}
+             ],
+             [{:text_delta, "ro-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+           ]
+         end},
+        id: :t7_ro_turns
+      )
+
+    register_pt({LoopScriptProvider, ro_core}, {self(), ro_turns})
+    {:ok, s_ro} = Sessions.start(ro_core, model: "loop_script/ok")
+    {:ok, _snap, _r_ro} = Session.subscribe(s_ro)
+
+    # Switch SQLite connection to read-only right after session creation so park write fails.
+    :ok = Helyx.Store.execute(Helyx.Core.store(ro_core), "PRAGMA query_only = ON")
+
+    :ok = Session.prompt(s_ro, "read only park")
+    ro_events = collect_until(:turn_end)
+    seqs = Enum.map(ro_events, & &1.seq)
+    assert seqs == Enum.uniq(seqs)
+    assert seqs == Enum.sort(seqs)
+    {:ok, ro_snap, _} = Session.subscribe(s_ro)
+    assert ro_snap.persisting == false
+    :ok = Helyx.Store.execute(Helyx.Core.store(ro_core), "PRAGMA query_only = OFF")
   end
 end

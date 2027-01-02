@@ -164,29 +164,34 @@ defmodule Helyx.Session.Server.Records do
     do: persist(state, &Store.append_suspension(&1, entry))
 
   @doc false
-  def record_suspended_result(
-        state,
-        turn_id,
-        %Message.ToolCall{} = call,
-        exec_id,
-        result,
-        ui_blocks \\ []
-      ) do
-    {result, blocks} =
-      case result do
-        {status, content, b} when status in [:ok, :error] -> {{status, content}, b}
-        other -> {other, ui_blocks}
-      end
+  def record_suspended_results_and_suspension(state, turn_id, result_specs, suspension_entry)
+      when is_list(result_specs) and is_map(suspension_entry) do
+    messages =
+      Enum.map(result_specs, fn {call, exec_id, result, ui_blocks} ->
+        {result, blocks} =
+          case result do
+            {status, content, b} when status in [:ok, :error] -> {{status, content}, b}
+            other -> {other, ui_blocks}
+          end
 
-    message = %{
-      Message.tool_result(call, result)
-      | id: Id.new(),
-        execution_id: exec_id,
-        ui_blocks: blocks
-    }
+        %{
+          Message.tool_result(call, result)
+          | id: Id.new(),
+            execution_id: exec_id,
+            ui_blocks: blocks
+        }
+      end)
 
-    state = append_message(state, message)
-    emit(state, turn_id, :tool_execution_end, %{message: message})
+    entries =
+      Enum.map(messages, &{"message", Store.Codec.encode(&1)}) ++
+        [{"suspension", suspension_entry}]
+
+    state = persist(state, &Store.append_entries(&1, entries))
+    state = %{state | transcript: state.transcript ++ messages}
+
+    Enum.reduce(messages, state, fn message, acc ->
+      emit(acc, turn_id, :tool_execution_end, %{message: message})
+    end)
   end
 
   defp persist_compaction(state, append, tokens_after) do
