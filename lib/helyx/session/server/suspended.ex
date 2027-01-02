@@ -12,15 +12,17 @@ defmodule Helyx.Session.Server.Suspended do
 
   alias Helyx.Message.ToolCall
   alias Helyx.Provider, as: ProviderBehaviour
-  alias Helyx.Session.{Id, Input, Progress, Runs, Suspension, ToolQueue, Transcript, Turn}
+  alias Helyx.Session.{Id, Input, Progress, Runs, Suspension, ToolQueue, ToolRegistry}
   alias Helyx.Session.Server.{Asks, Calls, Executions, Flow, IdleStop, Records, State}
   alias Helyx.Session.Server.Flow.{Provider, Suspended}
   alias Helyx.Session.Server.{Steering, ToolRuns, TurnInactivity, TurnLoop, UIBlocks, Wait}
   alias Helyx.Session.Suspension.Item
+  alias Helyx.Session.{Transcript, Turn}
 
   @expired_tool_error "suspended tool call expired"
   @expired_turn_error "suspended turn expired"
-  @sources_wait_ms 5_000
+  # Covers bundled MCP source startup timeout (30s) plus margin.
+  @sources_wait_ms 35_000
 
   @doc "Builds the real `%Turn{}` backing `%Flow.Suspended{}` so `ToolQueue` and full tool APIs work."
   @spec build_turn(State.t(), Suspension.t()) :: Turn.t()
@@ -51,13 +53,18 @@ defmodule Helyx.Session.Server.Suspended do
   @spec on_open(State.t()) :: State.t()
   def on_open(%State{phase: %Suspended{suspension: %Suspension{}}} = state) do
     state
-    |> narrow_modes()
+    |> narrow_modes_on_open()
     |> resolve_crashed_executing()
     |> check_expiry(:on_open)
     |> finish_or_replay_on_open()
   end
 
   def on_open(state), do: state
+
+  defp narrow_modes_on_open(%State{phase: %Suspended{suspension: %Suspension{} = susp}} = state) do
+    state = narrow_modes(state)
+    if state.save == :stopped, do: fail_persistence(state, susp, :on_open), else: state
+  end
 
   @doc """
   Attempts to durably park a running tool call that returned `{:suspend_tool, spec}` or
@@ -105,7 +112,7 @@ defmodule Helyx.Session.Server.Suspended do
     state = emit(state, turn.id, :turn_suspended, Suspension.event_data(parked))
 
     state
-    |> enqueue_accepted_items(:force)
+    |> enqueue_accepted_items(:defer_sources)
     |> arm_timer()
     |> IdleStop.arm()
   end
@@ -187,7 +194,11 @@ defmodule Helyx.Session.Server.Suspended do
   @doc "Called when dynamic tool sources register tools or exit so deferred accepted replays proceed."
   @spec sources_updated(State.t()) :: State.t()
   def sources_updated(%State{phase: %Suspended{suspension: %Suspension{}}} = state) do
-    mode = if map_size(state.sources) == 0, do: :force, else: :defer_sources
+    mode =
+      if ToolRegistry.sources_pending?(state.registry, state.sources),
+        do: :defer_sources,
+        else: :force
+
     state |> enqueue_accepted_items(mode) |> IdleStop.arm()
   end
 
@@ -306,7 +317,7 @@ defmodule Helyx.Session.Server.Suspended do
   defp continue_after_call(%State{phase: %Suspended{}} = state, effects, snapshot) do
     state
     |> run_queued_effects(effects, snapshot)
-    |> enqueue_accepted_items(:force)
+    |> enqueue_accepted_items(:defer_sources)
   end
 
   defp continue_after_call(state, _effects, _snapshot), do: state
@@ -336,7 +347,7 @@ defmodule Helyx.Session.Server.Suspended do
 
     if releasing? do
       cleanup = %{turn_id: susp.turn_id, scope: :all, revoked_ids: [], error: nil}
-      wait = %Wait{cleanup: cleanup, turn: susp.turn_id, callers: [from]}
+      wait = %Wait{cleanup: cleanup, turn: susp.turn_id, stop_callers: [from]}
       %{state | phase: %Flow.Waiting{wait: wait, provider: :none}}
     else
       GenServer.reply(from, :ok)
@@ -425,6 +436,7 @@ defmodule Helyx.Session.Server.Suspended do
     cancel_timers(susp)
     state = Asks.finish(state)
     {revoked_ids, releasing?, state} = Runs.revoke(state, susp.turn_id)
+    state = close_open_items_in_memory(state, susp)
 
     if mode == :live do
       state = Steering.end_turn(state, susp.turn_id, false)
@@ -433,6 +445,26 @@ defmodule Helyx.Session.Server.Suspended do
     else
       state = if revoked_ids == [], do: state, else: Steering.revoked(state, revoked_ids)
       TurnLoop.settle(%{state | phase: %Flow.Idle{provider: :none}})
+    end
+  end
+
+  defp close_open_items_in_memory(state, %Suspension{turn_id: turn_id, items: items} = susp) do
+    open_ids = state.transcript |> Transcript.open_calls() |> MapSet.new(& &1.id)
+
+    unanswered =
+      for %Item{call_id: cid} = item <- items,
+          MapSet.member?(open_ids, cid),
+          do: {item_call(item), item.execution_id, {:error, Runs.persistence_refusal()}, []}
+
+    if unanswered == [] do
+      state
+    else
+      Records.record_suspended_results_and_suspension(
+        state,
+        turn_id,
+        unanswered,
+        Suspension.encode_entry(susp, :cancelled)
+      )
     end
   end
 
@@ -680,7 +712,8 @@ defmodule Helyx.Session.Server.Suspended do
         state
         |> put_phase(next_susp, turn)
         |> maybe_emit_ask_end(susp.turn_id, item, ask_outcome)
-        |> enqueue_item(accepted_item, :force)
+        |> enqueue_item(accepted_item, :defer_sources)
+        |> sync_sources_timer(:defer_sources)
         |> arm_timer()
         |> IdleStop.arm()
 
@@ -747,7 +780,8 @@ defmodule Helyx.Session.Server.Suspended do
   end
 
   defp defer_for_sources?(state, %Item{tool: tool_name}, :defer_sources) do
-    map_size(state.sources) > 0 and Runs.lookup_tool(state, tool_name) == :error
+    ToolRegistry.sources_pending?(state.registry, state.sources) and
+      Runs.lookup_tool(state, tool_name) == :error
   end
 
   defp defer_for_sources?(_state, _item, _mode), do: false
@@ -778,6 +812,16 @@ defmodule Helyx.Session.Server.Suspended do
       true ->
         state
     end
+  end
+
+  defp sync_sources_timer(
+         %State{phase: %Suspended{suspension: %Suspension{sources_timer: ref} = susp, turn: turn}} =
+           state,
+         :force
+       )
+       when ref != nil do
+    cancel_timer(ref)
+    put_phase(state, %{susp | sources_timer: nil}, turn)
   end
 
   defp sync_sources_timer(state, _mode), do: state

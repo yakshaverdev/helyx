@@ -218,7 +218,19 @@ defmodule Helyx.Store.Fold do
             &MapSet.put(&2, &1)
           )
 
-        {:ok, %{acc | suspension: susp, used_suspension_tokens: tokens}}
+        deliveries =
+          for %Suspension.Item{stage: :accepted, call_id: cid, accepted: del} <- susp.items,
+              del != nil,
+              into: acc.accepted_deliveries,
+              do: {cid, del}
+
+        {:ok,
+         %{
+           acc
+           | suspension: susp,
+             accepted_deliveries: deliveries,
+             used_suspension_tokens: tokens
+         }}
 
       {:ok, {:accepted, turn_id, call_id, delivery}} ->
         {:ok, apply_accepted_fold(acc, turn_id, call_id, delivery)}

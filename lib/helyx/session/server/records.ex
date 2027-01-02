@@ -187,16 +187,11 @@ defmodule Helyx.Session.Server.Records do
         [{"suspension", suspension_entry}]
 
     state = persist(state, &Store.append_entries(&1, entries))
+    state = %{state | transcript: state.transcript ++ messages}
 
-    if state.save == :stopped do
-      state
-    else
-      state = %{state | transcript: state.transcript ++ messages}
-
-      Enum.reduce(messages, state, fn message, acc ->
-        emit(acc, turn_id, :tool_execution_end, %{message: message})
-      end)
-    end
+    Enum.reduce(messages, state, fn message, acc ->
+      emit(acc, turn_id, :tool_execution_end, %{message: message})
+    end)
   end
 
   defp persist_compaction(state, append, tokens_after) do

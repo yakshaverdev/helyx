@@ -282,6 +282,20 @@ defmodule Helyx.Session.Server.TurnLoop do
     progress(put_in(state.phase.wait.callers, [from]))
   end
 
+  def prepare_stop(%State{phase: %Idle{}} = state, from) do
+    state = Steering.abort(state)
+    GenServer.reply(from, :ok)
+    state
+  end
+
+  def prepare_stop(%State{phase: %Waiting{}} = state, from),
+    do: progress(Wait.prepare_stop(state, from))
+
+  def prepare_stop(%State{phase: %{turn: %Turn{}}} = state, from) do
+    state = Wait.finish(state, :aborted)
+    progress(put_in(state.phase.wait.stop_callers, [from]))
+  end
+
   def progress(%State{phase: %Waiting{provider: %Provider{status: :dying}}} = state), do: state
 
   def progress(%State{phase: %Waiting{}, summary_call: %Summary{}} = state), do: state
@@ -300,6 +314,7 @@ defmodule Helyx.Session.Server.TurnLoop do
         } = state
       ) do
     Enum.each(wait.callers, &GenServer.reply(&1, wait.reply_value))
+    Enum.each(wait.stop_callers, &GenServer.reply(&1, :ok))
     settle(%{state | phase: %Idle{provider: phase.provider}})
   end
 

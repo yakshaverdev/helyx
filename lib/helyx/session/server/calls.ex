@@ -171,7 +171,8 @@ defmodule Helyx.Session.Server.Calls do
   def handle(:prepare_stop, from, %State{phase: %Flow.Suspended{}} = state),
     do: {:noreply, Suspended.prepare_stop(state, from)}
 
-  def handle(:prepare_stop, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
+  def handle(:prepare_stop, from, %State{} = state),
+    do: {:noreply, TurnLoop.prepare_stop(state, from)}
 
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
 
