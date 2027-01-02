@@ -97,10 +97,9 @@ defmodule Helyx.Session.Server.Wait do
   defp cancel_parked(state, %Turn{parked: []}, outcome), do: {state, outcome, :ok}
 
   defp cancel_parked(state, %Turn{} = turn, outcome) do
-    was_saving? = match?({:saving, _}, state.save)
     state = Suspended.cancel_turn_parked(state, turn)
 
-    if was_saving? and state.save == :stopped,
+    if state.save == :stopped,
       do: {state, {:error, Runs.persistence_refusal()}, {:error, :persistence_failed}},
       else: {state, outcome, :ok}
   end

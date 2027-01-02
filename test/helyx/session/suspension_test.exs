@@ -1196,14 +1196,7 @@ defmodule Helyx.Session.SuspensionTest do
              [{:text_delta, "early-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
              [{:tool_call, c_rich}, {:done, %{stop_reason: :tool_use, usage: nil}}],
              [{:text_delta, "rich-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
-             [
-               {:tool_call, c_ser1},
-               {:tool_call, c_ser2},
-               {:done, %{stop_reason: :tool_use, usage: nil}}
-             ],
-             [{:text_delta, "serial-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
-             [{:tool_call, c_bg_susp}, {:done, %{stop_reason: :tool_use, usage: nil}}],
-             [{:text_delta, "bg-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+             [{:text_delta, "bg-wake-ok"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
            ]
          end},
         id: :t6_turns
@@ -1263,12 +1256,39 @@ defmodule Helyx.Session.SuspensionTest do
     assert [%{message: rich_msg}] = of_type(rich_end, :tool_execution_end)
     assert Message.text(rich_msg) =~ "bg-started:yes:ran:"
 
-    # Wait for background run turn to finish cleanly before next prompt.
-    receive do
-      {:helyx_event, %{type: :turn_end}} -> :ok
-    after
-      500 -> :ok
-    end
+    # Wait for background run and any wake turn to finish, then set the exact script for step 3+4!
+    Helyx.Test.Events.wait_until(fn ->
+      snap = Helyx.Test.Events.snapshot(s)
+
+      snap.turn == nil and snap.queue.running == 0 and
+        Enum.any?(
+          snap.messages,
+          &(&1.role == :user and Message.render_text(&1) =~ "bg-finished:")
+        )
+    end)
+
+    Agent.update(turns, fn _ ->
+      [
+        [
+          {:tool_call, c_ser1},
+          {:tool_call, c_ser2},
+          {:done, %{stop_reason: :tool_use, usage: nil}}
+        ],
+        [{:text_delta, "serial-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
+        [{:tool_call, c_bg_susp}, {:done, %{stop_reason: :tool_use, usage: nil}}],
+        [{:text_delta, "bg-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}]
+      ]
+    end)
+
+    # Flush any residual events from the background wake turn before starting step 3.
+    Stream.repeatedly(fn ->
+      receive do
+        {:helyx_event, _} -> :more
+      after
+        0 -> :done
+      end
+    end)
+    |> Enum.take_while(&(&1 == :more))
 
     # 3. Two non-concurrent approved tools execute strictly serially via ToolQueue (never concurrently!).
     :persistent_term.put({DurableApprovalHook, core}, {self(), :suspend})
@@ -2215,6 +2235,11 @@ defmodule Helyx.Session.SuspensionTest do
     end)
 
     :ok = Helyx.Store.execute(Helyx.Core.store(ro_core3), "PRAGMA query_only = ON")
+
+    # Even when an earlier write (deliver_result) already stopped saving, live abort MUST still fail closed!
+    assert {:error, :persistence_failed} =
+             Session.deliver_result(s_live_ab, "tok_lp1", {:ok, "x"})
+
     assert {:error, :persistence_failed} = Session.abort(s_live_ab)
     # In-memory transcript has NO unmatched open tool calls after failed abort!
     assert Helyx.Session.Transcript.open_calls(Helyx.Test.Events.snapshot(s_live_ab).messages) ==

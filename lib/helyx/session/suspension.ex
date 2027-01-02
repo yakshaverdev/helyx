@@ -87,7 +87,7 @@ defmodule Helyx.Session.Suspension do
           items: [Item.t()],
           any_delivered: boolean(),
           timer: reference() | nil,
-          sources_timer: reference() | nil
+          sources_timer: reference() | :expired | nil
         }
 
   @spec max_token_bytes() :: pos_integer()
