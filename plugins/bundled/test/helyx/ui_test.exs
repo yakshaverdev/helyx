@@ -1446,25 +1446,31 @@ defmodule Helyx.UITest do
                ext_opts
              )
 
-    # Pre-bound dynamic target generation that became stale is rejected cleanly with `unavailable`.
-    stale_spec = %{
-      module: SceneExt,
-      opts: [],
-      access: :credential,
-      params: %{},
-      slot?: false,
-      deadline: 5_000
+    # Real `Ops.bind` with a STATIC UI extension + DYNAMIC target op pre-binds the target
+    # generation; rotating product extensions before execution fails cleanly with `unavailable`.
+    {:ok, static_ui_ext} =
+      Helyx.Transport.WebSocket.Extension.index([{Extension, screens: [SceneScreen]}])
+
+    bind_state = %{
+      core: core_name,
+      extensions: static_ui_ext,
+      authorize: fn _target, _params -> :ok end
     }
 
-    stale_env = Map.put(ro_env, :surface_target, {:dynamic, make_ref(), stale_spec})
+    assert {:ok, bound_surface} =
+             Helyx.Transport.WebSocket.Ops.bind(bind_state, "ui.surface_invoke", %{
+               "screen" => "scene",
+               "op" => "scene.get",
+               "params" => %{}
+             })
 
-    assert {:error, "unavailable", _} =
-             Extension.run(
-               "ui.surface_invoke",
-               %{"screen" => "scene", "op" => "scene.get", "params" => %{}},
-               stale_env,
-               ext_opts
-             )
+    # Re-registering product extensions rotates the dynamic target generation cleanly.
+    {:ok, reindexed} =
+      Helyx.Transport.WebSocket.Extension.index_product(WebSurfaceProduct.wire_extensions())
+
+    Helyx.Transport.WebSocket.ProductExtensions.put_indexed(core_name, self(), reindexed)
+
+    assert {:error, "unavailable", _} = Helyx.Transport.WebSocket.Ops.run(bound_surface.call)
 
     # 6. Safe mode unregisters product extensions (`unknown_op`) and refuses `ui.surface` (`unavailable`).
     assert :ok = ProductSupervisor.enter_safe_mode(sup_name)

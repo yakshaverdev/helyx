@@ -242,13 +242,11 @@ function buildBootstrapScript(
 
   var blob = new Blob([SURFACE_JS], { type: "text/javascript" });
   var moduleUrl = URL.createObjectURL(blob);
-  var scriptEl = document.createElement("script");
-  scriptEl.type = "module";
-  scriptEl.src = moduleUrl;
-  scriptEl.onload = scriptEl.onerror = function() {
+  window.addEventListener("load", function() {
     URL.revokeObjectURL(moduleUrl);
-  };
-  document.body.appendChild(scriptEl);
+  }, { once: true });
+  // Parser-inserted module script so surface code runs before DOMContentLoaded.
+  document.write('<script type="module" src="' + moduleUrl + '"><\\/script>');
 })();`;
 }
 

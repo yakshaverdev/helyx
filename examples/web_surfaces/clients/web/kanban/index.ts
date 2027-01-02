@@ -137,17 +137,21 @@ function mountKanban(): void {
     const title = input.value.trim();
     if (!title) return;
     adding = true;
+    input.disabled = true;
+    colSelect.disabled = true;
     addBtn.disabled = true;
     try {
       const column = (colSelect.value as ColumnId) || "todo";
       await window.helyx.invoke("kanban.create", { title, column });
       input.value = "";
-      input.focus();
       window.helyx.toast(`Added "${title}"`);
       await refresh();
     } finally {
       adding = false;
+      input.disabled = false;
+      colSelect.disabled = false;
       addBtn.disabled = false;
+      input.focus();
     }
   }
 

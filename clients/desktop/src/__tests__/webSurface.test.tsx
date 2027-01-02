@@ -195,6 +195,7 @@ describe("Web Surface isolation, allowlist bridge, crash ledger, and Helyx.UI wi
     expect(WEB_SURFACE_CSP).toContain("connect-src 'none'");
     expect(WEB_SURFACE_CSP).toContain("object-src 'none'");
     expect(doc).toContain("URL.createObjectURL");
+    expect(doc).toContain(`document.write('<script type="module" src="'`);
     expect(doc).toContain("Object.freeze(api)");
 
     // Zero raw HTML tag breakouts or `<!--` in the document!
