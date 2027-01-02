@@ -157,6 +157,7 @@ export const ERROR_CODES = [
   "invalid_origin",
   "queue_full",
   "turn_running",
+  "turn_suspended",
   "text_too_large",
   "invalid_answer",
   "not_waiting",

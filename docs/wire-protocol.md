@@ -76,7 +76,7 @@ error_code = "unknown_op" | "bad_params" | "busy" | "timeout" | "failed"
            | "unknown_sub" | "instance_changed" | "unknown_message"
            | "invalid_cwd" | "invalid_model_ref" | "unknown_provider"
            | "not_found" | "start_failed"
-           | "invalid_utf8" | "invalid_origin" | "queue_full" | "turn_running"
+           | "invalid_utf8" | "invalid_origin" | "queue_full" | "turn_running" | "turn_suspended"
            | "text_too_large" | "invalid_answer" | "not_waiting"
            | "forbidden" | "too_many_projects"
            | "unknown_project"
@@ -243,7 +243,7 @@ snapshot = {instance_id: string, seq: int, messages: [message], older: int,
             activated: [string]}
 ask      = {ask_id: string, call_id: string, execution_id?: id,
             parent_execution_id?: id, tool: string, request: object}
-turn     = {id: string, partial: message | null, elapsed_ms: int}
+turn     = {id: string, partial: message | null, elapsed_ms: int, suspended?: bool}
 queue    = {steers: int, follow_ups: int, running: int, held: int, waiting: int}
 totals   = {input: int, output: int, cache_read: int, cache_write: int,
             cost: number | null, unknown: bool, list: bool}
@@ -251,12 +251,15 @@ context  = {tokens: int | null, window: int | null, model: string | null, bytes:
 
 event = {type: event_type, session_id: string, instance_id: string,
          turn_id: string | null, seq: int, data: data}
-event_type = "turn_start" | "message_start" | "message_update" | "message_end"
+event_type = "turn_start" | "turn_suspended" | "message_start" | "message_update" | "message_end"
            | "tool_execution_update" | "tool_execution_end" | "turn_end"
            | "queue_update" | "queue_dropped"
            | "model_change" | "resume_id" | "steer_unconfirmed" | "compaction"
            | "notice" | "ask" | "ask_end" | "tools_change"
 data.turn_start         = {origin?: "provider" | "compaction"}
+data.turn_suspended     = {reason: "tool" | "ask", count: int, calls: [suspended_call]}
+suspended_call          = {call_id: string, tool: string, execution_id: id,
+                           kind: "tool" | "ask", ask_id?: string, expires_at?: int}
 data.message_start      = {message: message}
 data.message_update     = {text_delta: string} | {thinking_delta: string}
                         | {tool_call: tool_call}

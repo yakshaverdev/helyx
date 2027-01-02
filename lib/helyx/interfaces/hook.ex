@@ -51,7 +51,22 @@ defmodule Helyx.Hook do
   at least one hook must explicitly return `:allow` or `{:allow, reason}` or
   the call is denied.
   """
-  @callback before_tool(call()) :: :allow | {:allow, String.t()} | :pass | {:deny, String.t()}
+  @type before_tool_result ::
+          :allow
+          | {:allow, String.t()}
+          | :pass
+          | {:deny, String.t()}
+          | {:suspend, map()}
+          | {:suspend, map(), [{:ttl_ms, pos_integer()}]}
+
+  @callback before_tool(call()) :: before_tool_result()
+
+  @doc """
+  Optional. Called when a durable approval ask returned by `before_tool/1` via
+  `{:suspend, ask_request[, opts]}` is answered via `Helyx.Session.answer/3`
+  (including after `IdleStop` unload or server restart).
+  """
+  @callback resume_before_tool(call(), answer :: map()) :: before_tool_result()
 
   @doc """
   After a call. Each hook gets the result that the hook before it left. A
@@ -85,6 +100,7 @@ defmodule Helyx.Hook do
               [term()]
 
   @optional_callbacks before_tool: 1,
+                      resume_before_tool: 2,
                       after_tool: 1,
                       before_settle: 1,
                       limit: 1,

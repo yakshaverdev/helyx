@@ -8,7 +8,7 @@ defmodule Helyx.Session.Server.TurnLoop do
   alias Helyx.Session.{Id, Input, Queue, Turn}
   alias Helyx.Session.Server.{Compaction, Connect, IdleStop, Prepare, Records, Settle, State}
   alias Helyx.Session.Server.Flow
-  alias Helyx.Session.Server.Flow.{Idle, Live, Preparing, Provider, Sending, Waiting}
+  alias Helyx.Session.Server.Flow.{Idle, Live, Preparing, Provider, Sending, Suspended, Waiting}
   alias Helyx.Session.Server.{Steering, Summary, TurnInactivity, Wait}
 
   # Queue new client inputs during Waiting so a turn cannot start while releases finish.
@@ -30,6 +30,9 @@ defmodule Helyx.Session.Server.TurnLoop do
 
   defp admit_checked(_op, user, _at_most, %State{phase: %Idle{}} = state),
     do: {:ok, begin_turn(state, [user])}
+
+  defp admit_checked(_op, _user, _at_most, %State{phase: %Suspended{}} = state),
+    do: {{:error, :turn_suspended}, state}
 
   defp admit_checked(:prompt, _user, _at_most, %State{phase: %{turn: %Turn{}}} = state),
     do: {{:error, :turn_running}, state}
@@ -188,6 +191,12 @@ defmodule Helyx.Session.Server.TurnLoop do
     Steering.open(emit(%{state | phase: phase}, :turn_start, %{origin: :provider}))
   end
 
+  @doc false
+  def resume_suspended(%State{} = state, %Turn{} = turn) do
+    phase = %Preparing{turn: turn, provider: :none}
+    call_provider(%{state | phase: phase})
+  end
+
   defp open_turn(%State{phase: %Idle{provider: provider}} = state, turn, data) do
     phase = %Preparing{turn: Turn.open(turn, length(state.transcript)), provider: provider}
     emit(%{state | phase: phase}, :turn_start, data)
@@ -258,6 +267,9 @@ defmodule Helyx.Session.Server.TurnLoop do
     GenServer.reply(from, :ok)
     state
   end
+
+  def abort(%State{phase: %Suspended{}} = state, from),
+    do: Helyx.Session.Server.Suspended.abort(state, from)
 
   def abort(%State{phase: %Waiting{}} = state, from), do: progress(Wait.abort(state, from))
 
@@ -500,6 +512,9 @@ defmodule Helyx.Session.Server.Compaction do
 
   def admit(_text, %State{pending_compact: compact} = state) when compact != nil,
     do: {{:error, :turn_running}, state}
+
+  def admit(_text, %State{phase: %Helyx.Session.Server.Flow.Suspended{}} = state),
+    do: {{:error, :turn_suspended}, state}
 
   def admit(text, %State{phase: %Idle{}} = state),
     do: {:ok, TurnLoop.settle(%{state | pending_compact: text})}

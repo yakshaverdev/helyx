@@ -51,6 +51,10 @@ defmodule Helyx.Provider.Loop do
       defoverridable native_tools?: 0
 
       @impl Helyx.Provider
+      def suspendable?, do: true
+      defoverridable suspendable?: 0
+
+      @impl Helyx.Provider
       def init(model, _tools, opts), do: {:ok, Helyx.Provider.Loop.new(__MODULE__, model, opts)}
 
       @impl Helyx.Provider
@@ -120,6 +124,23 @@ defmodule Helyx.Provider.Loop do
 
     send_ready([{:reply, from, :ok}], turn_id, calls, state)
   end
+
+  def request(
+        {:tool_suspended, turn_id, id},
+        from,
+        %{phase: {:results, turn_id, calls}} = state
+      ) do
+    calls =
+      Enum.map(calls, fn
+        {%Message.ToolCall{id: ^id} = call, nil} -> {call, :suspended}
+        entry -> entry
+      end)
+
+    send_ready([{:reply, from, :ok}], turn_id, calls, state)
+  end
+
+  def request({:tool_suspended, _turn_id, _id}, from, state),
+    do: {:ok, [{:reply, from, :ok}], state}
 
   def request({:context, turn_id, result}, from, %{phase: {:context, turn_id}} = state) do
     case result do
@@ -255,20 +276,35 @@ defmodule Helyx.Provider.Loop do
   end
 
   defp send_ready(actions, turn, calls, state) do
-    {done, open} = Enum.split_while(calls, fn {_, result} -> result != nil end)
+    if Enum.any?(calls, &match?({_, :suspended}, &1)) do
+      send_ready_suspended(actions, turn, calls, state)
+    else
+      {done, open} = Enum.split_while(calls, fn {_, result} -> result != nil end)
+      results = Enum.map(done, &result_event(turn, &1))
+      state = %{state | phase: {:results, turn, open}}
 
-    results =
-      for {call, {exec_id, result}} <- done do
-        if is_binary(exec_id),
-          do: {:event, turn, {:tool_result, call.id, exec_id, result}},
-          else: {:event, turn, {:tool_result, call.id, result}}
-      end
+      if open == [],
+        do: request_context(actions ++ results, turn, state),
+        else: {:ok, actions ++ results, state}
+    end
+  end
 
-    state = %{state | phase: {:results, turn, open}}
+  defp send_ready_suspended(actions, turn, calls, state) do
+    if Enum.any?(calls, &match?({_, nil}, &1)) do
+      {:ok, actions, %{state | phase: {:results, turn, calls}}}
+    else
+      results =
+        for {call, {exec_id, result}} <- calls,
+            do: result_event(turn, {call, {exec_id, result}})
 
-    if open == [],
-      do: request_context(actions ++ results, turn, state),
-      else: {:ok, actions ++ results, state}
+      {:ok, actions ++ results ++ [{:event, turn, :suspended}], end_turn(state)}
+    end
+  end
+
+  defp result_event(turn, {call, {exec_id, result}}) do
+    if is_binary(exec_id),
+      do: {:event, turn, {:tool_result, call.id, exec_id, result}},
+      else: {:event, turn, {:tool_result, call.id, result}}
   end
 
   defp request_context(actions, turn, state) do

@@ -3,8 +3,8 @@ defmodule Helyx.Session.Server.Calls do
 
   alias Helyx.{Message, ModelRef}
   alias Helyx.Session.{History, Input, Runs, ToolRegistry, Turn}
-  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, IdleStop, Records}
-  alias Helyx.Session.Server.{Sources, State, TurnLoop}
+  alias Helyx.Session.Server.{Asks, Compaction, Events, Feed, Flow, IdleStop, Records}
+  alias Helyx.Session.Server.{Sources, State, Suspended, TurnLoop}
 
   require Logger
 
@@ -53,6 +53,11 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle({:answer, ask_id, answer}, _from, %State{} = state) do
     {reply, state} = Asks.answer(state, ask_id, answer)
+    {:reply, reply, IdleStop.arm(state)}
+  end
+
+  def handle({:deliver_result, token, result}, _from, %State{} = state) do
+    {reply, state} = Suspended.deliver_result(state, token, result)
     {:reply, reply, IdleStop.arm(state)}
   end
 
@@ -157,6 +162,11 @@ defmodule Helyx.Session.Server.Calls do
     do: {:reply, Runs.active_modules(runs), state}
 
   def handle(:abort, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
+
+  def handle(:prepare_stop, from, %State{phase: %Flow.Suspended{}} = state),
+    do: {:noreply, Suspended.prepare_stop(state, from)}
+
+  def handle(:prepare_stop, from, %State{} = state), do: {:noreply, TurnLoop.abort(state, from)}
 
   def handle(:stop, from, %State{} = state), do: {:stop, :normal, %{state | stopper: from}}
 

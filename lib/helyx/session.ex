@@ -36,6 +36,7 @@ defmodule Helyx.Session do
           | :invalid_mode
           | :mode_exceeded
           | :queue_full
+          | :turn_suspended
           | :session_not_found
           | :product_context_failed
 
@@ -648,6 +649,26 @@ defmodule Helyx.Session do
       {:ok, Map.new(opts)}
     else
       _invalid -> {:error, :invalid_mode}
+    end
+  end
+
+  @doc """
+  Delivers an external tool result to a durably suspended tool call identified
+  by `token`. The result must be `{:ok | :error, content}` or a 3-tuple with
+  checked UI blocks (same contract as `Helyx.Tool.run/2`). When all parked
+  items of the suspended turn are resolved, the original turn resumes cleanly.
+  """
+  @spec deliver_result(t(), String.t(), term()) ::
+          :ok
+          | {:error,
+             :not_suspended
+             | :unknown_token
+             | :expired
+             | :invalid_result
+             | :session_not_found}
+  def deliver_result(%__MODULE__{} = session, token, result) when is_binary(token) do
+    with {:ok, normalized} <- Helyx.Session.Suspension.validate_delivery_result(result) do
+      call(session, {:deliver_result, token, normalized})
     end
   end
 

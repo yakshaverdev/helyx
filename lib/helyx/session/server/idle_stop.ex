@@ -42,5 +42,18 @@ defmodule Helyx.Session.Server.IdleStop do
       match?({:saving, _}, save) and Runs.live_runs(runs) == 0 and not Runs.has_releases?(runs)
   end
 
+  def quiet?(
+        %State{
+          phase: %Flow.Suspended{suspension: %{resolving: resolving}},
+          subscribers: subscribers,
+          save: {:saving, _},
+          runs: %Runs{} = runs
+        } = state
+      )
+      when map_size(subscribers) == 0 and map_size(resolving) == 0 do
+    Queue.empty?(state.queue) and Runs.live_runs(runs) == 0 and not Runs.has_releases?(runs) and
+      map_size(runs.tasks) == 0
+  end
+
   def quiet?(_state), do: false
 end

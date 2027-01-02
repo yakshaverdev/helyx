@@ -160,6 +160,35 @@ defmodule Helyx.Session.Server.Records do
   def tool_execution(state, entry) when is_map(entry),
     do: persist(state, &Store.append_tool_execution(&1, entry))
 
+  def suspension(state, entry) when is_map(entry),
+    do: persist(state, &Store.append_suspension(&1, entry))
+
+  @doc false
+  def record_suspended_result(
+        state,
+        turn_id,
+        %Message.ToolCall{} = call,
+        exec_id,
+        result,
+        ui_blocks \\ []
+      ) do
+    {result, blocks} =
+      case result do
+        {status, content, b} when status in [:ok, :error] -> {{status, content}, b}
+        other -> {other, ui_blocks}
+      end
+
+    message = %{
+      Message.tool_result(call, result)
+      | id: Id.new(),
+        execution_id: exec_id,
+        ui_blocks: blocks
+    }
+
+    state = append_message(state, message)
+    emit(state, turn_id, :tool_execution_end, %{message: message})
+  end
+
   defp persist_compaction(state, append, tokens_after) do
     last_id = with %Message{id: id} <- List.last(state.transcript), do: id
     state = persist(state, &append.(&1, last_id))

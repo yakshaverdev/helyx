@@ -97,7 +97,8 @@ defmodule Helyx.Store do
       resume_ids: %{},
       activated: [],
       activated_order: [],
-      tool_executions: []
+      tool_executions: [],
+      suspension: nil
     ]
 
     @type t :: %__MODULE__{
@@ -113,7 +114,8 @@ defmodule Helyx.Store do
             resume_ids: %{String.t() => Transcript.label()},
             activated: [String.t()],
             activated_order: [String.t()],
-            tool_executions: [tool_execution()]
+            tool_executions: [tool_execution()],
+            suspension: Helyx.Session.Suspension.t() | nil
           }
   end
 
@@ -312,6 +314,11 @@ defmodule Helyx.Store do
   @spec append_tool_execution(t(), map()) :: {:ok, t()} | {:error, term()}
   def append_tool_execution(%__MODULE__{} = handle, entry) when is_map(entry),
     do: append_for(handle, "tool_execution", entry)
+
+  @doc "Appends a durable mid-turn suspension entry."
+  @spec append_suspension(t(), map()) :: {:ok, t()} | {:error, term()}
+  def append_suspension(%__MODULE__{} = handle, entry) when is_map(entry),
+    do: append_for(handle, "suspension", entry)
 
   @doc """
   Loads a session and folds its ordered entries into a `%Helyx.Store.Resumed{}`
@@ -521,7 +528,7 @@ defmodule Helyx.Store do
   defp encode_parent(%{session_id: session_id, call_id: call_id}),
     do: {"child", session_id, call_id, nil}
 
-  @fork_dropped_types ["resume_id", "compaction"]
+  @fork_dropped_types ["resume_id", "compaction", "suspension"]
 
   defp do_fork_session(state, store, source_id, new_id, opts, validate_model, caller_pid) do
     at = Keyword.get(opts, :at)

@@ -29,6 +29,7 @@ defmodule Helyx.Session.Turn do
     asks: [],
     held_results: %{},
     helyx_calls: %{},
+    parked: [],
     executions: Helyx.Session.Server.Executions.new()
   ]
 
@@ -70,6 +71,7 @@ defmodule Helyx.Session.Turn do
           asks: [{String.t(), GenServer.from(), Helyx.Session.Snapshot.ask(), pid()}],
           held_results: %{String.t() => [Helyx.UIBlock.t()]},
           helyx_calls: %{String.t() => true},
+          parked: [Helyx.Session.Suspension.Item.t()],
           executions: Helyx.Session.Server.Executions.t()
         }
 

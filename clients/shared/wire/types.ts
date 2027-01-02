@@ -127,6 +127,7 @@ export interface WireTurn {
   id: string;
   partial: WireMessage | null;
   elapsed_ms: number;
+  suspended?: boolean;
 }
 
 export interface WireSnapshot {
@@ -176,6 +177,7 @@ export interface ToolProgress {
 
 export type EventData =
   | { type: "turn_start" }
+  | { type: "turn_suspended"; reason: "tool" | "ask"; count: number }
   | { type: "message_start"; message: WireMessage }
   | { type: "message_update"; delta: Delta }
   | { type: "message_end"; message: WireMessage; error: MessageError | null }

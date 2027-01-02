@@ -142,9 +142,14 @@ defmodule Helyx.Session.Transcript do
     do: result
 
   # Read-time repair only (resume writes nothing): pair each call with its result
-  # or synthesize an interrupted result, and drop orphan tool_results.
-  @spec repair([Message.t()], [Helyx.Store.Resumed.tool_execution()]) :: [Message.t()]
-  def repair(transcript, tool_executions \\ []) do
+  # or synthesize an interrupted result (skipping intentionally suspended slots),
+  # and drop orphan tool_results.
+  @spec repair(
+          [Message.t()],
+          [Helyx.Store.Resumed.tool_execution()],
+          MapSet.t({String.t(), non_neg_integer()})
+        ) :: [Message.t()]
+  def repair(transcript, tool_executions \\ [], suspended_slots \\ MapSet.new()) do
     # Only top-level executions (parent_execution_id == nil) bind to transcript message slots;
     # nested child calls share the parent's message_id/position for provenance only.
     bindings =
@@ -164,29 +169,48 @@ defmodule Helyx.Session.Transcript do
           into: MapSet.new(),
           do: {msg_id, place}
 
-    walk(transcript, [], bindings, unjoined_slots)
+    walk(transcript, [], bindings, unjoined_slots, suspended_slots)
   end
 
-  defp walk([%Message{role: :assistant} = message | rest], out, bindings, unjoined_slots) do
+  defp walk(
+         [%Message{role: :assistant} = message | rest],
+         out,
+         bindings,
+         unjoined_slots,
+         suspended_slots
+       ) do
     {results, rest} = Enum.split_while(rest, &match?(%Message{role: :tool_result}, &1))
     {open, kept} = pair(message, results, bindings, unjoined_slots)
-    results = Enum.map(open, &interrupted(message, &1, bindings, unjoined_slots))
+
+    results =
+      open
+      |> Enum.reject(fn {_call, place} ->
+        is_binary(message.id) and MapSet.member?(suspended_slots, {message.id, place})
+      end)
+      |> Enum.map(&interrupted(message, &1, bindings, unjoined_slots))
 
     walk(
       rest,
       Enum.reverse(results, Enum.reverse(kept, [message | out])),
       bindings,
-      unjoined_slots
+      unjoined_slots,
+      suspended_slots
     )
   end
 
-  defp walk([%Message{role: :tool_result} | rest], out, bindings, unjoined_slots),
-    do: walk(rest, out, bindings, unjoined_slots)
+  defp walk(
+         [%Message{role: :tool_result} | rest],
+         out,
+         bindings,
+         unjoined_slots,
+         suspended_slots
+       ),
+       do: walk(rest, out, bindings, unjoined_slots, suspended_slots)
 
-  defp walk([message | rest], out, bindings, unjoined_slots),
-    do: walk(rest, [message | out], bindings, unjoined_slots)
+  defp walk([message | rest], out, bindings, unjoined_slots, suspended_slots),
+    do: walk(rest, [message | out], bindings, unjoined_slots, suspended_slots)
 
-  defp walk([], out, _bindings, _unjoined_slots), do: Enum.reverse(out)
+  defp walk([], out, _bindings, _unjoined_slots, _suspended_slots), do: Enum.reverse(out)
 
   # Deterministic id across resumes; ":" is outside Session.Id's alphabet so it cannot collide.
   defp interrupted(%Message{id: id}, {call, place}, bindings, unjoined_slots)

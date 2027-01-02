@@ -2,7 +2,7 @@ defmodule Helyx.Session.Server.Events do
   @moduledoc false
 
   alias Helyx.{Event, ModelRef}
-  alias Helyx.Session.{History, Queue, Ring, Snapshot, Totals, Turn}
+  alias Helyx.Session.{History, Queue, Ring, Snapshot, Suspension, Totals, Turn}
   alias Helyx.Session.Server.{Asks, Feed, Flow, IdleStop, State, Wait}
 
   @credits 16_384
@@ -75,6 +75,7 @@ defmodule Helyx.Session.Server.Events do
   end
 
   defp turn(%{turn: %Turn{} = turn}), do: Turn.snapshot(turn)
+  defp turn(%Flow.Suspended{suspension: susp}), do: Suspension.snapshot_turn(susp)
   defp turn(%Flow.Waiting{wait: wait}), do: Wait.snapshot_turn(wait)
   defp turn(_phase), do: nil
 

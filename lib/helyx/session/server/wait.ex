@@ -9,7 +9,7 @@ defmodule Helyx.Session.Server.Wait do
   alias Helyx.Session.{ProviderRequest, Runs, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Flow, Records, Settle, State, Steering}
   alias Helyx.Session.Server.Flow.Provider
-  alias Helyx.Session.Server.{Summary, ToolRuns, TurnInactivity}
+  alias Helyx.Session.Server.{Summary, Suspended, ToolRuns, TurnInactivity}
 
   defstruct [
     :cleanup,
@@ -57,7 +57,14 @@ defmodule Helyx.Session.Server.Wait do
     TurnInactivity.cancel(turn)
     outcome = with {:error, reason} <- outcome, do: {:error, error_text(reason)}
     kill_prepare(turn)
-    state = state |> Asks.finish() |> Summary.stop() |> Records.finish(outcome)
+
+    state =
+      state
+      |> Asks.finish()
+      |> Summary.stop()
+      |> Suspended.cancel_turn_parked(turn)
+      |> Records.finish(outcome)
+
     done? = match?({:done, _stop, _usage}, outcome)
     state = Steering.end_turn(state, turn.id, done?)
 

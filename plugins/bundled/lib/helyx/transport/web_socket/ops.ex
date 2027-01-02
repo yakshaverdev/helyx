@@ -132,7 +132,7 @@ defmodule Helyx.Transport.WebSocket.Ops do
        })
 
   @core_errors ~w(session_not_found too_many_sessions invalid_cwd not_found invalid_utf8
-                  invalid_origin queue_full turn_running text_too_large instance_changed
+                  invalid_origin queue_full turn_running turn_suspended text_too_large instance_changed
                   unknown_message invalid_answer not_waiting)a
 
   # Explicit atom table so fresh VMs never crash on `String.to_existing_atom/1` before session modules load.

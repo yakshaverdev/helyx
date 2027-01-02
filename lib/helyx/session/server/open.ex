@@ -7,11 +7,12 @@ defmodule Helyx.Session.Server.Open do
     Input,
     Queue,
     Runs,
+    Suspension,
     ToolRegistry,
     Transcript
   }
 
-  alias Helyx.Session.Server.{IdleStop, Sources, State}
+  alias Helyx.Session.Server.{Flow, IdleStop, Sources, State, Suspended}
 
   @bg_prefix "helyx-bg-"
 
@@ -104,6 +105,13 @@ defmodule Helyx.Session.Server.Open do
         do: ToolRegistry.restore(registry, resumed.activated, resumed.activated_order),
         else: registry
 
+    suspended_slots = Suspension.suspended_slots(resumed.suspension)
+
+    phase =
+      if resumed.suspension,
+        do: %Flow.Suspended{suspension: resumed.suspension},
+        else: state.phase
+
     %{
       state
       | model: ref,
@@ -111,7 +119,8 @@ defmodule Helyx.Session.Server.Open do
         cwd: resumed.cwd,
         parent: resumed.parent,
         save: {:saving, resumed.handle},
-        transcript: Transcript.repair(resumed.messages, resumed.tool_executions),
+        phase: phase,
+        transcript: Transcript.repair(resumed.messages, resumed.tool_executions, suspended_slots),
         summary: resumed.summary,
         resume_ids: resumed.resume_ids,
         compacted: resumed.compacted,
@@ -241,6 +250,7 @@ defmodule Helyx.Session.Server.Open do
               |> Helyx.Session.Server.Calls.refresh_plugins_if_stale()
               |> init_runs()
               |> Sources.start()
+              |> Suspended.on_open()
 
             send(caller, {ref, :ok})
             {:noreply, IdleStop.arm(state)}

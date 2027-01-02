@@ -82,6 +82,10 @@ defmodule Helyx.Session.Server.ToolRuns do
   defp text_and_blocks({status, text, blocks}), do: {{status, text}, blocks}
   defp text_and_blocks(result), do: {result, []}
 
+  @doc false
+  def run_effect(state, turn_id, call, snapshot),
+    do: effect(state, turn_id, {:run, call}, snapshot, nil)
+
   defp apply_step(state, step, snapshot, completed_exec_id \\ nil)
 
   defp apply_step(

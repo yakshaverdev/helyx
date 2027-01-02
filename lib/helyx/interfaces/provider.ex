@@ -55,6 +55,7 @@ defmodule Helyx.Provider do
              arguments :: map() | String.t(), origin_call_id :: String.t() | :unjoined}
           | {:mcp_call_open, call_id :: String.t()}
           | {:approval, approval_id :: String.t(), call_id :: String.t()}
+          | :suspended
           | :turn_start
 
   @typedoc "The ref of a request from Core, for its reply."
@@ -68,6 +69,7 @@ defmodule Helyx.Provider do
           | {:tool_result, turn_id :: String.t(), call_id :: String.t(),
              execution_id :: String.t() | nil,
              {:ok | :error, String.t() | [Helyx.Message.content_block()]}}
+          | {:tool_suspended, turn_id :: String.t(), call_id :: String.t()}
           | {:context, turn_id :: String.t(), {:ok, Helyx.Context.t()} | {:error, term()}}
           | {:approval, turn_id :: String.t(), approval_id :: String.t(),
              :allow | {:deny, reason :: String.t()}}
@@ -118,5 +120,25 @@ defmodule Helyx.Provider do
               | {:stop, reason :: term(), term()}
               | {:stop, reason :: term(), [action()], term()}
 
-  @optional_callbacks id: 0, ids: 0, ids: 1, release: 3, max_output_tokens?: 0, native_tools?: 0
+  @doc """
+  Optional. Whether the provider supports durable mid-turn suspension and
+  resumption from the persisted transcript (`false` by default; `true` for
+  `Helyx.Provider.Loop`).
+  """
+  @callback suspendable?() :: boolean()
+
+  @doc "Returns whether `module` declares durable mid-turn suspension support."
+  @spec suspendable?(module()) :: boolean()
+  def suspendable?(module) when is_atom(module) do
+    Code.ensure_loaded?(module) and function_exported?(module, :suspendable?, 0) and
+      module.suspendable?() == true
+  end
+
+  @optional_callbacks id: 0,
+                      ids: 0,
+                      ids: 1,
+                      release: 3,
+                      max_output_tokens?: 0,
+                      native_tools?: 0,
+                      suspendable?: 0
 end

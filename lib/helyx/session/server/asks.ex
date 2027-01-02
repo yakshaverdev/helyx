@@ -3,8 +3,8 @@ defmodule Helyx.Session.Server.Asks do
 
   import Helyx.Session.Server.Events, only: [emit: 3]
 
-  alias Helyx.Session.{Id, Runs, Transcript, Turn}
-  alias Helyx.Session.Server.State
+  alias Helyx.Session.{Id, Runs, Suspension, Transcript, Turn}
+  alias Helyx.Session.Server.{Flow, State, Suspended}
 
   defp caller?(
          %State{phase: %{turn: %Turn{} = turn}, runs: runs} = state,
@@ -86,6 +86,9 @@ defmodule Helyx.Session.Server.Asks do
 
   def ended(state, _pid), do: state
 
+  def answer(%State{phase: %Flow.Suspended{}} = state, ask_id, answer),
+    do: Suspended.answer(state, ask_id, answer)
+
   def answer(state, ask_id, answer) do
     case List.keytake(asks(state), ask_id, 0) do
       {{^ask_id, from, _ask, _pid}, rest} ->
@@ -115,6 +118,18 @@ defmodule Helyx.Session.Server.Asks do
   def finish(state) do
     open = asks(state)
     state |> put_asks([]) |> end_asks(open)
+  end
+
+  def snapshot(%State{phase: %Flow.Suspended{suspension: susp}}),
+    do: Suspension.asks(susp)
+
+  def snapshot(%State{phase: %{turn: %Turn{parked: parked}}} = state) when parked != [] do
+    parked_asks =
+      for %Suspension.Item{ask_id: ask_id} = item <- parked,
+          is_binary(ask_id),
+          do: Suspension.item_ask(item)
+
+    Enum.map(asks(state), &elem(&1, 2)) ++ parked_asks
   end
 
   def snapshot(state), do: Enum.map(asks(state), &elem(&1, 2))

@@ -4,7 +4,7 @@ defmodule Helyx.Store.Fold do
   import Helyx.Usage, only: [wire_tokens?: 1]
 
   alias Helyx.Message
-  alias Helyx.Session.{Id, ToolRegistry, Transcript}
+  alias Helyx.Session.{Id, Suspension, ToolRegistry, Transcript}
   alias Helyx.Store
   alias Helyx.Store.{Codec, Resumed}
 
@@ -22,6 +22,7 @@ defmodule Helyx.Store.Fold do
       activated_order: [],
       tool_executions: %{},
       tool_execution_order: [],
+      suspension: nil,
       count: 0,
       system_hash: :unset
     }
@@ -49,7 +50,8 @@ defmodule Helyx.Store.Fold do
            resume_ids: acc.resume_ids,
            activated: acc.activated,
            activated_order: acc.activated_order,
-           tool_executions: tool_executions
+           tool_executions: tool_executions,
+           suspension: acc.suspension
          }}
 
       {:error, _reason} = error ->
@@ -197,6 +199,14 @@ defmodule Helyx.Store.Fold do
   defp fold_entry("system_prompt", _entry, acc), do: {:ok, %{acc | system_hash: :unset}}
 
   defp fold_entry("hook", _entry, acc), do: {:ok, acc}
+
+  defp fold_entry("suspension", entry, acc) do
+    case Suspension.decode_entry(entry) do
+      {:ok, {:suspended, susp}} -> {:ok, %{acc | suspension: susp}}
+      {:ok, :cleared} -> {:ok, %{acc | suspension: nil}}
+      {:error, _reason} = error -> error
+    end
+  end
 
   defp fold_entry(
          "tool_execution",

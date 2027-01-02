@@ -5,6 +5,20 @@ defmodule Helyx.Session.Ask do
 
   def max_request_bytes, do: @max_request_bytes
 
+  @spec check_request(term()) :: :ok | {:error, :invalid_request}
+  def check_request(request) do
+    cond do
+      Helyx.Session.Input.json_object(request, @max_request_bytes) != :ok ->
+        {:error, :invalid_request}
+
+      is_map_key(request, "kind") and not Helyx.UIBlock.envelope?(request) ->
+        {:error, :invalid_request}
+
+      true ->
+        :ok
+    end
+  end
+
   def ask(kind, request) do
     ctx = Helyx.Tool.context()
     %{core: core, session_id: id, call_id: call_id, tool: tool} = ctx
