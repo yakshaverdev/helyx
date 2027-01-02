@@ -635,9 +635,9 @@ defmodule Helyx.Session do
   turn (a running native harness keeps its launch modes until idle — call
   `abort/1` to stop it immediately). When idle, a provider whose launch modes
   differ closes so the next turn starts anew.
-  Errors: `{:error, :invalid_mode}` and `{:error, :session_not_found}`.
+  Errors: `{:error, :invalid_mode}`, `{:error, :stopping}`, and `{:error, :session_not_found}`.
   """
-  @spec set_mode(t(), keyword()) :: :ok | {:error, :invalid_mode | :session_not_found}
+  @spec set_mode(t(), keyword()) :: :ok | {:error, :invalid_mode | :stopping | :session_not_found}
   def set_mode(%__MODULE__{} = session, opts) when is_list(opts) do
     with {:ok, modes} <- mode_changes(opts), do: call(session, {:set_mode, modes})
   end

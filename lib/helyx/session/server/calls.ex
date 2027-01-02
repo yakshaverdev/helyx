@@ -87,6 +87,13 @@ defmodule Helyx.Session.Server.Calls do
     end
   end
 
+  def handle(
+        {:set_mode, _modes},
+        _from,
+        %State{phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{}}}} = state
+      ),
+      do: {:reply, {:error, :stopping}, state}
+
   def handle({:set_mode, modes}, _from, %State{} = state) do
     state = %{state | init: Map.merge(state.init, modes)}
     state = narrow_active_turn_modes(state)
@@ -178,11 +185,6 @@ defmodule Helyx.Session.Server.Calls do
 
   defp narrow_active_turn_modes(%State{phase: %Flow.Suspended{}} = state),
     do: Suspended.narrow_modes(state)
-
-  defp narrow_active_turn_modes(
-         %State{phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{}}}} = state
-       ),
-       do: Suspended.narrow_modes(state)
 
   defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
     strictest = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))

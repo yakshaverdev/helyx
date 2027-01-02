@@ -2586,8 +2586,8 @@ defmodule Helyx.Session.SuspensionTest do
     assert rmh_msg.is_error == true and Message.text(rmh_msg) =~ "is no longer available"
     :ok = Sessions.stop(s_rmh2)
 
-    # 4d. prepare_stop during async resource release preserves snapshot asks, persists mode
-    #     narrowing, and rejects prompt/abort/deliver_result/answer cleanly!
+    # 4d. prepare_stop during async resource release preserves snapshot asks and rejects
+    #     prompt/abort/deliver_result/answer/set_mode cleanly!
     :persistent_term.put({PrePolicyHook, edge_core}, {self(), :pass})
     :persistent_term.put({DurableApprovalHook, edge_core}, {self(), :pass})
     register_pt({ParkTool, :release_gate, edge_core}, self())
@@ -2607,16 +2607,16 @@ defmodule Helyx.Session.SuspensionTest do
     assert {:error, :stopping} = Session.deliver_result(s_rel, "tok_rel_pk", {:ok, "late"})
     assert {:error, :stopping} = Session.answer(s_rel, rel_ask_id, %{"ok" => true})
 
-    # Snapshot during release keeps suspended: true AND open asks; set_mode narrowing persists!
+    # Snapshot during release keeps suspended: true AND open asks; set_mode rejects with :stopping!
     rel_snap = Helyx.Test.Events.snapshot(s_rel)
     assert %{suspended: true} = rel_snap.turn
     assert [%{ask_id: ^rel_ask_id}] = rel_snap.asks
-    assert :ok == Session.set_mode(s_rel, permission_mode: :supervised)
+    assert {:error, :stopping} = Session.set_mode(s_rel, permission_mode: :supervised)
 
     send(rel_pid, :finish_release)
     assert :ok == Task.await(stop_task)
 
-    # Reload confirms durable suspension, open ask, and narrowed :supervised mode persisted!
+    # Reload confirms durable suspension and open ask are intact and resumable!
     {:ok, s_rel2, :started} =
       Sessions.resume(edge_core, id: s_rel.id, permission_mode: :full_access)
 
@@ -2624,8 +2624,7 @@ defmodule Helyx.Session.SuspensionTest do
     assert %{suspended: true} = snap_rel2.turn
     assert [%{ask_id: ^rel_ask_id}] = snap_rel2.asks
     :ok = Session.deliver_result(s_rel2, "tok_rel_pk", {:ok, "after-stop"})
-    assert_receive {:park_tool_resume, "tok_rel_pk", _, rel_ctx}, 2_000
-    assert rel_ctx.permission_mode == :supervised
+    assert_receive {:park_tool_resume, "tok_rel_pk", _, _rel_ctx}, 2_000
     _ = collect_until(:turn_end)
     :ok = Sessions.stop(s_rel2)
 

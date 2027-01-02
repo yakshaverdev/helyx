@@ -167,33 +167,6 @@ defmodule Helyx.Session.Server.Suspended do
     end
   end
 
-  def narrow_modes(
-        %State{
-          phase:
-            %Flow.Waiting{
-              wait:
-                %Wait{
-                  suspended: %Suspended{suspension: %Suspension{} = susp, turn: %Turn{} = turn}
-                } =
-                  wait
-            } = phase
-        } = state
-      ) do
-    strictest = Input.strictest_modes(susp.modes, State.modes(state))
-
-    if strictest == susp.modes do
-      state
-    else
-      next_suspended = %Suspended{
-        suspension: %{susp | modes: strictest},
-        turn: %{turn | modes: strictest, tool_modes: strictest}
-      }
-
-      %{state | phase: %{phase | wait: %{wait | suspended: next_suspended}}}
-      |> Records.update_suspended_modes(strictest)
-    end
-  end
-
   def narrow_modes(state), do: state
 
   @doc "Marks an approved tool item as `:executing` right before invoking `tool.run/2`."
