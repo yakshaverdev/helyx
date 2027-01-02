@@ -8,20 +8,31 @@ defmodule Helyx.Tool.MCP.Result do
 
   def reply(_message), do: {:error, "an answer with no result"}
 
-  def call({:ok, result}), do: text(result)
-  def call({:error, text}), do: {:error, "the MCP server answered an error: " <> text}
+  def call(reply, opts \\ [])
+  def call({:ok, result}, opts), do: text(result, opts)
+  def call({:error, text}, _opts), do: {:error, "the MCP server answered an error: " <> text}
 
-  def text(%{} = result) do
+  def text(result, opts \\ [])
+
+  def text(%{} = result, opts) do
+    prefer_structured? = Keyword.get(opts, :prefer_structured?, false)
+
     text =
-      case result["content"] do
-        [_ | _] = blocks -> Enum.map_join(blocks, "\n", &block/1)
-        _none -> structured(result["structuredContent"])
+      cond do
+        prefer_structured? and result["structuredContent"] != nil ->
+          structured(result["structuredContent"])
+
+        match?([_ | _], result["content"]) ->
+          Enum.map_join(result["content"], "\n", &block/1)
+
+        true ->
+          structured(result["structuredContent"])
       end
 
     if result["isError"] == true, do: {:error, text}, else: {:ok, text}
   end
 
-  def text(_result), do: {:error, "the MCP server gave a result that is not an object"}
+  def text(_result, _opts), do: {:error, "the MCP server gave a result that is not an object"}
 
   defp block(%{"type" => "text", "text" => text}) when is_binary(text), do: text
 

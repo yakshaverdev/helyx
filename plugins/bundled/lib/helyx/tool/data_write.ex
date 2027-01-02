@@ -45,6 +45,18 @@ defmodule Helyx.Tool.DataWrite do
   end
 
   @impl true
+  def output_schema do
+    %{
+      "type" => "object",
+      "properties" => %{
+        "rows_affected" => %{"type" => "integer"},
+        "snapshot" => %{"type" => ["string", "null"]}
+      },
+      "required" => ["rows_affected", "snapshot"]
+    }
+  end
+
+  @impl true
   def run(args, _cwd) do
     with {:ok, checked} <- Args.check(args, parameters()) do
       ctx = ProductDB.tool_context()

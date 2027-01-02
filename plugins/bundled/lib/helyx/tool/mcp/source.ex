@@ -214,7 +214,9 @@ defmodule Helyx.Tool.MCP.Source do
   @answer_ms 5_000
 
   def call(args) do
-    %{core: core, tool: tool, source: source} = Helyx.Tool.context()
+    ctx = Helyx.Tool.context()
+    %{core: core, tool: tool, source: source} = ctx
+    prefer_structured? = Map.get(ctx, :parent_call_id) != nil
     call_ms = call_ms(core)
     deadline = System.monotonic_time(:millisecond) + call_ms
 
@@ -226,7 +228,7 @@ defmodule Helyx.Tool.MCP.Source do
       {:ok, pid, handles} ->
         if System.monotonic_time(:millisecond) >= deadline,
           do: not_run,
-          else: send_call(pid, handles, tool, args, deadline, call_ms)
+          else: send_call(pid, handles, tool, args, deadline, call_ms, prefer_structured?)
 
       :timeout ->
         not_run
@@ -236,10 +238,10 @@ defmodule Helyx.Tool.MCP.Source do
     end
   end
 
-  defp send_call(pid, handles, tool, args, deadline, call_ms) do
+  defp send_call(pid, handles, tool, args, deadline, call_ms, prefer_structured?) do
     :ok = Helyx.Tool.hold({:mcp_call, handles})
 
-    case ask(pid, {:call, tool, args, deadline}, deadline, @answer_ms) do
+    case ask(pid, {:call, tool, args, deadline, prefer_structured?}, deadline, @answer_ms) do
       :timeout -> {:error, "timed out after #{div(call_ms, 1000)} s; the call may have run"}
       reply -> reply
     end
@@ -253,8 +255,11 @@ defmodule Helyx.Tool.MCP.Source do
 
     message =
       case request do
-        {:route, tool} -> {:route, {self(), ref}, tool}
-        {:call, tool, args, deadline} -> {:call, {self(), ref}, tool, args, deadline}
+        {:route, tool} ->
+          {:route, {self(), ref}, tool}
+
+        {:call, tool, args, deadline, prefer_structured?} ->
+          {:call, {self(), ref}, tool, args, deadline, prefer_structured?}
       end
 
     send(pid, message)

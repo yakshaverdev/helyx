@@ -74,7 +74,19 @@ defmodule Helyx.Tool do
   @callback source(%{core: Helyx.Core.name(), session_id: String.t(), cwd: String.t() | nil}) ::
               term()
 
-  @optional_callbacks name: 0, description: 0, parameters: 0, source: 1, check: 0
+  @doc """
+  Optional. A JSON schema map with string keys describing structured JSON output
+  returned in `run/2`. Callers such as `codemode` decode JSON results only when
+  a tool declares an output schema.
+  """
+  @callback output_schema() :: map()
+
+  @optional_callbacks name: 0,
+                      description: 0,
+                      parameters: 0,
+                      output_schema: 0,
+                      source: 1,
+                      check: 0
   @optional_callbacks concurrent?: 0, release: 3
 
   @doc """
@@ -156,19 +168,20 @@ defmodule Helyx.Tool do
   hook Task.
   """
   @spec context() :: %{
-          core: Helyx.Core.name(),
-          session_id: String.t(),
-          permission_mode: Helyx.Session.permission_mode(),
-          interaction_mode: Helyx.Session.interaction_mode(),
-          max_output_tokens: pos_integer() | nil,
-          tools_restricted?: boolean(),
-          tools: [String.t()],
-          tool: String.t() | nil,
-          call_id: String.t() | nil,
-          model: String.t(),
-          provider_opts: keyword(),
-          model_context: module() | nil,
-          source: pid() | nil
+          required(:core) => Helyx.Core.name(),
+          required(:session_id) => String.t(),
+          required(:permission_mode) => Helyx.Session.permission_mode(),
+          required(:interaction_mode) => Helyx.Session.interaction_mode(),
+          required(:max_output_tokens) => pos_integer() | nil,
+          required(:tools_restricted?) => boolean(),
+          required(:tools) => [String.t()],
+          required(:tool) => String.t() | nil,
+          required(:call_id) => String.t() | nil,
+          optional(:parent_call_id) => String.t() | nil,
+          required(:model) => String.t(),
+          required(:provider_opts) => keyword(),
+          required(:model_context) => module() | nil,
+          required(:source) => pid() | nil
         }
   def context do
     case Process.get(:helyx_call) do
@@ -242,6 +255,44 @@ defmodule Helyx.Tool do
     end
   end
 
+  @max_nested_result_bytes 1_048_576
+
+  @doc "Maximum byte size of a nested tool call result."
+  @spec max_nested_result_bytes() :: pos_integer()
+  def max_nested_result_bytes, do: @max_nested_result_bytes
+
+  @doc """
+  Starts a nested tool call from a running non-concurrent tool call and returns
+  a ref immediately. The caller receives `{ref, {:ok | :error | :denied, text}}`.
+  One `:denied` result cancels all sibling nested calls and blocks later nested
+  calls from that root.
+
+  Pass `source: nil | module()` and/or `group: nil | String.t()` in `opts` to
+  require that the resolved tool matches that source and group at dispatch time.
+  """
+  @spec start_call(String.t(), map(), keyword()) :: reference()
+  def start_call(name, arguments, opts \\ [])
+      when is_binary(name) and is_map(arguments) and is_list(opts) do
+    context()
+    expected_source = Keyword.get(opts, :source, :any)
+    expected_group = Keyword.get(opts, :group, :any)
+
+    unless expected_source == :any or is_nil(expected_source) or is_atom(expected_source),
+      do: raise(ArgumentError, "start_call :source must be :any, nil, or a module")
+
+    unless expected_group == :any or is_nil(expected_group) or is_binary(expected_group),
+      do: raise(ArgumentError, "start_call :group must be :any, nil, or a string")
+
+    ref = make_ref()
+
+    send(
+      Process.get(:helyx_session),
+      {:runs_nested_call, ref, self(), name, arguments, {expected_source, expected_group}}
+    )
+
+    ref
+  end
+
   @doc """
   Starts `fun` in a server Task of the session, from a source process, and
   returns a ref at once. The session answers `{ref, {:ok, pid}}`, or `{ref,
@@ -288,6 +339,17 @@ defmodule Helyx.Tool do
   """
   @spec notice(String.t()) :: :ok
   def notice(text), do: source_call({:notice, text})
+
+  @doc """
+  From a tool call or hook: returns all live fixed and source tools in the
+  session with their schemas, optional `output_schema`, `group`, and
+  `concurrent?` flag, without activating deferred tools.
+  """
+  @spec catalog() :: map()
+  def catalog do
+    context()
+    GenServer.call(Process.get(:helyx_session), :tool_catalog, :infinity)
+  end
 
   @doc """
   From a tool call or a hook: the sources' tools `version`, their deferred

@@ -7,9 +7,9 @@ defmodule Helyx.Session.Runs do
 
   alias Helyx.Message.ToolCall
   alias Helyx.Session.{ApprovalChains, Background, ToolRegistry, Turn}
-  alias Helyx.Session.Runs.Chain
-  alias Helyx.Session.Server.{Approvals, Asks, Flow, IdleStop, Records, Settle, Sources, State}
-  alias Helyx.Session.Server.{Steering, Summary, ToolRuns, TurnInactivity, TurnLoop, Wait}
+  alias Helyx.Session.Runs.{Chain, Nested}
+  alias Helyx.Session.Server.{Approvals, Asks, Flow, IdleStop, Records, Settle, Sources}
+  alias Helyx.Session.Server.{State, Steering, Summary, ToolRuns, TurnInactivity, TurnLoop, Wait}
 
   @release_ms 20_000
   @stop_yield_slack_ms 2_000
@@ -25,6 +25,7 @@ defmodule Helyx.Session.Runs do
     @type kind ::
             {:call, String.t()}
             | {:placed, String.t(), String.t()}
+            | {:nested, String.t(), String.t(), reference()}
             | {:run, String.t()}
             | {:hook, term(), map()}
             | {:settle, reference()}
@@ -72,6 +73,7 @@ defmodule Helyx.Session.Runs do
 
   # release_ms and connect_ms are test seams.
   defstruct tasks: %{},
+            nested: %{},
             releases: %{},
             release_queue: [],
             exiting: MapSet.new(),
@@ -82,6 +84,7 @@ defmodule Helyx.Session.Runs do
 
   @type t :: %__MODULE__{
           tasks: %{reference() => Entry.t()},
+          nested: %{String.t() => Nested.state()},
           releases: %{reference() => Job.t()},
           release_queue: [Job.t()],
           exiting: MapSet.t(pid()),
@@ -125,12 +128,24 @@ defmodule Helyx.Session.Runs do
     task_runs + release_runs
   end
 
+  @spec nested_running?(t(), String.t(), String.t()) :: boolean()
+  def nested_running?(%__MODULE__{} = runs, root_id, nested_id),
+    do: Nested.running?(runs, root_id, nested_id)
+
   @spec asker?(t(), String.t(), pid(), {:tool | :hook, String.t()}) :: boolean()
   def asker?(%__MODULE__{tasks: tasks}, turn_id, pid, {:tool, call_id}) do
     Enum.any?(tasks, fn
-      {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, kind: {:call, ^call_id}}} -> true
-      {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, kind: {:placed, ^call_id, _}}} -> true
-      _other -> false
+      {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, kind: {:call, ^call_id}}} ->
+        true
+
+      {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, kind: {:placed, ^call_id, _}}} ->
+        true
+
+      {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, kind: {:nested, ^call_id, _, _}}} ->
+        true
+
+      _other ->
+        false
     end)
   end
 
@@ -145,7 +160,8 @@ defmodule Helyx.Session.Runs do
   def turn_task?(%__MODULE__{tasks: tasks}, turn_id, pid) do
     Enum.any?(tasks, fn
       {_ref, %Entry{turn_id: ^turn_id, task: %{pid: ^pid}, kind: kind}} ->
-        match?({:call, _}, kind) or match?({:placed, _, _}, kind) or match?({:hook, _, _}, kind)
+        match?({:call, _}, kind) or match?({:placed, _, _}, kind) or
+          match?({:nested, _, _, _}, kind) or match?({:hook, _, _}, kind)
 
       _other ->
         false
@@ -228,6 +244,17 @@ defmodule Helyx.Session.Runs do
         state
     end
   end
+
+  @spec start_nested(
+          State.t(),
+          reference(),
+          pid(),
+          String.t(),
+          map(),
+          Nested.origin()
+        ) :: State.t()
+  def start_nested(state, ref, parent_pid, name, arguments, expected_source \\ {:any, :any}),
+    do: Nested.start(state, ref, parent_pid, name, arguments, expected_source)
 
   @spec start_provider(State.t(), module(), (:timer.tref() -> term())) ::
           {:ok, pid(), State.t()} | {:error, String.t(), State.t()}
@@ -390,12 +417,14 @@ defmodule Helyx.Session.Runs do
           {{:ok, %{id: String.t(), dir: String.t()}} | {:error, String.t()}, State.t()}
   def background(%State{runs: runs} = state, pid) do
     with {ref, %Entry{kind: kind} = entry} <- tool_call_task(runs, pid),
+         false <- Nested.active?(runs, kind),
          {:ok, id} <-
            Background.reserve(runs.background, live_runs(runs, ref), state.background_dir) do
       {{:ok, %{id: id, dir: state.background_dir}},
        put_entry(state, ref, %{entry | kind: placed(kind, id)})}
     else
       nil -> {{:error, "only a tool call can run in the background"}, state}
+      true -> {{:error, "cannot move to background while nested tool calls are active"}, state}
       error -> {error, state}
     end
   end
@@ -404,7 +433,12 @@ defmodule Helyx.Session.Runs do
   def started(%State{runs: runs} = state, pid, {status, text}) do
     case tool_call_task(runs, pid) do
       {ref, %Entry{kind: {:placed, call_id, id}, turn_id: turn_id} = entry} ->
-        state = put_entry(state, ref, %{entry | kind: {:run, id}})
+        state =
+          state
+          |> Nested.cancel_siblings(turn_id, call_id)
+          |> Nested.drop(call_id)
+          |> put_entry(ref, %{entry | kind: {:run, id}})
+
         result = checked({status, Background.start(id, text)})
         state = state |> Steering.started() |> deliver_tool_result(turn_id, call_id, result)
         {:ok, state}
@@ -462,7 +496,7 @@ defmodule Helyx.Session.Runs do
           not match?({:run, _id}, kind),
           do: ref
 
-    state = kill_and_release(state, refs, turn_id)
+    state = state |> Nested.drop_for_turn(turn_id) |> kill_and_release(refs, turn_id)
     {releasing_turn?(state.runs, turn_id, :foreground), state}
   end
 
@@ -486,6 +520,7 @@ defmodule Helyx.Session.Runs do
 
     state =
       %{state | runs: %{runs | releases: releases, release_queue: release_queue}}
+      |> Nested.drop_for_turn(turn_id)
       |> kill_and_release(refs, turn_id)
 
     {task_ids ++ release_ids, releasing_turn?(state.runs, turn_id, :all), state}
@@ -708,7 +743,8 @@ defmodule Helyx.Session.Runs do
     end)
   end
 
-  defp end_orphan_asks(state, orphans),
+  @doc false
+  def end_orphan_asks(state, orphans),
     do: Enum.reduce(orphans, state, &Asks.ended(&2, &1.task.pid))
 
   defp pop_orphans(%State{runs: runs} = state, %Entry{} = entry) do
@@ -718,17 +754,22 @@ defmodule Helyx.Session.Runs do
 
       chain_id ->
         turn_id = entry.turn_id
+        {nested_refs, nested_ids} = Nested.orphans(runs.tasks, entry, turn_id, chain_id)
 
-        refs =
-          for {ref, %Entry{turn_id: ^turn_id, kind: {:hook, ^chain_id, _run}}} <- runs.tasks,
+        hook_refs =
+          for {ref, %Entry{turn_id: ^turn_id, kind: {:hook, hook_chain_id, _run}}} <- runs.tasks,
+              hook_chain_id in [chain_id | nested_ids],
               do: ref
 
-        {gone, tasks} = Map.split(runs.tasks, refs)
-        {Map.values(gone), %{state | runs: %{runs | tasks: tasks}}}
+        {gone, tasks} = Map.split(runs.tasks, nested_refs ++ hook_refs)
+        state = %{state | runs: %{runs | tasks: tasks}}
+        state = if call_kind?(entry.kind), do: Nested.drop(state, chain_id), else: state
+        {Map.values(gone), state}
     end
   end
 
-  defp kill_and_release(%State{runs: runs} = state, refs, turn_id) do
+  @doc false
+  def kill_and_release(%State{runs: runs} = state, refs, turn_id) do
     {gone, tasks} = Map.split(runs.tasks, refs)
     entries = Map.values(gone)
     for entry <- entries, do: shutdown_task(entry.task)
@@ -872,6 +913,13 @@ defmodule Helyx.Session.Runs do
   defp deliver_provider_down(state, pid, reason),
     do: TurnLoop.handle({:provider_down, pid, reason}, state)
 
+  defp deliver_entry_outcome(
+         state,
+         %Entry{kind: {:nested, nested_id, root_id, _ref}},
+         result
+       ),
+       do: Nested.finish(state, root_id, nested_id, result)
+
   defp deliver_entry_outcome(state, %Entry{kind: {:call, call_id}, turn_id: turn_id}, result),
     do: deliver_tool_result(state, turn_id, call_id, checked(result))
 
@@ -931,6 +979,7 @@ defmodule Helyx.Session.Runs do
         record = %{
           point: run.point,
           call_id: hook_call_id(run.call_id),
+          parent_call_id: Map.get(run.input, :parent_call_id),
           hook: run.module,
           outcome: outcome,
           call: run.record,
@@ -969,7 +1018,8 @@ defmodule Helyx.Session.Runs do
   defp hook_outcome(:limit, run), do: {:failed, "it ran past its limit of #{run.ms} ms"}
   defp hook_outcome(answer, _run), do: answer
 
-  defp spawn_task(%State{} = state, kind, turn_id, tool, fun) do
+  @doc false
+  def spawn_task(%State{} = state, kind, turn_id, tool, fun) do
     session = self()
     background_dir = state.background_dir
 
@@ -1020,26 +1070,30 @@ defmodule Helyx.Session.Runs do
     end
   end
 
-  defp lookup_tool(%State{registry: registry, runs: runs}, name) do
+  @doc false
+  def lookup_tool(%State{registry: registry, runs: runs}, name) do
     case Map.fetch(ToolRegistry.modules(registry), name) do
       {:ok, tool} -> if source_live?(runs, tool), do: {:ok, tool}, else: :error
       :error -> :error
     end
   end
 
-  defp live_tool_names(%State{registry: registry, runs: runs}) do
+  @doc false
+  def live_tool_names(%State{registry: registry, runs: runs}) do
     for {name, tool} <- ToolRegistry.modules(registry), source_live?(runs, tool), do: name
   end
 
   defp source_live?(runs, tool), do: not Helyx.Tool.source?(tool) or source_pid(runs, tool) != nil
 
-  defp tool_md5(tool) when is_atom(tool) do
+  @doc false
+  def tool_md5(tool) when is_atom(tool) do
     tool.module_info(:md5)
   rescue
     _ -> nil
   end
 
-  defp source_pid(%__MODULE__{tasks: tasks}, plugin) do
+  @doc false
+  def source_pid(%__MODULE__{tasks: tasks}, plugin) do
     Enum.find_value(tasks, fn
       {_ref, %Entry{kind: {:source, ^plugin}, task: %{pid: pid}}} -> pid
       _other -> nil
@@ -1067,6 +1121,7 @@ defmodule Helyx.Session.Runs do
 
   defp chain(%Entry{kind: {:call, call_id}}), do: call_id
   defp chain(%Entry{kind: {:placed, call_id, _place}}), do: call_id
+  defp chain(%Entry{kind: {:nested, nested_id, _root_id, _ref}}), do: nested_id
   defp chain(%Entry{kind: {:approval, call_id}}), do: call_id
   defp chain(%Entry{kind: {:settle, ref}}), do: {:settle, ref}
   defp chain(%Entry{}), do: nil
@@ -1078,7 +1133,8 @@ defmodule Helyx.Session.Runs do
   defp placed({:call, call_id}, id), do: {:placed, call_id, id}
   defp placed({:placed, call_id, _place}, id), do: {:placed, call_id, id}
 
-  defp find_task(%__MODULE__{tasks: tasks}, match?) do
+  @doc false
+  def find_task(%__MODULE__{tasks: tasks}, match?) do
     Enum.find(tasks, fn {_ref, entry} -> match?.(entry) end)
   end
 
@@ -1103,7 +1159,8 @@ defmodule Helyx.Session.Runs do
   defp release_error(left) when map_size(left) == 0, do: nil
   defp release_error(_left), do: {:error, "a resource of the call could not be released"}
 
-  defp refusal, do: unreleased() <> "; the call was not run"
+  @doc false
+  def refusal, do: unreleased() <> "; the call was not run"
   defp unreleased, do: "a resource from an earlier call could not be released"
 
   defp down_reason({:exit, :killed}), do: :provider_timeout

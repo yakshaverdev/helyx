@@ -411,6 +411,26 @@ export function UiBlockView({ block, onCite, cited }: { block: UiBlock; onCite?:
       // A block that the server cut holds no page: it draws its text.
       if (typeof block.html !== "string") return <div className="prose"><p>{block.text}</p></div>;
       return <HtmlBlock title={block.title ?? block.text} html={block.html} height={block.height} />;
+    case "code_trace": {
+      if (block.cut || !Array.isArray(block.calls)) {
+        return <div className="prose"><p>{block.text}</p></div>;
+      }
+      return (
+        <details className="code-trace">
+          <summary className="mono">Code Mode · {block.text}</summary>
+          {block.calls.length > 0 && (
+            <ul className="code-trace-list">
+              {block.calls.map((c) => (
+                <li key={c.name} className="mono">
+                  <span>{c.name}{c.count > 1 ? ` ×${c.count}` : ""}</span>
+                  <span>{c.error > 0 ? `${c.ok} ok, ${c.error} err` : "ok"} · {c.ms} ms</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
+      );
+    }
     case "media": {
       const label = block.caption ?? block.alt ?? block.text;
       if (!block.url) {

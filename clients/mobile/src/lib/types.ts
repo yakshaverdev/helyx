@@ -210,6 +210,15 @@ export type BlockView =
     }
   | { type: "secret"; text: string; label: string; hint: string | null; delivery: string }
   | { type: "html"; text: string; title: string; html: string; height: number; cut?: boolean }
+  | {
+      type: "code_trace";
+      text: string;
+      durationMs: number;
+      total: number;
+      failed: number;
+      calls: { name: string; count: number; ok: number; error: number; ms: number }[];
+      cut?: boolean;
+    }
   | { type: "ui"; text: string; version: number; block: { [key: string]: unknown } }
   | { type: "text"; kind: string; text: string };
 

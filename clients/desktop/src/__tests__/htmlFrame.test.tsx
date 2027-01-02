@@ -22,6 +22,8 @@ describe("the html frame", () => {
       ["media without url", { kind: "media", text: "[media: preview] /tmp/shot.png", mime: "image/png", path: "/tmp/shot.png", alt: "http://localhost:3000" }, ["http://localhost:3000", "/tmp/shot.png"], ["<img"]],
       ["sandboxed html", { kind: "html", text: "[html: Chart]", title: "Chart", html: "<p>hi</p>", height: 400 }, ['sandbox="allow-scripts"', "Chart", "height:400px", "Expand"], ["allow-same-origin"]],
       ["cut html", { kind: "html", text: "[html: Big]", cut: true }, ["[html: Big]"], ["<iframe"]],
+      ["code_trace", { kind: "code_trace", text: "3 calls · 120 ms", duration_ms: 120, total: 3, failed: 1, calls: [{ name: "read", count: 2, ok: 2, error: 0, ms: 40 }, { name: "data_write", count: 1, ok: 0, error: 1, ms: 80 }] }, ["Code Mode · 3 calls · 120 ms", "read ×2", "0 ok, 1 err · 80 ms"], []],
+      ["cut code_trace", { kind: "code_trace", text: "50 calls", duration_ms: 1000, total: 50, failed: 0, calls: [], cut: true }, ["50 calls"], ["code-trace-list"]],
     ];
     for (const [label, block, has, lacks] of cases) {
       const html = renderToStaticMarkup(<UiBlockView block={block} />);

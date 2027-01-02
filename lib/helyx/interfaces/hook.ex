@@ -20,13 +20,14 @@ defmodule Helyx.Hook do
 
   @type point :: :before_tool | :after_tool | :before_settle
   @type call :: %{
-          tool: String.t(),
-          arguments: map(),
-          cwd: String.t() | nil,
-          session_id: String.t(),
-          turn_id: String.t(),
-          call_id: String.t(),
-          provider: String.t() | nil
+          required(:tool) => String.t(),
+          required(:arguments) => map(),
+          required(:cwd) => String.t() | nil,
+          required(:session_id) => String.t(),
+          required(:turn_id) => String.t(),
+          required(:call_id) => String.t(),
+          required(:provider) => String.t() | nil,
+          optional(:parent_call_id) => String.t() | nil
         }
   @type result :: {:ok | :error, String.t()}
   @type settle :: %{

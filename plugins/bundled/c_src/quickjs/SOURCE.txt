@@ -1,0 +1,4 @@
+quickjs-ng v0.19.0 (amalgamation, without quickjs-libc)
+Source: https://github.com/quickjs-ng/quickjs/releases/tag/v0.19.0
+SHA-256 quickjs-amalgam.c: 8cbdc99a56bf4443fa5ce62e28b1ab6c1b91f8747d78af288286cfc83c305531
+SHA-256 quickjs.h:         4776d697ac12b4ce8e6568c7f7a234dd9028d003e0ec7e610af1dec2d501a82f

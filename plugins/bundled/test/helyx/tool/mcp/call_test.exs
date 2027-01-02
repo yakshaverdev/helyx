@@ -33,7 +33,8 @@ defmodule Helyx.Tool.MCP.CallTest do
   end
 
   defp stub(ctx),
-    do: server(ctx.dir, %{"pages" => [[tool("hang"), tool("echo")]], "log" => ctx.log})
+    do:
+      server(ctx.dir, %{"pages" => [[tool("hang"), tool("echo"), tool("huge")]], "log" => ctx.log})
 
   defp start_ready(%{core: core, dir: dir}, servers, script, call_ms \\ @call_ms) do
     Application.put_env(:helyx_plugins, :mcp_call_ms, call_ms)
@@ -110,6 +111,14 @@ defmodule Helyx.Tool.MCP.CallTest do
     assert OSHelpers.os_alive?(new)
     cancels = for %{"method" => _} = m <- log(ctx.log), do: m
     assert [%{"params" => %{"requestId" => _id}}] = cancels
+
+    # Oversized server line fails the in-flight call with the exact server failure reason.
+    huge_session =
+      start_ready(ctx, %{"h" => stub(ctx)}, [search("h__huge"), call("h__huge")], 5_000)
+
+    :ok = Session.prompt(huge_session, "go")
+    assert [_s_huge, {true, huge_err}] = results(2)
+    assert huge_err =~ "the MCP server ended during the call: a line over"
   end
 
   test "an abort stops the server's group before it returns, and the server starts again", ctx do

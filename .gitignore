@@ -26,6 +26,9 @@ precommit.log
 # Compiled native watchdog binary
 plugins/bundled/priv/helyx_watchdog
 plugins/bundled/priv/.helyx_watchdog.*
+plugins/bundled/priv/helyx_quickjs
+plugins/bundled/priv/.helyx_quickjs.*
+plugins/bundled/priv/.obj_cache/
 
 # Built helyx_cli escript and Burrito release outputs
 cli/helyx

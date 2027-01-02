@@ -54,6 +54,19 @@ defmodule Helyx.Tool.DataQuery do
   end
 
   @impl true
+  def output_schema do
+    %{
+      "type" => "object",
+      "properties" => %{
+        "columns" => %{"type" => "array", "items" => %{"type" => "string"}},
+        "rows" => %{"type" => "array", "items" => %{"type" => "array"}},
+        "truncated" => %{"type" => "boolean"}
+      },
+      "required" => ["columns", "rows", "truncated"]
+    }
+  end
+
+  @impl true
   def run(args, _cwd) do
     with {:ok, checked} <- Args.check(args, parameters()) do
       ctx = ProductDB.tool_context()

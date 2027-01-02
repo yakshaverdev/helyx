@@ -9,6 +9,25 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
   alias Helyx.{Event, Session}
   alias Helyx.Test.{Connected, PrepareContext, Tool}
 
+  defmodule NestedPair do
+    @behaviour Helyx.Tool
+    @impl true
+    def name, do: "nested_pair"
+    @impl true
+    def description, do: "queues two serial slow calls"
+    @impl true
+    def parameters, do: %{"type" => "object"}
+
+    @impl true
+    def run(%{"gate" => gate}, _cwd) do
+      r1 = Helyx.Tool.start_call("slow", %{"gate" => gate, "text" => "n1"})
+      r2 = Helyx.Tool.start_call("slow", %{"gate" => gate, "text" => "n2"})
+      res1 = receive do: ({^r1, res} -> res)
+      res2 = receive do: ({^r2, res} -> res)
+      {:ok, inspect({res1, res2})}
+    end
+  end
+
   @plugins [
     Connected,
     PrepareContext,
@@ -16,7 +35,8 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     Tool.Slow,
     Tool.Together,
     Tool.Background,
-    Tool.Hold
+    Tool.Hold,
+    NestedPair
   ]
 
   setup do
@@ -329,6 +349,28 @@ defmodule Helyx.Session.ProviderProcessToolsTest do
     send(run1, :go)
     refute_receive {:waiting, _run2}, 150
     assert running(ctx) == 0
+
+    send(release, :go)
+    assert List.last(collect_until(:turn_end)).data.outcome == :error
+    assert snapshot(session).turn == nil
+  end
+
+  test "queued nested calls do not start after provider dies and enters :dying",
+       %{session: session, proc: proc} = ctx do
+    g = gate()
+    send(proc, {:hold, {:gate, self()}})
+    send(proc, {:ping, self()})
+    assert_receive :pong
+
+    request(ctx, "c1", "nested_pair", %{"gate" => g})
+    [run1] = waiting(1)
+
+    send(proc, :stop)
+    assert_receive {:release_waiting, release}, wait_ms()
+
+    # Finish nested tool 1 while provider is :dying; queued nested tool 2 must never start.
+    send(run1, :go)
+    refute_receive {:waiting, _run2}, 150
 
     send(release, :go)
     assert List.last(collect_until(:turn_end)).data.outcome == :error

@@ -52,6 +52,9 @@ defmodule Helyx.Session.Server do
   defp info({:runs_launch, ref, source, fun}, %State{} = state),
     do: {:noreply, Runs.launch_server(state, ref, source, fun)}
 
+  defp info({:runs_nested_call, ref, caller, name, arguments, expected_origin}, %State{} = state),
+    do: {:noreply, Runs.start_nested(state, ref, caller, name, arguments, expected_origin)}
+
   # Summary call clauses come before active-turn clauses because summary uses its own id.
   defp info(
          {:provider_ready, pid} = message,

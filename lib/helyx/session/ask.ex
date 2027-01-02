@@ -6,7 +6,8 @@ defmodule Helyx.Session.Ask do
   def max_request_bytes, do: @max_request_bytes
 
   def ask(kind, request) do
-    %{core: core, session_id: id, call_id: call_id, tool: tool} = Helyx.Tool.context()
+    ctx = Helyx.Tool.context()
+    %{core: core, session_id: id, call_id: call_id, tool: tool} = ctx
 
     if Helyx.Session.Input.json_object(request, @max_request_bytes) != :ok,
       do: raise(ArgumentError, "an ask request is a JSON object of at most 64 KiB")
@@ -14,10 +15,12 @@ defmodule Helyx.Session.Ask do
     if is_map_key(request, "kind") and not Helyx.UIBlock.envelope?(request),
       do: raise(ArgumentError, "an ask request with a kind is a UI block")
 
-    GenServer.call(
-      Helyx.Session.Server.via(core, id),
-      {:ask, kind, call_id, tool, request},
-      :infinity
-    )
+    msg =
+      case Map.get(ctx, :parent_call_id) do
+        nil -> {:ask, kind, call_id, tool, request}
+        parent_call_id -> {:ask, kind, call_id, parent_call_id, tool, request}
+      end
+
+    GenServer.call(Helyx.Session.Server.via(core, id), msg, :infinity)
   end
 end

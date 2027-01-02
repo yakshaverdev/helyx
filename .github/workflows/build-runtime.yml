@@ -141,6 +141,12 @@ jobs:
               "$RT/bin/esbuild" --version
               test -x "$RT/bin/helyx_watchdog"
               test -f "$RT/bin/helyx_watchdog.src.sha256"
+              test -x "$RT/bin/helyx_quickjs"
+              test -f "$RT/bin/helyx_quickjs.src.sha256"
+              test -s "$RT/licenses/quickjs-ng/LICENSE"
+              test -s "$RT/licenses/quickjs-ng/UNICODE-LICENSE"
+              grep -q "Fabrice Bellard" "$RT/licenses/quickjs-ng/LICENSE"
+              grep -q "UNICODE LICENSE V3" "$RT/licenses/quickjs-ng/UNICODE-LICENSE"
 
               # Verify BEAM + :crypto NIF work cleanly from the extracted path.
               PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
@@ -149,15 +155,18 @@ jobs:
                   IO.puts("runtime smoke OK (Elixir #{System.version()}, OTP #{System.otp_release()})")
                 '\''
 
-              # Verify bundled Mix + pre-installed Hex archive + zero-cc prebuilt watchdog compiler.
+              # Verify bundled Mix + pre-installed Hex archive + zero-cc prebuilt native compiler.
               MIX_HOME="$RT/mix_home" HEX_HOME="$HOME/.helyx/hex" \
                 PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
                 "$RT/elixir/bin/mix" --version
               ls "$RT/mix_home/archives"/hex-* >/dev/null
 
               WD_PROJ="${SMOKE_DIR}/wd_probe"
-              mkdir -p "$WD_PROJ/c_src" "$WD_PROJ/lib/helyx" "$WD_PROJ/lib/mix/tasks"
+              mkdir -p "$WD_PROJ/c_src/quickjs" "$WD_PROJ/lib/helyx" "$WD_PROJ/lib/mix/tasks"
               cp "$REPO/plugins/bundled/c_src/helyx_watchdog.c" "$WD_PROJ/c_src/"
+              cp "$REPO/plugins/bundled/c_src/helyx_quickjs.c" "$WD_PROJ/c_src/"
+              cp "$REPO/plugins/bundled/c_src/quickjs/quickjs.h" "$WD_PROJ/c_src/quickjs/"
+              cp "$REPO/plugins/bundled/c_src/quickjs/quickjs-amalgam.c" "$WD_PROJ/c_src/quickjs/"
               cp "$REPO/plugins/bundled/lib/helyx/native_build.ex" "$WD_PROJ/lib/helyx/"
               cp "$REPO/plugins/bundled/lib/mix/tasks/compile.helyx_watchdog.ex" "$WD_PROJ/lib/mix/tasks/"
               printf "defmodule WdProbe.MixProject do\n  use Mix.Project\n  def project, do: [app: :wd_probe, version: \"0.1.0\", compilers: Mix.compilers() ++ [:helyx_watchdog]]\nend\n" > "$WD_PROJ/mix.exs"
@@ -166,12 +175,15 @@ jobs:
                 cd "$WD_PROJ"
                 CC="nonexistent-cc" \
                 HELYX_PREBUILT_WATCHDOG="$RT/bin/helyx_watchdog" \
+                HELYX_PREBUILT_QUICKJS="$RT/bin/helyx_quickjs" \
                 MIX_HOME="$RT/mix_home" \
                 HEX_HOME="$HOME/.helyx/hex" \
                 PATH="$RT/bin:$RT/elixir/bin:$RT/otp/bin:/usr/bin:/bin" \
                 "$RT/elixir/bin/mix" compile
               )
               test -x "$WD_PROJ/priv/helyx_watchdog"
+              test -x "$WD_PROJ/priv/helyx_quickjs"
+              printf '\''{"code":"return 40 + 2"}\n'\'' | "$WD_PROJ/priv/helyx_quickjs" | grep -q '\''"value":42'\''
             '
 
       - uses: actions/upload-artifact@v4

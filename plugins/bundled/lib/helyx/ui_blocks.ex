@@ -124,5 +124,67 @@ defmodule Helyx.UIBlocks do
     })
   end
 
+  @max_trace_rows 50
+
+  @doc """
+  A `code_trace` block summarizing nested tool calls made during one `codemode`
+  run. Groups repeated calls by tool name and caps rows at #{@max_trace_rows}.
+  """
+  @spec code_trace(non_neg_integer(), [map()]) :: block()
+  def code_trace(duration_ms, calls) when is_integer(duration_ms) and is_list(calls) do
+    total = length(calls)
+    failed = Enum.count(calls, &(&1.status != :ok))
+    grouped = group_trace_calls(calls) |> Enum.take(@max_trace_rows)
+
+    summary =
+      case {total, failed} do
+        {0, _} -> "0 calls in #{duration_ms} ms"
+        {1, 0} -> "1 call in #{duration_ms} ms"
+        {n, 0} -> "#{n} calls in #{duration_ms} ms"
+        {1, 1} -> "1 call (1 failed) in #{duration_ms} ms"
+        {n, f} -> "#{n} calls (#{f} failed) in #{duration_ms} ms"
+      end
+
+    %{
+      "kind" => "code_trace",
+      "text" => summary,
+      "duration_ms" => duration_ms,
+      "total" => total,
+      "failed" => failed,
+      "calls" => grouped
+    }
+  end
+
+  defp group_trace_calls(calls) do
+    {order, stats} =
+      Enum.reduce(calls, {[], %{}}, fn %{name: name, status: status, ms: ms}, {order, acc} ->
+        case Map.fetch(acc, name) do
+          {:ok, row} ->
+            row = %{
+              row
+              | "count" => row["count"] + 1,
+                "ok" => row["ok"] + if(status == :ok, do: 1, else: 0),
+                "error" => row["error"] + if(status == :ok, do: 0, else: 1),
+                "ms" => row["ms"] + ms
+            }
+
+            {order, Map.put(acc, name, row)}
+
+          :error ->
+            row = %{
+              "name" => name,
+              "count" => 1,
+              "ok" => if(status == :ok, do: 1, else: 0),
+              "error" => if(status == :ok, do: 0, else: 1),
+              "ms" => ms
+            }
+
+            {[name | order], Map.put(acc, name, row)}
+        end
+      end)
+
+    order |> Enum.reverse() |> Enum.map(&Map.fetch!(stats, &1))
+  end
+
   defp compact(block), do: Map.reject(block, fn {_key, value} -> is_nil(value) end)
 end

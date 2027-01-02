@@ -160,6 +160,127 @@ defmodule Helyx.Sandbox do
   end
 
   @doc """
+  Wraps an isolated executable `argv` with strict host confinement: no network,
+  no writable host paths, masked home/credentials, and read-only access to the
+  executable itself. `mode` is `:auto` (default), `:required`, or `:off`.
+  """
+  @spec wrap_confined([String.t()], :auto | :required | :off, keyword()) ::
+          {:ok, [String.t()]} | {:error, String.t()}
+  def wrap_confined(argv, mode \\ :auto, opts \\ [])
+
+  def wrap_confined(argv, :off, _opts) when is_list(argv), do: {:ok, argv}
+
+  def wrap_confined([exe | _] = argv, mode, opts)
+      when is_binary(exe) and mode in [:auto, :required] and is_list(opts) do
+    os = Keyword.get(opts, :os, :os.type())
+    wrap_confined_os(os, exe, argv, mode == :required, opts)
+  end
+
+  defp wrap_confined_os({:unix, :linux}, exe, argv, required?, opts) do
+    case linux_confined_bwrap_probe(opts) do
+      {:ok, bwrap} ->
+        {:ok, confined_bwrap_args(bwrap, exe, argv)}
+
+      {:unavailable, :missing} ->
+        confined_unavailable("bwrap not found", argv, required?, opts)
+
+      {:unavailable, {:probe_failed, code, detail}} ->
+        confined_unavailable("bwrap unavailable (exit #{code}: #{detail})", argv, required?, opts)
+    end
+  end
+
+  defp wrap_confined_os({:unix, :darwin}, exe, argv, required?, opts) do
+    if sandbox_exec_exists?(opts) do
+      {:ok, [@sandbox_exec, "-p", confined_seatbelt_profile(exe), "--" | argv]}
+    else
+      confined_unavailable("#{@sandbox_exec} not found", argv, required?, opts)
+    end
+  end
+
+  defp wrap_confined_os(other, _exe, argv, required?, opts) do
+    confined_unavailable("unsupported OS #{inspect(other)}", argv, required?, opts)
+  end
+
+  defp confined_bwrap_args(bwrap, exe, argv) do
+    real_exe = resolve_realpath(exe)
+
+    sys_binds =
+      confined_sys_binds(["/usr", "/lib", "/lib64", "/lib32", "/etc/ld.so.cache"])
+
+    exe_binds =
+      [exe, real_exe]
+      |> Enum.uniq()
+      |> Enum.filter(&File.exists?/1)
+      |> Enum.flat_map(&["--ro-bind", &1, &1])
+
+    [
+      bwrap,
+      "--tmpfs",
+      "/"
+    ] ++
+      sys_binds ++
+      [
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp"
+      ] ++
+      exe_binds ++
+      ["--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", "/tmp", "--" | argv]
+  end
+
+  defp confined_sys_binds(paths), do: Enum.flat_map(paths, &confined_sys_bind/1)
+
+  defp confined_sys_bind(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} ->
+        case File.read_link(path) do
+          {:ok, target} -> ["--symlink", target, path]
+          _other -> []
+        end
+
+      {:ok, %File.Stat{type: type}} when type in [:directory, :regular] ->
+        ["--ro-bind", path, path]
+
+      _other ->
+        []
+    end
+  end
+
+  defp confined_seatbelt_profile(exe) do
+    real_exe = resolve_realpath(exe)
+    exe_preds = Enum.uniq([exe, real_exe]) |> Enum.map(&sbpl_predicate({:literal, &1}))
+    exe_clause = Enum.join(exe_preds, " ")
+
+    Enum.join(
+      [
+        "(version 1)",
+        "(deny default)",
+        "(allow process-exec #{exe_clause})",
+        "(allow sysctl-read)",
+        "(allow file-read-metadata)",
+        ~s[(allow file-read* (subpath "/usr/lib") (subpath "/System/Library") (subpath "/Library/Apple") (subpath "/dev") #{exe_clause})]
+      ],
+      "\n"
+    )
+  end
+
+  defp resolve_realpath(path) do
+    case Helyx.ProtectedPath.realpath(path) do
+      {:ok, real} -> real
+      _other -> path
+    end
+  end
+
+  defp confined_unavailable(reason, _argv, true, _opts),
+    do: {:error, "sandbox required: #{reason}"}
+
+  defp confined_unavailable(reason, argv, false, opts) do
+    warn_once("Helyx.Sandbox: #{reason}; running confined helper unsandboxed", opts)
+    {:ok, argv}
+  end
+
+  @doc """
   Builds a macOS Seatbelt (SBPL) profile string for commands running in `cwd`.
   """
   @spec seatbelt_profile(Path.t(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
@@ -316,6 +437,43 @@ defmodule Helyx.Sandbox do
       {:ok, fun} when is_function(fun, 0) -> fun.()
       {:ok, bool} when is_boolean(bool) -> bool
       :error -> File.exists?(@sandbox_exec)
+    end
+  end
+
+  defp linux_confined_bwrap_probe(opts) do
+    case Keyword.fetch(opts, :bwrap_probe) do
+      {:ok, fun} when is_function(fun, 0) -> fun.()
+      :error -> confined_bwrap_probe()
+    end
+  end
+
+  defp confined_bwrap_probe do
+    key = {@probe_key, :confined}
+
+    case :persistent_term.get(key, :unprobed) do
+      :unprobed ->
+        result = run_confined_bwrap_probe()
+        :persistent_term.put(key, result)
+        result
+
+      cached ->
+        cached
+    end
+  end
+
+  defp run_confined_bwrap_probe do
+    case System.find_executable("bwrap") do
+      nil ->
+        {:unavailable, :missing}
+
+      path ->
+        true_bin = System.find_executable("true") || "/bin/true"
+        [_bwrap | args] = confined_bwrap_args(path, true_bin, [true_bin])
+
+        case System.cmd(path, args, stderr_to_stdout: true) do
+          {_, 0} -> {:ok, path}
+          {out, code} -> {:unavailable, {:probe_failed, code, String.trim(out)}}
+        end
     end
   end
 

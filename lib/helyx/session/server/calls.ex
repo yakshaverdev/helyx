@@ -46,7 +46,10 @@ defmodule Helyx.Session.Server.Calls do
   end
 
   def handle({:ask, kind, call_id, tool, request}, from, %State{} = state),
-    do: {:noreply, Asks.ask(state, from, {kind, call_id}, tool, request)}
+    do: {:noreply, Asks.ask(state, from, {kind, call_id}, nil, tool, request)}
+
+  def handle({:ask, kind, call_id, parent_call_id, tool, request}, from, %State{} = state),
+    do: {:noreply, Asks.ask(state, from, {kind, call_id}, parent_call_id, tool, request)}
 
   def handle({:answer, ask_id, answer}, _from, %State{} = state) do
     {reply, state} = Asks.answer(state, ask_id, answer)
@@ -88,6 +91,9 @@ defmodule Helyx.Session.Server.Calls do
 
   def handle({:notice, _text} = request, from, %State{} = state),
     do: source_call(request, from, state)
+
+  def handle(:tool_catalog, _from, %State{} = state),
+    do: {:reply, Sources.catalog(state), state}
 
   def handle({:deferred, version, wait_ms}, from, %State{} = state),
     do: Sources.deferred(state, from, version, wait_ms)

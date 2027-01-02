@@ -8,6 +8,7 @@ defmodule Helyx.Plugins.Application do
     children = [
       {Registry, keys: :duplicate, name: Helyx.Changes.Registry},
       Helyx.Changes.Store,
+      Helyx.ApprovalPrompt.SessionGrants,
       Helyx.Transport.WebSocket.ProductExtensions
     ]
 

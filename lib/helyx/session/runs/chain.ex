@@ -15,7 +15,28 @@ defmodule Helyx.Session.Runs.Chain do
   end
 
   def run(tool, %ToolCall{} = call, cwd, turn_id, hooks) do
-    input = input(call, cwd, turn_id, nil)
+    case run_chain(tool, call, cwd, turn_id, hooks, nil) do
+      {:denied, text} -> {:error, text}
+      result -> result
+    end
+  end
+
+  @spec run_nested(module(), ToolCall.t(), String.t() | nil, String.t(), map(), String.t()) ::
+          {:ok | :error | :denied, String.t()} | {:ok | :error, String.t(), [Helyx.UIBlock.t()]}
+  def run_nested(tool, %ToolCall{} = call, cwd, _turn_id, hooks, _parent_call_id)
+      when not is_map_key(hooks, :before_tool) and not is_map_key(hooks, :after_tool) do
+    case check_call_fresh(tool) do
+      :ok -> run_tool(tool, call, cwd)
+      {:error, _} = stale -> stale
+    end
+  end
+
+  def run_nested(tool, %ToolCall{} = call, cwd, turn_id, hooks, parent_call_id) do
+    run_chain(tool, call, cwd, turn_id, hooks, parent_call_id)
+  end
+
+  defp run_chain(tool, %ToolCall{} = call, cwd, turn_id, hooks, parent_call_id) do
+    input = input(call, cwd, turn_id, nil, parent_call_id)
     Process.put(:helyx_chain, %{hooks: hooks, input: input, after: :pending})
 
     with {:ok, _decided?} <- before(Map.get(hooks, :before_tool, []), input, :first, false),
@@ -33,11 +54,12 @@ defmodule Helyx.Session.Runs.Chain do
         ) ::
           :allow | {:deny, String.t()}
   def approve(%ToolCall{} = call, cwd, turn_id, hooks, provider) do
-    with {:ok, true} <- before(hooks, input(call, cwd, turn_id, provider), :first, false),
+    with {:ok, true} <- before(hooks, input(call, cwd, turn_id, provider, nil), :first, false),
          :ok <- check_call_fresh(nil) do
       :allow
     else
       {:ok, false} -> {:deny, "no before_tool hook decided the call of the provider's own tools"}
+      {:denied, text} -> {:deny, text}
       {:error, text} -> {:deny, text}
     end
   end
@@ -130,8 +152,8 @@ defmodule Helyx.Session.Runs.Chain do
       {:error, Helyx.Reason.text(caught)}
   end
 
-  defp input(call, cwd, turn_id, provider) do
-    %{
+  defp input(call, cwd, turn_id, provider, parent_call_id) do
+    base = %{
       tool: call.name,
       arguments: call.arguments,
       cwd: cwd,
@@ -140,6 +162,8 @@ defmodule Helyx.Session.Runs.Chain do
       call_id: call.id,
       provider: provider
     }
+
+    if parent_call_id, do: Map.put(base, :parent_call_id, parent_call_id), else: base
   end
 
   defp before([], _input, _record, decided?), do: {:ok, decided?}
@@ -156,10 +180,10 @@ defmodule Helyx.Session.Runs.Chain do
         before(rest, input, record, decided?)
 
       {:answer, {:deny, reason}} ->
-        {:error, "the hook #{inspect(module)} denied the call: " <> reason}
+        {:denied, "the hook #{inspect(module)} denied the call: " <> reason}
 
       {:failed, how} ->
-        {:error, "the hook #{inspect(module)} failed: #{how}; the call was not run"}
+        {:denied, "the hook #{inspect(module)} failed: #{how}; the call was not run"}
     end
   end
 

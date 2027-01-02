@@ -80,6 +80,15 @@ defmodule Helyx.Session.Server.Sources do
     {state.registry.activated, state}
   end
 
+  def catalog(%State{} = state) do
+    pending =
+      for {_pid, plugin} <- state.sources,
+          not is_map_key(state.registry.announced, plugin),
+          do: inspect(plugin)
+
+    ToolRegistry.catalog(state.registry, Enum.sort(pending))
+  end
+
   defp view(state) do
     pending =
       for {_pid, plugin} <- state.sources,

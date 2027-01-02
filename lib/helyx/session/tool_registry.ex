@@ -2,7 +2,7 @@ defmodule Helyx.Session.ToolRegistry do
   @moduledoc false
   # Pure registry of fixed tools and dynamic source tool groups for one session.
 
-  alias Helyx.Session.ToolSpecs
+  alias Helyx.Session.{Input, ToolSpecs}
 
   defstruct fixed: %{},
             only: nil,
@@ -184,13 +184,25 @@ defmodule Helyx.Session.ToolRegistry do
   defp check([entry | rest], taken, kept, rejected) do
     case entry_error(entry, taken) do
       nil ->
-        entry = Map.take(entry, [:name, :description, :parameters, :exposure])
-        check(rest, MapSet.put(taken, entry.name), [entry | kept], rejected)
+        base =
+          entry
+          |> Map.take([:name, :description, :parameters, :exposure])
+          |> maybe_put_output_schema(Map.get(entry, :output_schema))
+
+        check(rest, MapSet.put(taken, base.name), [base | kept], rejected)
 
       reason ->
         check(rest, taken, kept, [{label(entry), reason} | rejected])
     end
   end
+
+  defp maybe_put_output_schema(base, %{} = schema) do
+    if Input.json_object(schema, 16_384) == :ok,
+      do: Map.put(base, :output_schema, schema),
+      else: base
+  end
+
+  defp maybe_put_output_schema(base, _other), do: base
 
   defp entry_error(
          %{name: name, description: description, parameters: parameters, exposure: exposure},
@@ -289,6 +301,47 @@ defmodule Helyx.Session.ToolRegistry do
       version: registry.version,
       entries: entries,
       activated: registry.activated,
+      groups: groups,
+      pending: pending
+    }
+  end
+
+  def catalog(%__MODULE__{} = registry, pending) do
+    fixed =
+      for {_name, {tool, spec, concurrent?}} <- registry.fixed do
+        %{
+          name: spec.name,
+          description: spec.description,
+          parameters: spec.parameters,
+          output_schema: ToolSpecs.output_schema(tool),
+          group: nil,
+          source: nil,
+          concurrent?: concurrent?
+        }
+      end
+
+    sourced =
+      for {{source, group}, %{entries: entries}} <- registry.groups,
+          entry <- entries,
+          not is_map_key(registry.fixed, entry.name) do
+        %{
+          name: entry.name,
+          description: entry.description,
+          parameters: entry.parameters,
+          output_schema: Map.get(entry, :output_schema),
+          group: group,
+          source: source,
+          concurrent?: false
+        }
+      end
+
+    groups =
+      for {{_source, group}, %{state: state, entries: tools}} <- Enum.sort(registry.groups),
+          do: %{group: group, state: state, tools: length(tools)}
+
+    %{
+      version: registry.version,
+      entries: Enum.sort_by(fixed ++ sourced, & &1.name),
       groups: groups,
       pending: pending
     }
