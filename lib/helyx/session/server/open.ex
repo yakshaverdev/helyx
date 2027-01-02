@@ -53,7 +53,7 @@ defmodule Helyx.Session.Server.Open do
 
       registry =
         if effective_only == nil,
-          do: ToolRegistry.restore(registry, resumed.activated),
+          do: ToolRegistry.restore(registry, resumed.activated, resumed.activated_order),
           else: registry
 
       {:ok,

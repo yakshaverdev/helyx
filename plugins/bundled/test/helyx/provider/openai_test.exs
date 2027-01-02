@@ -893,8 +893,8 @@ defmodule Helyx.Provider.OpenAITest do
            |> get_in(["function", "arguments"])
            |> String.starts_with?(~s({"k1":1,"k10":10,))
 
-    # 2. OpenRouter Anthropic auto mode: identical history + changing ephemeral keeps raw prefix byte-identical,
-    #    and stamps <= 4 cache_control breakpoints (last tool, system[0], system[last], last stable msg before ephemeral).
+    # 2. OpenRouter Anthropic auto mode: identical history + changing ephemeral keeps raw prefix byte-identical
+    #    and stamps <= 4 cache_control breakpoints (last tool, system[0], system[last], last stable msg).
     ctx_or = %Context{
       system: ["Workspace rules", "Middle block", "Session s1"],
       messages: [u1, a1, t1],

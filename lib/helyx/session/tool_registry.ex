@@ -283,10 +283,13 @@ defmodule Helyx.Session.ToolRegistry do
     derive(%{registry | activated: next_activated, activated_order: next_order})
   end
 
-  def restore(%__MODULE__{} = registry, activated),
-    do: derive(%{registry | activated: activated, activated_order: activated})
+  def restore(%__MODULE__{} = registry, activated, activated_order \\ nil) do
+    order = activated_order || activated
+    derive(%{registry | activated: activated, activated_order: order})
+  end
 
-  defp sync_order(prev_order, next_activated) do
+  @doc false
+  def sync_order(prev_order, next_activated) do
     kept_set = MapSet.new(next_activated)
     retained = Enum.filter(prev_order, &MapSet.member?(kept_set, &1))
     retained_set = MapSet.new(retained)
