@@ -388,7 +388,8 @@ defmodule Helyx.Session do
   """
   @spec answer(t(), String.t(), map()) ::
           :ok
-          | {:error, :invalid_answer | :not_waiting | :persistence_failed | :session_not_found}
+          | {:error,
+             :invalid_answer | :not_waiting | :stopping | :persistence_failed | :session_not_found}
   def answer(%__MODULE__{} = session, ask_id, answer) when is_binary(ask_id) do
     with :ok <- check_answer(answer),
          do: call(session, {:answer, ask_id, answer})
@@ -663,6 +664,7 @@ defmodule Helyx.Session do
           :ok
           | {:error,
              :not_suspended
+             | :stopping
              | :unknown_token
              | :expired
              | :invalid_result
@@ -681,7 +683,7 @@ defmodule Helyx.Session do
   until the end of the wait. An unconfirmed resource release returns `:ok` and
   gives a `:notice`.
   """
-  @spec abort(t()) :: :ok | {:error, :session_not_found | :persistence_failed}
+  @spec abort(t()) :: :ok | {:error, :session_not_found | :persistence_failed | :stopping}
   def abort(%__MODULE__{} = session), do: call(session, :abort, :infinity)
 
   defp call(session, request, timeout \\ @call_timeout_ms),

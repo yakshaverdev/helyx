@@ -179,6 +179,11 @@ defmodule Helyx.Session.Server.Calls do
   defp narrow_active_turn_modes(%State{phase: %Flow.Suspended{}} = state),
     do: Suspended.narrow_modes(state)
 
+  defp narrow_active_turn_modes(
+         %State{phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{}}}} = state
+       ),
+       do: Suspended.narrow_modes(state)
+
   defp narrow_active_turn_modes(%State{phase: %{turn: %Turn{} = turn} = phase} = state) do
     strictest = Input.strictest_modes(turn.tool_modes || turn.modes, State.modes(state))
     state = %{state | phase: %{phase | turn: %{turn | tool_modes: strictest}}}

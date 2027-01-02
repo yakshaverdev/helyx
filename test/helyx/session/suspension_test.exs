@@ -2478,10 +2478,11 @@ defmodule Helyx.Session.SuspensionTest do
                 %Message.ToolCall{
                   id: "rel_pk",
                   name: "park_tool",
-                  arguments: %{"token" => "tok_rel_pk"}
+                  arguments: %{"token" => "tok_rel_pk", "ask" => %{"prompt" => "Release ask?"}}
                 }},
                {:done, %{stop_reason: :tool_use, usage: nil}}
              ],
+             [{:text_delta, "rel-done"}, {:done, %{stop_reason: :end_turn, usage: nil}}],
              # 4e: bad metadata (struct + huge integer) rejected at park time
              [
                {:tool_call,
@@ -2585,26 +2586,47 @@ defmodule Helyx.Session.SuspensionTest do
     assert rmh_msg.is_error == true and Message.text(rmh_msg) =~ "is no longer available"
     :ok = Sessions.stop(s_rmh2)
 
-    # 4d. prepare_stop during async resource release refuses prompt (:turn_suspended) & abort (:stopping)!
+    # 4d. prepare_stop during async resource release preserves snapshot asks, persists mode
+    #     narrowing, and rejects prompt/abort/deliver_result/answer cleanly!
     :persistent_term.put({PrePolicyHook, edge_core}, {self(), :pass})
     :persistent_term.put({DurableApprovalHook, edge_core}, {self(), :pass})
     register_pt({ParkTool, :release_gate, edge_core}, self())
-    {:ok, s_rel} = Sessions.start(edge_core, model: "loop_script/ok")
-    {:ok, _snap, _} = Session.subscribe(s_rel)
+
+    {:ok, s_rel} =
+      Sessions.start(edge_core, model: "loop_script/ok", permission_mode: :full_access)
+
+    {:ok, _snap, _} = Session.subscribe(s_rel, answers: true)
     :ok = Session.prompt(s_rel, "slow release")
-    _ = collect_until(:turn_suspended)
+    rel_susp = collect_until(:turn_suspended)
+    assert [%{ask_id: rel_ask_id}] = of_type(rel_susp, :ask)
 
     stop_task = Task.async(fn -> Sessions.stop(s_rel) end)
     assert_receive {:release_started, rel_pid}, 2_000
     assert {:error, :turn_suspended} = Session.prompt(s_rel, "concurrent prompt")
     assert {:error, :stopping} = Session.abort(s_rel)
+    assert {:error, :stopping} = Session.deliver_result(s_rel, "tok_rel_pk", {:ok, "late"})
+    assert {:error, :stopping} = Session.answer(s_rel, rel_ask_id, %{"ok" => true})
+
+    # Snapshot during release keeps suspended: true AND open asks; set_mode narrowing persists!
+    rel_snap = Helyx.Test.Events.snapshot(s_rel)
+    assert %{suspended: true} = rel_snap.turn
+    assert [%{ask_id: ^rel_ask_id}] = rel_snap.asks
+    assert :ok == Session.set_mode(s_rel, permission_mode: :supervised)
+
     send(rel_pid, :finish_release)
     assert :ok == Task.await(stop_task)
 
-    # Reload confirms durable suspension is still intact after stop.
-    {:ok, s_rel2, :started} = Sessions.resume(edge_core, id: s_rel.id)
-    {:ok, snap_rel2, _} = Session.subscribe(s_rel2)
+    # Reload confirms durable suspension, open ask, and narrowed :supervised mode persisted!
+    {:ok, s_rel2, :started} =
+      Sessions.resume(edge_core, id: s_rel.id, permission_mode: :full_access)
+
+    {:ok, snap_rel2, _} = Session.subscribe(s_rel2, answers: true)
     assert %{suspended: true} = snap_rel2.turn
+    assert [%{ask_id: ^rel_ask_id}] = snap_rel2.asks
+    :ok = Session.deliver_result(s_rel2, "tok_rel_pk", {:ok, "after-stop"})
+    assert_receive {:park_tool_resume, "tok_rel_pk", _, rel_ctx}, 2_000
+    assert rel_ctx.permission_mode == :supervised
+    _ = collect_until(:turn_end)
     :ok = Sessions.stop(s_rel2)
 
     # 4e. Non-map struct and un-decodable huge-integer metadata fail at park time (session reopenable).

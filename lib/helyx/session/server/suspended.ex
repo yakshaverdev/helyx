@@ -167,6 +167,33 @@ defmodule Helyx.Session.Server.Suspended do
     end
   end
 
+  def narrow_modes(
+        %State{
+          phase:
+            %Flow.Waiting{
+              wait:
+                %Wait{
+                  suspended: %Suspended{suspension: %Suspension{} = susp, turn: %Turn{} = turn}
+                } =
+                  wait
+            } = phase
+        } = state
+      ) do
+    strictest = Input.strictest_modes(susp.modes, State.modes(state))
+
+    if strictest == susp.modes do
+      state
+    else
+      next_suspended = %Suspended{
+        suspension: %{susp | modes: strictest},
+        turn: %{turn | modes: strictest, tool_modes: strictest}
+      }
+
+      %{state | phase: %{phase | wait: %{wait | suspended: next_suspended}}}
+      |> Records.update_suspended_modes(strictest)
+    end
+  end
+
   def narrow_modes(state), do: state
 
   @doc "Marks an approved tool item as `:executing` right before invoking `tool.run/2`."
@@ -259,8 +286,12 @@ defmodule Helyx.Session.Server.Suspended do
   @spec deliver_result(State.t(), String.t(), term()) ::
           {:ok
            | {:error,
-              :not_suspended | :unknown_token | :expired | :invalid_result | :persistence_failed},
-           State.t()}
+              :not_suspended
+              | :stopping
+              | :unknown_token
+              | :expired
+              | :invalid_result
+              | :persistence_failed}, State.t()}
   def deliver_result(%State{phase: %Suspended{}} = state, token, raw_result) do
     with :ok <- check_token_input(token),
          {:ok, normalized} <- Suspension.validate_delivery_result(raw_result) do
@@ -278,6 +309,13 @@ defmodule Helyx.Session.Server.Suspended do
       {:error, reason} -> {{:error, reason}, state}
     end
   end
+
+  def deliver_result(
+        %State{phase: %Flow.Waiting{wait: %Wait{suspended: %Suspended{}}}} = state,
+        _token,
+        _result
+      ),
+      do: {{:error, :stopping}, state}
 
   def deliver_result(%State{} = state, _token, _result),
     do: {{:error, :not_suspended}, state}

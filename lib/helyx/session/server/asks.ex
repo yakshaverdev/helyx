@@ -100,6 +100,13 @@ defmodule Helyx.Session.Server.Asks do
   defp answer_suspended(%State{phase: %Flow.Suspended{}} = state, ask_id, answer),
     do: Suspended.answer(state, ask_id, answer)
 
+  defp answer_suspended(
+         %State{phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{}}}} = state,
+         _ask_id,
+         _answer
+       ),
+       do: {{:error, :stopping}, state}
+
   defp answer_suspended(%State{phase: %{turn: %Turn{parked: [_ | _]}}} = state, ask_id, answer),
     do: Suspended.answer(state, ask_id, answer)
 
@@ -127,6 +134,11 @@ defmodule Helyx.Session.Server.Asks do
 
   def snapshot(%State{phase: %Flow.Suspended{suspension: susp}} = state),
     do: Enum.map(asks(state), &elem(&1, 2)) ++ Suspension.asks(susp)
+
+  def snapshot(%State{
+        phase: %Flow.Waiting{wait: %{suspended: %Flow.Suspended{suspension: susp}}}
+      }),
+      do: Suspension.asks(susp)
 
   def snapshot(%State{phase: %{turn: %Turn{parked: parked}}} = state) when parked != [] do
     Enum.map(asks(state), &elem(&1, 2)) ++ Suspension.waiting_asks(parked)
