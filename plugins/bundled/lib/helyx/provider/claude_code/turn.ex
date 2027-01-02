@@ -131,11 +131,14 @@ defmodule Helyx.Provider.ClaudeCode.Turn do
         do: {:tool_call, %Message.ToolCall{id: id, name: name, arguments: input}}
   end
 
-  def assistant(blocks, %__MODULE__{helyx_mcp_ids: mcp_ids} = turn) do
+  def assistant(blocks, %__MODULE__{helyx_mcp_ids: mcp_ids, joined_mcp_ids: joined} = turn) do
     {events, mcp_ids} =
       Enum.reduce(assistant(blocks), {[], mcp_ids}, fn
         {:tool_call, %Message.ToolCall{id: id, name: "mcp__helyx__" <> _}} = ev, {evs, acc} ->
-          {[{:mcp_call_open, id}, ev | evs], MapSet.put(acc, id)}
+          evs =
+            if MapSet.member?(joined, id), do: [ev | evs], else: [{:mcp_call_open, id}, ev | evs]
+
+          {evs, MapSet.put(acc, id)}
 
         ev, {evs, acc} ->
           {[ev | evs], acc}

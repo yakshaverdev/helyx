@@ -52,7 +52,7 @@ defmodule Helyx.Provider do
           | {:tool_request, call_id :: String.t(), name :: String.t(),
              arguments :: map() | String.t()}
           | {:tool_request, call_id :: String.t(), name :: String.t(),
-             arguments :: map() | String.t(), origin_call_id :: String.t()}
+             arguments :: map() | String.t(), origin_call_id :: String.t() | :unjoined}
           | {:mcp_call_open, call_id :: String.t()}
           | {:approval, approval_id :: String.t(), call_id :: String.t()}
           | :turn_start

@@ -132,7 +132,8 @@ defmodule Helyx.Provider.ClaudeCode.ModesTest do
     ref = make_ref()
     call = {:mcp_call, self(), ref, "read", %{"path" => "a"}}
 
-    assert {:ok, [{:event, "t1", {:tool_request, call_id, "read", %{"path" => "a"}}}], state} =
+    assert {:ok, [{:event, "t1", {:tool_request, call_id, "read", %{"path" => "a"}, :unjoined}}],
+            state} =
              ClaudeCode.info(call, state)
 
     {_from, [{:reply, _, :ok}], _} =

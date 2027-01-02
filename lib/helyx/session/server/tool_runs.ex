@@ -21,7 +21,7 @@ defmodule Helyx.Session.Server.ToolRuns do
     {state, snapshot} = Calls.sync_plugins(state)
     concurrent_fn = fn name -> match?({_tool, true}, state.registry.tools[name]) end
     concurrent? = concurrent_fn.(call.name)
-    ui_id = origin_call_id || call.id
+    ui_id = if is_binary(origin_call_id), do: origin_call_id, else: call.id
 
     with false <- ApprovalChains.pending_call?(turn.approval_chains, call.id),
          false <- turn.owners[call.id] == :approval,

@@ -76,7 +76,7 @@ defmodule Helyx.MCPServerTest do
     task = call_tool(url, token, %{name: "read", arguments: %{path: "a"}})
     assert_receive {:mcp_call, caller, ref, "read", %{"path" => "a"} = arguments}
 
-    {[{:event, "t1", {:tool_request, call_id, "read", ^arguments}}], calls} =
+    {[{:event, "t1", {:tool_request, call_id, "read", ^arguments, :unjoined}}], calls} =
       MCPServer.request(%{}, "t1", {:mcp_call, caller, ref, "read", arguments})
 
     assert MCPServer.result(calls, call_id, {:error, "no such file"}) == %{}

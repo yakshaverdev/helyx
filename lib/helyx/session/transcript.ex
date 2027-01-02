@@ -83,7 +83,8 @@ defmodule Helyx.Session.Transcript do
 
   defp find_partial_call(_partial, _msg_id, _call_id, _claimed), do: nil
 
-  defp open_call?(transcript, partial, call_id) do
+  @spec open_call?([Message.t()], [Message.block()] | nil, String.t()) :: boolean()
+  def open_call?(transcript, partial, call_id) do
     Enum.any?(partial || [], &match?(%Message.ToolCall{id: ^call_id}, &1)) or
       Enum.any?(open_calls(transcript), &(&1.id == call_id))
   end

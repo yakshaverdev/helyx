@@ -714,7 +714,7 @@ defmodule Helyx.MultimodalPipelineTest do
 
     assert_receive {:mcp_call, _caller, _ref, "inspect", %{}} = msg, 5_000
 
-    {[{:event, "t1", {:tool_request, call_id, "inspect", %{}}}], calls} =
+    {[{:event, "t1", {:tool_request, call_id, "inspect", %{}, :unjoined}}], calls} =
       Helyx.MCPServer.request(%{}, "t1", msg)
 
     rich_result =

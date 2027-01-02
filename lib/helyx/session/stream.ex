@@ -138,6 +138,16 @@ defmodule Helyx.Session.Stream do
     end
   end
 
+  def check({:tool_request, id, name, args, :unjoined}) do
+    case tool_call(%Message.ToolCall{id: id, name: name, arguments: args}) do
+      {:send, {:tool_call, call, bytes}} ->
+        {:send, {:tool_request, call, bytes, :unjoined}}
+
+      {:bad, {:error, {:bad_stream_event, {:tool_call, call}}}} ->
+        {:bad, malformed({:tool_request, call.id, call.name, call.arguments, :unjoined})}
+    end
+  end
+
   def check({:tool_request, id, name, args, origin_call_id} = event)
       when is_binary(origin_call_id) and origin_call_id != "" do
     if String.valid?(origin_call_id) and not String.contains?(origin_call_id, <<0>>) do

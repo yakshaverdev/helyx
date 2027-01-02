@@ -65,6 +65,17 @@ defmodule Helyx.Provider.ClaudeCode.TurnTest do
     results_of =
       &Turn.results([%{"type" => "tool_result", "tool_use_id" => "t", "content" => &1}])
 
+    # Already-joined Helyx MCP call_id does not emit :mcp_call_open when assistant arrives later.
+    joined_turn = Turn.note_joined_mcp(%Turn{}, "t_pre")
+
+    {pre_events, _} =
+      Turn.assistant(
+        [%{"type" => "tool_use", "id" => "t_pre", "name" => "mcp__helyx__probe", "input" => %{}}],
+        joined_turn
+      )
+
+    assert [{:tool_call, %{id: "t_pre"}}] = pre_events
+
     blocks = [%{"type" => "text", "text" => "alpha"}, %{"type" => "image", "source" => %{}}]
     assert [{:tool_result, "t", {:ok, "alpha\n[image]"}}] = results_of.(blocks)
 

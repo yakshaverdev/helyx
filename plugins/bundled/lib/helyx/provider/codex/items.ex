@@ -35,7 +35,13 @@ defmodule Helyx.Provider.Codex.Items do
     case item do
       %{"type" => "mcpToolCall", "server" => "helyx", "tool" => tool} when is_binary(tool) ->
         entry = {:helyx_mcp, tool, item["arguments"]}
-        {[tool_call(item), {:mcp_call_open, id}], %{items | open: Map.put(items.open, id, entry)}}
+
+        events =
+          if MapSet.member?(items.joined_mcp, id),
+            do: [tool_call(item)],
+            else: [tool_call(item), {:mcp_call_open, id}]
+
+        {events, %{items | open: Map.put(items.open, id, entry)}}
 
       _other ->
         {[tool_call(item)], %{items | open: Map.put(items.open, id, type)}}

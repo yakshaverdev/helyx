@@ -316,7 +316,7 @@ defmodule Helyx.MCPServer do
     req =
       if is_binary(tool_use_id),
         do: {:tool_request, call_id, name, arguments, tool_use_id},
-        else: {:tool_request, call_id, name, arguments}
+        else: {:tool_request, call_id, name, arguments, :unjoined}
 
     {[{:event, turn_id, req}], Map.put(calls, call_id, {caller, ref})}
   end

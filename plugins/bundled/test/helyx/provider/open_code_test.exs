@@ -523,7 +523,7 @@ defmodule Helyx.Provider.OpenCodeTest do
 
     assert Enum.any?(
              p_actions,
-             &match?({:event, "t1", {:tool_request, _, "probe", %{"n" => 1}}}, &1)
+             &match?({:event, "t1", {:tool_request, _, "probe", %{"n" => 1}, :unjoined}}, &1)
            )
 
     # Prompt ends while both calls are still open -> both close as :unjoined!

@@ -17,7 +17,6 @@ defmodule Helyx.Session.Server.Executions do
   alias Helyx.Session.Server.{Records, State}
 
   @max_unmapped 256
-  @max_unjoined_ids 256
 
   defstruct approvals: %{},
             active: %{},
@@ -25,7 +24,8 @@ defmodule Helyx.Session.Server.Executions do
             unmapped_count: 0,
             claimed: MapSet.new(),
             bindings: %{},
-            unjoined_call_ids: MapSet.new()
+            unjoined_call_ids: MapSet.new(),
+            joined_call_ids: MapSet.new()
 
   @type execution :: %{
           required(:execution_id) => String.t(),
@@ -43,7 +43,8 @@ defmodule Helyx.Session.Server.Executions do
           unmapped_count: non_neg_integer(),
           claimed: MapSet.t({String.t(), non_neg_integer()}),
           bindings: %{{String.t(), non_neg_integer()} => String.t()},
-          unjoined_call_ids: MapSet.t(binary())
+          unjoined_call_ids: MapSet.t(binary()),
+          joined_call_ids: MapSet.t(binary())
         }
 
   @spec new() :: t()
@@ -53,37 +54,58 @@ defmodule Helyx.Session.Server.Executions do
   @spec mark_mcp_call_open(State.t(), String.t()) :: State.t()
   def mark_mcp_call_open(
         %State{
-          phase: %{
-            turn: %Turn{id: turn_id, executions: %__MODULE__{unjoined_call_ids: ids} = execs}
-          }
+          phase: %{turn: %Turn{id: turn_id, executions: %__MODULE__{} = execs} = turn}
         } = state,
         call_id
       )
       when is_binary(call_id) do
-    if MapSet.size(ids) < @max_unjoined_ids do
-      state = put_execs(state, %{execs | unjoined_call_ids: MapSet.put(ids, key(call_id))})
+    k = key(call_id)
 
-      case Transcript.resolve_call(state.transcript, nil, nil, call_id, MapSet.new()) do
-        {:persisted, _exec_id, msg_id, place} ->
-          persist_unjoined_slot(state, turn_id, call_id, msg_id, place)
+    cond do
+      MapSet.member?(execs.joined_call_ids, k) or is_map_key(execs.unmapped, k) ->
+        state
 
-        _other ->
-          state
-      end
-    else
-      state
+      not Transcript.open_call?(state.transcript, turn.partial, call_id) ->
+        state
+
+      true ->
+        state =
+          put_execs(state, %{execs | unjoined_call_ids: MapSet.put(execs.unjoined_call_ids, k)})
+
+        persist_open_unjoined_if_persisted(state, turn_id, call_id)
     end
   end
 
   def mark_mcp_call_open(state, _call_id), do: state
 
+  defp persist_open_unjoined_if_persisted(state, turn_id, call_id) do
+    case Transcript.resolve_call(state.transcript, nil, nil, call_id, MapSet.new()) do
+      {:persisted, _exec_id, msg_id, place} ->
+        persist_unjoined_slot(state, turn_id, call_id, msg_id, place)
+
+      _other ->
+        state
+    end
+  end
+
   @doc """
   Resolves and claims an execution identity for a tool request (optionally joined via
-  `origin_call_id`). Returns `{:ok, execution, state}` or `{:error, :too_many_unmapped}`.
+  `origin_call_id` or marked `:unjoined`). Returns `{:ok, execution, state}` or
+  `{:error, :too_many_unmapped}`.
   """
-  @spec resolve_for_tool_request(State.t(), Message.ToolCall.t(), String.t() | nil) ::
+  @spec resolve_for_tool_request(State.t(), Message.ToolCall.t(), String.t() | :unjoined | nil) ::
           {:ok, execution(), State.t()} | {:error, :too_many_unmapped}
   def resolve_for_tool_request(state, call, origin_call_id \\ nil)
+
+  def resolve_for_tool_request(
+        %State{phase: %{turn: %Turn{executions: %__MODULE__{} = execs}}} = state,
+        %Message.ToolCall{id: call_id},
+        :unjoined
+      ) do
+    exec = ephemeral_unmapped_exec()
+    active = Map.put(execs.active, key(call_id), exec)
+    {:ok, exec, put_execs(state, %{execs | active: active})}
+  end
 
   def resolve_for_tool_request(
         %State{phase: %{turn: %Turn{executions: %__MODULE__{} = execs} = turn}} = state,
@@ -97,10 +119,7 @@ defmodule Helyx.Session.Server.Executions do
     was_unjoined? =
       is_binary(origin_call_id) and MapSet.member?(execs.unjoined_call_ids, lookup_key)
 
-    execs =
-      if was_unjoined?,
-        do: %{execs | unjoined_call_ids: MapSet.delete(execs.unjoined_call_ids, lookup_key)},
-        else: execs
+    execs = note_origin_joined(execs, origin_call_id, lookup_key)
 
     case origin_call_id && Map.pop(execs.approvals, lookup_key) do
       {existing, approvals} when is_map(existing) ->
@@ -109,8 +128,11 @@ defmodule Helyx.Session.Server.Executions do
           |> Map.put(:origin_call_id, origin_call_id)
           |> mark_joined(was_unjoined?)
 
-        active = Map.put(execs.active, call_key, reused)
-        {:ok, reused, put_execs(state, %{execs | approvals: approvals, active: active})}
+        execs =
+          %{execs | approvals: approvals, active: Map.put(execs.active, call_key, reused)}
+          |> put_slot_binding(reused)
+
+        {:ok, reused, put_execs(state, execs)}
 
       _other ->
         with {:ok, execution, execs} <-
@@ -123,16 +145,8 @@ defmodule Helyx.Session.Server.Executions do
   end
 
   def resolve_for_tool_request(state, _call, origin_call_id) do
-    exec = %{
-      execution_id: "x:" <> Id.new(),
-      message_id: nil,
-      position: nil,
-      persist?: true,
-      unmapped?: true,
-      origin_call_id: origin_call_id
-    }
-
-    {:ok, exec, state}
+    origin = if is_binary(origin_call_id), do: origin_call_id
+    {:ok, %{ephemeral_unmapped_exec() | origin_call_id: origin}, state}
   end
 
   @doc "Reuses an existing approval execution for `call`, or claims a new one."
@@ -266,6 +280,16 @@ defmodule Helyx.Session.Server.Executions do
   def bind_assistant(state, _assistant), do: state
 
   defp bind_assistant_call({call, place}, acc, turn_id, msg_id) do
+    execs = acc.phase.turn.executions
+
+    if MapSet.member?(execs.claimed, {msg_id, place}) do
+      acc
+    else
+      bind_unclaimed_assistant_call(call, place, acc, turn_id, msg_id)
+    end
+  end
+
+  defp bind_unclaimed_assistant_call(call, place, acc, turn_id, msg_id) do
     case pop_unmapped(acc, call.id) do
       {nil, acc} ->
         if MapSet.member?(acc.phase.turn.executions.unjoined_call_ids, key(call.id)),
@@ -318,7 +342,8 @@ defmodule Helyx.Session.Server.Executions do
 
     unjoined? =
       explicit_exec_id == :unjoined or
-        MapSet.member?(state.phase.turn.executions.unjoined_call_ids, k)
+        (is_nil(explicit_exec_id) and
+           MapSet.member?(state.phase.turn.executions.unjoined_call_ids, k))
 
     if unjoined? do
       state = persist_unjoined_slot(state, turn_id, call_id, msg_id, place)
@@ -387,41 +412,122 @@ defmodule Helyx.Session.Server.Executions do
   end
 
   defp resolve_slot(state, turn, execs, lookup_id, origin_call_id) do
+    effective_claimed =
+      reserve_partial_unmapped(
+        turn.partial,
+        turn.message_id,
+        lookup_id,
+        execs.unmapped,
+        execs.claimed
+      )
+
     case Transcript.resolve_call(
            state.transcript,
            turn.partial,
            turn.message_id,
            lookup_id,
-           execs.claimed
+           effective_claimed
          ) do
       {:persisted, exec_id, msg_id, place} ->
-        exec = %{
-          execution_id: exec_id,
-          message_id: msg_id,
-          position: place,
-          persist?: false,
-          unmapped?: false,
-          origin_call_id: origin_call_id
-        }
-
-        {:ok, exec, %{execs | claimed: MapSet.put(execs.claimed, {msg_id, place})}}
+        claim_resolved_slot(execs, exec_id, msg_id, place, false, origin_call_id)
 
       {:partial, exec_id, msg_id, place} ->
-        exec = %{
-          execution_id: exec_id,
-          message_id: msg_id,
-          position: place,
-          persist?: true,
-          unmapped?: false,
-          origin_call_id: origin_call_id
-        }
-
-        {:ok, exec, %{execs | claimed: MapSet.put(execs.claimed, {msg_id, place})}}
+        claim_resolved_slot(execs, exec_id, msg_id, place, true, origin_call_id)
 
       :unmapped ->
-        allocate_unmapped(execs, lookup_id, origin_call_id)
+        if is_binary(origin_call_id) and
+             Transcript.open_call?(state.transcript, turn.partial, lookup_id) do
+          {:ok, ephemeral_unmapped_exec(), execs}
+        else
+          allocate_unmapped(execs, lookup_id, origin_call_id)
+        end
     end
   end
+
+  defp claim_resolved_slot(execs, exec_id, msg_id, place, persist?, origin_call_id) do
+    exec = %{
+      execution_id: exec_id,
+      message_id: msg_id,
+      position: place,
+      persist?: persist?,
+      unmapped?: false,
+      origin_call_id: origin_call_id
+    }
+
+    execs = %{
+      execs
+      | claimed: MapSet.put(execs.claimed, {msg_id, place}),
+        bindings: Map.put(execs.bindings, {msg_id, place}, exec_id)
+    }
+
+    {:ok, exec, execs}
+  end
+
+  defp reserve_partial_unmapped(partial, msg_id, call_id, unmapped, claimed)
+       when is_list(partial) and is_binary(msg_id) do
+    case Map.fetch(unmapped, key(call_id)) do
+      {:ok, q} ->
+        reserve_n_partial_slots(partial, msg_id, call_id, :queue.len(q), claimed)
+
+      :error ->
+        claimed
+    end
+  end
+
+  defp reserve_partial_unmapped(_partial, _msg_id, _call_id, _unmapped, claimed), do: claimed
+
+  defp reserve_n_partial_slots(partial, msg_id, call_id, count, claimed) when count > 0 do
+    partial
+    |> Enum.reverse()
+    |> Enum.filter(&match?(%Message.ToolCall{}, &1))
+    |> Enum.with_index()
+    |> Enum.reduce_while({count, claimed}, fn
+      {%Message.ToolCall{id: ^call_id}, place}, {left, acc} ->
+        reserve_one_slot(msg_id, place, left, acc)
+
+      _other, acc ->
+        {:cont, acc}
+    end)
+    |> elem(1)
+  end
+
+  defp reserve_n_partial_slots(_partial, _msg_id, _call_id, _count, claimed), do: claimed
+
+  defp reserve_one_slot(msg_id, place, left, acc) do
+    if MapSet.member?(acc, {msg_id, place}) do
+      {:cont, {left, acc}}
+    else
+      next = MapSet.put(acc, {msg_id, place})
+      if left == 1, do: {:halt, {0, next}}, else: {:cont, {left - 1, next}}
+    end
+  end
+
+  defp ephemeral_unmapped_exec do
+    %{
+      execution_id: "x:" <> Id.new(),
+      message_id: nil,
+      position: nil,
+      persist?: true,
+      unmapped?: true,
+      origin_call_id: nil
+    }
+  end
+
+  defp note_origin_joined(execs, origin_call_id, lookup_key) when is_binary(origin_call_id) do
+    %{
+      execs
+      | unjoined_call_ids: MapSet.delete(execs.unjoined_call_ids, lookup_key),
+        joined_call_ids: MapSet.put(execs.joined_call_ids, lookup_key)
+    }
+  end
+
+  defp note_origin_joined(execs, _origin_call_id, _lookup_key), do: execs
+
+  defp put_slot_binding(execs, %{execution_id: exec_id, message_id: msg_id, position: place})
+       when is_binary(exec_id) and is_binary(msg_id) and is_integer(place),
+       do: %{execs | bindings: Map.put(execs.bindings, {msg_id, place}, exec_id)}
+
+  defp put_slot_binding(execs, _exec), do: execs
 
   defp allocate_unmapped(%__MODULE__{unmapped_count: count}, _lookup_id, _origin_call_id)
        when count >= @max_unmapped,
@@ -529,7 +635,8 @@ defmodule Helyx.Session.Server.Executions do
         active: Map.delete(execs.active, k),
         claimed: MapSet.delete(execs.claimed, slot),
         bindings: Map.delete(execs.bindings, slot),
-        unjoined_call_ids: MapSet.delete(execs.unjoined_call_ids, k)
+        unjoined_call_ids: MapSet.delete(execs.unjoined_call_ids, k),
+        joined_call_ids: MapSet.delete(execs.joined_call_ids, k)
     }
   end
 

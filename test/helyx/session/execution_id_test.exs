@@ -1211,11 +1211,153 @@ defmodule Helyx.Session.ExecutionIdTest do
     :ok = Session.prompt(s_dup, "concurrent origin")
     assert_receive {:probe_blocked, "o1", o1_pid}
     send(o1_pid, :release)
-    _ = collect_until(:turn_end)
+    orig_events = collect_until(:turn_end)
     assert_receive {:probe_ctx, "o1", ctx_o1}
     assert_receive {:probe_ctx, "o2", ctx_o2}
     assert String.ends_with?(ctx_o1.execution_id, ":0")
     assert ctx_o2.execution_id != ctx_o1.execution_id
+    # Recorded result must keep Request 1's approved :0 ID, not Request 2's x:... ID.
+    assert [%{message: %{tool_call_id: "orig_dup", execution_id: orig_end_id}}] =
+             of_type(orig_events, :tool_execution_end)
+
+    assert orig_end_id == ctx_o1.execution_id
+
+    # 6c-pre. Joined request arriving BEFORE tool_call + mcp_call_open keeps its x:... ID
+    #         (never falsely marked unjoined); unmapped request before 2 identical call_ids
+    #         with 2nd request before message_end gives x:... and :1 cleanly; stale explicit
+    #         execution_id is rejected even with mcp_call_open; >256 sequential :unjoined
+    #         calls and >256 open mcp_call_open markers both work without cap failures.
+    pre_call = %Message.ToolCall{id: "pre_orig", name: "mcp__helyx__probe", arguments: %{}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_request, "mcp_pre_1", "probe", %{"tag" => "pre_j"}, "pre_orig"}],
+         fn :tool_result, _tid, "mcp_pre_1", exec_id, res ->
+           {[
+              {:tool_call, pre_call},
+              {:mcp_call_open, "pre_orig"},
+              {:message_end, :tool_use, nil},
+              {:tool_result, "pre_orig", exec_id, res},
+              {:done, %{stop_reason: :end_turn, usage: nil}}
+            ], nil}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "joined before tool_call")
+    pre_events = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "pre_j", ctx_pre}
+    assert String.starts_with?(ctx_pre.execution_id, "x:")
+    pre_exec_id = ctx_pre.execution_id
+
+    assert [%{message: %{tool_call_id: "pre_orig", execution_id: ^pre_exec_id}}] =
+             of_type(pre_events, :tool_execution_end)
+
+    # Unmapped request precedes 2 identical call_ids, and 2nd request arrives BEFORE message_end.
+    pd1 = %Message.ToolCall{id: "pdup", name: "probe", arguments: %{"tag" => "pd0"}}
+    pd2 = %Message.ToolCall{id: "pdup", name: "probe", arguments: %{"tag" => "pd1"}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[{:tool_request, pd1.id, pd1.name, pd1.arguments}],
+         fn :tool_result, _tid, "pdup", ex1, r1 ->
+           {[
+              {:tool_call, pd1},
+              {:tool_call, pd2},
+              {:tool_request, pd2.id, pd2.name, pd2.arguments}
+            ],
+            fn :tool_result, _tid, "pdup", ex2, r2 ->
+              {[
+                 {:message_end, :tool_use, nil},
+                 {:tool_result, "pdup", ex1, r1},
+                 {:tool_result, "pdup", ex2, r2},
+                 {:done, %{stop_reason: :end_turn, usage: nil}}
+               ], nil}
+            end}
+         end}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "unmapped then partial dup")
+    pd_events = collect_until(:turn_end)
+    assert_receive {:probe_ctx, "pd0", ctx_pd0}
+    assert_receive {:probe_ctx, "pd1", ctx_pd1}
+    assert String.starts_with?(ctx_pd0.execution_id, "x:")
+    assert String.ends_with?(ctx_pd1.execution_id, ":1")
+    assert [%{message: mpd0}, %{message: mpd1}] = of_type(pd_events, :tool_execution_end)
+    assert mpd0.execution_id == ctx_pd0.execution_id and Message.text(mpd0) == "ok:pd0"
+    assert mpd1.execution_id == ctx_pd1.execution_id and Message.text(mpd1) == "ok:pd1"
+
+    # Open mcp_call_open must NOT bypass explicit execution_id rejection on stale replies.
+    stale_c = %Message.ToolCall{id: "mcp_stale", name: "mcp__helyx__probe", arguments: %{}}
+
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        {[
+           {:tool_call, stale_c},
+           {:mcp_call_open, "mcp_stale"},
+           {:message_end, :tool_use, nil},
+           # Stale explicit execution_id must be rejected even though mcp_stale is open!
+           {:tool_result, "mcp_stale", "old_msg:0", {:ok, "stale"}},
+           # Genuine unjoined result closes it with nil execution_id and "real" text.
+           {:tool_result, "mcp_stale", {:ok, "real"}},
+           {:done, %{stop_reason: :end_turn, usage: nil}}
+         ], nil}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "mcp_call_open explicit stale")
+    stale_events = collect_until(:turn_end)
+    assert [%{message: m_stale}] = of_type(stale_events, :tool_execution_end)
+    assert Message.text(m_stale) == "real"
+    assert is_nil(m_stale.execution_id)
+
+    # 260 sequential :unjoined requests succeed without hitting the 256 unmapped queue cap.
+    unjoined_step =
+      fn step_fn, idx ->
+        if idx <= 260 do
+          {[{:tool_request, "uj_seq_#{idx}", "probe", %{"tag" => "seq_#{idx}"}, :unjoined}],
+           fn :tool_result, _tid, _id, res ->
+             send(elem(:persistent_term.get({ProbeTool, core}), 0), {:seq_res, idx, res})
+             step_fn.(step_fn, idx + 1)
+           end}
+        else
+          {[{:done, %{stop_reason: :end_turn, usage: nil}}], nil}
+        end
+      end
+
+    register_pt({ScriptProvider, core}, fn :turn, _tid, _ctx, _st ->
+      unjoined_step.(unjoined_step, 1)
+    end)
+
+    :ok = Session.prompt(s_dup, "260 unjoined sequential")
+    _ = collect_until(:turn_end)
+    assert_receive {:seq_res, 260, {:ok, "ok:seq_260"}}
+
+    # 260 open mcp_call_open markers in one turn all stay unjoined on provider failure (no :259).
+    register_pt(
+      {ScriptProvider, core},
+      fn :turn, _tid, _ctx, _st ->
+        calls =
+          for i <- 1..260,
+              do: %Message.ToolCall{id: "om_#{i}", name: "mcp__helyx__probe", arguments: %{}}
+
+        evs =
+          Enum.flat_map(calls, fn c -> [{:tool_call, c}, {:mcp_call_open, c.id}] end) ++
+            [{:message_end, :tool_use, nil}, {:error, "provider died"}]
+
+        {evs, nil}
+      end
+    )
+
+    :ok = Session.prompt(s_dup, "260 open mcp markers")
+    om_events = collect_until(:turn_end)
+    om_ends = of_type(om_events, :tool_execution_end)
+    assert length(om_ends) == 260
+    assert Enum.all?(om_ends, &is_nil(&1.message.execution_id))
     stop_session(s_dup, fn _ -> Sessions.stop(s_dup) end)
 
     # 6c. Repeated unmapped call_ids before assistant message arrives preserve FIFO order;

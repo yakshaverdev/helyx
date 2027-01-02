@@ -93,9 +93,12 @@ defmodule Helyx.Provider.Codex.ToolItemsTest do
                items
              )
 
-    # Explicit toolUseId join via mark_joined_mcp/2 does NOT emit :unjoined on completion.
-    {_evs, items} = Items.notification("item/started", %{"item" => item1}, items)
+    # Explicit toolUseId join via mark_joined_mcp/2 before item/started omits :mcp_call_open
+    # and does NOT emit :unjoined on completion.
     items = Items.mark_joined_mcp(items, "m1")
+
+    assert {[{:tool_call, %{id: "m1"}}], items} =
+             Items.notification("item/started", %{"item" => item1}, items)
 
     assert {[{:tool_result, "m1", {:ok, _}}], items} =
              Items.notification(
