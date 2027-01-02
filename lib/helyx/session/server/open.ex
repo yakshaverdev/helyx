@@ -225,7 +225,7 @@ defmodule Helyx.Session.Server.Open do
 
     %{
       state
-      | runs: %Runs{},
+      | runs: %Runs{progress_table: Helyx.Session.Progress.new_table()},
         instance_id: instance_id,
         background_dir: background_dir,
         queue: queue

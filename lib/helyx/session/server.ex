@@ -1,7 +1,7 @@
 defmodule Helyx.Session.Server do
   @moduledoc false
 
-  alias Helyx.Session.{Runs, Turn}
+  alias Helyx.Session.{Progress, Runs, Turn}
   alias Helyx.Session.Server.{Approvals, Calls, Events, Feed, Flow, IdleStop, Open, Records}
   alias Helyx.Session.Server.Flow.Provider
   alias Helyx.Session.Server.{Sources, State, Steering, Stop, Summary, ToolRuns, TurnInactivity}
@@ -54,6 +54,12 @@ defmodule Helyx.Session.Server do
 
   defp info({:runs_nested_call, ref, caller, name, arguments, expected_origin}, %State{} = state),
     do: {:noreply, Runs.start_nested(state, ref, caller, name, arguments, expected_origin)}
+
+  defp info({:tool_progress, token}, %State{} = state),
+    do: {:noreply, Progress.handle_update(state, token)}
+
+  defp info({:tool_progress_flush, token}, %State{} = state),
+    do: {:noreply, Progress.handle_flush(state, token)}
 
   # Summary call clauses come before active-turn clauses because summary uses its own id.
   defp info(

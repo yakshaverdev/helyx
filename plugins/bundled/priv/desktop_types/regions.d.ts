@@ -138,6 +138,14 @@ export interface Ask {
   request: UiBlock;
 }
 
+export interface ToolProgress {
+  call_id: string;
+  tool: string;
+  parent_call_id?: string;
+  text?: string;
+  ui_blocks?: UiBlock[];
+}
+
 export interface Turn {
   id: string;
   partial: Message | null;
@@ -159,6 +167,7 @@ export interface SessionView {
   messages: Message[];
   turn: Turn | null;
   asks: Ask[];
+  tool_progress?: Record<string, ToolProgress>;
   queue: Queue;
   model: string;
   effort: string | null;

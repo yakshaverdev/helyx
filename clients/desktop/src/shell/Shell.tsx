@@ -309,7 +309,15 @@ export function Frame({
   const providers = useMemo(() => providerEntries(state.providers), [state.providers]);
 
   const turns = useMemo(
-    () => (view ? foldTurns(view.turn?.partial ? [...view.messages, view.turn.partial] : view.messages, new Set(view.asks.map((a) => a.call_id)), !!view.turn) : []),
+    () =>
+      view
+        ? foldTurns(
+            view.turn?.partial ? [...view.messages, view.turn.partial] : view.messages,
+            new Set(view.asks.map((a) => a.call_id)),
+            !!view.turn,
+            view.tool_progress,
+          )
+        : [],
     [view],
   );
   const elapsed = view?.turn ? view.turn.elapsed_ms + Math.max(0, now - receivedAt) : 0;

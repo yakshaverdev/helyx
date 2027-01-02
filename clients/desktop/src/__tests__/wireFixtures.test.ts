@@ -80,6 +80,7 @@ function observeSession(state: SessionFoldState): JsonObject {
     },
     asks: state.asks.map((a) => a.ask_id),
     messages: state.messages.map((m) => m.id),
+    tool_progress: Object.keys(state.tool_progress),
   };
 }
 
@@ -438,5 +439,23 @@ describe("wire conformance fixtures (test/fixtures/wire)", () => {
       data: Array.from({ length: 8_000 }, () => 1.0e-6),
     };
     expect(() => parseServerFrame(floatFrame, () => null)).not.toThrow();
+  });
+
+  it("enforces the 16,384-byte text limit on tool_execution_update and clears ephemeral progress on tool_execution_end", () => {
+    const mkUpdate = (text: string) => ({
+      type: "event",
+      sub: "0",
+      event: {
+        type: "tool_execution_update",
+        session_id: "s1",
+        instance_id: "i1",
+        turn_id: "t1",
+        seq: 1,
+        data: { call_id: "c1", tool: "bash", text },
+      },
+    });
+    expect(() => parseServerFrame(mkUpdate("a".repeat(16_384)), () => null)).not.toThrow();
+    expect(() => parseServerFrame(mkUpdate("a".repeat(16_385)), () => null)).toThrow(ProtocolBreakError);
+    expect(() => parseServerFrame(mkUpdate("\uD800"), () => null)).toThrow(ProtocolBreakError);
   });
 });

@@ -246,7 +246,8 @@ context  = {tokens: int | null, window: int | null, model: string | null, bytes:
 event = {type: event_type, session_id: string, instance_id: string,
          turn_id: string | null, seq: int, data: data}
 event_type = "turn_start" | "message_start" | "message_update" | "message_end"
-           | "tool_execution_end" | "turn_end" | "queue_update" | "queue_dropped"
+           | "tool_execution_update" | "tool_execution_end" | "turn_end"
+           | "queue_update" | "queue_dropped"
            | "model_change" | "resume_id" | "steer_unconfirmed" | "compaction"
            | "notice" | "ask" | "ask_end" | "tools_change"
 data.turn_start         = {origin?: "provider" | "compaction"}
@@ -255,6 +256,9 @@ data.message_update     = {text_delta: string} | {thinking_delta: string}
                         | {tool_call: tool_call}
 data.message_end        = {message: message, error?: {kind: "aborted"}
                                                     | {kind: "failed", text: string}}
+data.tool_execution_update = {call_id: string, tool: string,
+                              parent_call_id?: string,
+                              text?: string, ui_blocks?: [ui_block]}
 data.tool_execution_end = {message: message}
 data.turn_end           = {outcome: "done" | "aborted"} | {outcome: "error", error: string}
 data.queue_update       = queue
@@ -317,6 +321,7 @@ O6 the records.subscribe res comes before every record, records, and
 - **`data`:** at most 64 KiB JSON-encoded per block, 128 KiB total per message, max JSON nesting depth 64. Use strings for large IDs and revisions so JavaScript clients preserve them losslessly.
 - **`image`:** `image/png`, `image/jpeg`, `image/webp`, or `image/gif` only (decoded bytes must match the declared raster header); at most 1 MiB decoded per image, 4 images and 2 MiB decoded total per message.
 - **`file_ref`:** metadata (`id`, `content_type`, `revision`, `name`) at most 256 bytes each; `alt` on `image` at most 512 bytes; URIs containing userinfo, sensitive query/fragment credentials, or malformed URI syntax are rejected.
+- **`tool_execution_update`:** ephemeral and coalesced per running tool call (never persisted or sent to the model); carries non-empty `call_id` and `tool`, optional `parent_call_id` (for nested calls), optional replaceable `text` (valid UTF-8 tail of 1 to 16,384 bytes), and optional replaceable `ui_blocks` (1 to 8 validated `ui_block` objects). At least one of `text` or `ui_blocks` is present.
 
 ### Optional extensions
 

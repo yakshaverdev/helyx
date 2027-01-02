@@ -6,7 +6,7 @@ defmodule Helyx.Session.Server.Records do
   import Helyx.Session.Server.Events, only: [emit: 3, emit: 4]
 
   alias Helyx.{Message, ModelRef, Session, Store}
-  alias Helyx.Session.{HookEntry, Id, Transcript, Turn}
+  alias Helyx.Session.{HookEntry, Id, Progress, Transcript, Turn}
   alias Helyx.Session.Server.{Approvals, Asks, Settle, State, UIBlocks}
 
   def append_user(state, %Message{role: :user, id: id} = user) do
@@ -47,7 +47,10 @@ defmodule Helyx.Session.Server.Records do
   end
 
   def tool_result(state, call_id, result) do
-    state = close_if(state, &match?(%Message.ToolCall{id: ^call_id}, &1))
+    state =
+      state
+      |> Progress.clear_call(call_id)
+      |> close_if(&match?(%Message.ToolCall{id: ^call_id}, &1))
 
     case Enum.find(Transcript.open_calls(state.transcript), &(&1.id == call_id)) do
       nil -> state

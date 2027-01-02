@@ -581,6 +581,8 @@ defmodule Helyx.Tool.Codemode do
       |> dispatch_pending_calls()
       |> maybe_resume_wall()
 
+    Helyx.Tool.progress(ui_blocks: [trace_block(state)])
+
     cond do
       bytes > state.cfg.max_aggregate_bytes ->
         send_error_reply(

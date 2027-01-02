@@ -14,6 +14,7 @@ import {
   WireError,
   deadlineMs,
   isPlainObject,
+  progressForCall,
   transcriptRows,
   utf8ByteLength,
   type JsonObject,
@@ -471,6 +472,16 @@ function mapSessionState(fold: SessionFoldState): SessionState {
   const rows: Row[] = transcriptRows(fold.messages).map((r) => {
     if (r.kind === "message") return { type: "message", message: mapMessage(r.message) };
     if (r.kind === "orphan") return { type: "orphan", message: mapMessage(r.message) };
+    const rawProgress = r.result === null ? progressForCall(fold.tool_progress, r.call.id) : undefined;
+    const progress = rawProgress
+      ? {
+          callId: rawProgress.call_id,
+          tool: rawProgress.tool,
+          parentCallId: rawProgress.parent_call_id,
+          text: rawProgress.text,
+          uiBlocks: rawProgress.ui_blocks.map(mapUiBlock),
+        }
+      : undefined;
     return {
       type: "call",
       call: {
@@ -480,6 +491,7 @@ function mapSessionState(fold: SessionFoldState): SessionState {
         arguments: cachedToolArgs(r.call.arguments),
       },
       result: r.result ? mapMessage(r.result) : null,
+      ...(progress ? { progress } : {}),
     };
   });
   const asks: Ask[] = fold.asks.map((a) => ({

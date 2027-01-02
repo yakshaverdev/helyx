@@ -9,6 +9,7 @@ import type {
   JsonObject,
   SessionFoldState,
   Subscribed,
+  ToolProgress,
   TranscriptRow,
   UsageTotals,
   WireEvent,
@@ -49,6 +50,7 @@ export function createSessionState(): SessionFoldState {
     messages: [],
     more: false,
     partial: null,
+    tool_progress: emptyToolProgress(),
     notices: [],
     usage: emptyTotals(),
     context: null,
@@ -158,6 +160,94 @@ function pushNotice(notices: string[], text: string): string[] {
   return next.length > MAX_NOTICES ? next.slice(next.length - MAX_NOTICES) : next;
 }
 
+const MAX_TOOL_PROGRESS_ENTRIES = 64;
+
+function emptyToolProgress(): Record<string, ToolProgress> {
+  return Object.create(null) as Record<string, ToolProgress>;
+}
+
+/** Prototype-safe own-property lookup for untrusted wire IDs (e.g. `call_id = "constructor"`). */
+export function ownGet<T>(record: Record<string, T> | undefined | null, key: string): T | undefined {
+  if (!record) return undefined;
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+export interface ToolProgressLike<B = JsonObject> {
+  call_id: string;
+  tool: string;
+  parent_call_id?: string | null;
+  text?: string | null;
+  ui_blocks?: B[];
+}
+
+/**
+ * Resolves live progress for a top-level call, merging direct progress with the
+ * latest live nested child progress matched via `parent_call_id` (e.g. Codemode
+ * `ui_blocks` combined with its running nested Bash `text`).
+ */
+export function progressForCall<B = JsonObject>(
+  record: Record<string, ToolProgressLike<B>> | undefined | null,
+  callId: string,
+): { call_id: string; tool: string; parent_call_id: string | null; text: string | null; ui_blocks: B[] } | undefined {
+  if (!record) return undefined;
+  const direct = ownGet(record, callId);
+  let nestedText: string | null = null;
+  let nestedBlocks: B[] = [];
+  let latestNested: ToolProgressLike<B> | undefined;
+  for (const key of Object.keys(record)) {
+    const entry = record[key];
+    if (entry.parent_call_id !== callId) continue;
+    latestNested = entry;
+    if (entry.text) nestedText = entry.text;
+    if (entry.ui_blocks && entry.ui_blocks.length > 0) nestedBlocks = entry.ui_blocks;
+  }
+  if (!direct && !latestNested) return undefined;
+  const directText = direct?.text ?? null;
+  const directBlocks = direct?.ui_blocks ?? [];
+  const base = direct ?? latestNested!;
+  return {
+    call_id: base.call_id,
+    tool: base.tool,
+    parent_call_id: base.parent_call_id ?? null,
+    text: directText ?? nestedText,
+    ui_blocks: directBlocks.length > 0 ? directBlocks : nestedBlocks,
+  };
+}
+
+function putToolProgress(
+  prev: Record<string, ToolProgress>,
+  progress: ToolProgress,
+): Record<string, ToolProgress> {
+  const next = Object.assign(emptyToolProgress(), prev);
+  // Delete before re-inserting so key order reflects the most recently updated call.
+  delete next[progress.call_id];
+  next[progress.call_id] = progress;
+  const keys = Object.keys(next);
+  if (keys.length > MAX_TOOL_PROGRESS_ENTRIES) {
+    // Prefer evicting an older nested entry before evicting a running top-level call.
+    const victim = keys.find((k) => next[k].parent_call_id !== null) ?? keys[0];
+    delete next[victim];
+  }
+  return next;
+}
+
+function clearToolProgress(
+  prev: Record<string, ToolProgress>,
+  callId: string | null,
+): Record<string, ToolProgress> {
+  if (!callId) return prev;
+  let changed = false;
+  const next = emptyToolProgress();
+  for (const [key, entry] of Object.entries(prev)) {
+    if (key === callId || entry.parent_call_id === callId) {
+      changed = true;
+    } else {
+      next[key] = entry;
+    }
+  }
+  return changed ? next : prev;
+}
+
 function appendDelta(partial: WireMessage | null, delta: Delta): WireMessage | null {
   if (!partial) return null;
   const content = partial.content.slice();
@@ -211,6 +301,7 @@ export function applySubscribed(state: SessionFoldState, subscribed: Subscribed)
       messages: trimmed.messages,
       more: trimmed.more,
       partial: snap.turn ? snap.turn.partial : null,
+      tool_progress: emptyToolProgress(),
       notices: [],
       usage: snap.usage,
       context: snap.context,
@@ -253,13 +344,19 @@ export function applyEvent(state: SessionFoldState, event: WireEvent): SessionFo
       if (data.message.role === "tool_result") return base;
       if (data.message.role === "assistant") return recordMessage(base, data.message, null);
       return recordMessage(base, data.message, base.partial);
+    case "tool_execution_update":
+      return { ...base, tool_progress: putToolProgress(base.tool_progress, data.progress) };
     case "tool_execution_end":
-      return recordMessage(base, data.message, base.partial);
+      return {
+        ...recordMessage(base, data.message, base.partial),
+        tool_progress: clearToolProgress(base.tool_progress, data.message.tool_call_id),
+      };
     case "turn_end":
       return {
         ...base,
         running: false,
         partial: null,
+        tool_progress: emptyToolProgress(),
         notices: data.outcome.kind === "error" ? pushNotice(base.notices, data.outcome.text) : base.notices,
         outcome: data.outcome,
       };

@@ -154,6 +154,14 @@ export interface Ask {
   request: UiBlock;
 }
 
+export interface ToolProgress {
+  call_id: string;
+  tool: string;
+  parent_call_id?: string;
+  text?: string;
+  ui_blocks?: UiBlock[];
+}
+
 export interface Turn {
   id: string;
   partial: Message | null;
@@ -176,6 +184,8 @@ export interface SessionView {
   messages: Message[];
   turn: Turn | null;
   asks: Ask[];
+  /** Ephemeral live progress updates for currently running tool calls, keyed by `call_id`. */
+  tool_progress?: Record<string, ToolProgress>;
   queue: Queue;
   model: string;
   /** The effort level of the session, when its model has levels. */

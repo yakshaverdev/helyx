@@ -12,6 +12,7 @@ defmodule Helyx.Event do
     * `:message_start` – `%{message: Helyx.Message.t()}`, may be partial
     * `:message_update` – `%{text_delta: binary}`, `%{thinking_delta: binary}`, or `%{tool_call: Helyx.Message.ToolCall.t()}`
     * `:message_end` – `%{message: Helyx.Message.t()}`, with `error: String.t() | :aborted` on a failed or aborted turn
+    * `:tool_execution_update` – `%{call_id: String.t(), tool: String.t()}` with optional `parent_call_id: String.t()`, `text: String.t()`, and `ui_blocks: [Helyx.UIBlock.t()]`; ephemeral, never persisted or sent to the model
     * `:tool_execution_end` – `%{message: Helyx.Message.t()}`, the tool result message
     * `:turn_end` – `%{outcome: :done | :aborted}`, or `%{outcome: :error, error: String.t()}`; once per turn
     * `:queue_update` – `%{steers: _, follow_ups: _, running: _, held: _, waiting: _}` counts;
@@ -40,6 +41,7 @@ defmodule Helyx.Event do
           | :message_start
           | :message_update
           | :message_end
+          | :tool_execution_update
           | :tool_execution_end
           | :queue_update
           | :queue_dropped
@@ -58,6 +60,7 @@ defmodule Helyx.Event do
     :message_start,
     :message_update,
     :message_end,
+    :tool_execution_update,
     :tool_execution_end,
     :queue_update,
     :queue_dropped,

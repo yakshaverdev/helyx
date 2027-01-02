@@ -95,6 +95,22 @@
         {"server": {"type": "event", "sub": "0", "event": {"type": "tool_execution_end", "session_id": "s1", "instance_id": "i1", "turn_id": "t2", "seq": 6, "data": {"message": {"id": "r2", "role": "tool_result", "content": [{"type": "text", "text": "ok"}], "tool_name": "bash", "is_error": false}}}}},
         {"expect": {"seq": 6, "messages": ["u1", "r0", "r1", "r2"]}}
       ]
+    },
+    {
+      "name": "tool_execution_update attaches ephemeral progress to an open call and clears on tool_execution_end and turn_end",
+      "steps": [
+        {"client": {"type": "req", "id": "1", "op": "subscribe", "params": {"session": "s1", "answers": true}}},
+        {"server": {"type": "res", "id": "1", "ok": true, "result": {"sub": "0", "snapshot": {"older": 0, "instance_id": "i1", "seq": 1, "messages": [], "turn": null, "model": "fake/echo", "queue": {"steers": 0, "follow_ups": 0, "running": 0, "held": 0, "waiting": 0}, "persisting": true, "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost": null, "unknown": false, "list": false}, "context": null, "asks": [], "activated": []}}}},
+        {"server": {"type": "event", "sub": "0", "event": {"type": "turn_start", "session_id": "s1", "instance_id": "i1", "turn_id": "t1", "seq": 2, "data": {}}}},
+        {"server": {"type": "event", "sub": "0", "event": {"type": "message_end", "session_id": "s1", "instance_id": "i1", "turn_id": "t1", "seq": 3, "data": {"message": {"id": "a1", "role": "assistant", "content": [{"type": "tool_call", "id": "c1", "name": "bash", "arguments": {"command": "make"}}], "model": "fake/echo", "stop_reason": "tool_use"}}}}},
+        {"server": {"type": "event", "sub": "0", "event": {"type": "tool_execution_update", "session_id": "s1", "instance_id": "i1", "turn_id": "t1", "seq": 4, "data": {"call_id": "c1", "tool": "bash", "text": "building...\n"}}}},
+        {"server": {"type": "event", "sub": "0", "event": {"type": "tool_execution_update", "session_id": "s1", "instance_id": "i1", "turn_id": "t1", "seq": 5, "data": {"call_id": "c2", "parent_call_id": "c1", "tool": "read", "text": "nested\n"}}}},
+        {"expect": {"seq": 5, "running": true, "messages": ["a1"], "tool_progress": ["c1", "c2"]}},
+        {"server": {"type": "event", "sub": "0", "event": {"type": "tool_execution_end", "session_id": "s1", "instance_id": "i1", "turn_id": "t1", "seq": 6, "data": {"message": {"id": "r1", "role": "tool_result", "content": [{"type": "text", "text": "done"}], "tool_call_id": "c1", "tool_name": "bash", "is_error": false}}}}},
+        {"expect": {"seq": 6, "running": true, "messages": ["a1", "r1"], "tool_progress": []}},
+        {"server": {"type": "event", "sub": "0", "event": {"type": "turn_end", "session_id": "s1", "instance_id": "i1", "turn_id": "t1", "seq": 7, "data": {"outcome": "done"}}}},
+        {"expect": {"seq": 7, "running": false, "messages": ["a1", "r1"], "tool_progress": []}}
+      ]
     }
   ]
 }

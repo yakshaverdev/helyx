@@ -243,6 +243,27 @@ defmodule Helyx.Tool do
   def background_dir, do: Process.get(:helyx_background_dir)
 
   @doc """
+  Emits an ephemeral, coalesced progress update (`:tool_execution_update`) for
+  the calling tool call. Never persisted to `Helyx.Store` and never sent to the
+  model.
+
+  Accepts a text binary (replaceable tail, bounded to
+  #{Helyx.Session.Progress.max_text_bytes()} bytes of valid UTF-8) or a keyword
+  list / map with optional keys:
+
+    * `:text` – replaceable live text snapshot (bounded to #{Helyx.Session.Progress.max_text_bytes()} UTF-8 bytes)
+    * `:append` – incremental chunk appended to a process-local rolling #{Helyx.Session.Progress.max_text_bytes()}-byte UTF-8 tail
+    * `:ui_blocks` – replaceable list of up to #{Helyx.UIBlock.max_result_blocks()} validated `Helyx.UIBlock` maps
+
+  `:text` and `:append` are mutually exclusive. Each update replaces the call's
+  current ephemeral progress snapshot. Argument shape is validated even outside
+  a running tool call; emission is a no-op outside a running call or after
+  `started/1` detaches to a background run.
+  """
+  @spec progress(String.t() | keyword() | map()) :: :ok
+  def progress(update), do: Helyx.Session.Progress.emit_from_task(update)
+
+  @doc """
   Delivers the start answer of a background run: runs `after_tool` hooks on
   `text`, records the result for the call, and detaches the Task from the turn
   (turn abort or failure still revokes it). Subsequent `ask/1` calls return
@@ -254,8 +275,13 @@ defmodule Helyx.Tool do
     result = Helyx.Session.Runs.Chain.after_start({:ok, text})
 
     case GenServer.call(Process.get(:helyx_session), {:started, result}, :infinity) do
-      :ok -> :ok
-      :no_place -> raise ArgumentError, "started/1 needs a place from background/0"
+      :ok ->
+        Process.delete(:helyx_progress)
+        Process.delete(:helyx_progress_tail)
+        :ok
+
+      :no_place ->
+        raise ArgumentError, "started/1 needs a place from background/0"
     end
   end
 

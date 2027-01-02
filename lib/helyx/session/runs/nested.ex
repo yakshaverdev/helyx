@@ -4,7 +4,7 @@ defmodule Helyx.Session.Runs.Nested do
   # cancellation, and result validation inside `Helyx.Session.Runs`.
 
   alias Helyx.Message.ToolCall
-  alias Helyx.Session.{Id, Input, Runs, ToolQueue, ToolRegistry, Turn}
+  alias Helyx.Session.{Id, Input, Progress, Runs, ToolQueue, ToolRegistry, Turn}
   alias Helyx.Session.Runs.{Chain, Entry}
   alias Helyx.Session.Server.{Calls, Flow, State, TurnInactivity}
 
@@ -343,11 +343,22 @@ defmodule Helyx.Session.Runs.Nested do
             parent_call_id: root_id
           })
 
+        {progress_token, progress_ctx, state} =
+          Progress.register(state, turn_id, call.id, root_id, call.name)
+
         {_task, state} =
-          Runs.spawn_task(state, {:nested, call.id, root_id, ref}, turn_id, tool, fn ->
-            Process.put(:helyx_call, context)
-            Chain.run_nested(tool, call, cwd, turn_id, hooks, root_id)
-          end)
+          Runs.spawn_task(
+            state,
+            {:nested, call.id, root_id, ref},
+            turn_id,
+            tool,
+            fn ->
+              Process.put(:helyx_call, context)
+              Process.put(:helyx_progress, progress_ctx)
+              Chain.run_nested(tool, call, cwd, turn_id, hooks, root_id)
+            end,
+            progress_token
+          )
 
         state
     end
