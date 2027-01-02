@@ -76,8 +76,8 @@ defmodule Helyx.Session.ToolProgressTest do
 
     def run(%{"mode" => "large_binary"}, _cwd) do
       huge = String.duplicate("a", 2 * 1_048_576) <> "TAIL_MARKER"
-      # Also slice a small sub-binary from `huge` into top-level and nested ui_blocks fields.
-      slice = binary_part(huge, byte_size(huge) - 64, 64)
+      # Slice > 64 bytes so OTP creates a refc sub-binary instead of a heap copy.
+      slice = binary_part(huge, byte_size(huge) - 128, 128)
 
       :ok =
         Helyx.Tool.progress(

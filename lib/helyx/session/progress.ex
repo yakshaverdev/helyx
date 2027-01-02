@@ -229,8 +229,7 @@ defmodule Helyx.Session.Progress do
 
     validate_text_arg!(Keyword.get(pairs, :text), :text)
     validate_append_arg!(Keyword.fetch(pairs, :append))
-    _ = resolve_ui_blocks(pairs)
-    :ok
+    resolve_ui_blocks(pairs)
   end
 
   defp validate_text_arg!(nil, _key), do: :ok
@@ -270,9 +269,8 @@ defmodule Helyx.Session.Progress do
     do: raise(ArgumentError, "Helyx.Tool.progress/1 expects a binary, keyword list, or map")
 
   defp normalize_opts(pairs) do
-    validate_pairs!(pairs)
+    ui_blocks = validate_pairs!(pairs)
     raw_text = resolve_raw_text(pairs)
-    ui_blocks = resolve_ui_blocks(pairs)
 
     payload =
       %{}
