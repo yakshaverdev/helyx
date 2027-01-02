@@ -80,7 +80,9 @@ describe("the shell boundary", () => {
         ? DIFF_FORMAT
         : rel.startsWith("wire/") || rel.startsWith("wire\\")
           ? new Set(["push", "pushed", "permission"])
-          : new Set<string>();
+          : rel === "webSurface/bridge.ts" || rel === "webSurface\\bridge.ts"
+            ? new Set(["push"])
+            : new Set<string>();
       expect(found.filter((w) => !allowed.has(w)), rel).toEqual([]);
     }
   });

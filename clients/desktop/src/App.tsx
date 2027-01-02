@@ -2,13 +2,12 @@ import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } 
 import { createChangesClient, type ChangesClient } from "../../shared/changes";
 import { bootParams } from "./lib/boot";
 import { createBridge, type Bridge } from "./lib/bridge";
-import { applyProductCss } from "./lib/productLoader";
-import { beginLaunch, enterSafeMode, HEALTHY_DELAY_MS, leaveSafeMode } from "./lib/safeMode";
+import { InvokeError } from "./lib/invoke";
+import { beginLaunch, enterSafeMode, leaveSafeMode } from "./lib/safeMode";
 import type { DesktopState } from "./lib/types";
-import { useProductUi, type DynamicProductUiState } from "./lib/useProductUi";
 import type { Product } from "./shell/regions";
-import { Shell, type ShellUiBanner } from "./shell/Shell";
-import { mergeDesktopProducts, useDeclarativeUi } from "./shell/useDeclarativeUi";
+import { Shell } from "./shell/Shell";
+import { useDeclarativeUi } from "./shell/useDeclarativeUi";
 
 const NO_PRODUCTS: Product[] = [];
 /** Early launch window during which holding Shift enters offline Safe Mode. */
@@ -25,45 +24,18 @@ function defaultBridge(): Bridge {
 /**
  * Safe mode: a failure that the guards of the regions did not hold restarts
  * the frame as the bare shell, with no product. A second failure stops.
- *
- * Only resets automatically when a strictly new, non-null `resetKey` (fixed
- * product UI bundle hash) differs from the hash that crashed, so a late crash
- * can never clear `failures` and re-enter a crash loop.
  */
 class SafeMode extends Component<
   {
     children: (safe: boolean) => ReactNode;
     safe: boolean;
-    resetKey?: string | null;
-    onCrash?: (resetKey: string | null) => void;
   },
-  { failures: number; tripped: boolean; crashedKey: string | null; lastResetKey: string | null }
+  { failures: number; tripped: boolean }
 > {
   state = {
     failures: 0,
     tripped: false,
-    crashedKey: null as string | null,
-    lastResetKey: null as string | null,
   };
-
-  static getDerivedStateFromProps(
-    props: { resetKey?: string | null },
-    state: { failures: number; tripped: boolean; crashedKey: string | null; lastResetKey: string | null },
-  ) {
-    const nextKey = props.resetKey ?? null;
-    if (
-      nextKey !== null &&
-      nextKey !== state.lastResetKey &&
-      nextKey !== state.crashedKey &&
-      (state.failures > 0 || state.tripped)
-    ) {
-      return { failures: 0, tripped: false, crashedKey: null, lastResetKey: nextKey };
-    }
-    if (nextKey !== state.lastResetKey) {
-      return { lastResetKey: nextKey };
-    }
-    return null;
-  }
 
   static getDerivedStateFromError(): { tripped: boolean } {
     return { tripped: true };
@@ -71,9 +43,7 @@ class SafeMode extends Component<
 
   componentDidCatch(error: unknown) {
     console.error("The shell failed:", error);
-    const key = this.props.resetKey ?? null;
-    this.props.onCrash?.(key);
-    this.setState((s) => ({ failures: s.failures + 1, tripped: false, crashedKey: key }));
+    this.setState((s) => ({ failures: s.failures + 1, tripped: false }));
   }
 
   render() {
@@ -82,7 +52,9 @@ class SafeMode extends Component<
       return (
         <div className="gate">
           <p className="gate-title">Helyx is resting. Your data is safe.</p>
-          <p className="gate-text">Choose Helyx → Restore / Safe Mode…, or quit and reopen the app to recover.</p>
+          <p className="gate-text">
+            Choose Helyx → Reload Without Product or Restore / Safe Mode…, or quit and reopen the app to recover.
+          </p>
         </div>
       );
     }
@@ -91,7 +63,99 @@ class SafeMode extends Component<
 }
 
 function isEditableElement(el: Element | null): boolean {
-  return !!el && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el as HTMLElement).isContentEditable);
+  return (
+    !!el &&
+    (el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      (el as HTMLElement).isContentEditable)
+  );
+}
+
+interface ProductStatusReply {
+  mode?: string;
+  last_error?: string | null;
+}
+
+/** Watches `product.status` on `"helyx.product"` changes so Desktop surfaces server safe mode. */
+function useServerSafeMode(
+  bridge: Bridge,
+  enabled: boolean,
+  changes: ChangesClient,
+): { serverSafeMode: boolean; serverError: string | null; refresh: () => void } {
+  const [serverSafeMode, setServerSafeMode] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [connectedEpoch, setConnectedEpoch] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  const refresh = useCallback(() => setTick((n) => n + 1), []);
+
+  useEffect(() => {
+    if (!enabled) {
+      setConnectedEpoch(null);
+      setServerSafeMode(false);
+      setServerError(null);
+      return;
+    }
+    let live = true;
+    const take = (state: DesktopState) => {
+      if (!live) return;
+      if (state.server.kind !== "connected") {
+        setConnectedEpoch(null);
+        return;
+      }
+      const key = `${state.active_server.kind}:${state.server.remote ?? "local"}:${state.server.pin ?? ""}:${state.server_epoch ?? ""}`;
+      setConnectedEpoch((prev) => (prev === key ? prev : key));
+    };
+    let off: (() => void) | null = null;
+    bridge.getSnapshot().then(take, () => {});
+    bridge.onState(take).then(
+      (unlisten) => {
+        if (live) off = unlisten;
+        else unlisten();
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+      off?.();
+    };
+  }, [bridge, enabled]);
+
+  useEffect(() => {
+    if (!enabled || !connectedEpoch) return;
+    let cancelled = false;
+    let unsupported = false;
+
+    const check = async () => {
+      if (cancelled || unsupported) return;
+      try {
+        const res = await bridge.invoke<ProductStatusReply>("product.status", {}, { timeoutMs: 10_000 });
+        if (cancelled) return;
+        const isSafe = res?.mode === "safe";
+        setServerSafeMode(isSafe);
+        setServerError(isSafe && typeof res?.last_error === "string" && res.last_error ? res.last_error : null);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof InvokeError && (err.code === "unknown_op" || err.code === "unavailable")) {
+          unsupported = true;
+          setServerSafeMode(false);
+          setServerError(null);
+        }
+      }
+    };
+
+    const unsub = changes.subscribe(["helyx.product"], () => {
+      void check();
+    });
+    void check();
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [bridge, enabled, connectedEpoch, changes, tick]);
+
+  return { serverSafeMode, serverError, refresh };
 }
 
 function DynamicShell({
@@ -99,8 +163,9 @@ function DynamicShell({
   changes,
   bare,
   staticProducts,
-  dynamic,
   declarativeProduct,
+  serverSafeMode,
+  serverError,
   resumeError,
   initialSettings,
   onEnterSafeMode,
@@ -110,90 +175,21 @@ function DynamicShell({
   changes: ChangesClient;
   bare: boolean;
   staticProducts?: Product[];
-  dynamic: DynamicProductUiState;
   declarativeProduct: Product | null;
+  serverSafeMode: boolean;
+  serverError: string | null;
   resumeError: string | null;
   initialSettings: string | null;
   onEnterSafeMode: () => void;
   onLeaveSafeMode: () => void;
 }) {
-  const dynamicEnabled = !bare && staticProducts === undefined;
-
-  useEffect(() => {
-    if (bare || dynamic.serverSafeMode || staticProducts !== undefined) {
-      applyProductCss(null);
-    } else {
-      applyProductCss(dynamic.bundleCss);
-    }
-  }, [bare, dynamic.serverSafeMode, dynamic.bundleCss, staticProducts]);
-
-  // Mark the active bundle healthy ONLY when the non-bare shell stays mounted
-  // cleanly for HEALTHY_DELAY_MS on the same server scope and bundle SHA.
-  useEffect(() => {
-    if (
-      bare ||
-      dynamic.serverSafeMode ||
-      staticProducts !== undefined ||
-      !dynamic.bundleScopeKey ||
-      !dynamic.bundleSha
-    ) {
-      return;
-    }
-    const scopeKey = dynamic.bundleScopeKey;
-    const sha = dynamic.bundleSha;
-    const timer = setTimeout(() => dynamic.markBundleHealthy(scopeKey, sha), HEALTHY_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [
-    bare,
-    dynamic.serverSafeMode,
-    staticProducts,
-    dynamic.bundleScopeKey,
-    dynamic.bundleSha,
-    dynamic.markBundleHealthy,
-  ]);
-
   const activeProducts = useMemo(() => {
-    if (bare || dynamic.serverSafeMode) return NO_PRODUCTS;
+    if (bare || serverSafeMode) return NO_PRODUCTS;
     if (staticProducts !== undefined) return staticProducts;
-    return mergeDesktopProducts(dynamic.products, declarativeProduct);
-  }, [bare, dynamic.serverSafeMode, staticProducts, dynamic.products, declarativeProduct]);
-  const uiBanner: ShellUiBanner | null = useMemo(() => {
-    if (bare || !dynamicEnabled) return null;
-    if (dynamic.pendingTrust) {
-      return {
-        kind: "trust",
-        message: `Remote server "${dynamic.pendingTrust.name}" provides a custom UI. Trust custom UI from this server?`,
-        actionLabel: "Trust custom UI",
-        onAction: dynamic.trustCurrentServer,
-      };
-    }
-    if (dynamic.blockedSha && dynamic.error) {
-      return {
-        kind: "error",
-        message: dynamic.error,
-        actionLabel: "Try again",
-        onAction: dynamic.retryBlockedBundle,
-      };
-    }
-    if (dynamic.error && !dynamic.serverSafeMode) {
-      return {
-        kind: "error",
-        message: dynamic.error,
-      };
-    }
-    return null;
-  }, [
-    bare,
-    dynamicEnabled,
-    dynamic.pendingTrust,
-    dynamic.trustCurrentServer,
-    dynamic.blockedSha,
-    dynamic.retryBlockedBundle,
-    dynamic.error,
-    dynamic.serverSafeMode,
-  ]);
+    return declarativeProduct ? [declarativeProduct] : NO_PRODUCTS;
+  }, [bare, serverSafeMode, staticProducts, declarativeProduct]);
 
-  const safeModeReason = resumeError ?? (dynamic.serverSafeMode ? dynamic.error : null);
+  const safeModeReason = resumeError ?? (serverSafeMode ? serverError : null);
 
   return (
     <Shell
@@ -201,9 +197,7 @@ function DynamicShell({
       bridge={bridge}
       changes={changes}
       products={activeProducts}
-      bundleKey={dynamic.bundleSha}
-      uiBanner={uiBanner}
-      safeMode={bare || dynamic.serverSafeMode}
+      safeMode={bare || serverSafeMode}
       safeModeReason={safeModeReason}
       initialSettings={initialSettings}
       onEnterSafeMode={onEnterSafeMode}
@@ -232,7 +226,7 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
   const [resumeError, setResumeError] = useState<string | null>(null);
 
   // Single shared `changes.wait` long-poll client per connection (reused by both
-  // `useProductUi` and declarative `Helyx.UI` screens inside `Shell`).
+  // `useDeclarativeUi`, `WebSurfaceScreen`, and server safe-mode detection).
   const changes = useMemo(
     () => createChangesClient((op, params, opts) => bridge.invoke(op, params, opts), { active: false }),
     [bridge],
@@ -281,11 +275,16 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     };
   }, [bridge, changes]);
 
-  // Run dynamic UI subscription above `<SafeMode>` so an outer error boundary
-  // crash stays connected to `changes.wait` and can recover automatically when
-  // a fixed bundle hash arrives.
-  const dynamic = useProductUi(bridge, !safe && products === undefined, changes);
-  const declarativeProduct = useDeclarativeUi(bridge, !safe && products === undefined, changes);
+  const { serverSafeMode, serverError, refresh: refreshSafeMode } = useServerSafeMode(
+    bridge,
+    !safe && products === undefined,
+    changes,
+  );
+  const declarativeProduct = useDeclarativeUi(
+    bridge,
+    !safe && !serverSafeMode && products === undefined,
+    changes,
+  );
 
   const onEnterSafeMode = useCallback((showRecovery = false) => {
     try {
@@ -309,16 +308,16 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     setSafe(false);
     setOpenRecovery(false);
     setAttempt((n) => n + 1);
-    if (dynamic.serverSafeMode) {
+    if (serverSafeMode) {
       void bridge
         .invoke("product.restart_full", {})
-        .then(() => dynamic.refresh())
+        .then(() => refreshSafeMode())
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           setResumeError(`Could not resume server: ${msg}`);
         });
     }
-  }, [bridge, dynamic]);
+  }, [bridge, serverSafeMode, refreshSafeMode]);
 
   // Native "Helyx → Restore / Safe Mode…" lives on `App` so it works offline
   // even when `Shell` is unmounted after repeated crashes.
@@ -349,7 +348,12 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
     };
     const onUp = (e: KeyboardEvent) => {
       if (e.key === "Shift") {
-        const standalone = !sawOtherKey && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(document.activeElement);
+        const standalone =
+          !sawOtherKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          !isEditableElement(document.activeElement);
         sawOtherKey = false;
         if (standalone) onEnterSafeMode(true);
       }
@@ -368,20 +372,16 @@ export function App({ bridge: given, products }: { bridge?: Bridge; products?: P
   }, [safe, onEnterSafeMode]);
 
   return (
-    <SafeMode
-      key={attempt}
-      safe={safe}
-      resetKey={dynamic.bundleSha}
-      onCrash={dynamic.markBundleCrashed}
-    >
+    <SafeMode key={attempt} safe={safe}>
       {(bare) => (
         <DynamicShell
           bridge={bridge}
           changes={changes}
           bare={bare}
           staticProducts={products}
-          dynamic={dynamic}
           declarativeProduct={declarativeProduct}
+          serverSafeMode={serverSafeMode}
+          serverError={serverError}
           resumeError={resumeError}
           initialSettings={openRecovery ? "recovery" : null}
           onEnterSafeMode={() => onEnterSafeMode(true)}

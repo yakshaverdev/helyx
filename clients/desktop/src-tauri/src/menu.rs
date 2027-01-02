@@ -68,6 +68,7 @@ const APP: &[Entry] = &[
     item("app.providers", "Manage Providers & Models…"),
     item("app.pair", "Pair Mobile / Remote Device…"),
     item("app.restore", "Restore / Safe Mode…"),
+    item("app.reload_safe", "Reload Without Product"),
     Separator,
     native(Native::Services),
     Separator,

@@ -18,14 +18,16 @@ const SCREENS_TIMEOUT_MS = 10_000;
 export function buildDeclarativeMobileProduct(
   reply: UiScreensReply,
   componentCache: Map<string, ComponentType<{ ctx: ShellContext }>>,
-  makeComponent: (screenId: string) => ComponentType<{ ctx: ShellContext }>,
+  makeComponent: (screenId: string, meta: UiScreenMeta) => ComponentType<{ ctx: ShellContext }>,
 ): Product | null {
   if (reply.screens.length === 0) return null;
   const screens: ScreenContribution[] = reply.screens.map((meta) => {
-    let Comp = componentCache.get(meta.id);
+    const renderer = meta.renderer === "web" ? "web" : "declarative";
+    const cacheKey = `${meta.id}:${renderer}`;
+    let Comp = componentCache.get(cacheKey);
     if (!Comp) {
-      Comp = makeComponent(meta.id);
-      componentCache.set(meta.id, Comp);
+      Comp = makeComponent(meta.id, meta);
+      componentCache.set(cacheKey, Comp);
     }
     return {
       id: meta.id,

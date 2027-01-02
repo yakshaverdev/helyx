@@ -93,8 +93,8 @@ describe("Desktop declarative Helyx.UI vertical slice", () => {
     };
 
     const invoke = vi.fn(async (op: string, params: Record<string, unknown> = {}) => {
-      if (op === "product.ui") {
-        return { mode: "full", status: "none", sha: null };
+      if (op === "product.status") {
+        return { mode: "full", running: true, ui: { status: "none", surfaces: [] } };
       }
       if (op === "changes.wait") {
         if (!("after" in params)) {

@@ -10,6 +10,8 @@ import {
   UI_FIELD_TYPES,
   UI_ICONS,
   UI_NODE_TYPES,
+  UI_SCREEN_CHROME,
+  UI_SCREEN_RENDERERS,
   UI_TONES,
   UI_WORKSPACES,
   type UiAction,
@@ -24,15 +26,18 @@ import {
   type UiListNode,
   type UiNode,
   type UiRenderReply,
+  type UiScreenChrome,
   type UiScreenError,
   type UiScreenMeta,
   type UiScreenNode,
+  type UiScreenRenderer,
   type UiScreensReply,
   type UiSheetAction,
   type UiTableCellValue,
   type UiTableNode,
   type UiTableRow,
   type UiTone,
+  type UiWidgetNode,
   type UiWorkspace,
 } from "./types";
 
@@ -43,6 +48,8 @@ const NODE_TYPE_SET = new Set<string>(UI_NODE_TYPES);
 const DISPLAY_BLOCK_TYPE_SET = new Set<string>(UI_DISPLAY_BLOCK_TYPES);
 const CHART_KIND_SET = new Set<string>(UI_CHART_KINDS);
 const FIELD_TYPE_SET = new Set<string>(UI_FIELD_TYPES);
+const RENDERER_SET = new Set<string>(UI_SCREEN_RENDERERS);
+const CHROME_SET = new Set<string>(UI_SCREEN_CHROME);
 export const UI_MAX_DEPTH = 16;
 export const UI_MAX_NODES = 1_000;
 export const UI_MAX_TABLE_COLUMNS = 16;
@@ -137,6 +144,18 @@ export function parseUiScreensReply(raw: unknown): UiScreensReply | null {
     if (icon) meta.icon = icon;
     if (typeof item.badge === "string" || typeof item.badge === "number") meta.badge = item.badge;
     if (item.default === true) meta.default = true;
+    if (typeof item.renderer === "string" && RENDERER_SET.has(item.renderer)) {
+      meta.renderer = item.renderer as UiScreenRenderer;
+    }
+    if (item.rev === null || (typeof item.rev === "string" && item.rev.length > 0)) {
+      meta.rev = item.rev;
+    }
+    if (Array.isArray(item.ops)) {
+      meta.ops = item.ops.filter((op): op is string => typeof op === "string" && op.length > 0);
+    }
+    if (typeof item.chrome === "string" && CHROME_SET.has(item.chrome)) {
+      meta.chrome = item.chrome as UiScreenChrome;
+    }
     screens.push(meta);
   }
 
@@ -173,6 +192,11 @@ export function uiScreensRepliesEqual(a: UiScreensReply | null, b: UiScreensRepl
       sa.badge !== sb.badge ||
       sa.hidden !== sb.hidden ||
       sa.default !== sb.default ||
+      sa.renderer !== sb.renderer ||
+      sa.rev !== sb.rev ||
+      sa.chrome !== sb.chrome ||
+      (sa.ops?.length ?? 0) !== (sb.ops?.length ?? 0) ||
+      (sa.ops ?? []).some((op, j) => op !== (sb.ops ?? [])[j]) ||
       sa.topics.length !== sb.topics.length ||
       sa.topics.some((t, j) => t !== sb.topics[j])
     ) {
@@ -483,6 +507,14 @@ function validNode(
         optIcon(node.icon, displayOnly) &&
         validOptionalActions(node.actions, depth + 1, state)
       );
+    case "widget":
+      return (
+        optStr(node.id) &&
+        typeof node.name === "string" &&
+        node.name.length > 0 &&
+        (node.props === undefined || isRecord(node.props)) &&
+        (node.fallback === undefined || validNode(node.fallback, depth + 1, state, false))
+      );
     default:
       return !displayOnly;
   }
@@ -678,6 +710,10 @@ export function findListByKey(
     if (node.type === "callout" || node.type === "empty") {
       return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions, path);
     }
+    if (node.type === "widget") {
+      const w = node as UiWidgetNode;
+      return w.fallback ? inNode(w.fallback, `${path}/fallback`) : null;
+    }
     return null;
   }
 
@@ -739,6 +775,10 @@ export function findSheetByKey(tree: UiScreenNode, targetKey: string): UiSheetAc
     if (node.type === "callout" || node.type === "empty") {
       return inActions((node as Extract<UiNode, { type: "callout" | "empty" }>).actions, path);
     }
+    if (node.type === "widget") {
+      const w = node as UiWidgetNode;
+      return w.fallback ? inNode(w.fallback, `${path}/fallback`) : null;
+    }
     return null;
   }
 
@@ -750,6 +790,10 @@ export function nodeContainsForm(node: UiNode): boolean {
   if (node.type === "form") return true;
   if (node.type === "screen" || node.type === "section") {
     return (node as Extract<UiNode, { type: "screen" | "section" }>).children.some(nodeContainsForm);
+  }
+  if (node.type === "widget") {
+    const w = node as UiWidgetNode;
+    return w.fallback ? nodeContainsForm(w.fallback) : false;
   }
   return false;
 }
@@ -772,6 +816,10 @@ export function findFormByPath(
         const found = inNode(child, `${path}/${nodePathSegment(child, i, counts)}`);
         if (found) return found;
       }
+    }
+    if (node.type === "widget") {
+      const w = node as UiWidgetNode;
+      return w.fallback ? inNode(w.fallback, `${path}/fallback`) : null;
     }
     return null;
   }

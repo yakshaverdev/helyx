@@ -20,7 +20,7 @@ defmodule CodingAgent.Hub.RefusalTest do
                 sessions.search push.register push.unregister
                 hub.projects.create pair.create pair.revoke pair.list
                 records.subscribe records.unsubscribe
-                changes.wait ui.screens ui.render ui.action data.query)
+                changes.wait ui.screens ui.render ui.action ui.surface ui.surface_invoke data.query)
 
   @bare_session_ops ~w(abort stop checkpoints.list resume fork hub.records.get hub.records.delete
                        hub.schedules.list hub.subscriptions.list)

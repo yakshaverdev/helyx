@@ -5,7 +5,7 @@
 
 import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
-import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
   Alert,
   Pressable,
@@ -48,6 +48,7 @@ import {
   type UiProgressNode,
   type UiTableNode,
   type UiTone,
+  type UiWidgetNode,
 } from "../../../shared/ui";
 import { resolveUiFallbackText } from "../../../shared/uiFallback";
 import { useTheme } from "../theme/ThemeProvider";
@@ -58,9 +59,19 @@ import { Icon } from "./Icon";
 import { Markdown } from "./Markdown";
 import { Button, Rule, Segmented, Sheet, T } from "./ui";
 
+export interface MobileWidgetProps {
+  name: string;
+  props: Record<string, unknown>;
+  ctx: ShellContext;
+}
+
+export type MobileWidgetComponent = ComponentType<MobileWidgetProps>;
+export type MobileWidgetRegistry = Record<string, MobileWidgetComponent>;
+
 interface MobileRenderContext {
   screenId: string;
   ctx: ShellContext;
+  widgets?: MobileWidgetRegistry;
   busy: boolean;
   rendering: boolean;
   queryMismatch: boolean;
@@ -1127,6 +1138,43 @@ function MobileRenderNode({
       );
     }
 
+    case "widget": {
+      const widget = node as UiWidgetNode;
+      const Custom =
+        handlers?.widgets && Object.prototype.hasOwnProperty.call(handlers.widgets, widget.name)
+          ? handlers.widgets[widget.name]
+          : undefined;
+      if (Custom && handlers) {
+        return (
+          <MobileWidgetGuard
+            fallback={
+              widget.fallback ? (
+                <MobileRenderNode node={widget.fallback} nodePath={`${nodePath}/fallback`} handlers={handlers} />
+              ) : (
+                <View style={{ padding: 12, borderRadius: radius.block, backgroundColor: c.block }}>
+                  <T variant="body" tone="ink2">
+                    {`Widget failed: ${widget.name}`}
+                  </T>
+                </View>
+              )
+            }
+          >
+            <Custom name={widget.name} props={widget.props ?? {}} ctx={handlers.ctx} />
+          </MobileWidgetGuard>
+        );
+      }
+      if (widget.fallback) {
+        return <MobileRenderNode node={widget.fallback} nodePath={`${nodePath}/fallback`} handlers={handlers} />;
+      }
+      return (
+        <View style={{ padding: 12, borderRadius: radius.block, backgroundColor: c.block }}>
+          <T variant="body" tone="ink2">
+            {resolveUiFallbackText(node)}
+          </T>
+        </View>
+      );
+    }
+
     default:
       return (
         <View style={{ padding: 12, borderRadius: radius.block, backgroundColor: c.block }}>
@@ -1135,6 +1183,16 @@ function MobileRenderNode({
           </T>
         </View>
       );
+  }
+}
+
+class MobileWidgetGuard extends Component<{ fallback: ReactNode; children: ReactNode }, { crashed: boolean }> {
+  state = { crashed: false };
+  static getDerivedStateFromError() {
+    return { crashed: true };
+  }
+  render() {
+    return this.state.crashed ? this.props.fallback : this.props.children;
   }
 }
 
@@ -1181,11 +1239,13 @@ export function MobileDeclarativeScreenView({
   initialTopics,
   getScreenTopics,
   ctx,
+  widgets,
 }: {
   screenId: string;
   initialTopics: readonly string[];
   getScreenTopics?: (id: string) => readonly string[];
   ctx: ShellContext;
+  widgets?: MobileWidgetRegistry;
 }) {
   const { c } = useTheme();
   const routeParams = ctx.route?.params;
@@ -1277,6 +1337,7 @@ export function MobileDeclarativeScreenView({
   const handlers: MobileRenderContext = {
     screenId,
     ctx,
+    widgets,
     busy: state.actionBusy,
     rendering: state.rendering,
     queryMismatch: state.queryMismatch,

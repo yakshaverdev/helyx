@@ -1,5 +1,4 @@
-// Maps canonical `Helyx.UI` semantic icon names to Desktop's published `IconName` ABI
-// without altering `icons.tsx` or `priv/desktop_types/icons.d.ts`.
+// Maps canonical `Helyx.UI` semantic icon names to Desktop's `IconName` union.
 
 import type { UiIconName } from "../../../shared/ui";
 import type { IconName } from "./icons";

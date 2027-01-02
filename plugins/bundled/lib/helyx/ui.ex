@@ -4,6 +4,13 @@ defmodule Helyx.UI do
 
   One Elixir screen definition renders natively on both Desktop and Mobile
   using pre-compiled shell components and `DESIGN.md` tokens.
+
+  The built-in `Helyx.UI` widget catalog is **frozen** (bug, rendering, and
+  accessibility fixes only). For bespoke native components inside a custom
+  branded shell, use `widget/3` (`type: "widget"`) with a shell-registered
+  widget component and declarative fallback. For rich, cross-platform custom
+  layouts, canvases, or interactive tools that hot-reload on both Desktop and
+  Mobile, use a Web Surface screen (`renderer: :web`).
   """
 
   @catalog_path Path.expand("../../priv/ui/catalog.json", __DIR__)
@@ -292,6 +299,22 @@ defmodule Helyx.UI do
     |> put_opt("body", opts, :body)
     |> put_opt("icon", opts, :icon)
     |> put_opt("actions", opts, :actions)
+  end
+
+  @doc """
+  Builds an app-layer `widget` escape-hatch node for custom shells.
+
+  Custom branded shells register native components by `name` via the `widgets`
+  prop on `DeclarativeScreen`. Prebuilt generic shells render `:fallback` when
+  provided, or a neutral placeholder otherwise.
+  """
+  @spec widget(String.t(), map(), keyword() | map()) :: map()
+  def widget(name, props \\ %{}, opts \\ []) when is_binary(name) and is_map(props) do
+    opts = to_opts(opts)
+
+    %{"type" => "widget", "name" => name, "props" => stringify_value(props)}
+    |> put_opt("id", opts, :id)
+    |> put_opt("fallback", opts, :fallback)
   end
 
   @doc "Builds an `action` descriptor that dispatches `ui.action`."

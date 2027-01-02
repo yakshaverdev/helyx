@@ -15,7 +15,7 @@ use state::{Connect, HostInfo, PairedServerView, SavedPaste, ServerTarget, Serve
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Event emitted to the webview whenever host server metadata changes
 /// (`activeServer` / `pairedServers`).
@@ -296,6 +296,27 @@ fn take_login_path() {
     }
 }
 
+/// Navigates the main webview directly to `#safe=1` with a fresh query nonce
+/// from native Rust so a hung WebKit iframe (which shares the renderer process)
+/// always triggers a full document reload without depending on page JS.
+fn reload_without_product(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(menu::MAIN_WINDOW) else {
+        return;
+    };
+    let Ok(mut url) = window.url() else {
+        return;
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    url.set_query(Some(&format!("safe=1&r={nonce}")));
+    url.set_fragment(Some("safe=1"));
+    if let Err(error) = window.navigate(url) {
+        eprintln!("helyx-desktop: could not reload without product: {error}");
+    }
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     take_login_path();
@@ -336,7 +357,14 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(desktop)
         .menu(menu::build)
-        .on_menu_event(|app, event| menu::emit(app, event.id().as_ref()))
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if id == "app.reload_safe" {
+                reload_without_product(app);
+            } else {
+                menu::emit(app, id);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             tunnel_attach,
             tunnel_send,

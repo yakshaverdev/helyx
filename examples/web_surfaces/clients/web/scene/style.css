@@ -1,0 +1,43 @@
+.scene-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--stage, #f6f7f9);
+  color: var(--ink, #14161a);
+}
+
+.scene-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line, rgba(0, 0, 0, 0.1));
+}
+
+.scene-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.scene-controls {
+  display: flex;
+  gap: 8px;
+}
+
+.scene-controls button {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.16));
+  background: var(--card, transparent);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.scene-canvas {
+  flex: 1 1 auto;
+  width: 100%;
+  display: block;
+}

@@ -16,7 +16,7 @@ defmodule HelyxCLI.MCP do
   @discover_allowed_keys ~w(query product data_dir)
   @run_allowed_keys ~w(action params)
   @target_allowed_keys ~w(product data_dir)
-  @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref db custom_ui)
+  @new_allowed_keys ~w(name dir platforms plugins intent helyx_path helyx_ref db)
 
   @pairing_guide %{
     "command" => "helyx dev --public",
@@ -179,8 +179,6 @@ defmodule HelyxCLI.MCP do
           "intent" => "optional one-sentence app description",
           "db" =>
             "optional boolean (default true; set false to skip default SQLite DB and data_query/data_write)",
-          "custom_ui" =>
-            "optional boolean (default false; set true to also generate custom clients/desktop/ TSX and clients/mobile/ RN templates)",
           "helyx_ref" => "optional git tag or commit SHA on yakshaverdev/helyx",
           "helyx_path" => "optional local Helyx checkout path (exclusive with helyx_ref)"
         }
@@ -447,7 +445,6 @@ defmodule HelyxCLI.MCP do
           "dir" => spec.dir,
           "platforms" => spec.platforms,
           "plugins" => spec.plugins,
-          "custom_ui" => spec.custom_ui,
           "files_count" => length(files),
           "next_steps" => Scaffold.next_steps(spec, relative?: false)
         })
@@ -464,8 +461,7 @@ defmodule HelyxCLI.MCP do
          {:ok, intent} <- extract_optional_string(params, "intent"),
          {:ok, helyx_path} <- extract_optional_non_empty_string(params, "helyx_path"),
          {:ok, helyx_ref} <- extract_optional_non_empty_string(params, "helyx_ref"),
-         {:ok, db} <- extract_optional_boolean(params, "db", true),
-         {:ok, custom_ui} <- extract_optional_boolean(params, "custom_ui", false) do
+         {:ok, db} <- extract_optional_boolean(params, "db", true) do
       detected = Catalog.detect_provider(opts)
       model = if detected, do: detected.model, else: "fake/echo"
 
@@ -478,7 +474,6 @@ defmodule HelyxCLI.MCP do
          helyx_path: helyx_path,
          helyx_ref: helyx_ref,
          db: db,
-         custom_ui: custom_ui,
          model: model
        ]}
     end

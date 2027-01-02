@@ -13,7 +13,7 @@ defmodule HelyxCLI.Dev do
   #      asynchronously without blocking signals or the file watcher, then
   #      launches it targeting `--data-dir <dir>`.
   #   5. Runs a zero-dependency polling file watcher (`lib/**/*.ex` -> server,
-  #      `clients/desktop/**` -> ui, both -> all) with clean teardown.
+  #      `clients/web/**` -> ui, both -> all) with clean teardown.
 
   alias HelyxCLI.{CodeBridge, ControlClient, DesktopRuntime, ServerRuntime, Toolchain}
 
@@ -79,7 +79,7 @@ defmodule HelyxCLI.Dev do
     lib_files = walk_files(Path.join(project_dir, "lib"), "lib", &elixir_file?/1)
 
     ui_files =
-      walk_files(Path.join(project_dir, "clients/desktop"), "clients/desktop", &ui_file?/1)
+      walk_files(Path.join(project_dir, "clients/web"), "clients/web", &ui_file?/1)
 
     dep_files =
       for name <- ["mix.exs", "mix.lock"],
@@ -108,7 +108,7 @@ defmodule HelyxCLI.Dev do
 
       true ->
         has_server? = Enum.any?(changed, &String.starts_with?(&1, "lib/"))
-        has_ui? = Enum.any?(changed, &String.starts_with?(&1, "clients/desktop/"))
+        has_ui? = Enum.any?(changed, &String.starts_with?(&1, "clients/web/"))
 
         case {has_server?, has_ui?} do
           {true, true} -> :all
@@ -616,7 +616,7 @@ defmodule HelyxCLI.Dev do
         ctx.write_err
       )
 
-    ctx.write.("Watching lib/ and clients/desktop/ for changes (press Ctrl-C to stop)...")
+    ctx.write.("Watching lib/ and clients/web/ for changes (press Ctrl-C to stop)...")
 
     state = %{
       project_dir: ctx.project_dir,

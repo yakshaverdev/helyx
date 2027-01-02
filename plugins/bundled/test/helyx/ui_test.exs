@@ -874,4 +874,433 @@ defmodule Helyx.UITest do
 
     :gen_tcp.close(sock)
   end
+
+  defmodule SceneScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta do
+      %{
+        id: "scene",
+        title: "3D Scene",
+        icon: "chart",
+        renderer: :web,
+        entry: "clients/web/scene/index.ts",
+        ops: ["scene.get", "scene.update"],
+        topics: ["app.scene"],
+        chrome: :minimal
+      }
+    end
+  end
+
+  defmodule KanbanScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta do
+      %{
+        id: "kanban",
+        title: "Kanban",
+        icon: "list",
+        renderer: :web,
+        ops: ["kanban.list", "kanban.create"],
+        topics: ["app.kanban"]
+      }
+    end
+  end
+
+  defmodule BadSurfaceOpScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta do
+      %{
+        id: "bad_op",
+        title: "Bad",
+        renderer: :web,
+        ops: ["prompt"]
+      }
+    end
+  end
+
+  defmodule BadSurfaceEntryScreen do
+    @behaviour Helyx.UI.Screen
+
+    @impl true
+    def meta do
+      %{
+        id: "bad_entry",
+        title: "Bad Entry",
+        renderer: :web,
+        entry: "../secrets.ts",
+        ops: []
+      }
+    end
+  end
+
+  defmodule SurfaceState do
+    use Agent
+
+    def start_link(opts) do
+      Agent.start_link(
+        fn -> %{scene: %{"shape" => "cube", "speed" => 1.0, "color" => "#5b8cff"}, cards: []} end,
+        name: Keyword.fetch!(opts, :name)
+      )
+    end
+
+    def get_scene(name), do: Agent.get(name, & &1.scene)
+
+    def update_scene(name, patch) do
+      Agent.get_and_update(name, fn state ->
+        next = Map.merge(state.scene, patch)
+        {next, %{state | scene: next}}
+      end)
+    end
+
+    def list_cards(name), do: Agent.get(name, & &1.cards)
+
+    def add_card(name, card) do
+      Agent.get_and_update(name, fn state ->
+        cards = state.cards ++ [card]
+        {cards, %{state | cards: cards}}
+      end)
+    end
+  end
+
+  defmodule SceneTool do
+    @behaviour Helyx.Tool
+
+    @impl true
+    def name, do: "update_scene"
+    @impl true
+    def description, do: "Updates the live 3D Web Surface scene"
+    @impl true
+    def parameters, do: %{"type" => "object", "properties" => %{}}
+
+    @impl true
+    def run(args, _cwd) do
+      core = Helyx.Tool.context().core
+      state_name = Core.plugin_config(core, :surface_state)
+      next = SurfaceState.update_scene(state_name, Map.take(args, ["shape", "speed", "color"]))
+      Helyx.Changes.touch(core, "app.scene")
+      {:ok, JSON.encode!(next)}
+    end
+  end
+
+  defmodule SceneExt do
+    @behaviour Helyx.Transport.WebSocket.Extension
+
+    @impl true
+    def id, do: "scene"
+
+    @impl true
+    def ops(_opts) do
+      %{
+        "scene.get" => %{access: :credential, params: %{}},
+        "scene.update" => %{
+          access: :operator,
+          params: %{
+            "shape" => {:optional, :string},
+            "speed" =>
+              {:optional,
+               fn
+                 v when is_number(v) -> {:ok, v}
+                 _ -> :error
+               end},
+            "color" => {:optional, :string}
+          }
+        }
+      }
+    end
+
+    @impl true
+    def run("scene.get", _params, %{core: core}, _opts) do
+      {:ok, SurfaceState.get_scene(Core.plugin_config(core, :surface_state))}
+    end
+
+    def run("scene.update", params, %{core: core}, _opts) do
+      next = SurfaceState.update_scene(Core.plugin_config(core, :surface_state), params)
+      Helyx.Changes.touch(core, "app.scene")
+      {:ok, next}
+    end
+  end
+
+  defmodule KanbanExt do
+    @behaviour Helyx.Transport.WebSocket.Extension
+
+    @impl true
+    def id, do: "kanban"
+
+    @impl true
+    def ops(_opts) do
+      %{
+        "kanban.list" => %{access: :credential, params: %{}},
+        "kanban.create" => %{
+          access: :operator,
+          params: %{
+            "title" => {:required, :string},
+            "column" => {:optional, :string}
+          }
+        }
+      }
+    end
+
+    @impl true
+    def run("kanban.list", _params, %{core: core}, _opts) do
+      {:ok, %{"cards" => SurfaceState.list_cards(Core.plugin_config(core, :surface_state))}}
+    end
+
+    def run("kanban.create", %{"title" => title} = params, %{core: core}, _opts) do
+      card = %{"id" => "c1", "title" => title, "column" => Map.get(params, "column", "todo")}
+      cards = SurfaceState.add_card(Core.plugin_config(core, :surface_state), card)
+      Helyx.Changes.touch(core, "app.kanban")
+      {:ok, %{"cards" => cards}}
+    end
+  end
+
+  defmodule SecretExt do
+    @behaviour Helyx.Transport.WebSocket.Extension
+
+    @impl true
+    def id, do: "secret"
+
+    @impl true
+    def ops(_opts), do: %{"secret.admin" => %{access: :operator, params: %{}}}
+
+    @impl true
+    def run("secret.admin", _params, _env, _opts), do: {:ok, %{"secret" => "must-not-reach"}}
+  end
+
+  defmodule WebSurfaceProduct do
+    def plugins, do: [SceneTool]
+
+    def children(%{core: core}) do
+      [{SurfaceState, name: Core.plugin_config(core, :surface_state)}]
+    end
+
+    def wire_extensions do
+      [
+        SceneExt,
+        KanbanExt,
+        SecretExt,
+        {Extension,
+         title: "Studio",
+         workspace: :canvas,
+         screens: [SceneScreen, KanbanScreen, BadSurfaceOpScreen, BadSurfaceEntryScreen]}
+      ]
+    end
+  end
+
+  test "Helyx.UI.widget/3 validates screen escape-hatch nodes and is rejected in chat UI blocks" do
+    widget =
+      UI.widget("spark_card", %{"count" => 3, "label" => "CPU"},
+        id: "w_cpu",
+        fallback: UI.callout("Fallback", "CPU 3")
+      )
+
+    assert {:ok, screen} = Schema.validate_tree(UI.screen("Dash", [widget]))
+
+    assert [%{"type" => "widget", "id" => "w_cpu", "name" => "spark_card", "fallback" => fb}] =
+             screen["children"]
+
+    assert fb["type"] == "callout"
+
+    # Rejects screen fallback, invalid widget name, and non-map props.
+    assert {:error, :invalid_ui, _} =
+             Schema.validate_tree(
+               UI.screen("Bad", [UI.widget("ok", %{}, fallback: UI.screen("Nested", []))])
+             )
+
+    assert {:error, :invalid_ui, _} =
+             Schema.validate_tree(UI.screen("Bad", [UI.widget("bad name!", %{})]))
+
+    assert {:error, :invalid_ui, _} =
+             Schema.validate_tree(
+               UI.screen("Bad", [%{"type" => "widget", "name" => "ok", "props" => "not_a_map"}])
+             )
+
+    # Display-only chat UI blocks remain strictly frozen and reject `widget`.
+    assert {:error, _} = UI.to_ui_block(widget, "CPU 3")
+  end
+
+  test "end-to-end Web Surfaces over WebSocket: example discovery, ui.surface, allowlist + Authority enforcement, and agent tool mutation",
+       %{tmp_dir: dir} do
+    # Verify real zero-Node example surfaces in `examples/web_surfaces/` are discovered by UiBuilder.
+    examples_root = Path.expand("../../../../examples/web_surfaces", __DIR__)
+    entries = Helyx.ProductSupervisor.UiBuilder.find_entries(examples_root)
+
+    assert Enum.map(entries, fn {name, _abs, rel} -> {name, rel} end) == [
+             {"kanban", "clients/web/kanban/index.ts"},
+             {"scene", "clients/web/scene/index.ts"}
+           ]
+
+    # Copy examples into tmp project and compile with deterministic stub esbuild.
+    File.cp_r!(Path.join(examples_root, "clients"), Path.join(dir, "clients"))
+    stub_esbuild = Path.join(dir, "stub-esbuild")
+
+    File.write!(stub_esbuild, """
+    #!/bin/sh
+    set -eu
+    entry="$1"
+    outfile=""
+    for arg in "$@"; do
+      case "$arg" in --outfile=*) outfile="${arg#--outfile=}" ;; esac
+    done
+    cat "$entry" > "$outfile"
+    css_src="$(dirname "$entry")/style.css"
+    if [ -f "$css_src" ]; then
+      cat "$css_src" > "${outfile%.js}.css"
+    fi
+    """)
+
+    File.chmod!(stub_esbuild, 0o755)
+
+    core_name = unique_name(:ws_surf_core)
+    sup_name = unique_name(:ws_surf_sup)
+    state_name = unique_name(:ws_surf_state)
+    data_dir = Path.join(dir, "data")
+    File.mkdir_p!(data_dir)
+
+    start_supervised!(
+      {Core,
+       name: core_name,
+       sessions_dir: data_dir,
+       plugins: [Helyx.Provider.Fake],
+       plugin_config: %{
+         product_tool: [supervisor: sup_name, app: :surface_demo, source_dir: dir],
+         surface_state: state_name
+       },
+       model: "fake/echo"}
+    )
+
+    start_supervised!(
+      {ProductSupervisor,
+       name: sup_name,
+       core: core_name,
+       product_module: WebSurfaceProduct,
+       namespace: SurfaceDemoTest,
+       project_dir: dir,
+       app: :surface_demo,
+       esbuild: stub_esbuild,
+       install_esbuild: false,
+       data_dir: data_dir,
+       state_file: Path.join(data_dir, "safe_mode.json")}
+    )
+
+    assert %{mode: :full} = ProductSupervisor.status(sup_name)
+    assert {:ok, %{ui: %{status: :ready}}} = ProductSupervisor.reload(sup_name, scope: :ui)
+
+    ws = start_supervised!({WebSocket, core: core_name, port: 0})
+    sock = Client.open(WebSocket.port(ws))
+
+    # 1. `ui.screens` returns both valid Web Surfaces with `rev`, `ops`, `chrome`, and isolates invalid metas.
+    %{"ok" => true, "result" => screens_res} = ws_call(sock, "s1", "ui.screens")
+    screens = screens_res["screens"]
+    assert Enum.map(screens, & &1["id"]) == ["scene", "kanban"]
+    [scene_meta, kanban_meta] = screens
+    assert scene_meta["renderer"] == "web"
+    assert scene_meta["chrome"] == "minimal"
+    assert scene_meta["ops"] == ["scene.get", "scene.update"]
+    assert is_binary(scene_meta["rev"]) and scene_meta["rev"] != ""
+    assert kanban_meta["renderer"] == "web"
+    assert is_binary(kanban_meta["rev"]) and kanban_meta["rev"] != ""
+
+    # Invalid web surface metas (disallowed `prompt` op & `../secrets.ts` entry) are isolated into `errors`.
+    assert length(screens_res["errors"]) == 2
+
+    # 2. `ui.surface` serves JS+CSS on miss and `unchanged: true` without JS when `have` matches `rev`.
+    %{"ok" => true, "result" => surf1} = ws_call(sock, "u1", "ui.surface", %{"screen" => "scene"})
+    assert surf1["rev"] == scene_meta["rev"]
+    assert surf1["unchanged"] == false
+    assert surf1["js"] =~ "mountScene"
+    assert surf1["css"] =~ ".scene-shell"
+
+    %{"ok" => true, "result" => surf2} =
+      ws_call(sock, "u2", "ui.surface", %{"screen" => "scene", "have" => scene_meta["rev"]})
+
+    assert surf2["unchanged"] == true
+    refute Map.has_key?(surf2, "js")
+
+    # 3. `ui.surface_invoke` allows declared product ops and blocks undeclared/core/control ops.
+    %{"ok" => true, "result" => %{"shape" => "cube"}} =
+      ws_call(sock, "i1", "ui.surface_invoke", %{"screen" => "scene", "op" => "scene.get"})
+
+    %{"ok" => true, "result" => %{"cards" => [%{"title" => "Ship #1226"}]}} =
+      ws_call(sock, "i2", "ui.surface_invoke", %{
+        "screen" => "kanban",
+        "op" => "kanban.create",
+        "params" => %{"title" => "Ship #1226", "column" => "doing"}
+      })
+
+    for forbidden_op <- [
+          "secret.admin",
+          "kanban.list",
+          "prompt",
+          "answer",
+          "set_mode",
+          "product.reload",
+          "pair.create",
+          "ui.screens"
+        ] do
+      %{"ok" => false, "error" => %{"code" => "forbidden"}} =
+        ws_call(sock, "f-#{forbidden_op}", "ui.surface_invoke", %{
+          "screen" => "scene",
+          "op" => forbidden_op
+        })
+    end
+
+    # 4. Agent tool mutation updates Elixir state, bumps `app.scene`, and reflects immediately in `scene.get`.
+    rev_before = Changes.snapshot(core_name).revs["app.scene"] || 0
+    Process.put(:helyx_call, %{core: core_name})
+
+    try do
+      assert {:ok, _} = SceneTool.run(%{"shape" => "octahedron", "speed" => 2.5}, dir)
+    after
+      Process.delete(:helyx_call)
+    end
+
+    assert (Changes.snapshot(core_name).revs["app.scene"] || 0) > rev_before
+
+    %{"ok" => true, "result" => %{"shape" => "octahedron", "speed" => 2.5}} =
+      ws_call(sock, "i3", "ui.surface_invoke", %{"screen" => "scene", "op" => "scene.get"})
+
+    # 5. Server-side Authority enforcement: credential-only authority cannot call `:operator` ops.
+    ro_env = %{
+      core: core_name,
+      extensions: %{ops: %{}},
+      authorize: fn
+        :credential, _params -> :ok
+        :operator, _params -> {:error, "forbidden", "operator authority required"}
+      end
+    }
+
+    ext_opts = [screens: [SceneScreen, KanbanScreen]]
+
+    assert {:ok, %{"shape" => "octahedron"}} =
+             Extension.run(
+               "ui.surface_invoke",
+               %{"screen" => "scene", "op" => "scene.get", "params" => %{}},
+               ro_env,
+               ext_opts
+             )
+
+    assert {:error, "forbidden", "operator authority required"} =
+             Extension.run(
+               "ui.surface_invoke",
+               %{"screen" => "scene", "op" => "scene.update", "params" => %{"speed" => 9}},
+               ro_env,
+               ext_opts
+             )
+
+    # 6. Safe mode unregisters product extensions (`unknown_op`) and refuses `ui.surface` (`unavailable`).
+    assert :ok = ProductSupervisor.enter_safe_mode(sup_name)
+
+    %{"ok" => false, "error" => %{"code" => "unknown_op"}} =
+      ws_call(sock, "u3", "ui.surface", %{"screen" => "scene"})
+
+    assert {:error, "unavailable", _} =
+             Extension.run("ui.surface", %{"screen" => "scene"}, %{core: core_name}, ext_opts)
+
+    :gen_tcp.close(sock)
+  end
 end

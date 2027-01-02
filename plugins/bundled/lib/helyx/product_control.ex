@@ -173,23 +173,26 @@ defmodule Helyx.ProductControl do
     end
   end
 
-  @doc "Returns the compiled Desktop UI bundle (or unchanged/safe metadata when `have` matches or safe mode is active)."
-  @spec ui(Helyx.Core.name() | nil, String.t() | nil) :: {:ok, map()} | {:error, String.t()}
-  def ui(core, have \\ nil) do
+  @doc "Returns compiled Web Surface metadata summary from `ProductSupervisor`, or `nil` when unconfigured."
+  @spec web_surfaces(Helyx.Core.name() | nil) :: map() | nil
+  def web_surfaces(core) do
     with {:ok, sup, _cfg} <- supervisor_and_config(core),
-         {:ok, bundle} <- call_supervisor(fn -> ProductSupervisor.ui_bundle(sup, have: have) end) do
-      payload =
-        %{
-          "mode" => Atom.to_string(bundle.mode),
-          "status" => Atom.to_string(bundle.status),
-          "sha" => bundle.sha,
-          "unchanged" => bundle.unchanged,
-          "error" => bundle.error
-        }
-        |> maybe_put_binary("js", bundle.js)
-        |> maybe_put_binary("css", bundle.css)
+         {:ok, summary} <- call_supervisor(fn -> ProductSupervisor.web_surfaces(sup) end) do
+      summary
+    else
+      _ -> nil
+    end
+  end
 
-      {:ok, payload}
+  @doc "Returns a compiled Web Surface bundle by `screen_id` (and optional `entry` / `have`), or `nil`."
+  @spec web_surface(Helyx.Core.name() | nil, String.t(), keyword()) :: map() | nil
+  def web_surface(core, screen_id, opts \\ []) do
+    with {:ok, sup, _cfg} <- supervisor_and_config(core),
+         {:ok, bundle} <-
+           call_supervisor(fn -> ProductSupervisor.web_surface(sup, screen_id, opts) end) do
+      bundle
+    else
+      _ -> nil
     end
   end
 
@@ -216,16 +219,23 @@ defmodule Helyx.ProductControl do
     end
   end
 
-  defp format_ui_status(%{status: status, sha: sha, error: error}) do
+  defp format_ui_status(%{status: status, sha: sha, surfaces: surfaces, error: error}) do
     %{
       "status" => Atom.to_string(status),
       "sha" => sha,
+      "surfaces" => surfaces,
       "error" => error
     }
   end
 
-  defp maybe_put_binary(map, _key, nil), do: map
-  defp maybe_put_binary(map, key, val) when is_binary(val), do: Map.put(map, key, val)
+  defp format_ui_status(%{status: status, sha: sha, error: error}) do
+    %{
+      "status" => Atom.to_string(status),
+      "sha" => sha,
+      "surfaces" => %{},
+      "error" => error
+    }
+  end
 
   defp parse_reload_scope(nil), do: {:ok, :all}
   defp parse_reload_scope(:all), do: {:ok, :all}

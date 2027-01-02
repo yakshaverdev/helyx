@@ -18,7 +18,12 @@ defmodule Helyx.UI.Schema do
   @workspaces MapSet.new(@catalog["workspaces"])
 
   @id_rule ~r/\A[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}\z/
+  @op_rule ~r/\A[a-z][a-z0-9_]*(\.[a-z0-9_]+)+\z/
+  @surface_entry_rule ~r/\Aclients\/web\/(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\/)?index\.(?:tsx|ts|jsx|js)\z/
   @reserved_ids MapSet.new(~w(__proto__ prototype constructor))
+  @reserved_surface_op_prefixes ~w(ui. product. changes. mobile. pair. hub. push. records. session. sessions.)
+  @max_surface_ops 32
+  @max_rev_bytes 128
 
   @max_depth @bounds["max_depth"]
   @max_nodes @bounds["max_nodes"]
@@ -49,7 +54,7 @@ defmodule Helyx.UI.Schema do
 
   def validate_meta(meta) when is_map(meta) do
     norm = stringify_top_keys(meta)
-    allowed = ~w(id title icon badge hidden topics default)
+    allowed = ~w(id title icon badge hidden topics default renderer entry ops chrome)
 
     with :ok <- check_allowed_keys(norm, allowed, "meta"),
          {:ok, id} <- validate_id(norm["id"], "meta.id"),
@@ -58,18 +63,115 @@ defmodule Helyx.UI.Schema do
          {:ok, badge} <- optional_badge(norm["badge"], "meta.badge"),
          {:ok, hidden} <- optional_bool(norm["hidden"], false, "meta.hidden"),
          {:ok, default?} <- optional_bool(norm["default"], false, "meta.default"),
-         {:ok, topics} <- optional_topics(norm["topics"], "meta.topics") do
+         {:ok, topics} <- optional_topics(norm["topics"], "meta.topics"),
+         {:ok, renderer} <- optional_renderer(norm["renderer"], "meta.renderer"),
+         {:ok, chrome} <- optional_chrome(norm["chrome"], "meta.chrome"),
+         {:ok, entry} <- optional_surface_entry(norm["entry"], renderer, "meta.entry"),
+         {:ok, ops} <- optional_surface_ops(norm["ops"], renderer, "meta.ops") do
       result =
         %{"id" => id, "title" => title, "hidden" => hidden, "topics" => topics}
         |> maybe_put("icon", icon)
         |> maybe_put("badge", badge)
         |> maybe_put("default", if(default?, do: true, else: nil))
+        |> maybe_put("renderer", if(renderer == "web", do: "web", else: nil))
+        |> maybe_put("entry", entry)
+        |> maybe_put("ops", if(renderer == "web", do: ops, else: nil))
+        |> maybe_put("chrome", if(chrome != "default", do: chrome, else: nil))
 
       {:ok, result}
     end
   end
 
   def validate_meta(_other), do: {:error, "meta must be a map"}
+
+  @doc "Returns true when `op` is a valid product/data wire op permitted in a Web Surface allowlist."
+  @spec allowed_surface_op?(term()) :: boolean()
+  def allowed_surface_op?(op) when is_binary(op) and byte_size(op) <= 128 do
+    Regex.match?(@op_rule, op) and
+      not Enum.any?(@reserved_surface_op_prefixes, &String.starts_with?(op, &1)) and
+      not Helyx.Transport.WebSocket.Ops.reserved?(op)
+  end
+
+  def allowed_surface_op?(_other), do: false
+
+  @doc "Casts a Web Surface target wire op name."
+  @spec cast_op(term()) :: {:ok, String.t()} | :error
+  def cast_op(op) when is_binary(op) and byte_size(op) in 1..128 do
+    if String.valid?(op) and not String.match?(op, ~r/[\x00-\x1f\x7f]/),
+      do: {:ok, op},
+      else: :error
+  end
+
+  def cast_op(_other), do: :error
+
+  @doc "Casts an optional Web Surface revision (`have`) string."
+  @spec cast_rev(term()) :: {:ok, String.t()} | :error
+  def cast_rev(rev) when is_binary(rev) and byte_size(rev) in 1..@max_rev_bytes do
+    if String.valid?(rev) and not String.match?(rev, ~r/[\x00-\x1f\x7f]/),
+      do: {:ok, rev},
+      else: :error
+  end
+
+  def cast_rev(_other), do: :error
+
+  defp optional_renderer(nil, _path), do: {:ok, "declarative"}
+
+  defp optional_renderer(val, path) when is_atom(val),
+    do: optional_renderer(Atom.to_string(val), path)
+
+  defp optional_renderer(val, _path) when val in ["declarative", "web"], do: {:ok, val}
+
+  defp optional_renderer(other, path),
+    do: {:error, "#{path} must be :declarative or :web, got #{inspect(other)}"}
+
+  defp optional_chrome(nil, _path), do: {:ok, "default"}
+
+  defp optional_chrome(val, path) when is_atom(val),
+    do: optional_chrome(Atom.to_string(val), path)
+
+  defp optional_chrome(val, _path) when val in ["default", "minimal", "none"], do: {:ok, val}
+
+  defp optional_chrome(other, path),
+    do: {:error, "#{path} must be :default, :minimal, or :none, got #{inspect(other)}"}
+
+  defp optional_surface_entry(nil, _renderer, _path), do: {:ok, nil}
+
+  defp optional_surface_entry(_entry, "declarative", path),
+    do: {:error, "#{path} is only valid when renderer is :web"}
+
+  defp optional_surface_entry(entry, "web", path) when is_binary(entry) do
+    if Regex.match?(@surface_entry_rule, entry),
+      do: {:ok, entry},
+      else:
+        {:error,
+         "#{path} must match clients/web/[<name>/]index.{tsx,ts,jsx,js}, got #{inspect(entry)}"}
+  end
+
+  defp optional_surface_entry(_other, "web", path), do: {:error, "#{path} must be a string"}
+
+  defp optional_surface_ops(nil, _renderer, _path), do: {:ok, []}
+
+  defp optional_surface_ops([], "declarative", _path), do: {:ok, []}
+
+  defp optional_surface_ops(_ops, "declarative", path),
+    do: {:error, "#{path} is only valid when renderer is :web"}
+
+  defp optional_surface_ops(ops, "web", path) when is_list(ops) do
+    cond do
+      length(ops) > @max_surface_ops ->
+        {:error, "#{path} exceeds maximum of #{@max_surface_ops} ops"}
+
+      Enum.all?(ops, &allowed_surface_op?/1) ->
+        {:ok, Enum.uniq(ops)}
+
+      true ->
+        bad = Enum.find(ops, &(not allowed_surface_op?(&1)))
+        {:error, "#{path} contains disallowed or invalid surface op #{inspect(bad)}"}
+    end
+  end
+
+  defp optional_surface_ops(_other, "web", path),
+    do: {:error, "#{path} must be a list of strings"}
 
   @doc "Validates workspace option (`:canvas` | `:threads` | string)."
   @spec validate_workspace(term()) :: {:ok, String.t()} | {:error, String.t()}
@@ -630,6 +732,35 @@ defmodule Helyx.UI.Schema do
       {:ok, clean, count}
     end
   end
+
+  defp validate_typed_node("widget", node, depth, count, path) do
+    with :ok <- check_allowed_keys(node, ~w(type id name props fallback), path),
+         {:ok, id} <- optional_id(node["id"], "#{path}.id"),
+         {:ok, name} <- validate_id(node["name"], "#{path}.name"),
+         {:ok, props} <- optional_json_map(node["props"], "#{path}.props"),
+         {:ok, fallback, count} <-
+           optional_fallback_node(node["fallback"], depth + 1, count, "#{path}.fallback") do
+      clean =
+        %{"type" => "widget", "name" => name}
+        |> maybe_put("id", id)
+        |> maybe_put("props", props)
+        |> maybe_put("fallback", fallback)
+
+      {:ok, clean, count}
+    end
+  end
+
+  defp optional_fallback_node(nil, _depth, count, _path), do: {:ok, nil, count}
+
+  defp optional_fallback_node(%{"type" => "screen"}, _depth, _count, path),
+    do: {:error, "#{path} cannot be a screen node"}
+
+  defp optional_fallback_node(fallback, depth, count, path) when is_map(fallback) do
+    validate_node(fallback, depth, count, path)
+  end
+
+  defp optional_fallback_node(_other, _depth, _count, path),
+    do: {:error, "#{path} must be a UI node map"}
 
   defp validate_children(children, depth, count, path) when is_list(children) do
     children

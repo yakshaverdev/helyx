@@ -2,15 +2,15 @@
 
 Desktop (Tauri + React/TypeScript) and Mobile (Expo / React Native) render product screens without modifying the framework shells.
 
-- **Default (`Helyx.UI`):** Write screens once in Elixir with `Helyx.UI` and register `Helyx.UI.Extension` in `wire_extensions/0`. Both Desktop and Mobile render them natively and hot-reload on Elixir `reload`.
-- **Custom HTML widgets:** Use `Helyx.UIBlocks.html/3` for sandboxed interactive visualizations in chat.
-- **Custom client UI (optional):** Use `helyx new --custom-ui` (or add `clients/desktop/index.tsx` / `clients/mobile/`) only when you need bespoke React or React Native components.
+- **Tier 1 (`Helyx.UI`, default):** Write screens once in Elixir with `Helyx.UI` and register `Helyx.UI.Extension` in `wire_extensions/0`. Both Desktop and Mobile render them natively and hot-reload on Elixir `reload`. The built-in catalog is intentionally frozen; apps that ship a custom native shell can register app-specific components via `Helyx.UI.widget/3`.
+- **Tier 2 (Cross-Platform Web Surfaces):** For rich interactive UIs (canvas, WebGL, games, Kanban boards, custom editors), declare a screen with `renderer: :web` and an explicit `ops` allowlist, and put its TypeScript/JavaScript source under `clients/web/<name>/index.ts`. Zero-Node `esbuild` compiles it into a self-contained browser ESM bundle that runs inside isolated WebViews on Desktop and Mobile via the allowlisted `window.helyx` bridge — hot-reloaded on save with zero Node or Expo build.
+- **Inline chat visuals:** Return display-only blocks via `Helyx.UI.to_ui_block/2`, or permanently unprivileged sandboxed HTML via `Helyx.UIBlocks.html/3`.
 
 ## 1. Declarative cross-platform screens (`Helyx.UI`, default)
 
 Implement `@behaviour Helyx.UI.Screen` (`meta/0`, `render/2`, optional `handle_action/3`) and register `{Helyx.UI.Extension, title: ..., workspace: :canvas, screens: [...]}` in `wire_extensions/0`.
 
-- **Nodes:** `UI.screen/3`, `UI.section/3`, `UI.list/2` (`UI.list_item/3`), `UI.table/3` (`UI.column/3`, `UI.table_row/3`), `UI.chart/3` (`:bar` or `:line`), `UI.stat/3`, `UI.badge/2`, `UI.progress/2`, `UI.key_value/2`, `UI.markdown/2`, `UI.callout/3`, `UI.empty/2`, and `UI.form/4` (`UI.field/4`).
+- **Nodes (frozen built-in catalog):** `UI.screen/3`, `UI.section/3`, `UI.list/2` (`UI.list_item/3`), `UI.table/3` (`UI.column/3`, `UI.table_row/3`), `UI.chart/3` (`:bar` or `:line`), `UI.stat/3`, `UI.badge/2`, `UI.progress/2`, `UI.key_value/2`, `UI.markdown/2`, `UI.callout/3`, `UI.empty/2`, `UI.form/4` (`UI.field/4`), and the app-layer escape hatch `UI.widget/3` (renders a custom widget if registered in your shell, or its declarative `fallback` node otherwise).
 - **Actions:** `UI.action/3`, `UI.navigate/3`, `UI.sheet/3`, `UI.open_chat/2`, `UI.copy/3`, and `UI.open_url/3`.
 - **Action outcomes (`handle_action/3`):** return `:ok`, `{:ok, %{"toast" => ..., "close_sheet" => true, "navigate" => %{"screen" => ..., "params" => %{}}}}`, `{:invalid, %{"field" => "reason"}}`, `{:invalid, "summary", %{"field" => "reason"}}`, `{:conflict, "reason"}`, or `{:error, "reason"}`.
 - **Reactive updates:** list `"app.data"` (or custom topics touched with `Helyx.Changes.touch/2`) in `meta/0`'s `:topics`. Both `Helyx.ProductDB.transaction/3` and `data_write` touch `"app.data"` on commit.
@@ -229,120 +229,98 @@ helyx dev --public
 
 Open **Desktop → Settings → Servers & Devices → Create pairing QR** and scan it with Helyx Mobile.
 
-## 2. Custom Desktop React screens (optional — `--custom-ui`)
+## 2. Cross-Platform Web Surfaces (`renderer: :web`)
 
-Changes to `clients/desktop/index.{tsx,ts}` are bundled via `esbuild` and hot-reloaded on `product` `reload` (`scope: "ui"` skips Elixir restarts). Custom screens compose alongside `Helyx.UI.Extension` (custom screens win on ID collision). Put JSX components in `.tsx` files.
+When a screen needs rich interactivity beyond `Helyx.UI` (canvas, WebGL, drag-and-drop boards, custom editors, games), declare a screen with `renderer: :web` in your `Helyx.UI.Extension` `screens:` list and place its source under `clients/web/<screen_id>/index.{ts,tsx,js,jsx}` (or `clients/web/index.ts` for a single default surface).
 
-Start with `workspace: "canvas"` and add `ScreenContribution` entries to `screens`. When a product contributes 2+ screens, the shell renders navigation automatically.
+- **Zero Node / zero Expo rebuild:** `esbuild` bundles `clients/web/` into self-contained browser ESM (`js` + `css`, up to 4 MiB per surface) on `product` `reload` (`scope: "ui"` skips Elixir restarts). Both Desktop (`<iframe sandbox="allow-scripts">` with no `allow-same-origin`) and paired Mobile (`react-native-webview` with navigation locked and `frame-src 'none'` CSP) hot-reload the surface immediately.
+- **Explicit allowlist (`ops` + `topics`):** Every Web Surface declares the exact product `wire_extensions` ops it may call (`ops: ["board.state", "board.move"]`) and change topics it may observe (`topics: ["app.board"]`). Both the client bridge and the server (`ui.surface_invoke`) enforce `connection Authority ∩ declared screen ops ∩ product policy` and reject all core/control ops (`prompt`, `answer`, `set_mode`, `product.*`, `pair.*`, `ui.*`, etc.).
+- **Safe-mode & hang recovery:** On Desktop, **Helyx → Reload Without Product** navigates directly from Rust into `#safe=1`, recovering even if surface JS hangs the WebView. Repeated surface crashes automatically trip a per-surface recovery fallback.
 
-`clients/desktop/PeopleScreen.tsx`:
+Declare the screen in Elixir (`lib/my_product/screens/board.ex`):
 
-```tsx
-import type { ScreenContribution, ShellApi } from "@helyx/desktop-shell/shell/regions";
+```elixir
+defmodule MyProduct.Screens.Board do
+  @behaviour Helyx.UI.Screen
 
-function PeopleScreen({ api }: { api: ShellApi }) {
-  const connected = api.state.server.kind === "connected";
-  return (
-    <section className="screen-pad">
-      <h1>People</h1>
-      <p>Connected: {String(connected)}</p>
-    </section>
-  );
+  @impl true
+  def meta do
+    %{
+      id: "board",
+      title: "Board",
+      icon: "list",
+      renderer: :web,
+      entry: "clients/web/board/index.ts",
+      ops: ["board.state", "board.move"],
+      topics: ["app.board"],
+      chrome: :default
+    }
+  end
+end
+```
+
+Write the browser bundle (`clients/web/board/index.ts`):
+
+```ts
+// `window.helyx` is injected and frozen by the Desktop and Mobile hosts before the bundle runs.
+const helyx = window.helyx;
+
+interface BoardCard {
+  id: string;
+  title: string;
+  column: string;
 }
 
-export const peopleScreen: ScreenContribution = {
-  id: "people",
-  title: "People",
-  component: PeopleScreen,
-};
+interface BoardState {
+  cards: BoardCard[];
+}
+
+async function render(): Promise<void> {
+  const root = document.getElementById("root");
+  if (!root) return;
+
+  const { cards } = await helyx.invoke<BoardState>("board.state");
+  root.innerHTML = "";
+  for (const card of cards) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = `${card.title} (${card.column})`;
+    btn.onclick = async () => {
+      await helyx.invoke("board.move", { id: card.id, column: "done" });
+      helyx.toast(`Moved "${card.title}"`);
+    };
+    root.appendChild(btn);
+  }
+}
+
+helyx.onChange("app.board", () => {
+  void render();
+});
+helyx.onTheme((theme) => {
+  document.documentElement.dataset.theme = theme.scheme;
+});
+
+void render();
 ```
 
-`clients/desktop/index.tsx`:
-
-```tsx
-import type { Product } from "@helyx/desktop-shell/shell/regions";
-import { peopleScreen } from "./PeopleScreen";
-
-export const product: Product = {
-  id: "fieldnotes",
-  name: "Fieldnotes",
-  workspace: "canvas",
-  screens: [peopleScreen],
-};
-```
-
-Run locally via `helyx dev` and type-check anytime with `tsc --noEmit -p clients/desktop/tsconfig.json`:
+Run locally via `helyx dev` — edits to `clients/web/` automatically trigger a UI-only hot reload on Desktop and paired Mobile devices:
 
 ```bash
 helyx dev
 ```
 
-## 3. Custom Mobile React Native screens (optional — `--custom-ui`)
+## 3. `window.helyx` bridge API
 
-Changes to `clients/mobile/` require running Expo against the Helyx mobile shell (`@helyx/mobile-shell/*`). Prefer `Helyx.UI` unless you need bespoke native Mobile views. Keep the product import lazy inside `clients/mobile/App.tsx`'s `ProductLoader` so OTA safe mode stays intact if a screen throws during evaluation.
+Every Web Surface runs inside an isolated WebView with a frozen `window.helyx` object:
 
-`clients/mobile/PeopleScreen.tsx`:
+- `helyx.invoke<T>(op, params?)` — calls an allowlisted product wire op through `ui.surface_invoke` (max 4 in-flight calls per surface). Rejects with `{ code, message }` if the op is not declared in `meta/0`, fails server authorization, or the host disconnects/reloads.
+- `helyx.onChange(topic, handler)` — subscribes to an allowlisted `Helyx.Changes` topic from `meta/0` and returns an unsubscribe function.
+- `helyx.theme` / `helyx.onTheme(handler)` — current shell theme `scheme` (`"light"` | `"dark"`), semantic color `tokens`, and mobile `safeArea` insets (also exposed as `--<token>` and `--safe-*` CSS custom properties). Updates live without reloading the surface.
+- `helyx.openChat({ prompt?, newThread? })` — opens the shell's agent chat panel with a draft prompt (never auto-submits).
+- `helyx.toast(message)` — displays a short shell toast notification.
 
-```tsx
-import { Text, View } from "react-native";
-import type { ScreenContribution, ShellContext } from "@helyx/mobile-shell/shell/contributions";
+## 4. App-layer custom widgets (`Helyx.UI.widget/3`)
 
-function PeopleScreen({ ctx }: { ctx: ShellContext }) {
-  return (
-    <View style={{ padding: 16 }}>
-      <Text>People ({ctx.state.phase})</Text>
-    </View>
-  );
-}
+Products that compile their own Desktop or Mobile shell can extend `Helyx.UI` without modifying framework code by passing a `widgets` map to `DeclarativeScreen` and emitting `UI.widget("my_widget", %{...}, fallback: UI.callout(...))` from Elixir. Any shell that does not register `"my_widget"` (including the bare prebuilt shell) automatically renders the declarative `fallback` node.
 
-export const peopleScreen: ScreenContribution = {
-  id: "people",
-  title: "People",
-  component: PeopleScreen,
-};
-```
-
-`clients/mobile/index.ts`:
-
-```ts
-import type { Product } from "@helyx/mobile-shell/shell/contributions";
-import { peopleScreen } from "./PeopleScreen";
-
-export const product: Product = {
-  id: "fieldnotes",
-  word: "Fieldnotes",
-  workspace: "canvas",
-  screens: [peopleScreen],
-};
-
-export const PRODUCTS: Product[] = [product];
-```
-
-Build against the Helyx mobile shell checkout:
-
-```bash
-cd /path/to/helyx/clients/mobile
-HELYX_APP_ENTRY=/path/to/<app>/clients/mobile/App.tsx npx expo export
-```
-
-## 4. Shell chrome primitives & canvas chat
-
-Both Desktop (`api: ShellApi`) and Mobile (`ctx: ShellContext`) expose the same thin shell primitives so screens stay declarative without touching shell chrome:
-
-- **Toasts with actions:** `api.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })` (Mobile: `ctx.toast("Deleted note", { label: "Undo", onClick: () => restore(id) })`). Action callbacks run once on click and dismiss the toast.
-- **Screen navigation & per-tab back stacks:** `api.openScreen("note_detail", { id: "42" })` / `ctx.openScreen("note_detail", { id: "42" })` switches tabs or opens a parameterized/detail route on the active tab's back stack. Mark detail screens `hidden: true` on `ScreenContribution` to keep them out of the sidebar/tab bar; read the active `{ screen, params }` via `api.route` / `ctx.route`, check `api.canGoBack` / `ctx.canGoBack`, and pop via `api.goBack()` / `ctx.goBack()` (Desktop renders a Titlebar Back button; Mobile renders a header Back button and wires Android's hardware Back).
-- **Agent chat:** Canvas products include a toggleable agent chat panel by default (Desktop: titlebar chat icon or `⌘J`; Mobile: header chat icon). Open it programmatically with `api.openChat({ prompt: "Summarize my notes", newThread: true })` / `ctx.openChat(...)` (`prompt` only fills an empty draft so unsent user text is preserved). Set `chat: false` on `Product` to hide the canvas chat button (Safe Mode always keeps chat available for recovery).
-
-## 5. Calling product ops and subscribing to live changes
-
-- **Wire ops:**
-  - Desktop: `const res = await api.bridge.invoke<MyResult>("op_name", params);`
-  - Mobile: `const res = await ctx.store.bridge.invoke<MyResult>("op_name", params);`
-  Both resolve with the parsed reply and reject with `InvokeError` (carrying server `code`). If `Helyx.ProductDB.Extension` is registered, screens can run read-only SQL via `invoke("data.query", { sql: "SELECT * FROM ..." })`.
-- **Live changes:** Subscribe to the shell's shared per-connection `changes.wait` loop (do not start your own):
-  - Desktop: `const off = api.subscribeChanges(["app.people"], () => refetch());`
-  - Mobile: `const off = ctx.store.subscribeChanges(["app.people"], () => refetch());`
-  Subscribers fire when any subscribed topic advances via `Helyx.Changes.touch/2` (or `"app.data"` on `Helyx.ProductDB` commit), on reconnect after offline advances on those topics, or with `event.bootChanged: true` on server restart or first-sync catch-up.
-- `welcome.extensions` (`api.state.server.extensions` / `ctx.state.snapshot.extensions`) lists extension IDs at handshake time; wire ops added by a later `reload` are immediately callable without reconnecting.
-
-Keep durable state on the Elixir server; screens stay thin projections over server ops.
+Keep durable state on the Elixir server; screens and Web Surfaces stay thin projections over server ops.

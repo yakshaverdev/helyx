@@ -14,6 +14,7 @@ import type { DesktopState } from "../lib/types";
 import { desktopUiIcon } from "./declarativeIcons";
 import { DeclarativeScreenView } from "./DeclarativeScreen";
 import type { Product, ScreenContribution, ShellApi } from "./regions";
+import { WebSurfaceScreen } from "./WebSurfaceScreen";
 
 export function buildDeclarativeDesktopProduct(
   reply: UiScreensReply,
@@ -25,18 +26,35 @@ export function buildDeclarativeDesktopProduct(
   const lookupTopics = (id: string): readonly string[] => metaByIdRef.current[id]?.topics ?? [];
 
   const screens: ScreenContribution[] = reply.screens.map((meta) => {
-    let Comp = componentCache.get(meta.id);
+    const renderer = meta.renderer === "web" ? "web" : "declarative";
+    const cacheKey = `${meta.id}:${renderer}`;
+    let Comp = componentCache.get(cacheKey);
     if (!Comp) {
       const screenId = meta.id;
-      Comp = function DeclarativeScreen({ api }: { api: ShellApi }) {
-        return createElement(DeclarativeScreenView, {
-          screenId,
-          initialTopics: lookupTopics(screenId),
-          getScreenTopics: lookupTopics,
-          api,
-        });
-      };
-      componentCache.set(meta.id, Comp);
+      if (renderer === "web") {
+        Comp = function DesktopWebSurface({ api }: { api: ShellApi }) {
+          const cur = metaByIdRef.current[screenId];
+          return createElement(WebSurfaceScreen, {
+            screenId,
+            title: cur?.title ?? screenId,
+            rev: cur?.rev ?? null,
+            ops: cur?.ops ?? [],
+            topics: cur?.topics ?? [],
+            chrome: cur?.chrome ?? "default",
+            api,
+          });
+        };
+      } else {
+        Comp = function DeclarativeScreen({ api }: { api: ShellApi }) {
+          return createElement(DeclarativeScreenView, {
+            screenId,
+            initialTopics: lookupTopics(screenId),
+            getScreenTopics: lookupTopics,
+            api,
+          });
+        };
+      }
+      componentCache.set(cacheKey, Comp);
     }
     return {
       id: meta.id,
